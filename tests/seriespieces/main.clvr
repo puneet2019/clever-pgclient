@@ -1,0 +1,122 @@
+package seriespieces
+
+// A batch and a pipeline of 128 and of 1,000 statements through the proxy tests/seriespieces/px.pl, which counts the Flush and Sync messages and the turns (round trips) of the client. The program
+// checks every result (statement i answers i); tests/seriespieces.sh reads the counts of the proxy and holds them to their bounds: a new piece is sent only when it is worth a send, and the
+// window is large enough for a real network. `seriespieces PORT_OF_PROXY`
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// n statements, `SELECT $1::int4` with i, as a batch (kind 1) or a pipeline (kind 2), every result read and compared: the number of wrong results
+fun run(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  app: &Bytes,
+  kind: U64,
+  n: U64
+): U64 {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).set(b"application_name", app)
+  var db = pgConnect(net, rng, clock, o, b"")
+  if (!db.ok()) { return 1000000u64 }
+  var q = queries()
+  for (i in 0u64 until n) { q.add(b"SELECT $1::int4", params().int4(i.truncI32())) }
+  val started = if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  var wrong = if (started) { 0u64 } else { 1u64 }
+  var got = 0u64
+  for (k in 0u64 until n + 1u64) {
+    if (!db.nextResult(net, clock)) { break }
+    if (db.next(net, clock)) {
+      if (db.int4(0u64) != k.truncI32()) { wrong = wrong + 1u64 }
+    } else {
+      wrong = wrong + 1u64
+    }
+    if (!db.endResult(net, clock)) { wrong = wrong + 1u64 }
+    got = got + 1u64
+  }
+  if (got != n) { wrong = wrong + 1u64 }
+  if (!db.finish(net, clock)) { wrong = wrong + 1u64 }
+  db.close(net)
+  wrong
+}
+
+// failures far behind the first window (statements 1,016 and more): a pipeline of 3,000 in which every 700th from the 6th fails, and a batch of 2,500 that fails at 1,500; every place is checked,
+// and the connection must work afterwards. The number of wrong answers.
+fun window(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, kind: U64, cache: U64): U64 {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(30000u64).statementCache(cache)
+  var db = pgConnect(net, rng, clock, o, b"")
+  if (!db.ok()) { return 1000000u64 }
+  val n = if (kind == 2u64) { 3000u64 } else { 2500u64 }
+  var q = queries()
+  for (i in 0u64 until n) {
+    val bad = if (kind == 2u64) { i % 700u64 == 5u64 } else { i == 1500u64 }
+    if (bad) { q.add(b"SELECT 1/0", params()) } else { q.add(
+      b"SELECT $1::int4",
+      params().int4(i.truncI32())
+    ) }
+  }
+  var wrong = 0u64
+  val started = if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  if (!started) { wrong = wrong + 1u64 }
+  var seen = 0u64
+  for (k in 0u64 until n + 1u64) {
+    if (!db.nextResult(net, clock)) { break }
+    seen = seen + 1u64
+    val bad = if (kind == 2u64) { k % 700u64 == 5u64 } else { k == 1500u64 }
+    if (bad) {
+      val row = db.next(net, clock)
+      val done = db.endResult(net, clock)
+      val e = db.err()
+      if (row || done || e.query != k || e.sqlstate != "22012") { wrong = wrong + 1u64 }
+    } else {
+      if (db.next(net, clock)) {
+        if (db.int4(0u64) != k.truncI32()) { wrong = wrong + 1u64 }
+      } else {
+        wrong = wrong + 1u64
+      }
+      if (!db.endResult(net, clock)) { wrong = wrong + 1u64 }
+    }
+  }
+  // a batch that failed at 1,500 has no results behind it (the server skipped them); a pipeline has every one
+  val want = if (kind == 2u64) { n } else { 1501u64 }
+  if (seen != want) { wrong = wrong + 1u64 }
+  db.finish(net, clock)
+  db.err()
+  if (!db.one(net, clock, b"SELECT 7", params()) || db.int8(0u64) != 7i64) { wrong = wrong + 1u64 }
+  db.close(net)
+  wrong
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  var bad = 0u64
+  val w1 = run(net, rng, clock, port, b"batch128", 1u64, 128u64)
+  val w2 = run(net, rng, clock, port, b"batch1000", 1u64, 1000u64)
+  val w3 = run(net, rng, clock, port, b"pipeline128", 2u64, 128u64)
+  val w4 = run(net, rng, clock, port, b"pipeline1000", 2u64, 1000u64)
+  bad = w1 + w2 + w3 + w4
+  out.println("pieces: wrong results: batch128 $w1, batch1000 $w2, pipeline128 $w3, pipeline1000 $w4")
+  var ww = 0u64
+  for (cache in 0u64 until 2u64) {
+    val a = window(net, rng, clock, port, 2u64, if (cache == 1u64) { 256u64 } else { 0u64 })
+    val b = window(net, rng, clock, port, 1u64, if (cache == 1u64) { 256u64 } else { 0u64 })
+    out.println("window: cache $cache: wrong answers: pipeline of 3000 $a, batch of 2500 $b")
+    ww = ww + a + b
+  }
+  bad = bad + ww
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

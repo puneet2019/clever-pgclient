@@ -1,0 +1,10 @@
+package login_call
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val ok = login(db.core, net, clock, b"u", b"", b"", b"", b"pw", 1u64, 2u64)
+  0u8
+}

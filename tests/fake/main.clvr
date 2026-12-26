@@ -1,0 +1,590 @@
+package fake
+
+// A scripted PostgreSQL server for the faults of clever-pgclient (tests/faults): the same bytes
+// every time, cut, dripped or held back as the mode says. It checks nothing of what the client
+// sends but where a message ends. `fake PORT MODE [ARG] [MS]` listens on 127.0.0.1:PORT and
+// serves one connection after another until MS milliseconds (default 20000) have passed without
+// a new one, printing `conn N` for each; `fake length` prints the length of the whole reply
+// and of its login part, for the tests that cut it. Modes:
+// cut         connection c gets the first c bytes of the reply (login, then the query's), then
+// the end of the stream; a connection after the last gets all of it
+// drip        all of it, one byte at a time, ARG milliseconds apart
+// stall       all of it, ARG milliseconds after each message
+// notices     after the login, ARG KiB of notices that the server writes before it reads
+// deaf        the login, then it never reads again
+// silent-connect, silent-login, silent-result   goes quiet at the connection, in the login, in
+// a result
+// fatal-idle  the login, then a FATAL (57P01) and the end after ARG ms
+// unasked     the login, then a reply nobody asked for
+// scram-badsig, scram-nosig, scram-dup, no-scram, no-encoding, suspended, two-errors, endless-notices,
+// early-rows, notices-row   one wrong thing each (tests/faults.sh says which)
+// scram       AuthenticationSASL, then a server-first with the iteration count number c of
+//               ARG (a list with commas); it prints `final c` when the client-final arrives
+// count       accepts and says nothing
+// Exits 0 when its time is up.
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c < 48u8 || c > 57u8) { break }
+    if (x > 1000000000000000u64) { break }
+    x = x * 10u64 + (c - 48u8).toU64()
+  }
+  x
+}
+
+fun frame(tag: U8, body: &Bytes): Bytes {
+  var b = Bytes()
+  b.push(tag)
+  b.pushBe32((body.len + 4u64).truncU32())
+  b.append(body)
+  b
+}
+
+fun cstr(b: &mut Buf<U8>, s: &Bytes) {
+  b.append(s)
+  b.push(0u8)
+}
+
+fun status(name: &Bytes, value: &Bytes): Bytes {
+  var b = Bytes()
+  cstr(b, name)
+  cstr(b, value)
+  frame(83u8, b)
+}
+
+// AuthenticationOk, the settings, BackendKeyData, ReadyForQuery: as PostgreSQL begins a session
+fun login(): Bytes {
+  var r = Bytes()
+  var ok = Bytes()
+  ok.pushBe32(0u32)
+  r.append(frame(82u8, ok))
+  r.append(status(b"client_encoding", b"UTF8"))
+  r.append(status(b"server_version", b"17.12"))
+  var k = Bytes()
+  k.pushBe32(4242u32)
+  k.pushBe32(0x01020304u32)
+  r.append(frame(75u8, k))
+  r.append(frame(90u8, b"I"))
+  r
+}
+
+fun fields(): Bytes {
+  var b = Bytes()
+  b.pushBe16(1u16)
+  cstr(b, b"x")
+  b.pushBe32(0u32)
+  b.pushBe16(0u16)
+  b.pushBe32(20u32)
+  b.pushBe16(8u16)
+  b.pushBe32(0xFFFFFFFFu32)
+  b.pushBe16(0u16)
+  frame(84u8, b)
+}
+
+fun row(v: U64): Bytes {
+  var b = Bytes()
+  b.pushBe16(1u16)
+  b.pushBe32(8u32)
+  b.pushBe64(v)
+  frame(68u8, b)
+}
+
+// the answer to the client's flight up to the rows, and the rest
+fun head(): Bytes {
+  var r = Bytes()
+  r.append(frame(49u8, b""))
+  r.append(frame(50u8, b""))
+  var p = Bytes()
+  p.pushBe16(0u16)
+  r.append(frame(116u8, p))
+  r.append(fields())
+  r
+}
+fun rest(): Bytes {
+  var r = Bytes()
+  r.append(row(1u64))
+  r.append(row(2u64))
+  r.append(row(3u64))
+  r.append(frame(67u8, b"SELECT 3\x00"))
+  r.append(frame(90u8, b"I"))
+  r
+}
+
+fun fatal(): Bytes {
+  var b = Bytes()
+  b.push(83u8)
+  cstr(b, b"FATAL")
+  b.push(86u8)
+  cstr(b, b"FATAL")
+  b.push(67u8)
+  cstr(b, b"57P01")
+  b.push(77u8)
+  cstr(b, b"terminating connection due to administrator command")
+  b.push(0u8)
+  frame(69u8, b)
+}
+
+fun notice(): Bytes {
+  var b = Bytes()
+  b.push(83u8)
+  cstr(b, b"NOTICE")
+  b.push(67u8)
+  cstr(b, b"00000")
+  b.push(77u8)
+  cstr(b, b"a notice of 64 bytes, nothing to read in it, written before reading")
+  b.push(0u8)
+  frame(78u8, b)
+}
+
+// ---- the connection --------------------------------------------------------------------------
+
+partial fun sendAll(net: &mut Net, c: U64, b: &Bytes): Bool {
+  var at = 0u64
+  var evs: Array<U8, 16> = [0; 16]
+  while (at < b.len) {
+    val r = net.send(c, b.sub(at, b.len - at))
+    if (r == netAgain) {
+      val p = net.poller()
+      net.watch(p, c, 2u64)
+      net.wait(p, evs, 1000u64)
+      net.close(p)
+    } else if (r == 0u64 || r > b.len) {
+      return false
+    } else {
+      at = at + r
+    }
+  }
+  true
+}
+
+// pauses for ms milliseconds without a socket: a wait on a poller that watches nothing
+fun nap(net: &mut Net, p: U64, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  net.wait(p, evs, ms)
+}
+
+// one receive that waits for bytes (the socket may or may not be non-blocking): the count, 0 at the end
+partial fun rd(net: &mut Net, c: U64, buf: &mut Bytes): U64 {
+  var r = net.recv(c, buf)
+  var evs: Array<U8, 16> = [0; 16]
+  while (r == netAgain) {
+    val p = net.poller()
+    net.watch(p, c, 1u64)
+    net.wait(p, evs, 1000u64)
+    net.close(p)
+    r = net.recv(c, buf)
+  }
+  r
+}
+
+// reads `n` bytes: null at the end of the stream
+partial fun readN(net: &mut Net, c: U64, n: U64): Bytes? {
+  var b = Bytes.zeros(n)
+  var at = 0u64
+  while (at < n) {
+    val r = rd(net, c, b.sub(at, n - at))
+    if (r == 0u64 || r > n) { return null }
+    at = at + r
+  }
+  b
+}
+
+// the startup message: false at the end of the stream
+partial fun startup(net: &mut Net, c: U64): Bool {
+  val h = readN(net, c, 4u64)
+  if (h == null) { return false }
+  val len = h.getBe32(0u64)!!.toU64()
+  if (len < 4u64) { return false }
+  if (len == 4u64) { return true }
+  readN(net, c, len - 4u64) != null
+}
+
+// Reads the client's messages up to and including a Sync, without keeping their bytes: false
+// at the end of the stream.
+partial fun flight(net: &mut Net, c: U64): Bool {
+  var buf = Bytes.zeros(65536u64)
+  var hdr = Bytes.zeros(5u64)
+  var have = 0u64
+  var skip = 0u64
+  var sync = false
+  while (!sync) {
+    val r = rd(net, c, buf)
+    if (r == 0u64 || r > buf.len) { return false }
+    var i = 0u64
+    while (i < r && !sync) {
+      if (skip > 0u64) {
+        val t = if (skip < r - i) { skip } else { r - i }
+        skip = skip - t
+        i = i + t
+      } else {
+        hdr[have] = buf[i]
+        have = have + 1u64
+        i = i + 1u64
+        if (have == 5u64) {
+          have = 0u64
+          val len = hdr.getBe32(1u64)!!.toU64()
+          skip = if (len >= 4u64) { len - 4u64 } else { 0u64 }
+          if (hdr[0] == 83u8 && len == 4u64) { sync = true }
+        }
+      }
+    }
+  }
+  true
+}
+
+// reads until the end of the stream
+partial fun drainEnd(net: &mut Net, c: U64) {
+  var buf = Bytes.zeros(4096u64)
+  var r = rd(net, c, buf)
+  while (r != 0u64 && r <= buf.len) { r = rd(net, c, buf) }
+}
+
+partial fun dripAll(net: &mut Net, c: U64, p: U64, b: &Bytes, ms: U64) {
+  for (i in 0u64 until b.len) {
+    sendAll(net, c, b.sub(i, 1u64))
+    if (ms > 0u64) { nap(net, p, ms) }
+  }
+}
+
+partial fun stallAll(net: &mut Net, c: U64, p: U64, b: &Bytes, ms: U64) {
+  var at = 0u64
+  while (at + 5u64 <= b.len) {
+    val len = b.getBe32(at + 1u64)!!.toU64() + 1u64
+    sendAll(net, c, b.sub(at, len))
+    nap(net, p, ms)
+    at = at + len
+  }
+}
+
+// the iteration count at position c of a list of numbers separated by commas
+fun nth(list: &Bytes, c: U64): U64 {
+  var k = 0u64
+  var x = 0u64
+  for (i in 0u64 until list.len) {
+    if (list[i] == 44u8) {
+      if (k == c) { return x }
+      k = k + 1u64
+      x = 0u64
+    } else if (list[i] >= 48u8 && list[i] <= 57u8) {
+      x = x * 10u64 + (list[i] - 48u8).toU64()
+    }
+  }
+  if (k == c) { x } else { 0u64 }
+}
+
+// the client nonce of a SASLInitialResponse in b: the text after the last "r="
+fun clientNonce(b: &Bytes): Bytes {
+  var at = 0u64
+  for (i in 0u64 until b.len) {
+    if (i + 2u64 <= b.len && b[i] == 114u8 && b[i + 1u64] == 61u8) { at = i + 2u64 }
+  }
+  var n = Bytes()
+  for (i in at until b.len) { n.push(b[i]) }
+  n
+}
+
+// AuthenticationSASL with `mech`, the client's first message read, and a server-first with `iters` (the text
+// after `s=..,`): false at the end of the stream
+partial fun scramFirst(net: &mut Net, c: U64, mech: &Bytes, iters: &Bytes): Bool {
+  var a = Bytes()
+  a.pushBe32(10u32)
+  cstr(a, mech)
+  a.push(0u8)
+  sendAll(net, c, frame(82u8, a))
+  val hd = readN(net, c, 5u64)
+  if (hd == null) { return false }
+  val len = hd.getBe32(1u64)!!.toU64()
+  val body = readN(net, c, len - 4u64)
+  if (body == null) { return false }
+  val nonce = clientNonce(body)
+  var s = Bytes()
+  s.pushBe32(11u32)
+  s.append(b"r=")
+  s.append(nonce)
+  s.append(b"srvpart,s=c2FsdHNhbHRzYWx0,")
+  s.append(iters)
+  sendAll(net, c, frame(82u8, s))
+  true
+}
+
+fun errorFrame(code: &Bytes): Bytes {
+  var b = Bytes()
+  b.push(83u8)
+  cstr(b, b"ERROR")
+  b.push(67u8)
+  cstr(b, code)
+  b.push(77u8)
+  cstr(b, b"an error of the script")
+  b.push(0u8)
+  frame(69u8, b)
+}
+
+partial fun serve(out: &mut Out, net: &mut Net, c: U64, p: U64, mode: &Bytes, arg: U64, argText: &Bytes,
+  idx: U64) {
+  val all = login()
+  val h = head()
+  val t = rest()
+  var full = Bytes()
+  full.append(all)
+  full.append(h)
+  full.append(t)
+  if (mode == b"count") {
+    drainEnd(net, c)
+  } else if (mode == b"silent-connect") {
+    drainEnd(net, c)
+  } else if (mode == b"silent-login") {
+    startup(net, c)
+    var part = Bytes()
+    part.append(all.sub(0u64, 9u64))
+    sendAll(net, c, part)
+    drainEnd(net, c)
+  } else if (mode == b"cut") {
+    if (!startup(net, c)) { return }
+    val k = idx % (full.len + 1u64)
+    if (k < all.len) {
+      sendAll(net, c, full.sub(0u64, k))
+      return
+    }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, full.sub(all.len, k - all.len))
+    if (k >= full.len) { drainEnd(net, c) }
+  } else if (mode == b"drip" || mode == b"stall") {
+    if (!startup(net, c)) { return }
+    if (mode == b"drip") { dripAll(net, c, p, all, arg) } else { stallAll(net, c, p, all, arg) }
+    var q = Bytes()
+    q.append(h)
+    q.append(t)
+    for (j in 0u64 until 16u64) {
+      if (!flight(net, c)) { return }
+      if (mode == b"drip") { dripAll(net, c, p, q, arg) } else { stallAll(net, c, p, q, arg) }
+    }
+  } else if (mode == b"notices") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    val one = notice()
+    var chunk = Bytes()
+    for (i in 0u64 until 1024u64 / one.len + 1u64) { chunk.append(one) }
+    val times = arg * 1024u64 / chunk.len + 1u64
+    for (i in 0u64 until times) {
+      if (!sendAll(net, c, chunk)) { return }
+    }
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    sendAll(net, c, t)
+    drainEnd(net, c)
+  } else if (mode == b"deaf") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    nap(net, p, 8000u64)
+  } else if (mode == b"silent-result") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    sendAll(net, c, row(1u64))
+    drainEnd(net, c)
+  } else if (mode == b"fatal-idle") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    nap(net, p, arg)
+    sendAll(net, c, fatal())
+  } else if (mode == b"unasked") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    sendAll(net, c, frame(67u8, b"SELECT 1\x00"))
+    drainEnd(net, c)
+  } else if (mode == b"scram") {
+    if (!startup(net, c)) { return }
+    var a = Bytes()
+    a.pushBe32(10u32)
+    cstr(a, b"SCRAM-SHA-256")
+    a.push(0u8)
+    sendAll(net, c, frame(82u8, a))
+    val hd = readN(net, c, 5u64)
+    if (hd == null) { return }
+    val len = hd.getBe32(1u64)!!.toU64()
+    val body = readN(net, c, len - 4u64)
+    if (body == null) { return }
+    val nonce = clientNonce(body)
+    var s = Bytes()
+    s.pushBe32(11u32)
+    s.append(b"r=")
+    s.append(nonce)
+    s.append(b"srvpart,s=c2FsdHNhbHRzYWx0,i=")
+    val it = nth(argText, idx)
+    var digits = Bytes()
+    var v = it
+    var rev = Bytes()
+    if (v == 0u64) { rev.push(48u8) }
+    while (v > 0u64) {
+      rev.push((48u64 + v % 10u64).truncU8())
+      v = v / 10u64
+    }
+    for (j in 0u64 until rev.len) { digits.push(rev[rev.len - 1u64 - j]) }
+    s.append(digits)
+    sendAll(net, c, frame(82u8, s))
+    val h2 = readN(net, c, 5u64)
+    if (h2 != null) { out.println("final $idx") }
+  } else if (mode == b"scram-badsig" || mode == b"scram-nosig") {
+    if (!startup(net, c)) { return }
+    if (!scramFirst(net, c, b"SCRAM-SHA-256", b"i=4096")) { return }
+    if (readN(net, c, 5u64) == null) { return }
+    out.println("final $idx")
+    if (mode == b"scram-badsig") {
+      var f = Bytes()
+      f.pushBe32(12u32)
+      f.append(b"v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+      sendAll(net, c, frame(82u8, f))
+    }
+    sendAll(net, c, all)
+    drainEnd(net, c)
+  } else if (mode == b"scram-dup") {
+    if (!startup(net, c)) { return }
+    if (!scramFirst(net, c, b"SCRAM-SHA-256", b"i=1000000,i=4096")) { return }
+    if (readN(net, c, 5u64) != null) { out.println("final $idx") }
+  } else if (mode == b"no-scram") {
+    if (!startup(net, c)) { return }
+    var a = Bytes()
+    a.pushBe32(10u32)
+    cstr(a, b"SCRAM-SHA-256-PLUS")
+    a.push(0u8)
+    sendAll(net, c, frame(82u8, a))
+    drainEnd(net, c)
+  } else if (mode == b"no-encoding") {
+    if (!startup(net, c)) { return }
+    var r = Bytes()
+    var ok = Bytes()
+    ok.pushBe32(0u32)
+    r.append(frame(82u8, ok))
+    r.append(status(b"server_version", b"17.12"))
+    r.append(frame(90u8, b"I"))
+    sendAll(net, c, r)
+    drainEnd(net, c)
+  } else if (mode == b"wide-row") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    var w = Bytes()
+    w.pushBe16(2u16)
+    w.pushBe32(8u32)
+    w.pushBe64(1u64)
+    w.pushBe32(8u32)
+    w.pushBe64(2u64)
+    sendAll(net, c, frame(68u8, w))
+    sendAll(net, c, frame(67u8, b"SELECT 1\x00"))
+    sendAll(net, c, frame(90u8, b"I"))
+    drainEnd(net, c)
+  } else if (mode == b"suspended") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    sendAll(net, c, row(1u64))
+    sendAll(net, c, frame(115u8, b""))
+    sendAll(net, c, frame(90u8, b"I"))
+    drainEnd(net, c)
+  } else if (mode == b"two-errors") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, errorFrame(b"23505"))
+    sendAll(net, c, frame(122u8, b""))
+    drainEnd(net, c)
+  } else if (mode == b"endless-notices") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    var tiny = Bytes()
+    tiny.push(83u8)
+    cstr(tiny, b"NOTICE")
+    tiny.push(67u8)
+    cstr(tiny, b"00000")
+    tiny.push(0u8)
+    val one = frame(78u8, tiny)
+    var burst = Bytes()
+    for (i in 0u64 until 2000u64) { burst.append(one) }
+    for (i in 0u64 until 10000000u64) {
+      if (!sendAll(net, c, burst)) { return }
+    }
+  } else if (mode == b"flood-deaf") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    var tiny = Bytes()
+    tiny.push(83u8)
+    cstr(tiny, b"NOTICE")
+    tiny.push(67u8)
+    cstr(tiny, b"00000")
+    tiny.push(0u8)
+    val one = frame(78u8, tiny)
+    var burst = Bytes()
+    for (i in 0u64 until 2000u64) { burst.append(one) }
+    for (i in 0u64 until 10000000u64) {
+      if (!sendAll(net, c, burst)) { return }
+    }
+  } else if (mode == b"early-rows") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    nap(net, p, 300u64)
+    sendAll(net, c, h)
+    sendAll(net, c, row(1u64))
+    nap(net, p, 200u64)
+    sendAll(net, c, notice())
+    nap(net, p, 6000u64)
+  } else if (mode == b"notices-row") {
+    if (!startup(net, c)) { return }
+    sendAll(net, c, all)
+    if (!flight(net, c)) { return }
+    sendAll(net, c, h)
+    val one = notice()
+    var chunk = Bytes()
+    for (i in 0u64 until 1024u64 / one.len + 1u64) { chunk.append(one) }
+    for (i in 0u64 until arg) { sendAll(net, c, chunk) }
+    sendAll(net, c, row(1u64))
+    sendAll(net, c, frame(67u8, b"SELECT 1\x00"))
+    sendAll(net, c, frame(90u8, b"I"))
+    drainEnd(net, c)
+  } else {
+    drainEnd(net, c)
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val mode = args.bytes(1u64)
+  if (mode == b"length") {
+    val l = login()
+    out.println("${l.len + head().len + rest().len} ${l.len}")
+    return 0u8
+  }
+  val argText = args.bytes(2u64)
+  val arg = num(argText)
+  val lifeArg = num(args.bytes(3u64))
+  val life = if (lifeArg == 0u64) { 20000u64 } else { lifeArg }
+  val l = net.listen(port)
+  if (l == 0u64) {
+    out.println("cannot listen on $port")
+    return 1u8
+  }
+  val p = net.poller()
+  net.watch(p, l, 1u64)
+  val q = net.poller()
+  var idx = 0u64
+  var evs: Array<U8, 16> = [0; 16]
+  for (k in 0u64 until 0xFFFF_FFFFu64) {
+    val r = net.wait(p, evs, life)
+    if (r == 0u64 || r == fsFail) { break }
+    val c = net.accept(l)
+    if (c == 0u64) { break }
+    out.println("conn $idx")
+    serve(out, net, c, q, mode, arg, argText, idx)
+    net.close(c)
+    idx = idx + 1u64
+  }
+  out.println("connections $idx")
+  0u8
+}

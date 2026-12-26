@@ -1,0 +1,1884 @@
+package tx
+
+// Transactions against a real PostgreSQL 17 server (tests/pg.sh) and a scripted one (srv3.pl), written from the
+// the tables of docs/DESIGN.md and not from the code: `tx MODE`
+// table    the state table with begin, commit and rollback: 10 states, 7 calls, every cell on a connection of its own
+// rules    commit(), transaction(), savepoints, nesting, deferred constraints
+// race     a serialization failure, a deadlock and a 40001 at COMMIT, made with two connections, run again
+// third    more cases: failures seen in a block, odd answers, copies of the connection
+// odd      45 odd answers of the scripted server srv4.pl to COMMIT, BEGIN and ROLLBACK; `tx odd PORT`
+// fourth   more cases: the block's own rollback(); kept: the same through a cutting proxy; fds: descriptors
+// cancel   real cancels: `tx cancel N` while tests/tx.sh has sessions calling pg_cancel_backend
+// script   begin() against the scripted server: `tx script NAME PORT`, the shell checks what the server saw
+// Exits 1 if any check fails.
+import pgclient.*
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+fun opts(port: U64, ms: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port % 65536u64).plaintext().trust().timeout(ms).statementCache(port / 65536u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port, 5000u64), b"")
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+fun kindName(k: Fail): String {
+  if (k == Fail.None) { return "None" }
+  if (k == Fail.Busy) { return "Busy" }
+  if (k == Fail.State) { return "State" }
+  if (k == Fail.Closed) { return "Closed" }
+  if (k == Fail.Server) { return "Server" }
+  if (k == Fail.Decode) { return "Decode" }
+  if (k == Fail.Aborted) { return "Aborted" }
+  if (k == Fail.Timeout) { return "Timeout" }
+  "other"
+}
+
+fun txName(t: Tx): String {
+  if (t == Tx.None) { return "None" }
+  if (t == Tx.Open) { return "Open" }
+  "Failed"
+}
+
+// how many rows `sql` (a count) finds, on a connection of its own; -1 when it fails
+fun count(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, sql: &Bytes): I64 {
+  var d = open(net, rng, clock, port)
+  var n = -1i64
+  if (d.one(net, clock, sql, params())) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+// ---- the state table --------------------------------------------------------------------------
+
+// a connection in state s: 0 idle, 1 result open, 2 begun with nothing sent, 3 in a transaction, 4 in a failed
+// transaction with the failure seen, 5 failure unseen, 6 failure unseen with a result open, 7 failed
+// transaction with the failure unseen, 8 closed with the failure seen, 9 closed with the failure unseen
+partial fun into(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, s: U64): Pg {
+  var d = open(net, rng, clock, port)
+  if (s == 1u64) {
+    d.query(net, clock, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    d.next(net, clock)
+  }
+  if (s == 2u64) { d.begin() }
+  if (s == 3u64 || s == 4u64 || s == 7u64) { d.exec(net, clock, b"BEGIN", params()) }
+  if (s == 4u64 || s == 7u64) { d.exec(net, clock, b"SELECT no_such", params()) }
+  if (s == 4u64) { d.err() }
+  if (s == 5u64) { d.exec(net, clock, b"SELECT no_such", params()) }
+  if (s == 6u64) {
+    d.query(net, clock, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    d.next(net, clock)
+    d.text(0u64)
+  }
+  if (s == 8u64 || s == 9u64) {
+    d.exec(net, clock, b"SELECT pg_terminate_backend(pg_backend_pid())", params())
+  }
+  if (s == 8u64) { d.err() }
+  d
+}
+
+// the call a: 0 exec, 1 next, 2 skip, 3 begin, 4 commit, 5 rollback, 6 close
+partial fun act(d: &mut Pg, net: &mut Net, clock: &mut Clock, a: U64): Bool {
+  if (a == 0u64) { return d.exec(net, clock, b"INSERT INTO ticks VALUES (1)", params()) }
+  if (a == 1u64) { return d.next(net, clock) }
+  if (a == 2u64) { return d.skip(net, clock) }
+  if (a == 3u64) { return d.begin() }
+  if (a == 4u64) { return d.commit(net, clock) }
+  if (a == 5u64) { return d.rollback(net, clock) }
+  d.close(net)
+}
+
+partial fun table(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var d0 = open(net, rng, clock, port)
+  d0.exec(net, clock, b"CREATE TABLE ticks (n int8)", params())
+  d0.close(net)
+  val states = [
+    "idle", "result open", "begun, nothing sent", "in a transaction", "failed transaction, failure seen",
+    "failure unseen", "failure unseen, result open", "failed transaction, failure unseen",
+    "closed, failure seen", "closed, failure unseen"
+  ]
+  val calls = ["exec", "next", "skip", "begin", "commit", "rollback", "close"]
+  // the table: one row of seven cells for each state: what the call returns, the failure that err()
+  // then names (`-`: not part of the table), the status() afterwards, whether the connection is alive.
+  // `close` with a result open is a failure (its outcome was not read)
+  val ret = [
+    true, false, true, true, false, true, true,
+    false, true, true, false, false, true, false,
+    true, false, true, false, true, true, true,
+    true, false, true, false, true, true, false,
+    false, false, true, false, false, true, false,
+    false, false, false, false, false, true, false,
+    false, false, false, false, false, true, false,
+    false, false, false, false, false, true, false,
+    false, false, true, false, false, false, true,
+    false, false, false, false, false, false, false
+  ]
+  val kind = [
+    "None", "State", "None", "None", "State", "None", "None",
+    "Busy", "None", "None", "Busy", "Busy", "None", "-",
+    "None", "State", "None", "State", "None", "None", "None",
+    "None", "State", "None", "State", "None", "None", "-",
+    "Server", "State", "-", "State", "Aborted", "None", "-",
+    "Server", "Server", "Server", "Server", "Server", "Server", "-",
+    "Decode", "Decode", "Decode", "Decode", "Decode", "Decode", "-",
+    "Server", "Server", "Server", "Server", "Server", "Server", "-",
+    "Closed", "Closed", "-", "Closed", "Closed", "-", "-",
+    "Closed", "Closed", "Closed", "Closed", "Closed", "Closed", "-"
+  ]
+  // the status afterwards ("-": the connection is closed)
+  val after = [
+    "None", "None", "None", "Open", "None", "None", "-",
+    "None", "None", "None", "None", "None", "None", "-",
+    "Open", "Open", "Open", "Open", "None", "None", "-",
+    "Open", "Open", "Open", "Open", "None", "None", "-",
+    "Failed", "Failed", "Failed", "Failed", "None", "None", "-",
+    "None", "None", "None", "None", "None", "None", "-",
+    "None", "None", "None", "None", "None", "None", "-",
+    "Failed", "Failed", "Failed", "Failed", "Failed", "None", "-",
+    "None", "None", "None", "None", "None", "None", "-",
+    "None", "None", "None", "None", "None", "None", "-"
+  ]
+  var inserted = 0i64
+  for (s in 0u64 until states.len) {
+    for (a in 0u64 until calls.len) {
+      var d = into(net, rng, clock, port, s)
+      val r = act(d, net, clock, a)
+      val alive = d.alive()
+      val st = txName(d.status())
+      val e = d.err()
+      var k = kindName(e.kind)
+      val i = s * 7u64 + a
+      val wk = kind[i].share()
+      if (wk == "-") { k = "-" }
+      val wa = after[i].share()
+      var good = r == ret[i] && k == wk
+      if (a == 6u64) {
+        if (alive) { good = false }
+      } else if (wa != "-" && st != wa) {
+        good = false
+      }
+      if (a == 0u64 && r) { inserted = inserted + 1i64 }
+      // the way out of every state: rollback(), then err(): then a query works, or the connection is closed
+      d.rollback(net, clock)
+      d.err()
+      val works = d.one(net, clock, b"SELECT 42", params()) && d.int8(0u64) == 42i64
+      if (d.alive() != works) { good = false }
+      if (d.alive() && d.status() != Tx.None) { good = false }
+      d.err()
+      d.close(net)
+      val sn = states[s].share()
+      val cn = calls[a].share()
+      t.want(out, "$sn / $cn", good, "$r $k $st alive=$alive (want ${ret[i]} $wk $wa)")
+    }
+  }
+  // a call that is refused, or keeps a failure, sent nothing: only the idle and begun execs, and the exec of a transaction, wrote
+  val rows = count(net, rng, clock, port, b"SELECT count(*) FROM ticks")
+  // idle, begun (the statement goes with BEGIN, then the connection closes: rolled back), in a transaction (rolled back)
+  t.want(
+    out,
+    "nothing sent by a refused call",
+    rows == 1i64,
+    "$rows rows, 1 expected: the idle exec; the others were rolled back"
+  )
+}
+
+// ---- the rules --------------------------------------------------------------------------------
+
+fun tryInsert(db: &mut Pg, net: &mut Net, clock: &mut Clock, id: I64): Bool =
+  db.exec(net, clock, b"INSERT INTO acct VALUES ($1)", params().int8(id))
+
+partial fun rules(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE acct (id int8)", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE def (id int8 PRIMARY KEY, p int8 REFERENCES def DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+  var ck = open(net, rng, clock, port)
+  // Commit(): true only when the server said COMMIT and we are outside a transaction afterwards
+  db.begin()
+  tryInsert(db, net, clock, 1i64)
+  val c1 = db.commit(net, clock)
+  t.want(
+    out,
+    "commit() of a good transaction",
+    c1 && db.err().kind == Fail.None && db.status() == Tx.None,
+    "true"
+  )
+  t.want(
+    out,
+    "and the row is there",
+    count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 1") == 1i64,
+    "1"
+  )
+  // the tag ROLLBACK: a failed transaction, the failure seen
+  db.begin()
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val c2 = db.commit(net, clock)
+  val e2 = db.err()
+  t.want(
+    out,
+    "commit() of a failed transaction is Aborted, nothing run, outside a transaction",
+    !c2 && e2.kind == Fail.Aborted && !e2.mayHaveRun && db.status() == Tx.None && !e2.isRetryable(),
+    e2.describe()
+  )
+  // commit() outside a transaction
+  val c3 = db.commit(net, clock)
+  t.want(
+    out,
+    "commit() outside a transaction is State",
+    !c3 && db.err().kind == Fail.State,
+    "State"
+  )
+  // an unseen failure: commit() keeps it, and the transaction goes
+  db.begin()
+  tryInsert(db, net, clock, 2i64)
+  db.exec(net, clock, b"SELECT no_such", params())
+  val c4 = db.commit(net, clock)
+  val e4 = db.err()
+  t.want(
+    out,
+    "commit() with an unseen failure keeps it (Server, not Aborted)",
+    !c4 && e4.kind == Fail.Server,
+    e4.describe()
+  )
+  t.want(
+    out,
+    "and rollback() leads out",
+    db.rollback(net, clock) && db.status() == Tx.None,
+    "None"
+  )
+  // a deferred constraint fails at COMMIT: false, the server's own error, not run, not retryable, outside
+  db.begin()
+  db.exec(net, clock, b"INSERT INTO def VALUES (1, 99)", params())
+  val c5 = db.commit(net, clock)
+  val e5 = db.err()
+  t.want(
+    out,
+    "a deferred constraint fails at COMMIT: 23503, mayHaveRun false, outside a transaction",
+    !c5 && e5.sqlstate == "23503" && !e5.mayHaveRun && db.status() == Tx.None,
+    e5.describe()
+  )
+  t.want(
+    out,
+    "and nothing was kept",
+    count(net, rng, clock, port, b"SELECT count(*) FROM def") == 0i64,
+    "0"
+  )
+  // transaction(): the deferred failure at COMMIT, through transaction()
+  val tc = db.transaction(net, clock) { tx, n, c -> tx.exec(
+    n,
+    c,
+    b"INSERT INTO def VALUES (1, 99)",
+    params()
+  ) }
+  val etc = db.err()
+  t.want(
+    out,
+    "transaction() whose COMMIT fails: false, 23503",
+    !tc && etc.sqlstate == "23503" && !etc.mayHaveRun,
+    etc.describe()
+  )
+
+  // Transaction() never commits when ...
+  // 2a a failure nobody looked at
+  val a1 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 10i64)
+    tx.exec(n, c, b"SELECT no_such", params())
+    true
+  }
+  val ea1 = db.err()
+  t.want(
+    out,
+    "an unseen failure: false, kept, nothing committed",
+    !a1 && ea1.kind == Fail.Server && db.status() == Tx.None,
+    ea1.describe()
+  )
+  // 2b a getter misfit nobody looked at
+  val a2 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 11i64)
+    tx.one(n, c, b"SELECT 'x'::text", params())
+    tx.int8(0u64)
+    true
+  }
+  val ea2 = db.err()
+  t.want(
+    out,
+    "an unseen misfit of a getter: false, Decode",
+    !a2 && ea2.kind == Fail.Decode && db.status() == Tx.None,
+    ea2.describe()
+  )
+  // 2c ... of a copy of the connection, and of a Row kept from each()
+  val a3 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 12i64)
+    tx.one(n, c, b"SELECT 'x'::text", params())
+    var cp = tx.share()
+    cp.int8(0u64)
+    true
+  }
+  val ea3 = db.err()
+  t.want(
+    out,
+    "an unseen misfit of a copy: false, Decode",
+    !a3 && ea3.kind == Fail.Decode && db.status() == Tx.None,
+    ea3.describe()
+  )
+  val a4 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 13i64)
+    tx.each(n, c, b"SELECT 'x'::text", params()) { r ->
+        var k = r.share()
+      k.int8(0u64)
+    }
+    true
+  }
+  val ea4 = db.err()
+  t.want(
+    out,
+    "an unseen misfit of a Row kept from each(): false, Decode",
+    !a4 && ea4.kind == Fail.Decode && db.status() == Tx.None,
+    ea4.describe()
+  )
+  // 2e a result left open
+  val a5 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 14i64)
+    tx.query(n, c, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    tx.next(n, c)
+    true
+  }
+  val ea5 = db.err()
+  t.want(
+    out,
+    "a result left open: false, State",
+    !a5 && ea5.kind == Fail.State && db.status() == Tx.None,
+    ea5.describe()
+  )
+  // 2f the block returned false: no failure, nothing committed
+  val a6 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 15i64)
+    false
+  }
+  t.want(
+    out,
+    "the block returned false: false, ok(), nothing committed",
+    !a6 && db.err().kind == Fail.None && db.status() == Tx.None,
+    "None"
+  )
+  t.want(
+    out,
+    "none of the six cases above left a row (10 to 15)",
+    count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id BETWEEN 10 AND 15") == 0i64,
+    "0"
+  )
+  // 2g the block ended the transaction itself: by commit() and rollback(), and by exec of the statements
+  val words = [
+    b"COMMIT", b"ROLLBACK", b"END", b"ABORT", b"COMMIT AND CHAIN", b"ROLLBACK AND CHAIN",
+    b"/* x */ COMMIT", b"commit work", b"ROLLBACK WORK", b"COMMIT AND NO CHAIN"
+  ]
+  var w = 0u64
+  var wrongWords = 0u64
+  var firstWrong = ""
+  for (i in 0u64 until words.len) {
+    val id = 20i64 + i.checkedI64()
+    val before = count(net, rng, clock, port, b"SELECT count(*) FROM acct")
+    var after2 = 0i64
+    val r = db.transaction(net, clock) { tx, n, c ->
+        tryInsert(tx, n, c, id)
+      tx.exec(n, c, words[i], params())
+      // after AND CHAIN a new transaction is open here: this row must not be committed
+      tryInsert(tx, n, c, id + 100i64)
+      true
+    }
+    val e = db.err()
+    val rows = count(net, rng, clock, port, b"SELECT count(*) FROM acct")
+    val first = count(net, rng, clock, port, "SELECT count(*) FROM acct WHERE id = $id".utf8)
+    val second =
+      count(net, rng, clock, port, "SELECT count(*) FROM acct WHERE id = ${id + 100i64}".utf8)
+    // the first row is kept by a COMMIT of the block's own, and lost by a ROLLBACK of it; the second never
+    val commits = i == 0u64 || i == 2u64 || i == 4u64 || i == 6u64 || i == 7u64 || i == 9u64
+    // after AND CHAIN the second row was in a new transaction (rolled back); after the others it was an
+    // autocommit statement of the program's own (kept)
+    val chain = i == 4u64 || i == 5u64
+    var good = !r && e.kind == Fail.State && db.status() == Tx.None
+    if (chain && second != 0i64) { good = false }
+    if (!chain && second != 1i64) { good = false }
+    if (commits && first != 1i64) { good = false }
+    if (!commits && first != 0i64) { good = false }
+    if (rows < before) { good = false }
+    if (!good) {
+      wrongWords = wrongWords + 1u64
+      if (firstWrong == "") { firstWrong = "word $i: r=$r ${e.describe()} first=$first second=$second status=${txName(db.status())}" }
+    }
+    w = w + 1u64
+  }
+  t.want(
+    out,
+    "in a transaction that is whole, the block ends it itself (ten words, with AND CHAIN): false, State, outside a transaction; the first row kept by a commit word, gone by a rollback word; the row after it is not kept after AND CHAIN and is an autocommit row after the others",
+    wrongWords == 0u64,
+    "$wrongWords of $w wrong $firstWrong"
+  )
+  // by the calls themselves
+  val b1 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 40i64)
+    tx.commit(n, c)
+    tryInsert(tx, n, c, 41i64)
+    true
+  }
+  val eb1 = db.err()
+  t.want(
+    out,
+    "commit() by hand in the block: false, State, outside a transaction; 40 is kept (the block committed it), 41 is an autocommit row",
+    !b1 && eb1.kind == Fail.State && db.status() == Tx.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id IN (40, 41)") == 2i64,
+    eb1.describe()
+  )
+  val b2 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 42i64)
+    tx.rollback(n, c)
+    tryInsert(tx, n, c, 43i64)
+    true
+  }
+  val eb2 = db.err()
+  t.want(
+    out,
+    "rollback() by hand in the block: false, State; 42 is gone, 43 is an autocommit row",
+    !b2 && eb2.kind == Fail.State && db.status() == Tx.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 42") == 0i64 &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 43") == 1i64,
+    eb2.describe()
+  )
+  // 2o a result left open and the block says false: a plain false (no failure of ours), nothing kept, outside a transaction
+  val o1 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 16i64)
+    tx.query(n, c, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    tx.next(n, c)
+    false
+  }
+  val eo1 = db.err()
+  t.want(
+    out,
+    "a result left open and the block returned false: false, no failure, nothing kept, outside a transaction",
+    !o1 && eo1.kind == Fail.None && db.status() == Tx.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 16") == 0i64,
+    eo1.describe()
+  )
+  // 2m commit() and rollback() as the block's only call: nothing was sent, and it is still the end of the transaction
+  val m1 = db.transaction(net, clock) { tx, n, c ->
+      tx.commit(n, c)
+    true
+  }
+  val em1 = db.err()
+  val m2 = db.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    true
+  }
+  val em2 = db.err()
+  t.want(
+    out,
+    "commit() or rollback() as the only call of the block: false, State (nothing was sent, and it ended the transaction)",
+    !m1 && em1.kind == Fail.State && !m2 && em2.kind == Fail.State && db.status() == Tx.None,
+    "${em1.describe()} / ${em2.describe()}"
+  )
+  // 2n commit() of a begun transaction, then begin() again: the block ended one transaction and began another
+  val m3 = db.transaction(net, clock) { tx, n, c ->
+      tx.commit(n, c)
+    tx.begin()
+    true
+  }
+  val em3 = db.err()
+  t.want(
+    out,
+    "commit(), then begin() again, in the block: false, State, outside a transaction",
+    !m3 && em3.kind == Fail.State && db.status() == Tx.None,
+    em3.describe()
+  )
+  // 2j the failure was seen by the block, and it returned true: the transaction is failed, and not committed
+  val b3 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 44i64)
+    tx.exec(n, c, b"SELECT no_such", params())
+    tx.err()
+    true
+  }
+  val eb3 = db.err()
+  t.want(
+    out,
+    "a failure seen in the block, then true: false, Aborted, nothing kept",
+    !b3 && eb3.kind == Fail.Aborted &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 44") == 0i64,
+    eb3.describe()
+  )
+  // 2k a good one commits
+  val g1 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 50i64) && tryInsert(tx, n, c, 51i64)
+  }
+  t.want(
+    out,
+    "a good transaction commits both rows",
+    g1 && db.err().kind == Fail.None && db.status() == Tx.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id IN (50, 51)") == 2i64,
+    "2"
+  )
+  // 2l the connection works after every one of them
+  t.want(
+    out,
+    "the connection works",
+    db.one(net, clock, b"SELECT 1", params()) && db.err().kind == Fail.None,
+    "1"
+  )
+
+  // Savepoints by hand: ROLLBACK TO is not the end of the transaction, whatever its spelling
+  val sps = [
+    b"ROLLBACK TO SAVEPOINT s", b"rollback to s", b"ROLLBACK WORK TO SAVEPOINT s",
+    b"ROLLBACK TRANSACTION TO s", b"/* c */ ROLLBACK TO s"
+  ]
+  var spWrong = 0u64
+  var spFirst = ""
+  for (i in 0u64 until sps.len) {
+    val id = 60i64 + 10i64 * i.checkedI64()
+    val r = db.transaction(net, clock) { tx, n, c ->
+        tryInsert(tx, n, c, id)
+      tx.exec(n, c, b"SAVEPOINT s", params())
+      tryInsert(tx, n, c, id + 1i64)
+      tx.exec(n, c, sps[i], params())
+      tryInsert(tx, n, c, id + 2i64)
+    }
+    val e = db.err()
+    val rows =
+      count(net, rng, clock, port, "SELECT count(*) FROM acct WHERE id IN ($id, ${id + 2i64})".utf8)
+    val gone =
+      count(net, rng, clock, port, "SELECT count(*) FROM acct WHERE id = ${id + 1i64}".utf8)
+    if (!r || e.failed() || rows != 2i64 || gone != 0i64 || db.status() != Tx.None) {
+      spWrong = spWrong + 1u64
+      if (spFirst == "") { spFirst = "spelling $i: r=$r ${e.describe()} rows=$rows gone=$gone" }
+    }
+  }
+  t.want(
+    out,
+    "ROLLBACK TO in five spellings: the transaction goes on and commits the rest",
+    spWrong == 0u64,
+    "$spWrong wrong $spFirst"
+  )
+  // a failed statement, then ROLLBACK TO: the transaction recovers and commits
+  val sv = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 220i64)
+    tx.exec(n, c, b"SAVEPOINT s", params())
+    tx.exec(n, c, b"SELECT no_such", params())
+    tx.err()
+    tx.exec(n, c, b"ROLLBACK TO SAVEPOINT s", params())
+    tryInsert(tx, n, c, 221i64)
+  }
+  val esv = db.err()
+  t.want(
+    out,
+    "a failure, ROLLBACK TO: the transaction is whole again and commits",
+    sv && esv.kind == Fail.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id IN (220, 221)") == 2i64,
+    "sv=$sv ${esv.describe()}"
+  )
+  // Nested begin(), nested transaction(): State, the outer is not committed
+  val nb = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 130i64)
+    tx.begin()
+    true
+  }
+  val enb = db.err()
+  t.want(
+    out,
+    "begin() inside transaction(): State; the outer one is not committed",
+    !nb && enb.kind == Fail.State &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 130") == 0i64,
+    enb.describe()
+  )
+  var inner = 7u64
+  val nt = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 131i64)
+    val z = tx.transaction(n, c) { t2, n2, c2 -> tryInsert(t2, n2, c2, 132i64) }
+    inner = if (z) { 1u64 } else { 0u64 }
+    true
+  }
+  val ent = db.err()
+  t.want(
+    out,
+    "transaction() inside transaction(): the inner is false (State), the outer is not committed",
+    inner == 0u64 && !nt && ent.kind == Fail.State &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id IN (131, 132)") == 0i64,
+    ent.describe()
+  )
+  // begin twice, begin inside a hand-made transaction
+  db.begin()
+  val twice = db.begin()
+  val etw = db.err()
+  t.want(
+    out,
+    "begin() twice is State, and the first still counts",
+    !twice && etw.kind == Fail.State && db.status() == Tx.Open,
+    etw.describe()
+  )
+  db.rollback(net, clock)
+  db.exec(net, clock, b"BEGIN", params())
+  val inb = db.begin()
+  t.want(
+    out,
+    "begin() inside BEGIN by hand is State",
+    !inb && db.err().kind == Fail.State,
+    "State"
+  )
+  db.rollback(net, clock)
+
+  // The cases of a COMMIT that may have been taken, that a connection can make without a batch: a CALL that commits and then fails,
+  // CREATE UNIQUE INDEX CONCURRENTLY on duplicates, and both inside a transaction
+  db.exec(net, clock, b"CREATE TABLE dup (a int8)", params())
+  db.exec(net, clock, b"INSERT INTO dup VALUES (1), (1)", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE pc() LANGUAGE plpgsql AS 'BEGIN INSERT INTO acct VALUES (300); COMMIT; PERFORM 1/0; END'",
+    params()
+  )
+  val k1 = db.exec(net, clock, b"CALL pc()", params())
+  val ek1 = db.err()
+  t.want(
+    out,
+    "CALL that commits and then fails: false, mayHaveRun true; the row is there",
+    !k1 && ek1.mayHaveRun && !ek1.isRetryable() &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 300") == 1i64,
+    ek1.describe()
+  )
+  val k2 = db.exec(net, clock, b"CREATE UNIQUE INDEX CONCURRENTLY dupi ON dup (a)", params())
+  val ek2 = db.err()
+  t.want(
+    out,
+    "CREATE UNIQUE INDEX CONCURRENTLY on duplicates: false, mayHaveRun true; the invalid index is there",
+    !k2 && ek2.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM pg_class WHERE relname = 'dupi'") == 1i64,
+    ek2.describe()
+  )
+  val k3 = db.transaction(net, clock) { tx, n, c -> tx.exec(n, c, b"CALL pc()", params()) }
+  val ek3 = db.err()
+  t.want(
+    out,
+    "the same CALL inside transaction(): refused by the server, mayHaveRun false, nothing kept (300 stays once)",
+    !k3 && ek3.kind == Fail.Server && !ek3.mayHaveRun && db.status() == Tx.None &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 300") == 1i64,
+    ek3.describe()
+  )
+  val k4 = db.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"CREATE INDEX CONCURRENTLY dupj ON dup (a)", params())
+  }
+  val ek4 = db.err()
+  t.want(
+    out,
+    "CREATE INDEX CONCURRENTLY inside transaction(): refused by the server (25001), mayHaveRun false, no index",
+    !k4 && ek4.sqlstate == "25001" && !ek4.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM pg_class WHERE relname = 'dupj'") == 0i64,
+    ek4.describe()
+  )
+  // a CALL that commits and then raises 40001: the code is the retryable one, and the work was committed: not retryable
+  db.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE pser() LANGUAGE plpgsql AS 'BEGIN INSERT INTO acct VALUES (302); COMMIT; RAISE EXCEPTION USING ERRCODE = ''40001''; END'",
+    params()
+  )
+  val k6 = db.exec(net, clock, b"CALL pser()", params())
+  val ek6 = db.err()
+  t.want(
+    out,
+    "a CALL that commits and then raises 40001: false, mayHaveRun true, not retryable (it was committed)",
+    !k6 && ek6.sqlstate == "40001" && ek6.mayHaveRun && !ek6.isRetryable() &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 302") == 1i64,
+    ek6.describe()
+  )
+  // BEGIN; INSERT; COMMIT; then an error, as one transaction() block: the insert is committed by the block's own COMMIT
+  val k5 = db.transaction(net, clock) { tx, n, c ->
+      tryInsert(tx, n, c, 301i64)
+    tx.exec(n, c, b"COMMIT", params())
+    tx.exec(n, c, b"SELECT 1 / 0", params())
+    true
+  }
+  val ek5 = db.err()
+  t.want(
+    out,
+    "INSERT, COMMIT by hand, then an error: false, the error has mayHaveRun true, and the insert is kept",
+    !k5 && ek5.kind == Fail.Server && ek5.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 301") == 1i64,
+    ek5.describe()
+  )
+
+  // Begin(): a timeout, a copy
+  db.begin()
+  db.timeoutOnce(300u64)
+  val tm = db.exec(net, clock, b"SELECT pg_sleep(2)", params())
+  val etm = db.err()
+  t.want(
+    out,
+    "begin(), then a statement that times out: Timeout, closed, None, mayHaveRun false (the transaction was never committed)",
+    !tm && etm.kind == Fail.Timeout && !db.alive() && db.status() == Tx.None && !etm.mayHaveRun,
+    etm.describe()
+  )
+  db = open(net, rng, clock, port)
+  db.begin()
+  var cp = db.share()
+  val ce = cp.exec(net, clock, b"INSERT INTO acct VALUES (140)", params())
+  t.want(
+    out,
+    "begin(), then the copy sends the first statement: it runs, and the status is Open (BEGIN going with it is seen by the scripted server)",
+    ce && cp.status() == Tx.Open,
+    "Open"
+  )
+  val de = db.exec(net, clock, b"INSERT INTO acct VALUES (141)", params())
+  val ede = db.err()
+  t.want(
+    out,
+    "the one used second is refused and gives up",
+    !de && ede.kind == Fail.Closed && !db.alive(),
+    ede.describe()
+  )
+  val cc = cp.commit(net, clock)
+  t.want(
+    out,
+    "the copy commits what it began; the refused one sent nothing",
+    cc && count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 140") == 1i64 &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM acct WHERE id = 141") == 0i64,
+    "140 kept, 141 not"
+  )
+  cp.close(net)
+  db = open(net, rng, clock, port)
+  // begin(), then close(): true, nothing sent; begin(), then commit() and rollback() send nothing: no row, no state
+  db.begin()
+  t.want(out, "begin() then close(): true", db.close(net) && db.err().kind == Fail.None, "true")
+  db = open(net, rng, clock, port)
+  db.begin()
+  val cm = db.commit(net, clock)
+  db.begin()
+  val rb = db.rollback(net, clock)
+  t.want(
+    out,
+    "begin() then commit(), begin() then rollback(): true, true, outside",
+    cm && rb && db.status() == Tx.None,
+    "true true None"
+  )
+  db.close(net)
+  ck.close(net)
+}
+
+// ---- more cases ------------------------------------
+
+fun rowsOf(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, a: I64, b: I64): I64 {
+  var d = open(net, rng, clock, port)
+  var n = -1i64
+  if (d.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM a3 WHERE id BETWEEN $1 AND $2",
+    params().int8(a).int8(b)
+  )) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+fun ins3(d: &mut Pg, n: &mut Net, c: &mut Clock, id: I64): Bool =
+  d.exec(n, c, b"INSERT INTO a3 VALUES ($1)", params().int8(id))
+fun say(e: &PgError): String {
+  if (!e.failed()) { return "no failure" }
+  "[${e.describe()}] mayHaveRun=${e.mayHaveRun} retryable=${e.isRetryable()}"
+}
+
+partial fun third(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE a3 (id int8)", params())
+  db.exec(net, clock, b"CREATE TABLE lk (id int8 PRIMARY KEY, v int8)", params())
+  db.exec(net, clock, b"INSERT INTO lk VALUES (1, 0)", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION raise40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = ''40001''; END'",
+    params()
+  )
+  db.close(net)
+
+  // A failed transaction, the failure seen, a word that chains (Aborted), seen, an insert, true
+  val words = [
+    b"COMMIT AND CHAIN", b"END AND CHAIN", b"COMMIT WORK AND CHAIN", b"/* x */ commit transaction and chain",
+    b"ROLLBACK AND CHAIN", b"ABORT AND CHAIN", b"COMMIT", b"ROLLBACK"
+  ]
+  var bad1 = 0u64
+  var first1 = ""
+  for (i in 0u64 until words.len) {
+    var d = open(net, rng, clock, port)
+    val base = 1000i64 + 10i64 * i.checkedI64()
+    val r = d.transaction(net, clock) { tx, n, c ->
+        ins3(tx, n, c, base)
+      tx.exec(n, c, b"SELECT nosuch", params())
+      tx.err()
+      tx.exec(n, c, words[i], params())
+      tx.err()
+      ins3(tx, n, c, base + 1i64)
+      true
+    }
+    val e = d.err()
+    val a = rowsOf(net, rng, clock, port, base, base)
+    val b = rowsOf(net, rng, clock, port, base + 1i64, base + 1i64)
+    // the first row is never kept (the transaction had failed); the second is kept only when no transaction was
+    // open after the word (autocommit): COMMIT and ROLLBACK, not the chains
+    val chain = i < 6u64
+    var good =
+      !r && e.kind == Fail.State && e.mayHaveRun == !chain && a == 0i64 && d.status() == Tx.None
+    if (chain && b != 0i64) { good = false }
+    if (!chain && b != 1i64) { good = false }
+    if (!good) {
+      bad1 = bad1 + 1u64
+      if (first1 == "") { first1 = "word $i: r=$r first=$a second=$b ${say(e)}" }
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "failure seen, then COMMIT/END AND CHAIN (tag ROLLBACK) and the others: false, State, the first row never kept, the second only after a plain end, where it was kept in autocommit and mayHaveRun is true (after a chain nothing was kept: false)",
+    bad1 == 0u64,
+    "$bad1 of 8 wrong $first1"
+  )
+
+  // The block ends a transaction itself, then anything: always false, mayHaveRun true, never retryable, the row is there
+  var bad2 = 0u64
+  var first2 = ""
+  for (k in 0u64 until 10u64) {
+    var d = open(net, rng, clock, port)
+    val id = 2000i64 + 10i64 * k.checkedI64()
+    val r = d.transaction(net, clock) { tx, n, c ->
+        ins3(tx, n, c, id)
+      if (k == 0u64 || k == 4u64) { tx.exec(n, c, b"COMMIT AND CHAIN", params()) }
+      if (k == 1u64 || k == 5u64 || k == 7u64) { tx.exec(n, c, b"COMMIT", params()) }
+      if (k == 2u64) {
+        tx.commit(n, c)
+        tx.begin()
+      }
+      if (k == 3u64 || k == 6u64 || k == 8u64) { tx.commit(n, c) }
+      if (k == 9u64) { tx.exec(n, c, b"COMMIT", params()) }
+      if (k == 4u64) {
+        tx.timeoutOnce(200u64)
+        tx.exec(n, c, b"SELECT pg_sleep(1)", params())
+      } else if (k == 5u64 || k == 7u64) {
+        tx.exec(n, c, b"SELECT 1 / 0", params())
+      } else if (k == 0u64 || k == 1u64 || k == 2u64 || k == 3u64) {
+        tx.exec(n, c, b"SELECT raise40001()", params())
+      }
+      k != 6u64 && k != 9u64
+    }
+    val e = d.err()
+    val a = rowsOf(net, rng, clock, port, id, id)
+    if (r || !e.failed() || !e.mayHaveRun || e.isRetryable() || a != 1i64 || (d.alive() && d.status() != Tx.None)) {
+      bad2 = bad2 + 1u64
+      if (first2 == "") { first2 = "case $k: r=$r row=$a ${say(e)}" }
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "the block commits by itself, then a 40001, a timeout, an error, nothing, or false: false, a failure with mayHaveRun true, not retryable, the row is there",
+    bad2 == 0u64,
+    "$bad2 of 10 wrong $first2"
+  )
+  // the README's retry loop around such a block: one row, not three
+  var d3 = open(net, rng, clock, port)
+  var tries = 0u64
+  for (attempt in 0u64 until 5u64) {
+    tries = tries + 1u64
+    val done = d3.transaction(net, clock) { tx, n, c ->
+        ins3(tx, n, c, 3000i64)
+      tx.exec(n, c, b"COMMIT", params()) && tx.exec(n, c, b"SELECT raise40001()", params())
+    }
+    if (done) { break }
+    if (!d3.err().isRetryable()) { break }
+  }
+  val rows3 = rowsOf(net, rng, clock, port, 3000i64, 3000i64)
+  t.want(
+    out,
+    "the README's retry loop around a block that commits by itself: one row, not three",
+    rows3 == 1i64 && tries == 1u64,
+    "$rows3 rows in $tries tries"
+  )
+  d3.close(net)
+
+  // A COMMIT that fails and leaves the transaction open: transaction() leaves the connection outside (the scripted
+  // server answers; the real cancels are in `cancel`)
+  // Close() in the block, with and without a statement before it
+  var bad7 = 0u64
+  var first7 = ""
+  for (k in 0u64 until 2u64) {
+    var d = open(net, rng, clock, port)
+    val r = d.transaction(net, clock) { tx, n, c ->
+        if (k == 1u64) { ins3(tx, n, c, 4030i64) }
+      tx.close(n)
+      true
+    }
+    val e = d.err()
+    if (r || !e.failed() || d.alive()) {
+      bad7 = bad7 + 1u64
+      if (first7 == "") { first7 = "case $k: r=$r ${say(e)}" }
+    }
+  }
+  t.want(
+    out,
+    "close() in the block, then true: false, with a failure",
+    bad7 == 0u64,
+    "$bad7 of 2 wrong $first7"
+  )
+
+  // A copy does the work in the block: false, and the session is gone, with its locks
+  var d6 = open(net, rng, clock, port)
+  var kept = d6.share()
+  val r6 = d6.transaction(net, clock) { tx, n, c ->
+      var k = tx.share()
+    k.exec(n, c, b"UPDATE lk SET v = v + 1 WHERE id = 1", params())
+    kept = k.share()
+    true
+  }
+  val e6 = d6.err()
+  var nw = open(net, rng, clock, port)
+  nw.timeoutOnce(2500u64)
+  val u6 = nw.exec(net, clock, b"UPDATE lk SET v = 100 WHERE id = 1", params())
+  val e6b = nw.err()
+  val idle = count(
+    net,
+    rng,
+    clock,
+    port,
+    b"SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction'"
+  )
+  t.want(
+    out,
+    "a copy used in the block: false (Closed), and another login can update the row: the locks are gone, no session idle in transaction",
+    !r6 && e6.kind == Fail.Closed && u6 && idle == 0i64,
+    "${say(e6)}; the same row from a new login: $u6 ${say(e6b)}; idle in transaction: $idle"
+  )
+  val afterCopy = kept.exec(net, clock, b"SELECT 1", params())
+  t.want(out, "and the copy finds the socket closed", !afterCopy && !kept.alive(), "closed")
+  nw.close(net)
+
+  // a statement that is refused leaves begin() pending
+  var d8 = open(net, rng, clock, port)
+  d8.begin()
+  val z = d8.exec(net, clock, b"SELECT 'a\x00b'", params())
+  val ez = d8.err()
+  val sz = d8.status()
+  ins3(d8, net, clock, 4100i64)
+  d8.rollback(net, clock)
+  t.want(
+    out,
+    "begin(), a statement with a zero byte (refused), the insert, rollback(): the insert was in the transaction (0 rows), the status was Open",
+    !z && ez.kind == Fail.Config && sz == Tx.Open &&
+      rowsOf(net, rng, clock, port, 4100i64, 4100i64) == 0i64,
+    "refused=${!z} status=${txName(sz)}"
+  )
+  d8.begin()
+  var big = params()
+  for (i in 0u64 until 65600u64) { big = big.int8(1i64) }
+  val y = d8.exec(net, clock, b"SELECT 1", big)
+  val ey = d8.err()
+  ins3(d8, net, clock, 4101i64)
+  d8.rollback(net, clock)
+  t.want(
+    out,
+    "begin(), 65,600 parameters (refused), the insert, rollback(): 0 rows",
+    !y && ey.kind == Fail.Config && rowsOf(net, rng, clock, port, 4101i64, 4101i64) == 0i64,
+    say(ey)
+  )
+  // Rollback() of a begun transaction is an end of it: the block's rollback(); begin() is not one transaction
+  val p5 = d8.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.begin()
+    true
+  }
+  val ep5 = d8.err()
+  t.want(
+    out,
+    "rollback(), then begin() again, in the block: false, State",
+    !p5 && ep5.kind == Fail.State && d8.status() == Tx.None,
+    say(ep5)
+  )
+  d8.close(net)
+  // Rollback() drops an open result whose end is an error: the connection is outside, and the error is kept unseen
+  var d9 = open(net, rng, clock, port)
+  d9.begin()
+  ins3(d9, net, clock, 4200i64)
+  d9.query(net, clock, b"SELECT 1 / (3 - g) FROM generate_series(1, 5) g", params())
+  d9.next(net, clock)
+  val rb9 = d9.rollback(net, clock)
+  val e9 = d9.err()
+  t.want(
+    out,
+    "rollback() with an open result that ends in an error: true, outside a transaction, the error is kept (22012), the insert is gone",
+    rb9 && e9.sqlstate == "22012" && d9.status() == Tx.None &&
+      rowsOf(net, rng, clock, port, 4200i64, 4200i64) == 0i64,
+    say(e9)
+  )
+  d9.close(net)
+  // The block puts another connection in the place of its own
+  var d5 = open(net, rng, clock, port)
+  var other = open(net, rng, clock, port)
+  other.begin()
+  val r5 = d5.transaction(net, clock) { tx, n, c ->
+      ins3(tx, n, c, 4020i64)
+    tx = other.share()
+    ins3(tx, n, c, 4021i64)
+    true
+  }
+  val e5 = d5.err()
+  t.want(
+    out,
+    "another connection in the place of the block's own: false, State, nothing of the second half kept",
+    !r5 && e5.kind == Fail.State && e5.mayHaveRun &&
+      rowsOf(net, rng, clock, port, 4020i64, 4021i64) == 0i64,
+    say(e5)
+  )
+}
+
+// ---- odd answers: a COMMIT, BEGIN or ROLLBACK answered in 45 ways ----------------------
+
+// what a mode must come to: 1 true, 2 false, 4 the tag COMMIT was seen (a failure then says mayHaveRun and is not
+// retryable), 8 nonsense after which the statement may have run
+fun classOf(m: &String): U64 {
+  if (m == "C:good" || m == "C:notice") { return 1u64 }
+  if (m == "C:tagT" || m == "C:tagE" || m == "C:tagser" || m == "C:tagserE" || m == "C:fatal2" || m == "C:tagcut" || m == "C:stX") {
+    return 6u64
+  }
+  if (m == "C:lower" || m == "C:space" || m == "C:num" || m == "C:long" || m == "C:short" || m == "C:empty" || m == "C:begin" || m == "C:emptyq") {
+    return 10u64
+  }
+  if (m == "C:rbI" || m == "C:rbT" || m == "C:rbE" || m == "C:cancelE" || m == "C:serE" || m == "C:serI" || m == "C:serT" || m == "C:fatal" || m == "C:nothing" || m == "C:onlyz") {
+    return 2u64
+  }
+  if (m == "B:berr" || m == "B:btagrb" || m == "B:stI" || m == "B:stE" || m == "B:errT" || m == "B:errI") { return 16u64 }
+  0u64
+}
+
+// The server changes client_encoding in the answer to an INSERT outside a transaction, after the block's own rollback(): the flight
+// ends for good with the row there, and transaction() must say mayHaveRun true. `tx enc PORT` against srv4.pl (user E:enc).
+partial fun enc(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  val o = pgOptions(b"127.0.0.1", b"E:enc").port(port).plaintext().trust().timeout(700u64)
+  // without err() in the block, transaction() reports the first failure, which says mayHaveRun true already
+  var db = pgConnect(net, rng, clock, o, b"")
+  val r = db.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.exec(n, c, b"INSERT 1", params())
+    true
+  }
+  val e = db.err()
+  t.want(
+    out,
+    "enc: client_encoding changed in the answer to an INSERT after the block's own rollback(): not committed, mayHaveRun true, retry is refused",
+    !r && e.mayHaveRun && !e.isRetryable() && !db.alive(),
+    e.describe()
+  )
+  // with err() in the block the failure the block saw is the one transaction() leaves unseen: only the count of what was kept says mayHaveRun
+  var d2 = pgConnect(net, rng, clock, o, b"")
+  val r2 = d2.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.exec(n, c, b"INSERT 1", params())
+    tx.err()
+    true
+  }
+  val e2 = d2.err()
+  t.want(
+    out,
+    "enc2: the same with err() called in the block: mayHaveRun is true all the same (the flight's count)",
+    !r2 && e2.mayHaveRun && !e2.isRetryable() && !d2.alive(),
+    e2.describe()
+  )
+}
+
+// Close() with a result open counts what may be kept: the block does its own rollback(), starts an INSERT .. RETURNING, closes, looks at err()
+// and returns true: transaction() says mayHaveRun true (the row is there)
+partial fun n1(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var ck = open(net, rng, clock, port)
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS ktab (id int8)", params())
+  ck.close(net)
+  var db = open(net, rng, clock, port)
+  val r = db.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.query(n, c, b"INSERT INTO ktab VALUES (777) RETURNING id", params())
+    tx.close(n)
+    tx.err()
+    true
+  }
+  val e = db.err()
+  t.want(
+    out,
+    "n1: close() with a result open, after the block's own rollback(): the INSERT is kept, mayHaveRun is true",
+    !r && e.mayHaveRun,
+    e.describe()
+  )
+}
+
+partial fun odd(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  val modes = [
+    "C:good", "C:tagT", "C:tagE", "C:lower", "C:space", "C:num", "C:long", "C:short", "C:empty", "C:rbI", "C:rbT", "C:rbE",
+    "C:cancelE", "C:serE", "C:serI", "C:serT", "C:tagser", "C:tagserE", "C:sertag", "C:two", "C:begin", "C:emptyq", "C:susp",
+    "C:notice", "C:fatal", "C:fatal2", "C:row", "C:tagcut", "C:nothing", "C:stX", "C:onlyz", "C:stI2",
+    "B:berr", "B:btagrb", "B:stI", "B:stE", "B:commit", "B:errT", "B:errI", "R:tagI", "R:tagT", "R:err", "R:odd", "R:cut"
+  ]
+  var bad = 0u64
+  var first = ""
+  var cases = 0u64
+  for (i in 0u64 until modes.len) {
+    val u = modes[i].share()
+    val cl = classOf(u)
+    for (by in 0u64 until 2u64) {
+      val o = pgOptions(b"127.0.0.1", u.utf8).port(port).plaintext().trust().timeout(700u64)
+      var db = pgConnect(net, rng, clock, o, b"")
+      val want = i < 39u64
+      var r = false
+      if (by == 0u64) {
+        r = db.transaction(net, clock) { tx, n, c ->
+            tx.exec(n, c, b"INSERT 1", params())
+          want
+        }
+      } else {
+        db.begin()
+        if (db.exec(net, clock, b"INSERT 1", params())) {
+          r = if (want) { db.commit(net, clock) } else { db.rollback(net, clock) }
+        }
+      }
+      val e = db.err()
+      var good = true
+      if ((cl & 1u64) != 0u64 && !r) { good = false }
+      if ((cl & 2u64) != 0u64 && r) { good = false }
+      // the answer to BEGIN was odd: transaction() does not commit (by hand, the later COMMIT is answered right by the script)
+      if ((cl & 16u64) != 0u64 && by == 0u64 && r) { good = false }
+      if ((cl & 4u64) != 0u64 && !r && (!e.failed() || !e.mayHaveRun || e.isRetryable())) { good = false }
+      if ((cl & 8u64) != 0u64 && !r && (!e.failed() || !e.mayHaveRun || e.isRetryable())) { good = false }
+      // transaction() leaves the connection outside a transaction, or closed
+      if (by == 0u64 && db.alive() && db.status() != Tx.None) { good = false }
+      cases = cases + 1u64
+      if (!good) {
+        bad = bad + 1u64
+        if (first == "") { first = "$u by $by: r=$r status=${txName(db.status())} alive=${db.alive()} ${say(e)}" }
+      }
+      db.close(net)
+    }
+  }
+  t.want(
+    out,
+    "odd answers to COMMIT, BEGIN and ROLLBACK ($cases cases, transaction() and by hand): true only for the exact tag COMMIT and the state I; the tag COMMIT followed by anything is mayHaveRun and not retryable; transaction() leaves the connection outside or closed",
+    bad == 0u64,
+    "$bad wrong $first"
+  )
+  // Again: the tag COMMIT followed by FATAL (a reported failure with mayHaveRun true), the block looks at err() and returns true
+  var of = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"C:fatal2").port(port).plaintext().trust().timeout(700u64),
+    b""
+  )
+  val rf = of.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"INSERT 1", params())
+    tx.commit(n, c)
+    tx.err()
+    true
+  }
+  val ef = of.err()
+  t.want(
+    out,
+    "the tag COMMIT, then FATAL, the block looks at err() and returns true: false, mayHaveRun true, not retryable",
+    !rf && ef.failed() && ef.mayHaveRun && !ef.isRetryable(),
+    say(ef)
+  )
+  of.close(net)
+  // The tag COMMIT of an earlier COMMIT does not count for the next
+  var o2 = pgOptions(b"127.0.0.1", b"C:goodthen").port(port).plaintext().trust().timeout(700u64)
+  var d = pgConnect(net, rng, clock, o2, b"")
+  d.begin()
+  d.exec(net, clock, b"INSERT 1", params())
+  val c1 = d.commit(net, clock)
+  d.begin()
+  d.exec(net, clock, b"INSERT 2", params())
+  val c2 = d.commit(net, clock)
+  val e2 = d.err()
+  t.want(
+    out,
+    "a COMMIT answered right, the next answered with a tag that is not COMMIT: true, then false (the tag of the first does not count)",
+    c1 && !c2 && e2.failed(),
+    say(e2)
+  )
+  d.close(net)
+}
+
+// ---- real cancels: another session calls pg_cancel_backend all the time ----------------------
+
+partial fun cancel(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  n0: U64
+) {
+  val o = opts(port, 8000u64)
+  var db = pgConnect(net, rng, clock, o.share().set(b"application_name", b"victim"), b"")
+  var ck = open(net, rng, clock, port)
+  ck.exec(net, clock, b"CREATE TABLE cx (id int8)", params())
+  var yes = 0u64
+  var no = 0u64
+  var left = 0u64
+  var wrong = 0u64
+  var atCommit = 0u64
+  var reconnects = 0u64
+  var firstLeft = ""
+  for (i in 0u64 until n0) {
+    if (!db.alive()) {
+      db.err()
+      db = pgConnect(net, rng, clock, o.share().set(b"application_name", b"victim"), b"")
+      reconnects = reconnects + 1u64
+    }
+    val id = i.checkedI64()
+    var blockOk = false
+    val r = db.transaction(net, clock) { tx, n, c ->
+        blockOk = tx.exec(n, c, b"INSERT INTO cx VALUES ($1)", params().int8(id))
+      blockOk
+    }
+    val e = db.err()
+    if (r) { yes = yes + 1u64 } else { no = no + 1u64 }
+    if (!r && blockOk) { atCommit = atCommit + 1u64 }
+    // always outside a transaction, or closed: no rollback() by the program
+    if (db.alive() && db.status() != Tx.None) {
+      left = left + 1u64
+      if (firstLeft == "") { firstLeft = "transaction $i: ${say(e)}" }
+    }
+    ck.one(net, clock, b"SELECT count(*) FROM cx WHERE id = $1", params().int8(id))
+    val there = ck.int8(0u64) == 1i64
+    if (r != there && (r || !e.mayHaveRun)) { wrong = wrong + 1u64 }
+  }
+  t.want(
+    out,
+    "$n0 transactions while another session cancels its statements: never left inside a transaction, true only when the row is there, false with the row there says mayHaveRun",
+    left == 0u64 && wrong == 0u64 && no > 0u64,
+    "$yes true, $no false ($atCommit of them at COMMIT), $reconnects reconnects, $left left inside, $wrong wrong $firstLeft"
+  )
+  db.close(net)
+  ck.close(net)
+}
+
+// ---- more cases ---------------------------------------------------------------------------------------
+
+// The block ends its own transaction and the connection is cut: mayHaveRun is true whenever something of the block is in the
+// table. `tx kept c|s FROM TO` through the cutting proxy of tests/kill (port 6101): c cuts after K bytes to the server, s after K
+// bytes to the client. Four blocks: insert, then commit(), exec("COMMIT"), exec("COMMIT AND CHAIN"), or rollback() and an insert
+// outside a transaction; each looks at err() and returns true.
+partial fun keptRun(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, cut: &Bytes,
+  from: U64, to: U64) {
+  var ck = open(net, rng, clock, port)
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS ktab (id int8)", params())
+  var n = 0u64
+  var there = 0u64
+  var wrong = 0u64
+  var first = ""
+  var trues = 0u64
+  var id = 9000000i64 + (if (cut == b"s") { 500000i64 } else { 0i64 })
+  for (variant in 0u64 until 4u64) {
+    for (k in from until to) {
+      id = id + 2i64
+      val a = "$k"
+      var app = Bytes()
+      app.append(cut)
+      app.append(a.utf8)
+      val o = pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).plaintext().trust().timeout(3000u64).port(6101u64).set(b"application_name", app)
+      var db = pgConnect(net, rng, clock, o, b"")
+      if (!db.ok()) {
+        out.println("no connection: ${db.err().describe()}")
+        return
+      }
+      val x = id
+      val r = db.transaction(net, clock) { tx, n2, c ->
+          tx.exec(n2, c, b"INSERT INTO ktab VALUES ($1)", params().int8(x))
+        if (variant == 0u64) {
+          tx.commit(n2, c)
+        } else if (variant == 1u64) {
+          tx.exec(n2, c, b"COMMIT", params())
+        } else if (variant == 2u64) {
+          tx.exec(n2, c, b"COMMIT AND CHAIN", params())
+        } else {
+          tx.rollback(n2, c)
+          tx.exec(n2, c, b"INSERT INTO ktab VALUES ($1)", params().int8(x + 1i64))
+        }
+        tx.err()
+        true
+      }
+      val e = db.err()
+      val alive = db.alive()
+      for (z in 0u64 until 200u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*) FROM pg_stat_activity WHERE application_name ~ '^[cs][0-9]' AND (state = 'active' OR $1)",
+          params().bool(!alive)
+        )
+        if (ck.int8(0u64) == 0i64) { break }
+        nap(net, 2u64)
+      }
+      db.close(net)
+      ck.one(
+        net,
+        clock,
+        b"SELECT count(*) FROM ktab WHERE id = $1 OR id = $1 + 1",
+        params().int8(x)
+      )
+      val rows = ck.int8(0u64)
+      n = n + 1u64
+      // variant 3 keeps only the row outside the transaction (x + 1): the first insert was rolled back
+      if (rows > 0i64) { there = there + 1u64 }
+      if (e.mayHaveRun) { trues = trues + 1u64 }
+      // the block ended its transaction itself: always false; with a row in the table: a failure that says mayHaveRun and is not retryable
+      if (r || !e.failed() || (rows > 0i64 && (!e.mayHaveRun || e.isRetryable()))) {
+        wrong = wrong + 1u64
+        if (first == "") { first = "variant $variant cut $k: r=$r rows=$rows ${say(e)}" }
+      }
+    }
+  }
+  t.want(
+    out,
+    "the block ends its transaction itself and the connection is cut after every byte ($n cases, $there with a row in the table): false, and with a row in the table mayHaveRun is true and not retryable",
+    wrong == 0u64 && there > 0u64,
+    "$wrong wrong, mayHaveRun true $trues times $first"
+  )
+  ck.close(net)
+}
+
+// descriptors. `tx fds N`, run under a small `ulimit -n` by tests/tx.sh: N blocks in each of which a copy took over, and a new login
+// each time; a poller or socket that is not closed runs out of descriptors
+partial fun fds(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  n0: U64
+) {
+  var opened = 0u64
+  var refused = 0u64
+  for (i in 0u64 until n0) {
+    var db = open(net, rng, clock, port)
+    if (!db.ok()) {
+      db.err()
+      break
+    }
+    opened = opened + 1u64
+    val r = db.transaction(net, clock) { tx, n, c ->
+        var k = tx.share()
+      k.exec(n, c, b"SELECT 1", params())
+      true
+    }
+    if (r) { refused = refused + 1u64 }
+    db.err()
+    db.close(net)
+  }
+  t.want(
+    out,
+    "S1 $n0 blocks in which a copy took over, under a small limit of open files: every login works, no block is true",
+    opened == n0 && refused == 0u64,
+    "$opened logins, $refused true"
+  )
+}
+
+// and by the real server: a refused COMMIT word is no end, a swap is noticed, and so on
+partial fun fourth(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE f4 (id int8)", params())
+  // COMMIT PREPARED inside a transaction is refused by the server (25001) and the transaction goes on, failed: not an end
+  val s2 = db.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"INSERT INTO f4 VALUES (1)", params())
+    tx.exec(n, c, b"COMMIT PREPARED 'nosuch'", params())
+    tx.err()
+    true
+  }
+  val es2 = db.err()
+  t.want(
+    out,
+    "a COMMIT word that the server refuses is no end of the transaction: the block's failure is Aborted, not State; mayHaveRun false (nothing was kept)",
+    !s2 && es2.kind == Fail.Aborted && !es2.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f4") == 0i64,
+    say(es2)
+  )
+  // another connection in the place of the block's own, also when the block returned false
+  var other = open(net, rng, clock, port)
+  other.begin()
+  val s6 = db.transaction(net, clock) { tx, n, c ->
+      tx = other.share()
+    false
+  }
+  val es6 = db.err()
+  t.want(
+    out,
+    "another connection in the place of the block's own, the block returned false: State, mayHaveRun true",
+    !s6 && es6.kind == Fail.State && es6.mayHaveRun,
+    say(es6)
+  )
+  db.close(net)
+  other.close(net)
+  // On the server: an honest 40001 followed by the block's own rollback() is run again: one row (H7.1 and H7.2
+  // are in `gh`); a block that rolls back and then runs a statement outside a transaction that is kept says mayHaveRun
+  var d4 = open(net, rng, clock, port)
+  val r4 = d4.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"INSERT INTO f4 VALUES (4)", params())
+    tx.rollback(n, c)
+    tx.exec(n, c, b"INSERT INTO f4 VALUES (5)", params())
+    tx.err()
+    true
+  }
+  val e4 = d4.err()
+  t.want(
+    out,
+    "rollback(), then a statement outside a transaction, then true: false (State), mayHaveRun true (the second row is kept), not retryable",
+    !r4 && e4.kind == Fail.State && e4.mayHaveRun && !e4.isRetryable() &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f4 WHERE id = 5") == 1i64 &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f4 WHERE id = 4") == 0i64,
+    say(e4)
+  )
+  val r5 = d4.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"INSERT INTO f4 VALUES (6)", params())
+    tx.rollback(n, c)
+    true
+  }
+  val e5 = d4.err()
+  t.want(
+    out,
+    "insert, then rollback() and nothing more: false (State), mayHaveRun false (nothing was kept), the row is gone",
+    !r5 && e5.kind == Fail.State && !e5.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f4 WHERE id = 6") == 0i64,
+    say(e5)
+  )
+  // A statement outside a transaction whose own mayHaveRun is true counts as kept: a CALL that commits and then fails
+  d4.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE pc4() LANGUAGE plpgsql AS 'BEGIN INSERT INTO f4 VALUES (7); COMMIT; PERFORM 1/0; END'",
+    params()
+  )
+  val r6 = d4.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.exec(n, c, b"CALL pc4()", params())
+    tx.err()
+    true
+  }
+  val e6 = d4.err()
+  t.want(
+    out,
+    "rollback(), then a CALL outside a transaction that commits and fails (mayHaveRun true), err() looked at, true: false, mayHaveRun true, the row is there",
+    !r6 && e6.kind == Fail.State && e6.mayHaveRun &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f4 WHERE id = 7") == 1i64,
+    say(e6)
+  )
+  // Again: a failure that the server reported and whose own mayHaveRun is true counts as kept: a statement of its own that ends
+  // with FATAL after the work (a DO block that commits and kills its session), rollback() before it, err() looked at, true
+  var d7 = open(net, rng, clock, port)
+  d7.exec(net, clock, b"CREATE TABLE IF NOT EXISTS f5 (id int8)", params())
+  val r7 = d7.transaction(net, clock) { tx, n, c ->
+      tx.rollback(n, c)
+    tx.exec(
+      n,
+      c,
+      b"DO 'BEGIN INSERT INTO f5 VALUES (1); COMMIT; PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(2); END'",
+      params()
+    )
+    tx.err()
+    true
+  }
+  val e7 = d7.err()
+  nap(net, 100u64)
+  t.want(
+    out,
+    "rollback(), then a statement of its own that commits and ends with FATAL 57P01 (reported, mayHaveRun true), err() looked at, true: false, State, mayHaveRun true, the row is there",
+    !r7 && e7.failed() && e7.mayHaveRun && !e7.isRetryable() &&
+      count(net, rng, clock, port, b"SELECT count(*) FROM f5") == 1i64,
+    say(e7)
+  )
+  d4.close(net)
+}
+
+// ---- races ------------------------------------------------------------------------------------
+
+// move 5 from account a to account b in a transaction that is run again when the server asks (the README's program 4,
+// with the other connection's work done inside the first attempt)
+partial fun race(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var a = open(net, rng, clock, port)
+  var b = open(net, rng, clock, port)
+  a.exec(net, clock, b"CREATE TABLE rc (id int8 PRIMARY KEY, v int8)", params())
+  a.exec(net, clock, b"INSERT INTO rc VALUES (1, 100), (2, 100)", params())
+  // a looks for a deadlock after 50 ms and b after 5 s, so that a is the one that finds it, and is the victim
+  a.exec(net, clock, b"SET deadlock_timeout = '50ms'", params())
+  b.exec(net, clock, b"SET deadlock_timeout = '5s'", params())
+
+  // 40001 on a write after a concurrent commit (REPEATABLE READ)
+  var attempts = 0u64
+  var done = false
+  for (k in 0u64 until 5u64) {
+    attempts = attempts + 1u64
+    val first = attempts == 1u64
+    val r = a.transaction(net, clock) { tx, n, c ->
+        tx.exec(n, c, b"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", params())
+      tx.one(n, c, b"SELECT v FROM rc WHERE id = 1", params())
+      if (first) { b.exec(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 1", params()) }
+      tx.exec(n, c, b"UPDATE rc SET v = v + 10 WHERE id = 1", params()) && tx.affected() == 1u64
+    }
+    if (r) {
+      done = true
+      break
+    }
+    if (!a.err().isRetryable()) { break }
+  }
+  a.err()
+  val v1 = count(net, rng, clock, port, b"SELECT v FROM rc WHERE id = 1")
+  t.want(
+    out,
+    "40001 on an update after a concurrent commit: run again, ends right",
+    done && attempts == 2u64 && v1 == 111i64,
+    "attempts $attempts, v = $v1 (111 wanted)"
+  )
+
+  // a deadlock, made with two connections
+  var tries = 0u64
+  var done2 = false
+  var sawDeadlock = false
+  var lastErr = ""
+  for (k in 0u64 until 5u64) {
+    tries = tries + 1u64
+    val first = tries == 1u64
+    val r = a.transaction(net, clock) { tx, n, c ->
+        if (!first) {
+          // the other side finishes before the second try
+          b.skip(n, c)
+          b.err()
+          b.commit(n, c)
+        }
+      tx.exec(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 1", params())
+      if (first) {
+        b.begin()
+        b.exec(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 2", params())
+        // this one waits for the lock a holds on 1; a then waits for b's lock on 2: a deadlock, which a's wait
+        // (longer, it began first) finds
+        tx.query(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 2", params())
+        b.query(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 1", params())
+        for (j in 0u64 until 8u64) { if (!tx.next(n, c)) { break } }
+        false
+      } else {
+        tx.exec(n, c, b"UPDATE rc SET v = v + 1 WHERE id = 2", params())
+      }
+    }
+    if (r) {
+      done2 = true
+      break
+    }
+    val e = a.err()
+    lastErr = e.describe()
+    if (e.sqlstate == "40P01") { sawDeadlock = true }
+    if (!e.isRetryable()) { break }
+  }
+  b.skip(net, clock)
+  b.err()
+  b.commit(net, clock)
+  b.err()
+  val v2 = count(net, rng, clock, port, b"SELECT v FROM rc WHERE id = 2")
+  t.want(
+    out,
+    "a deadlock (40P01): the victim runs again and ends right",
+    done2 && sawDeadlock && tries == 2u64,
+    "tries $tries, deadlock seen $sawDeadlock, row 2 = $v2, last error: $lastErr"
+  )
+
+  // 40001 raised by COMMIT itself (SERIALIZABLE, write skew)
+  a.exec(net, clock, b"CREATE TABLE sk (id int8 PRIMARY KEY, grp int8, v int8)", params())
+  a.exec(net, clock, b"INSERT INTO sk VALUES (1, 1, 10), (2, 1, 10)", params())
+  var tries3 = 0u64
+  var done3 = false
+  var atCommit = false
+  for (k in 0u64 until 5u64) {
+    tries3 = tries3 + 1u64
+    val first = tries3 == 1u64
+    val r = a.transaction(net, clock) { tx, n, c ->
+        tx.exec(n, c, b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", params())
+      tx.one(n, c, b"SELECT sum(v) FROM sk WHERE grp = 1", params())
+      if (first) {
+        // the other side reads the same and writes the other row, and commits before a does: a's COMMIT fails
+        b.begin()
+        b.exec(n, c, b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", params())
+        b.one(n, c, b"SELECT sum(v) FROM sk WHERE grp = 1", params())
+        b.exec(n, c, b"UPDATE sk SET v = v - 10 WHERE id = 2", params())
+      }
+      val w = tx.exec(n, c, b"UPDATE sk SET v = v - 10 WHERE id = 1", params())
+      if (first) {
+        b.commit(n, c)
+        b.err()
+      }
+      w
+    }
+    if (r) {
+      done3 = true
+      break
+    }
+    val e = a.err()
+    if (e.sqlstate == "40001" && !e.mayHaveRun) { atCommit = true }
+    if (!e.isRetryable()) { break }
+  }
+  val v3 = count(net, rng, clock, port, b"SELECT sum(v) FROM sk")
+  t.want(
+    out,
+    "40001 raised by COMMIT (write skew): false, retryable, run again and ends right",
+    done3 && atCommit && tries3 == 2u64 && v3 == 0i64,
+    "tries $tries3, at commit $atCommit, sum $v3 (0 wanted)"
+  )
+  a.close(net)
+  b.close(net)
+}
+
+// ---- begin() against the scripted server ---------------------------------------------------------
+
+partial fun script(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  name: &Bytes) {
+  var db = pgConnect(net, rng, clock, opts(port, 1500u64), b"")
+  if (name == b"lazy") {
+    // nothing is sent until the first statement; then BEGIN and the statement before one Sync; then COMMIT
+    db.begin()
+    nap(net, 400u64)
+    val st = db.status()
+    val x = db.exec(net, clock, b"SELECT 1", params())
+    val c = db.commit(net, clock)
+    t.want(
+      out,
+      "begin() lazy: begin, 400 ms, statement, commit",
+      st == Tx.Open && x && c && db.status() == Tx.None,
+      "ok"
+    )
+  } else if (name == b"nothing") {
+    db.begin()
+    val a = db.commit(net, clock)
+    db.begin()
+    val b = db.rollback(net, clock)
+    db.begin()
+    val c = db.close(net)
+    t.want(out, "begin() nothing: commit, rollback and close send nothing", a && b && c, "ok")
+  } else if (name == b"parsefail") {
+    db.begin()
+    val x = db.exec(net, clock, b"FAIL", params())
+    val e = db.err()
+    val st = db.status()
+    val c = db.commit(net, clock)
+    val ec = db.err()
+    t.want(
+      out,
+      "begin() then a statement that fails at Parse: BEGIN worked, Failed; commit() is Aborted",
+      !x && e.sqlstate == "42601" && !e.mayHaveRun && st == Tx.Failed && !c &&
+        ec.kind == Fail.Aborted && db.status() == Tx.None,
+      "${e.describe()} / ${ec.describe()}"
+    )
+  } else if (name == b"commit-rollback") {
+    db.begin()
+    db.exec(net, clock, b"SELECT 1", params())
+    val c = db.commit(net, clock)
+    val e = db.err()
+    t.want(
+      out,
+      "a COMMIT answered by the tag ROLLBACK is Aborted",
+      !c && e.kind == Fail.Aborted && !e.mayHaveRun && !e.isRetryable(),
+      e.describe()
+    )
+  } else if (name == b"rollback-fails") {
+    val r = db.transaction(net, clock) { tx, n, c ->
+        tx.exec(n, c, b"FAIL2", params())
+      true
+    }
+    val e = db.err()
+    t.want(
+      out,
+      "a ROLLBACK that fails: the first failure (23505) is kept and the connection is closed",
+      !r && e.sqlstate == "23505" && !db.alive(),
+      e.describe()
+    )
+  } else if (name == b"kept-cut" || name == b"kept-silent") {
+    // The block commits by hand, the COMMIT is cut or timed out (a byte of it left), the block looks at err() and returns true
+    val r = db.transaction(net, clock) { tx, n, c ->
+        tx.exec(n, c, b"SELECT 1", params())
+      tx.commit(n, c)
+      tx.err()
+      true
+    }
+    val e = db.err()
+    t.want(
+      out,
+      "the block's own COMMIT is cut or times out (outcome unknown), the block looks at err() and returns true: false, mayHaveRun true, not retryable",
+      !r && e.failed() && e.mayHaveRun && !e.isRetryable(),
+      say(e)
+    )
+  } else if (name == b"commit-cut" || name == b"commit-silent") {
+    db.begin()
+    db.exec(net, clock, b"SELECT 1", params())
+    val c = db.commit(net, clock)
+    val e = db.err()
+    t.want(
+      out,
+      "a COMMIT that was sent and lost the connection or timed out: false, mayHaveRun true, not retryable, closed",
+      !c && e.mayHaveRun && !e.isRetryable() && !db.alive(),
+      e.describe()
+    )
+    // the same through transaction() and the retry loop of program 4: never run again
+    var runs = 0u64
+    var db2 = pgConnect(net, rng, clock, opts(port, 1500u64), b"")
+    var round = 0u64
+    for (k in 0u64 until 5u64) {
+      round = round + 1u64
+      val r = db2.transaction(net, clock) { tx, n, c ->
+          runs = runs + 1u64
+        tx.exec(n, c, b"SELECT 1", params())
+      }
+      if (r) { break }
+      if (!db2.err().isRetryable()) { break }
+    }
+    t.want(
+      out,
+      "the retry loop does not run a lost COMMIT again",
+      runs == 1u64 && round == 1u64,
+      "ran $runs times"
+    )
+    db2.close(net)
+  }
+  db.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port =
+    if (mode == b"script") {
+      num(args.bytes(2u64))
+    } else if (mode == b"odd" || mode == b"enc") {
+      num(args.bytes(1u64))
+    } else {
+      num(args.env(b"PGPORT") ?: b"5432") + 65536u64 * num(args.env(b"CPG_CACHE") ?: b"0")
+    }
+  if (mode == b"table") {
+    table(out, t, net, rng, clock, port)
+  } else if (mode == b"rules") {
+    rules(out, t, net, rng, clock, port)
+  } else if (mode == b"third") {
+    third(out, t, net, rng, clock, port)
+  } else if (mode == b"odd") {
+    odd(out, t, net, rng, clock, port)
+  } else if (mode == b"n1") {
+    n1(out, t, net, rng, clock, port)
+  } else if (mode == b"enc") {
+    enc(out, t, net, rng, clock, port)
+  } else if (mode == b"cancel") {
+    cancel(out, t, net, rng, clock, port, num(args.bytes(1u64)))
+  } else if (mode == b"fourth") {
+    fourth(out, t, net, rng, clock, port)
+  } else if (mode == b"fds") {
+    fds(out, t, net, rng, clock, port, num(args.bytes(1u64)))
+  } else if (mode == b"kept") {
+    keptRun(
+      out,
+      t,
+      net,
+      rng,
+      clock,
+      port,
+      args.bytes(1u64),
+      num(args.bytes(2u64)),
+      num(args.bytes(3u64))
+    )
+  } else if (mode == b"race") {
+    race(out, t, net, rng, clock, port)
+  } else if (mode == b"script") {
+    script(out, t, net, rng, clock, port, args.bytes(1u64))
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

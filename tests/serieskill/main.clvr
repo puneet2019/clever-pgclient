@@ -1,0 +1,247 @@
+package serieskill
+
+// mayHaveRun of a batch, a pipeline and a script against the table: the proxy of tests/kill/cut.pl cuts the
+// connection after K bytes to the server (c2s), K bytes to the client (s2c), or the server's session is killed K * 0.2 ms after the first byte (kill).
+// Eleven kinds of series (10: a statement that left whole and one of 20 MB behind it; 8 and 9: a pipeline and a batch of forty statements of 3 KB, for the cuts inside a rest), each with ids of its own; afterwards the table says what took effect. The rules: a series that reports success has all its
+// effects; a series that fails has no effect that nothing says may have run (for a pipeline: no effect of a statement that was not reported to have
+// worked; for a batch and a script: none at all), so mayHaveRun is true then. `serieskill MODE FROM TO STEP`.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+// the list of a kind for the ids a and b, and how it is sent: 1 batch, 2 pipeline, 3 script (the text of the list is built here)
+partial fun listOf(kind: U64, a: I64, many: U64): Queries {
+  var q = queries()
+  if (kind == 0u64 || kind == 1u64) {
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a))
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a + 1i64))
+  } else if (kind == 3u64) {
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a))
+    q.add(b"COMMIT", params())
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a + 1i64))
+  } else if (kind == 4u64) {
+    q.add(b"CALL pcommit($1)", params().int8(a))
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a + 1i64))
+  } else if (kind == 5u64) {
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a))
+    q.add(b"INSERT INTO r VALUES ($1), ($1 / 0)", params().int8(a + 1i64))
+  } else if (kind == 6u64) {
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a))
+    q.add(b"INSERT INTO r VALUES ($1), ($1 / 0)", params().int8(a + 1i64))
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a + 2i64))
+  } else if (kind == 10u64) {
+    // a statement that has left whole and one of 20 MB behind it: the cuts fall in the rest of the piece, and the first statement has run (a pipeline commits it)
+    q.add(b"INSERT INTO r VALUES ($1)", params().int8(a))
+    q.add(
+      b"INSERT INTO r SELECT $1::int8 FROM (SELECT length($2::bytea)) x",
+      params().int8(a + 1i64).bytea(Bytes.zeros(20000000u64))
+    )
+  } else if (kind == 8u64 || kind == 9u64) {
+    // forty statements of 3 KB (a piece holds ten): on a socket with a small send buffer (tests/kill/cut.pl, CUT_SMALL=1) a piece waits in `out` in part, and the cuts fall inside a rest, between statements that have left whole and one that has not
+    var pad = Bytes.zeros(3000u64)
+    for (i in 0u64 until 40u64) { q.add(
+      b"INSERT INTO r SELECT $1::int8 FROM (SELECT length($2::bytea)) x",
+      params().int8(a + i.checkedI64()).bytea(pad)
+    ) }
+  } else if (kind == 7u64) {
+    for (i in 0u64 until many) { q.add(
+      b"INSERT INTO r VALUES ($1)",
+      params().int8(a + i.checkedI64())
+    ) }
+  }
+  q
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cut = args.bytes(0u64)
+  val from = num(args.bytes(1u64))
+  val to = num(args.bytes(2u64))
+  val step = num(args.bytes(3u64))
+  val only = num(args.bytes(4u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(5000u64),
+    b""
+  )
+  if (!ck.ok()) {
+    out.println("no server ${ck.err().describe()}")
+    return 1u8
+  }
+  var n = 0u64
+  var effects = 0u64
+  var wrong = 0u64
+  var said = 0u64
+  var useless = 0u64
+  var lost = 0u64
+  var oks = 0u64
+  var id =
+    from.checkedI64() * 100000i64 + (only % 100u64).checkedI64() * 10000000i64 +
+    (if (cut == b"s2c") { 100000000i64 } else { if (cut == b"kill") { 200000000i64 } else { 0i64 } })
+  for (kind in 0u64 until 11u64) {
+    val kindOn = only >= 99u64 || kind == only
+    // kind 2 is the script; kinds 0, 3 to 5 and 7 are batches, 1 and 6 pipelines
+    val many = 60u64
+    for (k in from until to) {
+      val cutOn = kindOn && (kind < 7u64 || (k - from) % step == 0u64)
+      if (cutOn) {
+        id = id + 1000i64
+        val app = "$k"
+        val mode = if (cut == b"kill") { b"n" } else { if (cut == b"s2c") { b"s" } else { b"c" } }
+        var a = Bytes()
+        a.append(mode)
+        a.append(app.utf8)
+        val o = pgOptions(
+          b"127.0.0.1",
+          b"postgres"
+        ).plaintext().trust().timeout(3000u64).port(num(args.env(b"CPG_CUTPORT") ?: b"6120")).set(
+          b"application_name",
+          a
+        )
+        // the rows of the ids of this case must not be there before it starts (the small-socket runs used the same ids as the ordinary runs before them, and rows left by those were taken for effects of the case)
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*) FROM r WHERE id >= $1 AND id < $2",
+          params().int8(id).int8(id + 1000i64)
+        )
+        val before = ck.int8(0u64)
+        if (before > 0i64) {
+          out.println("WRONG kind $kind cut $k: $before rows of the ids of this case are in the table BEFORE it starts (ids reused, the table not emptied)")
+          return 1u8
+        }
+        var db = pgConnect(net, rng, clock, o, b"")
+        if (!db.ok()) {
+          out.println("no connection: ${db.err().describe()}")
+          return 1u8
+        }
+        var started = false
+        var pipeline = false
+        if (kind == 2u64) {
+          val s = "INSERT INTO r VALUES ($id); INSERT INTO r VALUES (${id + 1i64})"
+          started = db.script(net, clock, s.utf8)
+        } else {
+          val q = listOf(kind, id, many)
+          pipeline = kind == 1u64 || kind == 6u64 || kind == 8u64 || kind == 10u64
+          started = if (pipeline) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+        }
+        var okCount = 0u64
+        var last = db.err()
+        var trace = ""
+        var rep = Buf<Bool>()
+        var failed = !started
+        var e = db.err()
+        if (started) {
+          for (z in 0u64 until 1000u64) {
+            if (!db.nextResult(net, clock)) {
+              trace = "$trace n0"
+              break
+            }
+            while (db.next(net, clock)) {}
+            if (db.endResult(net, clock)) {
+              trace = "$trace ok"
+              rep.push(true)
+              okCount = okCount + 1u64
+            } else {
+              trace = "$trace F"
+              rep.push(false)
+              failed = true
+              e = db.err()
+            }
+          }
+          if (!db.finish(net, clock)) {
+            failed = true
+            val e2 = db.err()
+            last = e2.share()
+            if (!e.failed() || e2.mayHaveRun) { e = e2 }
+          } else {
+            val e3 = db.err()
+            if (e3.failed()) {
+              failed = true
+              e = e3
+            }
+          }
+        }
+        for (z in 0u64 until 200u64) {
+          ck.one(
+            net,
+            clock,
+            b"SELECT count(*) FROM pg_stat_activity WHERE application_name ~ '^[nsc][0-9]' AND (state = 'active' OR $1)",
+            params().bool(!db.alive())
+          )
+          if (ck.int8(0u64) == 0i64) { break }
+          nap(net, 2u64)
+        }
+        if (!db.alive()) { lost = lost + 1u64 }
+        db.close(net)
+        db.err()
+        // which of the ids are in the table
+        val total =
+          if (kind == 8u64 || kind == 9u64) { 40u64 } else if (kind == 7u64) { many } else { if (kind == 6u64) { 3u64 } else { 2u64 } }
+        var present = Buf<Bool>()
+        for (i in 0u64 until total) {
+          ck.one(
+            net,
+            clock,
+            b"SELECT count(*) FROM r WHERE id = $1",
+            params().int8(id + i.checkedI64())
+          )
+          present.push(ck.int8(0u64) > 0i64)
+        }
+        if (!ck.ok()) {
+          out.println("check: ${ck.err().describe()}")
+          return 1u8
+        }
+        n = n + 1u64
+        var anyEffect = false
+        var unreported = false
+        for (i in 0u64 until total) {
+          if (present[i]) {
+            anyEffect = true
+            // a pipeline reports each statement: an effect of a statement that was reported to have worked is no surprise
+            if (!pipeline || i >= rep.len || !rep[i]) { unreported = true }
+          }
+        }
+        var missing = false
+        for (i in 0u64 until total) {
+          // kinds 5 and 6 fail on purpose (statement 1): the others must have all their rows when they say success
+          if (!present[i] && kind != 5u64 && kind != 6u64) { missing = true }
+        }
+        if (anyEffect) { effects = effects + 1u64 }
+        if (!failed) { oks = oks + 1u64 }
+        var bad = false
+        if (!failed && missing) { bad = true }
+        if (failed && unreported && !e.mayHaveRun) { bad = true }
+        if (failed && !e.failed()) { bad = true }
+        if (failed && !e.mayHaveRun) { said = said + 1u64 }
+        if (failed && e.mayHaveRun && !anyEffect) { useless = useless + 1u64 }
+        if (bad) {
+          wrong = wrong + 1u64
+          if (wrong < 20u64) { out.println("WRONG kind $kind cut $k: ok=${!failed} effects $anyEffect unreported $unreported mayHaveRun=${e.mayHaveRun} ${e.describe()} / last ${last.describe()} ${last.mayHaveRun} trace$trace") }
+        }
+      }
+    }
+  }
+  out.println("$n cases, $lost lost, $oks succeeded, $effects took effect, $wrong wrong; mayHaveRun false $said times, true without effect $useless times")
+  // the cut must have cut: a run in which no connection was lost proves nothing (SK_UNCUT=1: the run that counts the pieces cuts nothing on purpose)
+  if (lost == 0u64 && (args.env(b"SK_UNCUT") ?: b"").len == 0u64) {
+    out.println("WRONG no connection was lost: nothing was cut")
+    return 1u8
+  }
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

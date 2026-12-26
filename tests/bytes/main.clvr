@@ -1,0 +1,76 @@
+package bytes
+
+// 30 mixed calls of the old API (no series), with the cache off and on, against tests/bytes/srv9.pl, which prints every message it is sent: the dump of this
+// A build and a dump of a reference build without series are compared by tests/bytes.sh (with no series used, the bytes on the wire are those of that build).
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val cache = num(args.bytes(1u64))
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().statementCache(cache),
+    b""
+  )
+  var n = 0u64
+  for (i in 0u64 until 3u64) { if (db.exec(net, clock, b"SELECT 1", params())) { n = n + 1u64 } }
+  for (i in 0u64 until 3u64) { if (db.exec(
+    net,
+    clock,
+    b"SELECT $1::int8 + 1",
+    params().int8(i.checkedI64())
+  )) { n = n + 1u64 } }
+  db.exec(net, clock, b"SELECT $1, $2, $3", params().text("a b").bool(true).bytea(b"xyz"))
+  db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
+  db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
+  db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
+  db.exec(net, clock, b"SELECT $1", params().int8(null))
+  db.exec(net, clock, b"SELECT $1", params().int8(null))
+  if (db.query(net, clock, b"SELECT 2", params())) { while (db.next(net, clock)) {} }
+  if (db.query(net, clock, b"SELECT 2", params())) { while (db.next(net, clock)) {} }
+  db.maybe(net, clock, b"SELECT 3", params())
+  db.one(net, clock, b"SELECT 3", params())
+  db.err()
+  db.transaction(net, clock) { tx, n2, c2 ->
+      tx.exec(n2, c2, b"SELECT 4", params())
+    tx.exec(n2, c2, b"SELECT 4", params())
+    true
+  }
+  db.err()
+  db.begin()
+  db.exec(net, clock, b"SELECT 5", params())
+  db.rollback(net, clock)
+  db.begin()
+  db.commit(net, clock)
+  db.begin()
+  db.exec(net, clock, b"SELECT 5", params())
+  db.commit(net, clock)
+  val ps = db.prepare(net, clock, b"SELECT 9", params())
+  if (ps != null) {
+    db.queryPrepared(net, clock, ps, params())
+    while (db.next(net, clock)) {}
+    db.closePrepared(ps)
+  }
+  db.err()
+  db.uncached()
+  db.exec(net, clock, b"SELECT 1", params())
+  db.exec(net, clock, b"SELECT 1", params())
+  db.exec(net, clock, b"INSERT INTO t VALUES ($1)", params().int8(1i64))
+  db.exec(net, clock, b"INSERT INTO t VALUES ($1)", params().int8(2i64))
+  db.exec(net, clock, b"DISCARD ALL", params())
+  db.exec(net, clock, b"SELECT 1", params())
+  db.close(net)
+  out.println("$n calls ok")
+  0u8
+}

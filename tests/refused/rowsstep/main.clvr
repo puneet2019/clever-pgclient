@@ -1,0 +1,12 @@
+package rowsstep
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 64> = [0; 64]
+  var ev: Array<U64, 12> = [0; 12]
+  var sp: Array<U32, 8> = [0; 8]
+  val n = rowsStep(st, q, b"", 0u64, 0u64, 1u64, sp, ev)
+  0u8
+}

@@ -1,0 +1,9 @@
+[package]
+name = "pooler"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "pooler"
+entry = "main.clvr"

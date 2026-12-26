@@ -1,0 +1,661 @@
+package seriesx
+
+// No deadlock at any size, nothing waits for "writable" alone.
+// sizes N     batch and pipeline of N statements, every answer summed (N = 1, 10, 100, 1,000 and 100,000)
+// bigrows     answers larger than the receive buffer (200 KB each, 100 of them) and 100 KB parameters, batch and pipeline
+// stop        a program that reads one result of 2,000 statements with 100 KB answers, then closes: close() returns at once
+// skip        a batch of 400 statements of 30 KB (many pieces) whose 4th fails: the 4th reports 23505, every later one is skipped, nothing is kept
+// piece5 PORT batch|pipeline   an early failure while later pieces are sent (against srv7.pl)
+// silent PORT a server that sends nothing: the limit holds (against tests/cache/srv6.pl in mode `silent`)
+// Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 1024 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, ms: U64): Pg {
+  // the login has a limit of its own (10 s): a stalled machine must not turn a case red; the limit of the case is set after it
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(if (ms > 10000u64) { ms } else { 10000u64 }).maxMessage(64000000u64),
+    b""
+  )
+  db.setTimeout(ms)
+  db
+}
+fun say(e: &PgError): String = e.describe()
+
+// reads every result of a series, summing the first column of each row; the number of results and the sum, and whether all worked
+data Sum(val results: U64, val sum: I64, val worked: Bool)
+partial fun sumAll(db: &mut Pg, net: &mut Net, clock: &mut Clock): Sum {
+  var r = Sum(0u64, 0i64, true)
+  for (k in 0u64 until 200000u64) {
+    if (!db.nextResult(net, clock)) { break }
+    r.results = r.results + 1u64
+    while (db.next(net, clock)) { r.sum = r.sum + db.int8(0u64) }
+    r.worked = db.endResult(net, clock) && r.worked
+  }
+  r.worked = db.finish(net, clock) && r.worked
+  r
+}
+
+partial fun sizes(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  count: U64
+) {
+  for (kind in 0u64 until 2u64) {
+    var db = open(net, rng, clock, port, 120000u64)
+    var q = queries()
+    for (i in 0u64 until count) { q.add(b"SELECT $1::int8", params().int8(i.checkedI64())) }
+    val ok = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val r = sumAll(db, net, clock)
+    val want = (count * (count - 1u64) / 2u64).checkedI64()
+    val name = if (kind == 0u64) { "batch" } else { "pipeline" }
+    t.want(
+      out,
+      "sizes: $name of $count statements, every answer summed",
+      ok && r.worked && r.results == count && r.sum == want,
+      "${r.results} results, sum ${r.sum}, ${say(db.err())}"
+    )
+    db.close(net)
+  }
+}
+
+partial fun bigrows(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var big = Bytes()
+  for (i in 0u64 until 100000u64) { big.push(((i % 26u64) + 97u64).truncU8()) }
+  for (kind in 0u64 until 2u64) {
+    var db = open(net, rng, clock, port, 120000u64)
+    var q = queries()
+    for (i in 0u64 until 100u64) { q.add(
+      b"SELECT $1::bytea || $1::bytea || decode('61', 'hex')",
+      params().bytea(big)
+    ) }
+    val ok = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    var seen = 0u64
+    for (k in 0u64 until 200u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {
+        val b = db.bytes(0u64)
+        if (b.len == 200001u64) { seen = seen + 1u64 }
+      }
+      db.endResult(net, clock)
+    }
+    val fin = db.finish(net, clock)
+    val name = if (kind == 0u64) { "batch" } else { "pipeline" }
+    t.want(
+      out,
+      "bigrows: $name of 100 statements with 100 KB parameters and 200 KB answers: every answer whole",
+      ok && fin && seen == 100u64,
+      "$seen whole, ${say(db.err())}"
+    )
+    db.close(net)
+  }
+}
+
+partial fun stop(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var big = Bytes()
+  for (i in 0u64 until 100000u64) { big.push(120u8) }
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 2000u64) { q.add(b"SELECT $1::bytea", params().bytea(big)) }
+  val ok = db.batch(net, clock, q)
+  val first = db.nextResult(net, clock)
+  while (db.next(net, clock)) {}
+  db.endResult(net, clock)
+  val t0 = clock.now()
+  val closed = db.close(net)
+  val ms = (clock.now() - t0) / 1000000u64
+  val e = db.err()
+  t.want(
+    out,
+    "stop: a program that stops reading in the middle of 2,000 statements of 100 KB and closes: close() returns at once, says the series was not read",
+    ok && first && !closed && e.kind == Fail.State && ms < 5000u64,
+    "$ms ms, ${say(e)}"
+  )
+}
+
+partial fun skip(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port, 5000u64)
+  adm.exec(net, clock, b"DROP TABLE IF EXISTS skp", params())
+  adm.exec(net, clock, b"CREATE TABLE skp (a int8 PRIMARY KEY, pad bytea)", params())
+  var pad = Bytes()
+  for (i in 0u64 until 30000u64) { pad.push(121u8) }
+  var db = open(net, rng, clock, port, 60000u64)
+  var q = queries()
+  for (i in 0u64 until 400u64) {
+    // the 4th statement repeats the key of the 3rd
+    val key = if (i == 3u64) { 2i64 } else { i.checkedI64() }
+    q.add(b"INSERT INTO skp VALUES ($1, $2)", params().int8(key).bytea(pad))
+  }
+  val ok = db.batch(net, clock, q)
+  var results = 0u64
+  var place = 999u64
+  var code = ""
+  var ran = true
+  for (k in 0u64 until 500u64) {
+    if (!db.nextResult(net, clock)) { break }
+    results = results + 1u64
+    while (db.next(net, clock)) {}
+    if (!db.endResult(net, clock)) {
+      val e = db.err()
+      place = e.query
+      code = "${e.sqlstate}"
+      ran = e.mayHaveRun
+    }
+  }
+  val fin = db.finish(net, clock)
+  val ef = db.err()
+  var rows = -1i64
+  if (quiet(adm, net, clock) && adm.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM skp",
+    params()
+  )) { rows = adm.int8(0u64) }
+  t.want(
+    out,
+    "skip: 400 statements of 30 KB in a batch, the 4th fails (23505): 4 results (3 right, 1 failed), the other 396 are skipped, the implicit transaction is undone (0 rows), mayHaveRun false",
+    ok && results == 4u64 && place == 3u64 && code == "23505" && !ran && rows == 0i64 && !fin &&
+      ef.query == 3u64 && !ef.mayHaveRun,
+    "$results results, place $place, $rows rows"
+  )
+  db.close(net)
+  adm.close(net)
+}
+
+partial fun piece5(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  pipeline: Bool
+) {
+  var pad = Bytes()
+  for (i in 0u64 until 30000u64) { pad.push(121u8) }
+  var db = open(net, rng, clock, port, 60000u64)
+  var q = queries()
+  for (i in 0u64 until 400u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, $2)",
+    params().int8(i.checkedI64()).bytea(pad)
+  ) }
+  val ok = if (pipeline) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+  var results = 0u64
+  var okResults = 0u64
+  var place = 999u64
+  var fails = 0u64
+  var code = ""
+  var ran = true
+  for (k in 0u64 until 500u64) {
+    if (!db.nextResult(net, clock)) { break }
+    results = results + 1u64
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) {
+      okResults = okResults + 1u64
+    } else {
+      val e = db.err()
+      place = e.query
+      fails = fails + 1u64
+      code = "${e.sqlstate}"
+      ran = e.mayHaveRun
+    }
+  }
+  val fin = db.finish(net, clock)
+  val e2 = db.err()
+  if (pipeline) {
+    t.want(
+      out,
+      "piece5 pipeline: the 4th of 400 statements (30 KB each, many pieces) fails while later pieces are sent: 400 results, 399 worked, the failure is at place 3 (23505), each statement has its own answer",
+      ok && results == 400u64 && okResults == 399u64 && fails == 1u64 && place == 3u64 &&
+        code == "23505" && !ran,
+      "$results results, $okResults ok, place $place ${say(e2)}"
+    )
+  } else {
+    t.want(
+      out,
+      "piece5 batch: the 4th of 400 statements fails while later pieces are sent: 4 results (3 right, the 4th failed at place 3, 23505), the other 396 skipped, one answer for each",
+      ok && results == 4u64 && okResults == 3u64 && fails == 1u64 && place == 3u64 &&
+        code == "23505" && !ran,
+      "$results results, $okResults ok, place $place ${say(e2)}"
+    )
+  }
+  db.close(net)
+}
+
+partial fun reqlimit(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  pipeline: Bool
+) {
+  var pad = Bytes()
+  for (i in 0u64 until 30000u64) { pad.push(121u8) }
+  // maxMessage 1 MB: the answers of the statements that are outstanding (each 230 KB) must not pile up unread in the receive buffer while more requests are sent:
+  // the unanswered statements are bounded by the window, and a send never waits, so the program reads while it sends
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).maxMessage(1000000u64),
+    b""
+  )
+  var q = queries()
+  for (i in 0u64 until 100u64) { q.add(
+    b"SELECT $1::bytea || repeat('x', 200000)::bytea",
+    params().bytea(pad)
+  ) }
+  val ok = if (pipeline) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+  // the program is busy for a second before it reads: the server has filled every buffer by then
+  var evs: Array<U8, 16> = [0; 16]
+  val pl = net.poller()
+  net.wait(pl, evs, 1000u64)
+  net.close(pl)
+  var seen = 0u64
+  for (k in 0u64 until 200u64) {
+    if (!db.nextResult(net, clock)) { break }
+    for (r in 0u64 until 10u64) {
+      if (!db.next(net, clock)) { break }
+      if (db.bytes(0u64).len == 230000u64) { seen = seen + 1u64 }
+    }
+    db.endResult(net, clock)
+  }
+  val fin = db.finish(net, clock)
+  val e = db.err()
+  val name = if (pipeline) { "pipeline" } else { "batch" }
+  t.want(
+    out,
+    "reqlimit: $name of 100 statements (30 KB parameter, 230 KB answer), maxMessage 1 MB, the program reads only after a second: all 100 answers whole, no TooLarge",
+    ok && fin && seen == 100u64,
+    "$seen whole, ${say(e)}"
+  )
+  db.close(net)
+}
+
+partial fun fatal(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var pad = Bytes()
+  for (i in 0u64 until 30000u64) { pad.push(121u8) }
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 400u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, $2)",
+    params().int8(i.checkedI64()).bytea(pad)
+  ) }
+  val ok = db.pipeline(net, clock, q)
+  var okResults = 0u64
+  for (k in 0u64 until 500u64) {
+    if (!db.nextResult(net, clock)) { break }
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) { okResults = okResults + 1u64 }
+  }
+  val e = db.err()
+  val place = e.query
+  val code = "${e.sqlstate}"
+  t.want(
+    out,
+    "fatal: the connection ends with a FATAL while later pieces are sent: the 2 results that had come are given, the FATAL's own reason is reported (57P01), at the place of the first statement without an answer (2)",
+    ok && okResults == 2u64 && code == "57P01" && place == 2u64 && e.kind == Fail.Closed,
+    "$okResults ok, place $place, ${say(e)}"
+  )
+  db.close(net)
+}
+
+partial fun eof3(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var pad = Bytes()
+  for (i in 0u64 until 30000u64) { pad.push(121u8) }
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 400u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, $2)",
+    params().int8(i.checkedI64()).bytea(pad)
+  ) }
+  val ok = db.pipeline(net, clock, q)
+  var okResults = 0u64
+  var sawFalse = false
+  for (k in 0u64 until 500u64) {
+    if (!db.nextResult(net, clock)) {
+      sawFalse = true
+      break
+    }
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) { okResults = okResults + 1u64 }
+  }
+  val e = db.err()
+  t.want(
+    out,
+    "eof3: the server answers two statements and ends the connection without a word: nextResult() is false and err() says Closed at place 2 with mayHaveRun true",
+    ok && okResults == 2u64 && sawFalse && e.kind == Fail.Closed && e.query == 2u64 && e.mayHaveRun,
+    "$okResults ok, ${say(e)} place ${e.query}"
+  )
+  db.close(net)
+}
+
+partial fun eof3err(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 4u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, 'x')",
+    params().int8(i.checkedI64())
+  ) }
+  val ok = db.pipeline(net, clock, q)
+  var trace = ""
+  var ran1 = true
+  var place = 999u64
+  var closedRan = false
+  var closedPlace = 999u64
+  var closedKind = Fail.None
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) {
+      val e = db.err()
+      trace = "$trace end"
+      closedKind = e.kind
+      closedRan = e.mayHaveRun
+      closedPlace = e.query
+      break
+    }
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) {
+      trace = "$trace ok"
+    } else {
+      val e = db.err()
+      trace = "$trace F"
+      ran1 = e.mayHaveRun
+      place = e.query
+    }
+  }
+  t.want(
+    out,
+    "eof3err: a server that fails the 2nd statement of a pipeline and ends the connection without a word before the 3rd: ok, F (place 1, mayHaveRun false), then nextResult() is false with Closed at place 2, mayHaveRun true",
+    ok && trace == " ok F end" && !ran1 && place == 1u64 && closedKind == Fail.Closed &&
+      closedPlace == 2u64 && closedRan,
+    "$trace, F ran $ran1 place $place, then closed ${closedKind == Fail.Closed} ran $closedRan place $closedPlace"
+  )
+  db.close(net)
+}
+
+partial fun eof2(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 3u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, 'x')",
+    params().int8(i.checkedI64())
+  ) }
+  val ok = db.pipeline(net, clock, q)
+  var trace = ""
+  var anyRan = false
+  var lastFailPlace = 999u64
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) {
+      val e = db.err()
+      trace = "$trace end(${e.failed()})"
+      if (e.mayHaveRun) { anyRan = true }
+      break
+    }
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) {
+      trace = "$trace ok"
+    } else {
+      val e = db.err()
+      trace = "$trace F"
+      if (e.mayHaveRun) { anyRan = true }
+      lastFailPlace = e.query
+    }
+  }
+  t.want(
+    out,
+    "eof2: the server fails the 2nd statement of a pipeline and ends the connection before its ReadyForQuery, the 3rd was sent: the loss is reported (the series does not end silently) and some failure says mayHaveRun true",
+    ok && anyRan && trace != " ok F end(false)",
+    "$trace, ran $anyRan, last place $lastFailPlace"
+  )
+  db.close(net)
+}
+
+partial fun eof3part(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 20000u64)
+  var q = queries()
+  for (i in 0u64 until 4u64) { q.add(
+    b"INSERT INTO skp VALUES ($1, 'x')",
+    params().int8(i.checkedI64())
+  ) }
+  val ok = db.pipeline(net, clock, q)
+  var trace = ""
+  var lastPlace = 999u64
+  var lastRan = false
+  var lastClosed = false
+  var lastWords = ""
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) {
+      trace = "$trace end"
+      break
+    }
+    while (db.next(net, clock)) {}
+    if (db.endResult(net, clock)) {
+      trace = "$trace ok"
+    } else {
+      val e = db.err()
+      trace = "$trace F"
+      lastPlace = e.query
+      lastRan = e.mayHaveRun
+      lastClosed = e.kind == Fail.Closed || e.kind == Fail.Protocol
+      lastWords = e.describe()
+    }
+  }
+  t.want(
+    out,
+    "eof3part: the server fails the 2nd statement, sends the first bytes of an answer to the 3rd and ends the connection: the 3rd result fails with Closed at place 2 and mayHaveRun true",
+    ok && trace == " ok F F end" && lastPlace == 2u64 && lastRan && lastClosed,
+    "$trace, last place $lastPlace ran $lastRan closed $lastClosed"
+  )
+  db.close(net)
+}
+
+partial fun beginfail(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 20000u64)
+  var oks = 0u64
+  var fails = 0u64
+  var place = 999u64
+  val r = db.transaction(net, clock) { tx, n, c ->
+      var q = queries()
+    q.add(b"INSERT INTO skp VALUES (1, 'x')", params())
+    q.add(b"INSERT INTO skp VALUES (2, 'x')", params())
+    tx.pipeline(n, c, q)
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      if (tx.endResult(n, c)) {
+        oks = oks + 1u64
+      } else {
+        val e = tx.err()
+        fails = fails + 1u64
+        place = e.query
+      }
+    }
+    true
+  }
+  val e2 = db.err()
+  t.want(
+    out,
+    "beginfail: the BEGIN of transaction() fails in front of a pipeline: it was sent alone and answered, so nothing of the pipeline is sent, no statement runs outside a transaction, and transaction() says so with mayHaveRun false",
+    !r && fails == 0u64 && oks == 0u64 && e2.failed() && !e2.mayHaveRun,
+    "$oks ok, $fails failed, place $place, ${say(e2)}"
+  )
+  db.close(net)
+}
+
+partial fun silent(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 700u64)
+  var q = queries()
+  q.add(b"SELECT 1", params())
+  q.add(b"SELECT 2", params())
+  val t0 = clock.now()
+  val ok = db.batch(net, clock, q)
+  val got = db.nextResult(net, clock)
+  val e = db.err()
+  val ms = (clock.now() - t0) / 1000000u64
+  t.want(
+    out,
+    "silent: a server that sends nothing: the batch is sent, nextResult() ends in Timeout at the limit (700 ms), not before and not long after",
+    ok && !got && e.kind == Fail.Timeout && ms >= 600u64 && ms < 3000u64,
+    "$ms ms, ${say(e)}"
+  )
+}
+
+// No other session is still running a statement (a session that goes on after close() can commit after the oracle has looked): wait for it, 10 s
+fun quiet(d: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    d.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (d.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  if (mode == b"sizes") {
+    sizes(out, t, net, rng, clock, port, num(args.bytes(1u64)))
+  } else if (mode == b"bigrows") {
+    bigrows(out, t, net, rng, clock, port)
+  } else if (mode == b"stop") {
+    stop(out, t, net, rng, clock, port)
+  } else if (mode == b"skip") {
+    skip(out, t, net, rng, clock, port)
+  } else if (mode == b"piece5") {
+    piece5(out, t, net, rng, clock, num(args.bytes(1u64)), args.bytes(2u64) == b"pipeline")
+  } else if (mode == b"reqlimit") {
+    reqlimit(
+      out,
+      t,
+      net,
+      rng,
+      clock,
+      num(args.env(b"PGPORT") ?: b"5432"),
+      args.bytes(1u64) == b"pipeline"
+    )
+  } else if (mode == b"fatal" || mode == b"fatalrst") {
+    fatal(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"eof3part") {
+    eof3part(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"eof2") {
+    eof2(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"eof3err") {
+    eof3err(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"eof3") {
+    eof3(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"beginfail") {
+    beginfail(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else if (mode == b"silent") {
+    silent(out, t, net, rng, clock, num(args.bytes(1u64)))
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

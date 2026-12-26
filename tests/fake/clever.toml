@@ -1,0 +1,6 @@
+[package]
+name = "fake"
+
+[[bin]]
+name = "fake"
+entry = "main.clvr"

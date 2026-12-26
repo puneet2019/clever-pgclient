@@ -1,0 +1,9 @@
+[package]
+name = "password_in_options"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "password_in_options"
+entry = "main.clvr"

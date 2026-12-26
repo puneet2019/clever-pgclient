@@ -1,0 +1,9 @@
+[package]
+name = "seriesmem"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "seriesmem"
+entry = "main.clvr"

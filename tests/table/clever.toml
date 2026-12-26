@@ -1,0 +1,9 @@
+[package]
+name = "table"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "table"
+entry = "main.clvr"

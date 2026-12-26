@@ -1,0 +1,153 @@
+package seriesmem
+
+// Batches, pipelines and scripts: `seriesmem N`: N statements in one batch on a heap of 8 MiB
+// Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 8 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, n: U64, ms: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(ms).statementCache(n),
+    b""
+  )
+fun say(e: &PgError): String = e.describe()
+
+// N statements in one batch on a heap of 8 MiB: the flight is built and sent in pieces
+partial fun mem(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  count: U64
+) {
+  var db = open(net, rng, clock, port, 0u64, 120000u64)
+  var q = queries()
+  for (i in 0u64 until count) { q.add(b"SELECT $1::int8", params().int8(i.checkedI64())) }
+  var ok = db.batch(net, clock, q)
+  var sum = 0i64
+  var k = 0u64
+  for (z in 0u64 until count + 5u64) {
+    if (!db.nextResult(net, clock)) { break }
+    k = k + 1u64
+    while (db.next(net, clock)) { sum = sum + db.int8(0u64) }
+    ok = db.endResult(net, clock) && ok
+  }
+  ok = db.finish(net, clock) && ok
+  val want = (count * (count - 1u64) / 2u64).checkedI64()
+  t.want(
+    out,
+    "mem: $count statements in one batch, every answer summed",
+    ok && k == count && sum == want,
+    say(db.err())
+  )
+  db.close(net)
+}
+
+// T15: after a series with a statement of 1 MB the connection must not keep the buffer it sent from (the kernel takes the piece whole on the loopback, so no rest ever waits to release it). 12 connections
+// are open at once, each held by a frame of the recursion: 12 MB kept would not fit on a heap of 8 MiB.
+// the statements are made and given away in here: nothing of the program's own keeps the 1 MB, only the connection could. The ways out of the series: 0 finish(), 1 nextResult() to the end,
+// 2 the end of transaction() with the series open, 3 close(), 4 rollback()
+partial fun bigBatch(db: &mut Pg, net: &mut Net, clock: &mut Clock, way: U64): Bool {
+  if (way == 2u64) {
+    // the block returns true with the series open: transaction() fails (State), which is what is expected here
+    val r = db.transaction(net, clock) { tx, n, c ->
+        var q = queries()
+      q.add(b"SELECT length($1::bytea)::int8", params().bytea(Bytes.zeros(1000000u64)))
+      tx.batch(n, c, q)
+      true
+    }
+    return !r
+  }
+  var q = queries()
+  q.add(b"SELECT length($1::bytea)::int8", params().bytea(Bytes.zeros(1000000u64)))
+  var ok = db.batch(net, clock, q)
+  if (way == 0u64) {
+    ok = db.finish(net, clock) && ok
+  } else if (way == 1u64) {
+    for (k in 0u64 until 5u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {}
+      ok = db.endResult(net, clock) && ok
+    }
+    // the end is reached by nextResult() returning false
+    ok = db.ok() && ok
+  } else if (way == 3u64) {
+    // close() with the series open says so (State): false is what is expected
+    ok = !db.close(net) && ok
+  } else {
+    ok = db.rollback(net, clock) && ok
+  }
+  ok
+}
+partial fun held(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  depth: U64,
+  way: U64
+): Bool {
+  if (depth == 0u64) { return true }
+  var db = open(net, rng, clock, port, 0u64, 20000u64)
+  val ok = bigBatch(db, net, clock, way)
+  t.want(
+    out,
+    "held way $way: connection ${12u64 - depth + 1u64} sent a statement of 1 MB",
+    ok,
+    say(db.err())
+  )
+  val rest = held(out, t, net, rng, clock, port, depth - 1u64, way)
+  db.close(net)
+  rest && ok
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  if (args.bytes(0u64) == b"held") { held(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    12u64,
+    num(args.bytes(1u64))
+  ) } else { mem(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    num(args.bytes(0u64))
+  ) }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

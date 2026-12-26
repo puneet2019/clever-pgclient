@@ -1,0 +1,9 @@
+[package]
+name = "net_in_each"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "net_in_each"
+entry = "main.clvr"

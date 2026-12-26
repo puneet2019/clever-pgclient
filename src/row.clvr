@@ -1,0 +1,489 @@
+package pgclient
+
+import pgwire.*
+
+// The current row, where it lies in the receive buffer (docs/DESIGN.md "Rows"): the buffer, the
+// spans of the columns of the rows read, the types the server described, and a mark that says
+// whether every getter used so far fitted. A getter without OrNull is for a value that must be
+// there. NULL, a column that is not there, another type: the getter gives 0, false or "", and
+// the row and the connection have failed: no later call is sent before err(). Nothing is
+// narrowed: int8 takes int2, int4, int8 and oid (0 to 4,294,967,295); int4 takes int2 and int4; float8 takes float4 and
+// float8. The fields are private to this file; the connection works on them through the
+// internal functions at the end, which take the buffer out and put it back so nothing is copied.
+//
+// The fast way (docs/DESIGN.md "Speed"): once for each result, rowShape sorts the types into kinds,
+// one byte for each column (1 int2, 2 int4, 3 int8, 4 float4, 5 float8, 0 any other), and the
+// getters of whole numbers and of float8 read a value of the right kind and width with one
+// check of the column, one of the span and one of the buffer, and one load. A value that does not
+// pass (another type, NULL, a width that is not the type's, a column that is not there) takes
+// the slow way, which gives the message of the misfit.
+
+data Row(private val buf: Bytes, private val spans: Buf<U32>, private val types: Buf<U32>,
+  private val names: Buf<Bytes>, private val base: U64, private val width: U64,
+  private val bad: U64, private val why: String, private val origin: U64,
+  private val misses: U64, private val total: Atomic<U64>, private val kinds: Buf<U8>)
+
+internal const NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+internal const OID_INT2: U32 = 21u32
+internal const OID_TEXT: U32 = 25u32
+internal const OID_OID: U32 = 26u32
+internal const OID_NAME: U32 = 19u32
+internal const OID_JSON: U32 = 114u32
+internal const OID_XML: U32 = 142u32
+internal const OID_BPCHAR: U32 = 1042u32
+internal const OID_VARCHAR: U32 = 1043u32
+internal const OID_JSONB: U32 = 3802u32
+
+internal fun rowNew(size: U64): Row =
+  Row(
+    Bytes.zeros(size),
+    Buf<U32>(),
+    Buf<U32>(),
+    Buf<Bytes>(),
+    0u64,
+    0u64,
+    0u64,
+    "",
+    0u64,
+    0u64,
+    Atomic<U64>(0u64),
+    Buf<U8>()
+  )
+
+// every getter used so far fitted; ask before a value leaves for anything but this database
+fun Row.ok(&this): Bool = this.bad == 0u64
+
+// the offset (in the buffer) and the length of the value whose spans begin at s; NULL_LEN for NULL.
+// pgwire_rows gives offsets from where the batch of rows began (`origin`) and 0xFFFFFFFF for NULL.
+private inline fun colAt(r: &Row, s: U64): U64 = r.origin + r.spans[s].toU64()
+private inline fun colLen(r: &Row, s: U64): U64 {
+  val x = r.spans[s + 1u64]
+  if (x == 0xFFFF_FFFFu32) { NULL_LEN } else { x.toU64() }
+}
+
+// where the value of column c begins in the spans, or NONE
+private inline fun spanOf(r: &Row, c: U64): U64 {
+  if (c >= r.width || c >= r.types.len || r.base > r.spans.len) { return NONE }
+  val s = r.base + 2u64 * c
+  if (s + 1u64 >= r.spans.len) { NONE } else { s }
+}
+
+// column c does not fit the getter `what`: the first such mark stays
+private fun miss(r: &mut Row, c: U64, why: &String) {
+  r.misses = r.misses + 1u64
+  r.total.store(r.total.load() + 1u64)
+  if (r.bad == 0u64) {
+    r.bad = 1u64
+    r.why = "$why"
+  }
+}
+
+// the span of column c for a getter, or NONE with the failure marked
+private fun whatOf(k: U64): String {
+  if (k == 1u64) { return "int4" }
+  if (k == 2u64) { return "int8" }
+  if (k == 3u64) { return "bool" }
+  if (k == 4u64) { return "float4" }
+  if (k == 5u64) { return "float8" }
+  if (k == 6u64) { return "text" }
+  "bytes"
+}
+
+private fun need(r: &mut Row, c: U64, k: U64): U64 {
+  val s = spanOf(r, c)
+  if (s == NONE) {
+    val what = whatOf(k)
+    val w = r.width
+    if (w == 0u64) {
+      miss(r, c, "$what: no row is current")
+    } else {
+      miss(r, c, "$what: column $c is not there (the row has $w)")
+    }
+    return NONE
+  }
+  if (colLen(r, s) == NULL_LEN) {
+    val what = whatOf(k)
+    miss(r, c, "$what: column $c is NULL; use ${what}OrNull for a value that may be NULL")
+    return NONE
+  }
+  s
+}
+
+// the column is NULL (a NULL of any type)
+private inline fun isNull(r: &Row, c: U64): Bool {
+  val s = spanOf(r, c)
+  s != NONE && colLen(r, s) == NULL_LEN
+}
+
+private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
+  val t = r.types[c]
+  miss(r, c, "$what: column $c has the type with oid $t; $what reads $reads")
+}
+
+// the kind of the type of a column, for the fast way (see the top of this file)
+private fun kindOf(t: U32): U8 =
+  if (t == OID_INT2) {
+    1u8
+  } else if (t == OID_INT4) {
+    2u8
+  } else if (t == OID_INT8) {
+    3u8
+  } else if (t == OID_FLOAT4) {
+    4u8
+  } else if (t == OID_FLOAT8) {
+    5u8
+  } else {
+    0u8
+  }
+
+// a whole number of 2 or 4 bytes, widened, from the big-endian bits
+private inline fun signed(x: U64, k: U8): I64 =
+  if (k == 2u8) { ((x ^ 0x8000_0000u64) -% 0x8000_0000u64).truncI64() }
+else { ((x ^ 0x8000u64) -% 0x8000u64).truncI64() }
+
+fun Row.int4(&mut this, c: U64): I32 {
+  if (c < this.kinds.len) {
+    val k = this.kinds[c]
+    val s = this.base + 2u64 * c
+    if (k >= 1u8 && k <= 2u8 && s + 1u64 < this.spans.len) {
+      val n = this.spans[s + 1u64]
+      val at = this.origin + this.spans[s].toU64()
+      if (n == (1u32 << k.toU32()) && at + n.toU64() <= this.buf.len) {
+        if (k == 2u8) { return this.buf.loadBe32(at).truncI32() }
+        return signed(this.buf.loadBe16(at).toU64(), 1u8).truncI32()
+      }
+    }
+  }
+  int4Slow(this, c)
+}
+fun Row.int8(&mut this, c: U64): I64 {
+  if (c < this.kinds.len) {
+    val k = this.kinds[c]
+    val s = this.base + 2u64 * c
+    if (k >= 1u8 && k <= 3u8 && s + 1u64 < this.spans.len) {
+      val n = this.spans[s + 1u64]
+      val at = this.origin + this.spans[s].toU64()
+      if (n == (1u32 << k.toU32()) && at + n.toU64() <= this.buf.len) {
+        if (k == 3u8) { return this.buf.loadBe64(at).truncI64() }
+        if (k == 2u8) { return signed(this.buf.loadBe32(at).toU64(), 2u8) }
+        return signed(this.buf.loadBe16(at).toU64(), 1u8)
+      }
+    }
+  }
+  int8Slow(this, c)
+}
+
+// the getters' way when the fast one did not fit: the same decoding, and the message of the misfit
+private fun int4Slow(r: &mut Row, c: U64): I32 {
+  val s = need(r, c, 1u64)
+  if (s == NONE) { return 0i32 }
+  val t = r.types[c]
+  var v: Array<I64, 1> = [0; 1]
+  val at = colAt(r, s)
+  val n = colLen(r, s)
+  if (t == OID_INT4 && pgwire_int4(r.buf, at, n, v) == 0u64) { return v[0].truncI32() }
+  if (t == OID_INT2 && pgwire_int2(r.buf, at, n, v) == 0u64) { return v[0].truncI32() }
+  wrongType(r, c, "int4", "int2 and int4")
+  0i32
+}
+private fun int8Slow(r: &mut Row, c: U64): I64 {
+  val s = need(r, c, 2u64)
+  if (s == NONE) { return 0i64 }
+  val t = r.types[c]
+  var v: Array<I64, 1> = [0; 1]
+  val at = colAt(r, s)
+  val n = colLen(r, s)
+  if (t == OID_INT8 && pgwire_int8(r.buf, at, n, v) == 0u64) { return v[0] }
+  if (t == OID_INT4 && pgwire_int4(r.buf, at, n, v) == 0u64) { return v[0] }
+  if (t == OID_INT2 && pgwire_int2(r.buf, at, n, v) == 0u64) { return v[0] }
+  // an oid is a number of 32 bits without a sign: 0 to 4,294,967,295 (int4() does not read it)
+  if (t == OID_OID && n == 4u64 && at <= r.buf.len && 4u64 <= r.buf.len - at) {
+    return r.buf.loadBe32(at).toU64().truncI64()
+  }
+  wrongType(r, c, "int8", "int2, int4, int8 and oid")
+  0i64
+}
+fun Row.bool(&mut this, c: U64): Bool {
+  val s = need(this, c, 3u64)
+  if (s == NONE) { return false }
+  var v: Array<I64, 1> = [0; 1]
+  if (this.types[c] == OID_BOOL &&
+      pgwire_bool(this.buf, colAt(this, s), colLen(this, s), v) == 0u64) {
+    return v[0] == 1i64
+  }
+  wrongType(this, c, "bool", "bool")
+  false
+}
+fun Row.float4(&mut this, c: U64): F32 {
+  val s = need(this, c, 4u64)
+  if (s == NONE) { return F32.fromBits(0u32) }
+  var v: Array<F32, 1> = [F32.fromBits(0u32)]
+  if (this.types[c] == OID_FLOAT4 &&
+      pgwire_float4(this.buf, colAt(this, s), colLen(this, s), v) == 0u64) {
+    return v[0]
+  }
+  wrongType(this, c, "float4", "float4")
+  F32.fromBits(0u32)
+}
+fun Row.float8(&mut this, c: U64): F64 {
+  if (c < this.kinds.len && this.kinds[c] == 5u8) {
+    val s = this.base + 2u64 * c
+    if (s + 1u64 < this.spans.len) {
+      val at = this.origin + this.spans[s].toU64()
+      if (this.spans[s + 1u64] == 8u32 && at + 8u64 <= this.buf.len) {
+        return F64.fromBits(this.buf.loadBe64(at))
+      }
+    }
+  }
+  val s = need(this, c, 5u64)
+  if (s == NONE) { return F64.fromBits(0u64) }
+  val t = this.types[c]
+  var d: Array<F64, 1> = [F64.fromBits(0u64)]
+  var f: Array<F32, 1> = [F32.fromBits(0u32)]
+  if (t == OID_FLOAT8 &&
+      pgwire_float8(this.buf, colAt(this, s), colLen(this, s), d) == 0u64) {
+    return d[0]
+  }
+  if (t == OID_FLOAT4 &&
+      pgwire_float4(this.buf, colAt(this, s), colLen(this, s), f) == 0u64) {
+    return f[0].toF64()
+  }
+  wrongType(this, c, "float8", "float4 and float8")
+  F64.fromBits(0u64)
+}
+
+private fun textLike(t: U32): Bool =
+  t == OID_TEXT || t == OID_VARCHAR || t == OID_BPCHAR || t == OID_NAME || t == OID_JSON ||
+  t == OID_XML || t == OID_JSONB
+
+// text, varchar, char, name, json, jsonb, xml. Any other type is Fail.Decode and the message
+// proposes `::text`: also a type made in the database (the statement cache's lookup of types does not exist yet)
+fun Row.text(&mut this, c: U64): String {
+  val s = need(this, c, 6u64)
+  if (s == NONE) { return "" }
+  val t = this.types[c]
+  if (binaryText(t)) {
+    // uuid, date, timestamp, timestamptz, numeric: the server's own text from the binary form (values.clvr)
+    val at0 = colAt(this, s)
+    val n0 = colLen(this, s)
+    if (at0 > this.buf.len || n0 > this.buf.len - at0) {
+      miss(this, c, "text: column $c lies outside the buffer")
+      return ""
+    }
+    val v = binaryTextOf(this.buf, at0, n0, t)
+    if (v == null) {
+      miss(this, c, "text: column $c is not a valid binary value of the type with oid $t")
+      return ""
+    }
+    return String.fromUtf8(v) ?: ""
+  }
+  if (!textLike(t)) {
+    miss(
+      this,
+      c,
+      "text: column $c has the type with oid $t; text reads text, varchar, char, name, json, jsonb, xml, uuid, date, timestamp, timestamptz and numeric: write ::text in the SQL for another type (an enum or citext too, until a lookup of such types exists)"
+    )
+    return ""
+  }
+  var at = colAt(this, s)
+  var n = colLen(this, s)
+  if (t == OID_JSONB) {
+    if (n == 0u64 || this.buf[at] != 1u8) {
+      miss(this, c, "text: column $c is not binary jsonb version 1")
+      return ""
+    }
+    at = at + 1u64
+    n = n - 1u64
+  }
+  if (at > this.buf.len || n > this.buf.len - at) {
+    miss(this, c, "text: column $c lies outside the buffer")
+    return ""
+  }
+  val r = String.fromUtf8(this.buf.sub(at, n).toBuf())
+  if (r == null) {
+    miss(this, c, "text: column $c is not valid UTF-8")
+    return ""
+  }
+  r
+}
+// a copy of the value's bytes as the server sent them, of any type
+fun Row.bytes(&mut this, c: U64): Bytes {
+  val s = need(this, c, 7u64)
+  if (s == NONE) { return Bytes() }
+  val at = colAt(this, s)
+  val n = colLen(this, s)
+  if (at > this.buf.len || n > this.buf.len - at) {
+    miss(this, c, "bytes: column $c lies outside the buffer")
+    return Bytes()
+  }
+  this.buf.sub(at, n).toBuf()
+}
+
+fun Row.int4OrNull(&mut this, c: U64): I32? {
+  if (isNull(this, c) && (this.types[c] == OID_INT4 || this.types[c] == OID_INT2)) { return null }
+  val v = this.int4(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.int8OrNull(&mut this, c: U64): I64? {
+  if (isNull(this, c) && (this.types[c] == OID_INT8 || this.types[c] == OID_INT4 ||
+      this.types[c] == OID_INT2 ||
+      this.types[c] == OID_OID)) {
+    return null
+  }
+  val v = this.int8(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.boolOrNull(&mut this, c: U64): Bool? {
+  if (isNull(this, c) && this.types[c] == OID_BOOL) { return null }
+  val v = this.bool(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.float4OrNull(&mut this, c: U64): F32? {
+  if (isNull(this, c) && this.types[c] == OID_FLOAT4) { return null }
+  val v = this.float4(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.float8OrNull(&mut this, c: U64): F64? {
+  if (isNull(this, c) && (this.types[c] == OID_FLOAT8 || this.types[c] == OID_FLOAT4)) {
+    return null
+  }
+  val v = this.float8(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.textOrNull(&mut this, c: U64): String? {
+  if (isNull(this, c) && (textLike(this.types[c]) || binaryText(this.types[c]))) { return null }
+  val v = this.text(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.bytesOrNull(&mut this, c: U64): Bytes? {
+  if (isNull(this, c)) { return null }
+  val v = this.bytes(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+// lends the value's bytes without copying them; f is not called for NULL, and not for a column that
+// is not there or a row that is over: that is a misfit like a getter's
+fun Row.lend(&mut this, c: U64, f: (&Bytes) -> Unit) {
+  val s = spanOf(this, c)
+  if (s == NONE) {
+    miss(this, c, "lend: column $c is not there, or no row is current")
+    return
+  }
+  val at = colAt(this, s)
+  val n = colLen(this, s)
+  if (n == NULL_LEN) { return }
+  if (at > this.buf.len || n > this.buf.len - at) {
+    miss(this, c, "lend: column $c lies outside the buffer")
+    return
+  }
+  f(this.buf.sub(at, n))
+}
+// the place of a column by its name; none, or two of that name: Fail.Decode
+fun Row.column(&mut this, name: &Bytes): U64 {
+  var found = NONE
+  var twice = false
+  for (i in 0u64 until this.names.len) {
+    if (this.names[i] == name) {
+      if (found != NONE) { twice = true }
+      found = i
+    }
+  }
+  if (found == NONE || twice) {
+    miss(this, 0u64, "column: no single column has this name")
+    return 0u64
+  }
+  found
+}
+
+// ---- what the connection does with a row ----------------------------------------------------
+
+internal fun rowTakeBuf(r: &mut Row): Bytes {
+  val b = r.buf.share()
+  r.buf = Bytes()
+  b
+}
+internal fun rowPutBuf(r: &mut Row, b: Bytes) {
+  r.buf = b
+}
+internal fun rowTakeSpans(r: &mut Row): Buf<U32> {
+  val b = r.spans.share()
+  r.spans = Buf<U32>()
+  b
+}
+internal fun rowPutSpans(r: &mut Row, b: Buf<U32>) {
+  r.spans = b
+}
+// a new RowDescription: the types and names of its columns
+internal fun rowShape(r: &mut Row, types: Buf<U32>, names: Buf<Bytes>) {
+  r.width = types.len
+  var kinds = Buf<U8>()
+  for (i in 0u64 until types.len) { kinds.push(kindOf(types[i])) }
+  r.kinds = kinds
+  r.types = types
+  r.names = names
+  r.base = 0u64
+}
+// the current row is the k-th of those read
+internal inline fun rowAt(r: &mut Row, k: U64) {
+  r.base = k * 2u64 * r.width
+}
+// no result: no columns, no current row
+internal fun rowNone(r: &mut Row) {
+  r.width = 0u64
+  r.base = 0u64
+  r.kinds = Buf<U8>()
+  r.types = Buf<U32>()
+  r.names = Buf<Bytes>()
+}
+internal inline fun rowWidth(r: &Row): U64 = r.width
+internal fun rowOrigin(r: &mut Row, at: U64) {
+  r.origin = at
+}
+internal fun rowOriginOf(r: &Row): U64 = r.origin
+internal fun rowFirst(r: &mut Row) {
+  r.base = 0u64
+}
+internal fun rowAdvance(r: &mut Row) {
+  r.base = r.base + 2u64 * r.width
+}
+internal fun rowBufLen(r: &Row): U64 = r.buf.len
+internal fun rowSetBufLen(r: &mut Row, n: U64) {
+  r.buf.resize(n, 0u8)
+}
+internal fun rowForget(r: &mut Row) {
+  r.bad = 0u64
+  r.why = ""
+}
+internal inline fun rowBadAt(r: &Row): U64 = r.bad
+internal inline fun rowMisses(r: &Row): U64 = r.misses
+// the misfits of every copy of this row and of its connection (an Atomic that copies share)
+internal fun rowTotal(r: &Row): U64 = r.total.load()
+internal fun rowWhy(r: &Row): String {
+  val s = r.why.share()
+  "$s"
+}
+// a copy of buf[at, at + n)
+internal fun rowCopy(r: &Row, at: U64, n: U64): Bytes {
+  if (at > r.buf.len || n > r.buf.len - at) { return Bytes() }
+  r.buf.sub(at, n).toBuf()
+}
+// is buf[at, at + n) the bytes w?
+internal fun rowIs(r: &Row, at: U64, n: U64, w: &Bytes): Bool {
+  if (at > r.buf.len || n > r.buf.len - at || n != w.len) { return false }
+  for (i in 0u64 until n) {
+    if (r.buf[at + i] != w[i]) { return false }
+  }
+  true
+}
+// the field `code` of the ErrorResponse or NoticeResponse body at buf[at, at + n), "" if none
+internal fun rowField(r: &Row, at: U64, n: U64, code: U64): String {
+  var v: Array<U64, 2> = [0; 2]
+  if (pgwire_error_field(r.buf, at, n, code, v) != 0u64) { return "" }
+  tame(r.buf, v[0], v[1])
+}

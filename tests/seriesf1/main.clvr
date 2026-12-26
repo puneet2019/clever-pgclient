@@ -1,0 +1,73 @@
+package seriesf1
+
+// A pipeline whose large rest waits, the session ends (a FATAL, or a COPY that the client refuses first): time and words of every exit. The wall is at 3,000,000 turns.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun sh(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()} place ${e.query} ran ${e.mayHaveRun}]" } else { "[-]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(8000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE f1 (id int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (c in 0u64 until 7u64) {
+    for (way in 0u64 until 5u64) {
+      ck.exec(net, clock, b"TRUNCATE f1", params())
+      var a = pgConnect(net, rng, clock, o.share(), b"")
+      var q = queries()
+      q.add(b"SELECT 1", params())
+      if (c == 2u64 || c == 3u64) { q.add(b"COPY (SELECT 5) TO STDOUT", params()) }
+      if (c == 5u64) { q.add(b"SELECT 1/0", params()) }
+      if (c == 1u64 || c == 3u64 || c == 4u64) { q.add(b"INSERT INTO f1 VALUES (1)", params()) }
+      if (c < 6u64) { q.add(b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+      q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+      val st = if (c == 4u64) { a.batch(net, clock, q) } else { a.pipeline(net, clock, q) }
+      a.nextResult(net, clock)
+      a.endResult(net, clock)
+      val e0 = a.err()
+      ck.exec(net, clock, b"SELECT pg_sleep(0.2)", params())
+      var line = "case $c started $st ${sh(e0)}"
+      var t = clock.now()
+      var name = "finish()"
+      var r = false
+      if (way == 0u64) { r = a.finish(net, clock) } else if (way == 1u64) { name = "rollback()"
+        r = a.rollback(net, clock) } else if (way == 2u64) { name = "close()"
+          r = a.close(net) } else if (way == 3u64) { name = "exec()"
+            r = a.exec(net, clock, b"SELECT 1", params()) } else { name = "nextResult() to the end"
+              for (z in 0u64 until 8u64) {
+                val m = a.nextResult(net, clock)
+                val d = if (m) { a.endResult(net, clock) } else { false }
+                val ez = a.err()
+                line = "$line; $m $d ${sh(ez)}"
+                if (!m) { break }
+              }
+            }
+      var ms = (clock.now() - t) / 1000000u64
+      val e1 = a.err()
+      line = "$line; $name $r in $ms ms ${sh(e1)}"
+      for (z in 0u64 until 2u64) {
+        t = clock.now()
+        val x = a.exec(net, clock, b"SELECT 1", params())
+        ms = (clock.now() - t) / 1000000u64
+        val e2 = a.err()
+        line = "$line; exec $x in $ms ms ${sh(e2)}"
+      }
+      a.close(net)
+      ck.one(net, clock, b"SELECT count(*) FROM f1", params())
+      val rows = ck.int8(0u64)
+      out.println("$line; rows there $rows")
+    }
+  }
+  0u8
+}

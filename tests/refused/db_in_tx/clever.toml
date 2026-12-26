@@ -1,0 +1,9 @@
+[package]
+name = "db_in_tx"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "db_in_tx"
+entry = "main.clvr"

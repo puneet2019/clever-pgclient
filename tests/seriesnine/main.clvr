@@ -1,0 +1,201 @@
+package seriesnine
+
+// What a series still owes, in the cases that no other suite holds. A pipeline [INSERT; SELECT 1/0; SELECT 1]: the first result is read, the second is open when exec() is refused (Busy) and nobody
+// looks; endResult() then reads the server's 22012 behind that unseen refusal, so it waits (`lateErr`). err() gives the Busy.
+//  1. any call that starts something is refused with the 22012, and it says mayHaveRun true, because the series kept a row (a new series must not wipe the record, and a late error speaks for the whole series, not for its statement only)
+//  2. a getter that does not fit is reported with its reason, also when a refused call came between the getter and err()
+//  4. a loss that came while such a refusal stood unseen is still said by the next call, for the whole series (the connection ends inside a message; exactly between two; while a large piece is sent; rollback()
+// gives it too). `seriesnine DR PX`: the ports of dr.pl and of tests/seriesdc/px.pl
+//  3. dropping a result whose rows and end are in the buffer does not wait for the next statement while a large piece waits to be sent
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun one1(): Queries {
+  var q = queries()
+  q.add(b"SELECT 1", params())
+  q
+}
+fun name(k: U64): String =
+  if (k == 0u64) { "exec()" } else if (k == 1u64) { "query()" } else if (k == 2u64) { "one()" } else if (k == 3u64) { "batch()" } else if (k == 4u64) { "pipeline()" } else if (k == 5u64) { "script()" } else if (k == 6u64) { "transaction()" } else if (k == 7u64) { "commit()" } else { "close()" }
+fun call(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64): Bool =
+  if (k == 0u64) { db.exec(
+    net,
+    clock,
+    b"SELECT 1",
+    params()
+  ) } else if (k == 1u64) { db.query(
+    net,
+    clock,
+    b"SELECT 1",
+    params()
+  ) } else if (k == 2u64) { db.one(
+    net,
+    clock,
+    b"SELECT 1",
+    params()
+  ) } else if (k == 3u64) { db.batch(
+    net,
+    clock,
+    one1()
+  ) } else if (k == 4u64) { db.pipeline(
+    net,
+    clock,
+    one1()
+  ) } else if (k == 5u64) { db.script(
+    net,
+    clock,
+    b"SELECT 1"
+  ) } else if (k == 6u64) { db.transaction(
+    net,
+    clock
+  ) { tx, n, c -> true } } else if (k == 7u64) { db.commit(net, clock) } else { db.close(net) }
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(8000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS nine (id int8)", params())
+  if (!ck.ok()) { out.println("WRONG setup ${ck.err().describe()}"); return 1u8 }
+  var cases = 0u64
+  var bad = 0u64
+  // 1
+  for (k in 0u64 until 9u64) {
+    for (rest in 0u64 until 2u64) {
+      var db = pgConnect(net, rng, clock, o.share(), b"")
+      var q = queries()
+      q.add(b"INSERT INTO nine VALUES (1)", params())
+      q.add(b"SELECT 1/0", params())
+      if (rest == 1u64) { q.add(b"SELECT 1", params()) }
+      val s = db.pipeline(net, clock, q)
+      val a1 = db.nextResult(net, clock)
+      val a2 = db.endResult(net, clock)
+      val b1 = db.nextResult(net, clock)
+      val refused = db.exec(net, clock, b"SELECT 1", params())
+      val b2 = db.endResult(net, clock)
+      val busy = db.err()
+      if (rest == 1u64) {
+        db.nextResult(net, clock)
+        db.endResult(net, clock)
+      }
+      val r = call(db, net, clock, k)
+      val e = db.err()
+      cases = cases + 1u64
+      val fine = s && a1 && a2 && b1 && !refused && !b2 && busy.kind == Fail.Busy && !r &&
+        e.sqlstate == "22012" && e.mayHaveRun && !e.isRetryable()
+      if (!fine) {
+        bad = bad + 1u64
+        out.println("WRONG owed, ${name(k)} rest $rest: started $s first $a1 $a2 second $b1 $b2 busy [${busy.describe()}]; ${name(k)} $r [${e.describe()} mayHaveRun ${e.mayHaveRun}]")
+      }
+      db.close(net)
+    }
+  }
+  // 2
+  for (w in 0u64 until 5u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    db.one(net, clock, b"SELECT 'abc'::text", params())
+    db.int8(5u64)
+    if (w == 1u64) { db.exec(
+      net,
+      clock,
+      b"SELECT 1",
+      params()
+    ) } else if (w == 2u64) { db.pipeline(net, clock, one1()) } else if (w == 3u64) {
+      db.pipeline(net, clock, one1())
+      db.finish(net, clock)
+    } else if (w == 4u64) { db.rollback(net, clock) }
+    val e = db.err()
+    cases = cases + 1u64
+    if (e.kind != Fail.Decode || !e.message.contains("column 5")) {
+      bad = bad + 1u64
+      out.println("WRONG getter, way $w: [${e.describe()}]")
+    }
+    db.close(net)
+  }
+  // 3 (the bound is the server's own sleep measured in this run, not a fixed 700 ms: a loaded machine makes both longer)
+  val sl0 = clock.now()
+  ck.exec(net, clock, b"SELECT pg_sleep(1.5)", params())
+  val sleepMs = (clock.now() - sl0) / 1000000u64
+  for (w in 0u64 until 2u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    q.add(b"SELECT generate_series(1, 300)", params())
+    q.add(b"SELECT pg_sleep(1.5)", params())
+    q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+    db.pipeline(net, clock, q)
+    db.nextResult(net, clock)
+    ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params())
+    val t0 = clock.now()
+    val r = if (w == 0u64) { db.endResult(net, clock) } else { db.skip(net, clock) }
+    val ms = (clock.now() - t0) / 1000000u64
+    val f = db.finish(net, clock)
+    cases = cases + 1u64
+    if (!r || !f || ms > sleepMs / 2u64) {
+      bad = bad + 1u64
+      out.println("WRONG waited: way $w $r after $ms ms, finish $f [${db.err().describe()}]")
+    }
+    db.close(net)
+  }
+  // 4
+  for (w in 0u64 until 5u64) {
+    // 0, 1: cut between two messages, exec() / rollback(); 2, 3: cut inside a message; 4: cut while sending, exec()
+    val app = if (w < 2u64) { b"d50" } else if (w < 4u64) { b"e50" } else { b"w100000" }
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      o.share().port(num(args.bytes(if (w < 4u64) { 0u64 } else { 1u64 }))).set(
+        b"application_name",
+        app
+      ),
+      b""
+    )
+    var q = queries()
+    q.add(b"INSERT INTO nine VALUES (1) RETURNING id", params())
+    if (w < 4u64) { q.add(b"SELECT generate_series(1, 100)", params()) } else {
+      q.add(b"INSERT INTO nine VALUES (2)", params())
+      q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+    }
+    val s = db.pipeline(net, clock, q)
+    ck.exec(net, clock, b"SELECT pg_sleep(0.15)", params())
+    val a1 = db.nextResult(net, clock)
+    val a2 = db.endResult(net, clock)
+    val b1 = db.nextResult(net, clock)
+    val x1 = if (w < 4u64) { db.exec(
+      net,
+      clock,
+      b"SELECT 1",
+      params()
+    ) } else { db.nextResult(net, clock) }
+    val x2 =
+      if (w < 4u64) { db.endResult(net, clock) } else { db.exec(net, clock, b"SELECT 1", params()) }
+    val busy = db.err()
+    val r = if (w == 1u64 || w == 3u64) { db.rollback(net, clock) } else { db.exec(
+      net,
+      clock,
+      b"SELECT 1",
+      params()
+    ) }
+    val e = db.err()
+    cases = cases + 1u64
+    if (!s || !a1 || !a2 || !b1 || x1 || x2 || busy.kind != Fail.Busy || !busy.mayHaveRun || r || e.kind != Fail.Closed || !e.message.contains("the connection ended") || !e.mayHaveRun) {
+      bad = bad + 1u64
+      out.println("WRONG loss, way $w: started $s first $a1 $a2 second $b1 $x1 $x2 busy [${busy.describe()} mayHaveRun ${busy.mayHaveRun}]; then $r [${e.describe()} mayHaveRun ${e.mayHaveRun}]")
+    }
+    db.close(net)
+  }
+  if (!ck.ok()) {
+    bad = bad + 1u64
+    out.println("WRONG check connection [${ck.err().describe()}]")
+  }
+  out.println("nine: $cases cases, $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

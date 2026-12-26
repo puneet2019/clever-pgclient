@@ -1,0 +1,247 @@
+package getters
+
+// Every getter against every type, width and value, judged by a decoder of its own: the
+// scripted server srv5.pl sends 13 column slots of 10 types (also the oid), widths 0 to 9, NULL, all ones, only the sign
+// bit, results cut into pieces with notices between, and the rows kept by share() while later results go through the
+// buffer. `getters PORT FROM TO [1]`: with 1 every getter is tried on every column. Exits 1 if any value is wrong.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun typeOf(k: U64): U64 {
+  val t =
+    [21u64, 23u64, 20u64, 700u64, 701u64, 16u64, 25u64, 17u64, 1700u64, 26u64, 23u64, 20u64, 701u64]
+  t[k % 13u64]
+}
+fun wide(t: U64): U64 {
+  if (t == 21u64) { return 2u64 }
+  if (t == 23u64 || t == 700u64 || t == 26u64) { return 4u64 }
+  if (t == 20u64 || t == 701u64 || t == 1700u64) { return 8u64 }
+  if (t == 16u64) { return 1u64 }
+  if (t == 25u64) { return 5u64 }
+  3u64
+}
+// the value the server sends: isNull, bytes
+fun want(sd: U64, r: U64, c: U64, t: U64): Bytes? {
+  val m = (sd + r * 3u64 + c * 5u64) % 11u64
+  if (m == 0u64) { return null }
+  val n = if (m == 1u64) { (r + c) % 10u64 } else { wide(t) }
+  var b = Bytes()
+  for (j in 0u64 until n) {
+    var x = 0u64
+    if (t == 25u64) {
+      x = 97u64 + (sd + r + c + j) % 26u64
+    } else if (m == 2u64) { x = 255u64 } else if (m == 3u64) { x = if (j == 0u64) { 128u64 } else { 0u64 } } else if (m == 4u64) {
+      x = if (j == 0u64) { 127u64 } else { 255u64 }
+    } else if (m == 5u64) { x = 0u64 } else {
+      x = (sd * 31u64 + r * 17u64 + c * 101u64 + j * j * 7u64 + r * c) % 256u64
+      if (t == 16u64 && n == 1u64) { x = x % 2u64 }
+    }
+    b.push(x.truncU8())
+  }
+  b
+}
+fun big(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { x = (x << 8u64) | c.toU64() }
+  x
+}
+fun wideInt(b: &Bytes, t: U64): I64 {
+  val x = big(b)
+  if (t == 26u64) { return x.truncI64() }
+  if (b.len == 2u64 && x >= 32768u64) { return (x -% 65536u64).truncI64() }
+  if (b.len == 4u64 && x >= 2147483648u64) { return (x -% 4294967296u64).truncI64() }
+  x.truncI64()
+}
+// does getter g (0 int4 1 int8 2 bool 3 float4 4 float8 5 text 6 bytes) read type t with n bytes?
+fun fits(g: U64, t: U64, b: &Bytes): Bool {
+  if (g == 6u64) { return true }
+  if (g == 5u64) { return t == 25u64 }
+  if (b.len != wide(t)) { return false }
+  if (g == 0u64) { return t == 21u64 || t == 23u64 }
+  if (g == 1u64) { return t == 21u64 || t == 23u64 || t == 20u64 || t == 26u64 }
+  if (g == 2u64) { return t == 16u64 && b[0] <= 1u8 }
+  if (g == 3u64) { return t == 700u64 }
+  t == 700u64 || t == 701u64
+}
+fun typeFits(g: U64, t: U64): Bool {
+  if (g == 6u64) { return true }
+  if (g == 5u64) { return t == 25u64 }
+  if (g == 0u64) { return t == 21u64 || t == 23u64 }
+  if (g == 1u64) { return t == 21u64 || t == 23u64 || t == 20u64 || t == 26u64 }
+  if (g == 2u64) { return t == 16u64 }
+  if (g == 3u64) { return t == 700u64 }
+  t == 700u64 || t == 701u64
+}
+data C(val vals: U64, val mis: U64, val nulls: U64, val wrong: U64)
+
+// all fourteen getters on column c of a row, a Row
+fun judge(
+  out: &mut Out,
+  k: &mut C,
+  row: &mut Row,
+  sd: U64,
+  r: U64,
+  c: U64,
+  w: U64,
+  live: Bool,
+  all: Bool
+) {
+  val t = if (live && c < w) { typeOf(sd + c * c + c) } else { 0u64 }
+  val b0 = if (live && c < w) { want(sd, r, c, t) } else { null }
+  val has = b0 != null
+  val b = b0 ?: Bytes()
+  for (g in 0u64 until 14u64) {
+    val f = g % 7u64
+    val orn = g >= 7u64
+    var fresh = row.share()             // a row of its own: a misfit marks this one only
+    val before = fresh.ok()
+    var good = before
+    val fit = live && c < w && has && fits(f, t, b)
+    val nul = live && c < w && !has && orn && typeFits(f, t)
+    // text() reads the binary form of a numeric: the random bytes of this server are a numeric now and then, so the type is judged by tests/cache `types`
+    if ((all || fit || nul) && !(t == 1700u64 && f == 5u64)) {
+      var isnull = false
+      var eq = true
+      if (!orn) {
+        if (f == 0u64) { eq = fresh.int4(c) == (if (fit) { wideInt(
+          b,
+          t
+        ).truncI32() } else { 0i32 }) }
+        if (f == 1u64) { eq = fresh.int8(c) == (if (fit) { wideInt(b, t) } else { 0i64 }) }
+        if (f == 2u64) { eq = fresh.bool(c) == (fit && big(b) == 1u64) }
+        if (f == 3u64) {
+          val x = fresh.float4(c)
+          val y = F32.fromBits(if (fit) { big(b).truncU32() } else { 0u32 })
+          eq = x.toBits() == y.toBits() &&
+            (x != x || x.toBits() == (if (fit) { big(b).truncU32() } else { 0u32 }))
+        }
+        if (f == 4u64) {
+          val x = fresh.float8(c)
+          eq =
+            if (!fit) { x.toBits() == 0u64 } else if (t == 701u64) { x.toBits() == F64.fromBits(big(b)).toBits() && (x != x || x.toBits() == big(b)) } else {
+              val y = F32.fromBits(big(b).truncU32()).toF64()
+              x.toBits() == y.toBits() || (x != x && y != y)
+            }
+        }
+        if (f == 5u64) { eq = fresh.text(c).utf8 == (if (fit) { b.share() } else { Bytes() }) }
+        if (f == 6u64) { eq = fresh.bytes(c) == (if (fit) { b.share() } else { Bytes() }) }
+      } else {
+        if (f == 0u64) {
+          val x = fresh.int4OrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x == wideInt(b, t).truncI32() }
+        }
+        if (f == 1u64) {
+          val x = fresh.int8OrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x == wideInt(b, t) }
+        }
+        if (f == 2u64) {
+          val x = fresh.boolOrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x == (big(b) == 1u64) }
+        }
+        if (f == 3u64) {
+          val x = fresh.float4OrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x.toBits() == F32.fromBits(big(b).truncU32()).toBits() }
+        }
+        if (f == 4u64) {
+          val x = fresh.float8OrNull(c)
+          isnull = x == null
+          if (x != null && t == 701u64) { eq = x.toBits() == F64.fromBits(big(b)).toBits() }
+        }
+        if (f == 5u64) {
+          val x = fresh.textOrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x.utf8 == b }
+        }
+        if (f == 6u64) {
+          val x = fresh.bytesOrNull(c)
+          isnull = x == null
+          if (x != null) { eq = x == b }
+        }
+        if (isnull == fit) { eq = false }
+      }
+      if (!eq || fresh.ok() != (fit || nul)) { good = false }
+      if (fit) { k.vals = k.vals + 1u64 } else if (nul) { k.nulls = k.nulls + 1u64 } else { k.mis = k.mis + 1u64 }
+      if (!good) {
+        k.wrong = k.wrong + 1u64
+        if (k.wrong < 12u64) { out.println("WRONG seed $sd row $r column $c type $t bytes ${b.len} getter $g: fit=$fit null=$nul eq=$eq ok=${fresh.ok()} before=$before") }
+      }
+    }
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val from = num(args.bytes(1u64))
+  val to = num(args.bytes(2u64))
+  val every = num(args.bytes(3u64)) == 1u64
+  var k = C(0u64, 0u64, 0u64, 0u64)
+  val u = "G:$from"
+  val o = pgOptions(b"127.0.0.1", u.utf8).port(port).plaintext().trust().timeout(20000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  var kept = Buf<Row>()
+  var ks = Buf<U64>()
+  var kr = Buf<U64>()
+  var rows = 0u64
+  for (sd in from until to) {
+    val w = 1u64 + sd % 9u64
+    var r = 0u64
+    db.each(net, clock, b"SELECT x", params()) { row ->
+        for (c in 0u64 until w + 1u64) { judge(out, k, row, sd, r, c, w, true, every) }
+      if (r % 23u64 == 0u64) {
+        kept.push(row.share())
+        ks.push(sd)
+        kr.push(r)
+      }
+      r = r + 1u64
+    }
+    // the misfits were all made on purpose, on copies
+    val e = db.err()
+    if ((r != (sd * 37u64) % 150u64 && !(every && r > 0u64)) || (e.failed() && e.kind != Fail.Decode)) {
+      k.wrong = k.wrong + 1u64
+      out.println("WRONG seed $sd: $r rows ${e.describe()}")
+    }
+    rows = rows + r
+    // no row is current: every getter misses
+    val before = db.ok()
+    db.int8(0u64)
+    if (db.ok()) {
+      k.wrong = k.wrong + 1u64
+      out.println("WRONG a value after the end of the result, seed $sd")
+    }
+    db.err()
+    // rows kept while three later results went through the buffer
+    if (sd % 4u64 == 3u64) {
+      for (i in 0u64 until kept.len) {
+        var x = kept[i].share()
+        for (c in 0u64 until 1u64 + ks[i] % 9u64 + 1u64) { judge(
+          out,
+          k,
+          x,
+          ks[i],
+          kr[i],
+          c,
+          1u64 + ks[i] % 9u64,
+          true,
+          every
+        ) }
+      }
+      kept = Buf<Row>()
+      ks = Buf<U64>()
+      kr = Buf<U64>()
+      db.err()
+    }
+  }
+  out.println("${to - from} results, $rows rows: ${k.vals} values, ${k.nulls} NULLs, ${k.mis} misfits, ${k.wrong} wrong")
+  if (k.wrong == 0u64) { 0u8 } else { 1u8 }
+}

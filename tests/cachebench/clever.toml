@@ -1,0 +1,9 @@
+[package]
+name = "cachebench"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "cachebench"
+entry = "main.clvr"

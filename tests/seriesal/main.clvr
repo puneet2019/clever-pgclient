@@ -1,0 +1,95 @@
+package seriesal
+
+// Single cases, one for each of the defects that were planted in a build to try the suites. `al PORT_OF_fi`
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun show(e: &PgError): String = "[${e.describe()} place ${e.query} ran ${e.mayHaveRun}]"
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE al (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  // 1: the error of a statement and a FATAL in one read (f), or the end (h); between nextResult() and endResult()
+  for (md in 0u64 until 2u64) {
+    for (len in 1u64 until 3u64) {
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        px.share().set(b"application_name", if (md == 0u64) { b"f" } else { b"h" }),
+        b""
+      )
+      var q = queries()
+      q.add(b"SELECT 1/0", params())
+      if (len == 2u64) { q.add(b"ROLLBACK", params()) }
+      db.pipeline(net, clock, q)
+      ck.exec(net, clock, b"SELECT pg_sleep(0.15)", params())
+      val r = db.nextResult(net, clock)
+      val a = db.alive()
+      val x = db.exec(net, clock, b"SELECT 1", params())
+      val e = db.err()
+      db.endResult(net, clock)
+      val e2 = db.err()
+      val z = db.nextResult(net, clock)
+      val e3 = db.err()
+      out.println("1 mode $md length $len: nextResult $r alive $a exec $x ${show(e)}, endResult ${show(e2)}, nextResult $z ${show(e3)}")
+      db.close(net)
+      db.err()
+    }
+  }
+  // 2: a series that worked in a block that returns false: what does finish() say afterwards?
+  for (kind in 1u64 until 3u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    val t = db.transaction(net, clock) { tx, n, c ->
+        var q = queries()
+      q.add(b"INSERT INTO al VALUES (1)", params())
+      if (kind == 1u64) { tx.batch(n, c, q) } else { tx.pipeline(n, c, q) }
+      tx.finish(n, c)
+      false
+    }
+    val f = db.finish(net, clock)
+    val e = db.err()
+    out.println("2 kind $kind: transaction $t, then finish() $f ${show(e)}")
+    db.close(net)
+    db.err()
+  }
+  // 3: an old series that kept a row, other calls, then a transaction whose ROLLBACK is lost
+  for (way in 0u64 until 2u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    q.add(b"INSERT INTO al VALUES (1)", params())
+    db.pipeline(net, clock, q)
+    db.finish(net, clock)
+    db.exec(net, clock, b"SELECT 1", params())
+    db.begin()
+    db.exec(net, clock, b"SELECT 1", params())
+    ck.exec(
+      net,
+      clock,
+      b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params())
+    val r = if (way == 0u64) { db.rollback(net, clock) } else { db.close(net) }
+    val e = db.err()
+    out.println("3 way $way (0 rollback, 1 close): $r ${show(e)}")
+    db.close(net)
+    db.err()
+  }
+  0u8
+}

@@ -1,0 +1,9 @@
+[package]
+name = "kill"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "kill"
+entry = "main.clvr"

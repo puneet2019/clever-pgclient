@@ -1,0 +1,102 @@
+package seriesfr
+
+// A healthy connection; a series [SELECT 1, SELECT N rows, SELECT 1] led out in four ways after `half` results
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  // with a port as the first argument the connections go through tests/kill/cut.pl (mode p: it only forwards), which may look like a real network (CUT_SMALL=1)
+  val viaCut = args.bytes(0u64).len > 0u64
+  val port = if (viaCut) { num(args.bytes(0u64)) } else { num(args.env(b"PGPORT") ?: b"5432") }
+  var bad = 0u64
+  val sizes = [1u64, 64u64, 127u64, 128u64, 129u64, 200u64, 700u64, 1025u64, 5000u64, 60000u64]
+  var slowest = 0u64
+  var cases = 0u64
+  for (how in 0u64 until 6u64) {
+    for (kind in 1u64 until 4u64) {
+      for (ri in 0u64 until 10u64) {
+        val rows = sizes[ri]
+        for (cols in 1u64 until 3u64) {
+          cases = cases + 1u64
+          val t0 = clock.now()
+          var db = pgConnect(
+            net,
+            rng,
+            clock,
+            pgOptions(
+              b"127.0.0.1",
+              b"postgres"
+            ).port(port).plaintext().trust().timeout(10000u64).set(
+              b"application_name",
+              if (viaCut) { b"p0" } else { b"fr" }
+            ),
+            b""
+          )
+          db.setTimeout(700u64)
+          var big = Bytes()
+          big.append(if (cols == 2u64) { b"SELECT g, g * 2 FROM generate_series(1, " } else { b"SELECT g FROM generate_series(1, " })
+          val ns = "$rows"
+          big.append(ns.utf8)
+          big.append(b") g")
+          if (how == 5u64) { db.begin() }
+          if (kind == 3u64) {
+            var s = Bytes()
+            s.append(b"SELECT 1; ")
+            s.append(big)
+            s.append(b"; SELECT 1")
+            db.script(net, clock, s)
+          } else {
+            var q = queries()
+            q.add(b"SELECT 1", params())
+            q.add(big, params())
+            q.add(b"SELECT 1", params())
+            if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+          }
+          // 0 finish at once; 1 finish after one result; 2 inside the big one after one row; 3 skip() on each; 4 endResult() on each without next(); 5 rollback()
+          var good = true
+          if (how == 1u64 || how == 2u64) {
+            good = db.nextResult(net, clock)
+            if (!db.endResult(net, clock)) { good = false }
+          }
+          if (how == 2u64) {
+            db.nextResult(net, clock)
+            db.next(net, clock)
+          }
+          if (how == 3u64 || how == 4u64) {
+            for (k in 0u64 until 5u64) {
+              if (!db.nextResult(net, clock)) { break }
+              if (how == 3u64) { if (!db.skip(
+                net,
+                clock
+              )) { good = false } } else if (!db.endResult(net, clock)) { good = false }
+            }
+          }
+          if (how == 5u64) { if (!db.rollback(
+            net,
+            clock
+          )) { good = false } } else if (!db.finish(net, clock)) { good = false }
+          val e = db.err()
+          val after = db.one(net, clock, b"SELECT 42", params())
+          val ms = (clock.now() - t0) / 1000000u64
+          if (ms > slowest) { slowest = ms }
+          // the limit is 700 ms: a call that waits for bytes that never come takes all of it; the whole case of 60,000 rows takes far less than 500 ms of waiting
+          if (!good || !after || !db.alive() || ms > 600u64) {
+            bad = bad + 1u64
+            if (bad <= 60u64) { out.println("WRONG how $how kind $kind rows $rows cols $cols: ${ms} ms, good $good, ${e.describe()} at ${e.query}, alive ${db.alive()}, next call $after") }
+          }
+          db.err()
+          db.close(net)
+        }
+      }
+    }
+  }
+  out.println("seriesfr: $cases cases, $bad wrong, slowest $slowest ms")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

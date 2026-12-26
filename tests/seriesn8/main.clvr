@@ -1,0 +1,60 @@
+package seriesn8
+
+// A series that is over, its server's error not said (another failure held the place), then a copy takes the socket; what do the calls of the first handle say?
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun sh(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()} ran ${e.mayHaveRun}]" } else { "[-]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE n8 (id int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE n8_c() LANGUAGE plpgsql AS 'BEGIN INSERT INTO n8 VALUES (1); COMMIT; PERFORM 1/0; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (way in 0u64 until 5u64) {
+    var a = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    q.add(b"CALL n8_c()", params())
+    a.pipeline(net, clock, q)
+    a.nextResult(net, clock)
+    a.exec(net, clock, b"SELECT 1", params())
+    a.endResult(net, clock)
+    val e1 = a.err()
+    var b = a.share()
+    val b1 = b.exec(net, clock, b"SELECT 1", params())
+    val eb = b.err()
+    val b2 = b.exec(net, clock, b"SELECT 1", params())
+    var name = "close()"
+    var r = false
+    if (way == 0u64) { r = a.close(net) } else if (way == 1u64) { name = "rollback()"
+      r = a.rollback(net, clock) } else if (way == 2u64) { name = "finish()"
+        r = a.finish(net, clock) } else if (way == 3u64) { name = "exec()"
+          r = a.exec(net, clock, b"SELECT 1", params()) } else { name = "nextResult()"
+            r = a.nextResult(net, clock) }
+    val e2 = a.err()
+    a.close(net)
+    b.close(net)
+    ck.exec(net, clock, b"SELECT pg_sleep(0.05)", params())
+    ck.one(net, clock, b"SELECT count(*) FROM n8", params())
+    val n = ck.int8(0u64)
+    ck.exec(net, clock, b"DELETE FROM n8", params())
+    out.println("first handle saw ${sh(e1)}; copy: exec $b1 ${sh(eb)}, exec $b2; first handle: $name $r ${sh(e2)}; kept $n")
+  }
+  0u8
+}

@@ -1,0 +1,114 @@
+package seriess1
+
+// A handle that started something, and its copy takes over: what does the first handle say about what it sent itself?
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE s1 (a int8)", params())
+  for (kind in 0u64 until 3u64) {
+    var a = pgConnect(net, rng, clock, o.share(), b"")
+    if (kind == 0u64) { a.query(
+      net,
+      clock,
+      b"INSERT INTO s1 VALUES (1) RETURNING a",
+      params()
+    ) } else {
+      var q = queries()
+      q.add(b"INSERT INTO s1 VALUES (1) RETURNING a", params())
+      if (kind == 1u64) { a.batch(net, clock, q) } else { a.pipeline(net, clock, q) }
+    }
+    var b = a.share()
+    val r0 = if (kind == 0u64) { b.skip(net, clock) } else { b.finish(net, clock) }
+    val r = if (kind == 0u64) { a.next(net, clock) } else { a.finish(net, clock) }
+    val e = a.err()
+    val c = a.close(net)
+    val e2 = a.err()
+    b.close(net)
+    ck.one(net, clock, b"SELECT count(*) FROM s1", params())
+    val n = ck.int8(0u64)
+    ck.exec(net, clock, b"DELETE FROM s1", params())
+    out.println("kind $kind (0 query, 1 batch, 2 pipeline): copy $r0; first handle $r [${e.describe()} ran ${e.mayHaveRun}], close $c [${e2.describe()} ran ${e2.mayHaveRun}]; kept $n")
+  }
+  // the other side: a handle with NOTHING open, whose copy takes over, says ran false (needless trues are not wanted): the work it sent is finished and was read
+  var a = pgConnect(net, rng, clock, o.share(), b"")
+  a.exec(net, clock, b"INSERT INTO s1 VALUES (1)", params())
+  a.err()
+  var b = a.share()
+  b.exec(net, clock, b"SELECT 1", params())
+  val rn = a.exec(net, clock, b"SELECT 1", params())
+  val en = a.err()
+  val cn = a.close(net)
+  val e2n = a.err()
+  b.close(net)
+  out.println("kind 3 (nothing open): first handle $rn [${en.describe()} ran ${en.mayHaveRun}], close $cn [${e2n.describe()} ran ${e2n.mayHaveRun}]")
+  // A result of its own that is not read to its end while the flight is over (the ReadyForQuery is parsed): query() of an INSERT .. RETURNING with 3 rows, a copy takes the socket,
+  // then next(), skip() or close() on the first handle: the work is in doubt, mayHaveRun true (the rows are kept)
+  for (way in 0u64 until 4u64) {
+    var a8 = pgConnect(net, rng, clock, o.share(), b"")
+    a8.query(net, clock, b"INSERT INTO s1 VALUES (1), (2), (3) RETURNING a", params())
+    var got = false
+    if (way >= 1u64) { got = a8.next(net, clock) }
+    var b8 = a8.share()
+    b8.skip(net, clock)
+    b8.exec(net, clock, b"SELECT 1", params())
+    var r8 = false
+    if (way <= 1u64) { r8 = a8.next(
+      net,
+      clock
+    ) } else if (way == 2u64) { r8 = a8.skip(net, clock) } else { r8 = a8.close(net) }
+    val e8 = a8.err()
+    a8.close(net)
+    a8.err()
+    b8.close(net)
+    b8.err()
+    ck.one(net, clock, b"SELECT count(*) FROM s1", params())
+    val n8 = ck.int8(0u64)
+    ck.exec(net, clock, b"DELETE FROM s1", params())
+    // way 1 reads one row first, then the copy skips the rest: the first handle's next() is told nothing is wrong or that it was used through a copy, and either way what it says must not be "ran false" with rows kept
+    val hidden8 = e8.failed() && !e8.mayHaveRun && n8 > 0i64
+    val tag8 = if (hidden8) { " HIDDEN" } else { "" }
+    out.println("kind 4 way $way: first row read $got; next/skip/close $r8 [${e8.describe()} ran ${e8.mayHaveRun}]; kept $n8$tag8")
+  }
+  // The series that is over: a row is kept, the client's failure (a float taken for text) is left unseen, the server's error behind it waits in lateErr, every result is read to its end: nothing is open, but the
+  // outcome of the series was never said. A copy takes the socket; the first handle's next call says ran true (the series is in doubt, `serInDoubt`)
+  ck.exec(net, clock, b"DELETE FROM s1", params())
+  var a9 = pgConnect(net, rng, clock, o.share(), b"")
+  var q9 = queries()
+  q9.add(b"INSERT INTO s1 VALUES (7) RETURNING a", params())
+  q9.add(b"SELECT $1 || 'x'", params().float8(1.5))
+  q9.add(b"SELECT 1/0", params())
+  a9.pipeline(net, clock, q9)
+  for (k in 0u64 until 4u64) {
+    if (!a9.nextResult(net, clock)) { break }
+    a9.endResult(net, clock)
+  }
+  a9.err()
+  var b9 = a9.share()
+  b9.exec(net, clock, b"SELECT 1", params())
+  val r9 = a9.exec(net, clock, b"SELECT 1", params())
+  val e9 = a9.err()
+  a9.close(net)
+  a9.err()
+  b9.close(net)
+  b9.err()
+  ck.one(net, clock, b"SELECT count(*) FROM s1", params())
+  val n9 = ck.int8(0u64)
+  ck.exec(net, clock, b"DELETE FROM s1", params())
+  val tag9 = if (e9.failed() && !e9.mayHaveRun && n9 > 0i64) { " HIDDEN" } else { "" }
+  out.println("kind 5 (series over, unsaid): first handle $r9 [${e9.describe()} ran ${e9.mayHaveRun}]; kept $n9$tag9")
+  ck.exec(net, clock, b"DROP TABLE s1", params())
+  0u8
+}

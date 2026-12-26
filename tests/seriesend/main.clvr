@@ -1,0 +1,207 @@
+package seriesend
+
+// How a series ends, one case each against the real server.
+//   rollback() and the end of transaction() end an open series, all three kinds alike: nextResult(), endResult() and finish() are false with State, every time, with
+// mayHaveRun true when anything of it was kept or may have been
+//   S10     finish() with an unseen failure refuses (rule 1) and keeps it; finish() after err() reads on and speaks for the whole
+//   S12     finish() gives the FIRST failure of the series, not the last
+//   S14     timeoutOnce() before a series holds for that series only
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, ms: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(ms),
+    b""
+  )
+fun start(db: &mut Pg, net: &mut Net, clock: &mut Clock, kind: U64, sqlA: &Bytes, sqlB: &Bytes) {
+  if (kind == 3u64) {
+    var s = Bytes()
+    s.append(sqlA)
+    s.append(b"; ")
+    s.append(sqlB)
+    db.script(net, clock, s)
+  } else {
+    var q = queries()
+    q.add(sqlA, params())
+    q.add(sqlB, params())
+    if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var t = T(0u64, 0u64)
+  var ck = open(net, rng, clock, port, 9000u64)
+  ck.exec(net, clock, b"CREATE TABLE su (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+
+  // Rollback() ends a series that is open, outside and inside a transaction
+  for (kind in 1u64 until 4u64) {
+    for (inTx in 0u64 until 2u64) {
+      var db = open(net, rng, clock, port, 9000u64)
+      if (inTx == 1u64) { db.begin() }
+      start(db, net, clock, kind, b"INSERT INTO su VALUES (1)", b"SELECT 2")
+      db.nextResult(net, clock)
+      val rb = db.rollback(net, clock)
+      db.err()
+      val n1 = db.nextResult(net, clock)
+      val e1 = db.err()
+      val r1 = db.endResult(net, clock)
+      val e2 = db.err()
+      val f1 = db.finish(net, clock)
+      val e3 = db.err()
+      val f2 = db.finish(net, clock)
+      val e4 = db.err()
+      val all = !n1 && !r1 && !f1 && !f2 && e1.kind == Fail.State && e2.kind == Fail.State &&
+        e3.kind == Fail.State && e4.kind == Fail.State
+      // an INSERT outside a transaction was sent and may have run; inside begin() the ROLLBACK undoes it
+      val ran = if (inTx == 1u64) { true } else { e3.mayHaveRun }
+      t.want(
+        out,
+        "kind $kind inTx $inTx: rollback() $rb, then nextResult, endResult, finish twice are State",
+        all && ran && (inTx == 1u64 || e1.mayHaveRun),
+        "n $n1 r $r1 f $f1 $f2; ${e1.describe()} / ${e3.describe()} / mayHaveRun ${e1.mayHaveRun} ${e3.mayHaveRun}"
+      )
+      // a new series starts, and works
+      start(db, net, clock, kind, b"SELECT 1", b"SELECT 2")
+      var k = 0u64
+      while (db.nextResult(net, clock)) {
+        while (db.next(net, clock)) {}
+        if (db.endResult(net, clock)) { k = k + 1u64 }
+      }
+      val fin = db.finish(net, clock)
+      t.want(
+        out,
+        "kind $kind inTx $inTx: a new series after it works",
+        k == 2u64 && fin && db.ok(),
+        "$k results, finish $fin, ${db.err().describe()}"
+      )
+      db.close(net)
+      db.err()
+    }
+  }
+  // The end of transaction() with a series left open
+  for (kind in 1u64 until 4u64) {
+    var db = open(net, rng, clock, port, 9000u64)
+    val r = db.transaction(net, clock) { tx, n, c ->
+        start(tx, n, c, kind, b"SELECT 1", b"SELECT 2")
+      true
+    }
+    db.err()
+    val n1 = db.nextResult(net, clock)
+    val e1 = db.err()
+    val f1 = db.finish(net, clock)
+    val e3 = db.err()
+    t.want(
+      out,
+      "transaction() with a kind $kind series left open: nextResult and finish are State",
+      !r && !n1 && !f1 && e1.kind == Fail.State && e3.kind == Fail.State,
+      "transaction $r, ${e1.describe()} / ${e3.describe()}"
+    )
+    db.close(net)
+    db.err()
+  }
+  // pipeline [1/0, SELECT 1]: the failure of the first result is unseen when finish() is called
+  for (kind in 1u64 until 3u64) {
+    var db = open(net, rng, clock, port, 9000u64)
+    start(db, net, clock, kind, b"SELECT 1/0", b"SELECT 1")
+    db.nextResult(net, clock)
+    val r = db.endResult(net, clock)
+    // no err() yet: finish() must refuse and leave the failure where it is
+    val f1 = db.finish(net, clock)
+    val e1 = db.err()
+    val f2 = db.finish(net, clock)
+    val e2 = db.err()
+    t.want(
+      out,
+      "kind $kind: finish() with an unseen failure refuses and keeps it, then (a batch) speaks for the whole",
+      !r && !f1 && e1.sqlstate == "22012" && (kind == 2u64 || (!f2 && e2.sqlstate == "22012")),
+      "endResult $r, finish $f1 ${e1.describe()}, again $f2 ${e2.describe()}"
+    )
+    db.close(net)
+    db.err()
+  }
+  // two failures; finish() says the first
+  for (kind in 1u64 until 3u64) {
+    var db = open(net, rng, clock, port, 9000u64)
+    var q = queries()
+    q.add(b"SELECT 1/0", params())
+    q.add(b"SELECT 'x'::int8", params())
+    q.add(b"SELECT 1", params())
+    if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val f = db.finish(net, clock)
+    val e = db.err()
+    t.want(
+      out,
+      "kind $kind: finish() gives the first failure of two",
+      !f && e.sqlstate == "22012",
+      "finish $f ${e.describe()}"
+    )
+    db.close(net)
+    db.err()
+  }
+  // timeoutOnce() before a series holds for it only
+  for (kind in 1u64 until 4u64) {
+    var db = open(net, rng, clock, port, 9000u64)
+    db.timeoutOnce(2000u64)
+    start(db, net, clock, kind, b"SELECT 1", b"SELECT 2")
+    val f = db.finish(net, clock)
+    db.err()
+    val ok = db.one(net, clock, b"SELECT pg_sleep(2.6), 1", params())
+    val e = db.err()
+    t.want(
+      out,
+      "kind $kind: timeoutOnce(2000) before a series is used up by it: a call of 2.6 s afterwards has the usual limit",
+      f && ok,
+      "series $f, call $ok ${e.describe()}"
+    )
+    db.close(net)
+    db.err()
+  }
+  ck.close(net)
+  // After a call that returned false, affected() is 0, finish() included; after finish() true it stays the count of the last result
+  for (kind in 1u64 until 3u64) {
+    var db = open(net, rng, clock, port, 9000u64)
+    var q = queries()
+    q.add(b"INSERT INTO su SELECT g FROM generate_series(1, 5) g", params())
+    q.add(b"SELECT 1/0", params())
+    if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val f = db.finish(net, clock)
+    val a = db.affected()
+    db.err()
+    var q2 = queries()
+    q2.add(b"INSERT INTO su SELECT g FROM generate_series(1, 5) g", params())
+    if (kind == 1u64) { db.batch(net, clock, q2) } else { db.pipeline(net, clock, q2) }
+    val f2 = db.finish(net, clock)
+    val a2 = db.affected()
+    t.want(
+      out,
+      "kind $kind: affected() is 0 after finish() false and 5 after finish() true",
+      !f && a == 0u64 && f2 && a2 == 5u64,
+      "finish $f affected $a; finish $f2 affected $a2"
+    )
+    db.close(net)
+    db.err()
+  }
+  out.println("seriesend: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

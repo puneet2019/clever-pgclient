@@ -1,0 +1,61 @@
+package seriesbuf
+
+// A result whose end is already in the buffer is dropped while a large piece waits to be sent and the server is busy with the next statement (a 1.5 s
+// sleep): endResult() must not wait for that statement. Part 1: its time is far below the server's sleep. Part 2: with a time limit of 500 ms that would run out in such a wait, the program works 700 ms of its own between two
+// calls; nothing is lost: finish() is true and the row of the last statement is kept.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun spin(clock: &mut Clock, ms: U64) {
+  val w0 = clock.now()
+  for (z in 0u64 until 4000000000u64) { if (clock.now() - w0 > ms * 1000000u64) { break } }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust()
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE sbuf (id int8)", params())
+  var bad = 0u64
+  var b = pgConnect(net, rng, clock, o.share().timeout(500u64), b"")
+  var q2 = queries()
+  q2.add(b"SELECT generate_series(1, 300)", params())
+  q2.add(b"SELECT pg_sleep(0.9)", params())
+  q2.add(b"INSERT INTO sbuf SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  val s2 = b.pipeline(net, clock, q2)
+  b.nextResult(net, clock)
+  spin(clock, 60u64)
+  val r2 = b.endResult(net, clock)
+  b.err()
+  spin(clock, 700u64)
+  b.nextResult(net, clock)
+  b.err()
+  val f2 = b.finish(net, clock)
+  val e2 = b.err()
+  b.close(net)
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { break }
+  }
+  ck.one(net, clock, b"SELECT count(*) FROM sbuf", params())
+  val kept = ck.int8(0u64)
+  val good2 = s2 && r2 && f2 && kept == 1i64
+  if (!good2) { bad = bad + 1u64 }
+  val v2 = if (good2) { "ok" } else { "WRONG" }
+  out.println("buf: limit 500 ms, the program works 700 ms: endResult $r2, finish $f2 [${e2.describe()}], kept $kept $v2")
+  out.println("buf: $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,159 @@
+package seriesplace
+
+// The connection is cut after K bytes to the client (cut.pl). kind 0: a pipeline of 200 INSERTs, every 7th SELECT 1/0; 1: a pipeline of
+// 200 without failures; 2: a batch of 2; 3: a batch of 150; 4: pipeline [1/0, INSERT, INSERT]; 5: batch [INSERT, 1/0].
+// Checks: a row that is there, whose result was not reported as good, and no failure that says mayHaveRun (EFFECT); the last failure of the loss is not at the place of the first
+// statement without an answer (PLACE); finish() is true though the connection was lost before the end was read, or though a row is missing (FIN).
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cut = num(args.bytes(0u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+  ck.exec(net, clock, b"DROP TABLE IF EXISTS r", params())
+  ck.exec(net, clock, b"CREATE TABLE r (id int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var all = 0u64
+  for (kind in 0u64 until 6u64) {
+    val total =
+      if (kind <= 1u64) { 200u64 } else if (kind == 2u64 || kind == 5u64) { 2u64 } else if (kind == 3u64) { 150u64 } else { 3u64 }
+    val to =
+      if (kind <= 1u64) { 10500u64 } else if (kind == 3u64) { 4700u64 } else if (kind == 4u64) { 260u64 } else { 140u64 }
+    val step = if (kind <= 1u64) { 61u64 } else if (kind == 3u64) { 47u64 } else { 1u64 }
+    var cases = 0u64
+    var lost = 0u64
+    var wrongE = 0u64
+    var wrongP = 0u64
+    var wrongF = 0u64
+    var falseRan = 0u64
+    for (x in 0u64 until to / step) {
+      val k = 1u64 + x * step
+      cases = cases + 1u64
+      val app = "s$k"
+      ck.exec(net, clock, b"TRUNCATE r", params())
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(9000u64).port(cut).set(
+          b"application_name",
+          app.utf8
+        ),
+        b""
+      )
+      if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+      var q = queries()
+      for (i in 0u64 until total) {
+        val bad = (kind == 0u64 && i % 7u64 == 3u64) || (kind == 4u64 && i == 0u64) ||
+          (kind == 5u64 && i == 1u64)
+        if (bad) { q.add(b"SELECT 1/0", params()) } else { q.add(
+          b"INSERT INTO r VALUES ($1)",
+          params().int8(i.checkedI64())
+        ) }
+      }
+      val started = if (kind == 2u64 || kind == 3u64 || kind == 5u64) { db.batch(
+        net,
+        clock,
+        q
+      ) } else { db.pipeline(net, clock, q) }
+      var good = Buf<Bool>()
+      var ran = false
+      var losses = 0u64
+      var place = 999u64
+      var words = ""
+      var answered = 0u64
+      if (!started) {
+        val e = db.err()
+        ran = e.mayHaveRun
+        losses = 1u64
+        place = e.query
+        words = e.describe()
+      }
+      for (z in 0u64 until 400u64) {
+        val nr = db.nextResult(net, clock)
+        var okr = false
+        if (nr) {
+          while (db.next(net, clock)) {}
+          okr = db.endResult(net, clock)
+        }
+        if (nr && okr) {
+          good.push(true)
+          answered = answered + 1u64
+        } else {
+          val e = db.err()
+          if (!e.failed()) { break }
+          if (e.mayHaveRun) { ran = true }
+          if (e.kind == Fail.Server) {
+            good.push(false)
+            answered = answered + 1u64
+          } else {
+            losses = losses + 1u64
+            place = e.query
+            words = e.describe()
+          }
+          if (!nr) { break }
+        }
+      }
+      val fin = db.finish(net, clock)
+      val ef = db.err()
+      val fin2 = db.finish(net, clock)
+      val ef2 = db.err()
+      val alive = db.alive()
+      if (!alive) { lost = lost + 1u64 }
+      db.close(net)
+      db.err()
+      for (z in 0u64 until 200u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE application_name = $1",
+          params().text(app)
+        )
+        if (ck.int8(0u64) == 0i64) { break }
+      }
+      var there = Buf<Bool>()
+      for (i in 0u64 until total) { there.push(false) }
+      ck.query(net, clock, b"SELECT id FROM r", params())
+      while (ck.next(net, clock)) { there[ck.int8(0u64).checkedU64()] = true }
+      if (!ck.ok()) { out.println("check ${ck.err().describe()}"); return 1u8 }
+      var hidden = 999u64
+      var missing = 999u64
+      for (i in 0u64 until total) {
+        val told = i < good.len && good[i]
+        if (there[i] && !told && hidden == 999u64) { hidden = i }
+        if (!there[i] && told && missing == 999u64) { missing = i }
+      }
+      if (hidden != 999u64 && !ran) {
+        wrongE = wrongE + 1u64
+        if (wrongE <= 2u64) { out.println("EFFECT kind $kind cut $k: row $hidden is there, ${good.len} reported, no failure says mayHaveRun; loss at $place: $words; finish $fin ${ef.mayHaveRun}") }
+      }
+      if (losses > 0u64 && place != answered) {
+        wrongP = wrongP + 1u64
+        if (wrongP <= 2u64) { out.println("PLACE kind $kind cut $k: $answered answered, the loss is at $place: $words") }
+      }
+      if ((fin || fin2) && (losses > 0u64 || missing != 999u64)) {
+        wrongF = wrongF + 1u64
+        if (wrongF <= 2u64) { out.println("FIN kind $kind cut $k: finish $fin, again $fin2, $losses losses seen (place $place, $words), ${good.len} reported, reported and not there: $missing") }
+      }
+      // after finish() mayHaveRun speaks for the whole series
+      if (!fin && !ef.mayHaveRun && (hidden != 999u64 || (kind != 2u64 && kind != 3u64 && kind != 5u64 && there[0u64]))) { falseRan = falseRan + 1u64 }
+    }
+    out.println("seriesplace kind $kind: $cases cuts, $lost lost, effect wrong $wrongE, place wrong $wrongP, finish wrong $wrongF, finish() says nothing kept though it was $falseRan")
+    all = all + wrongE + wrongP + wrongF + falseRan
+  }
+  if (all == 0u64) { 0u8 } else { 1u8 }
+}

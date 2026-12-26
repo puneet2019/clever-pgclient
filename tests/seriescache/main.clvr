@@ -1,0 +1,107 @@
+package seriescache
+
+// The statement cache inside a series, judged by the messages sent (tests/seriescache/srvc.pl prints them, tests/seriescache.sh compares them with what
+// the rules say). A series uses only entries that exist (a hit: Bind of the name, no Parse), makes none, and forgets an entry that the server refused at Bind. Marks are Query messages.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun mark(db: &mut Pg, net: &mut Net, clock: &mut Clock, name: String) {
+  val s = "/*mark $name*/ SELECT 0"
+  db.script(net, clock, s.utf8)
+  db.finish(net, clock)
+  db.err()
+}
+// the statements run singly three times: the entry is made, the next calls are hits
+partial fun warm(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params) {
+  for (i in 0u64 until 3u64) {
+    db.exec(net, clock, sql, p)
+    db.err()
+  }
+}
+partial fun drain(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  var good = 0u64
+  for (z in 0u64 until 50u64) {
+    if (!db.nextResult(net, clock)) { break }
+    for (j in 0u64 until 100u64) { if (!db.next(net, clock)) { break } }
+    if (db.endResult(net, clock)) { good = good + 1u64 } else { db.err() }
+  }
+  db.finish(net, clock)
+  db.err()
+  good
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().statementCache(64u64),
+    b""
+  )
+  if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+  var results = ""
+  // A: two entries, a pipeline that uses both (hits), and a batch
+  warm(db, net, clock, b"SELECT 11", params())
+  warm(db, net, clock, b"SELECT 12", params())
+  mark(db, net, clock, "A")
+  var q = queries()
+  q.add(b"SELECT 11", params())
+  q.add(b"SELECT 12", params())
+  q.add(b"SELECT 11", params())
+  db.pipeline(net, clock, q)
+  val a1 = drain(db, net, clock)
+  db.batch(net, clock, q)
+  val a2 = drain(db, net, clock)
+  mark(db, net, clock, "A2")
+  // B: the server forgot its statements: the series is refused at Bind and forgets the entries; the same series again is not a hit
+  warm(db, net, clock, b"SELECT 1 /*forget*/", params())
+  db.exec(net, clock, b"SELECT 1 /*forget*/", params())
+  db.err()
+  mark(db, net, clock, "B")
+  db.pipeline(net, clock, q)
+  val b1 = drain(db, net, clock)
+  mark(db, net, clock, "B2")
+  db.pipeline(net, clock, q)
+  val b2 = drain(db, net, clock)
+  // C: a series that holds DEALLOCATE ALL or DISCARD ALL: what comes behind it is not a hit; and DISCARD ALL in a series empties the cache: the next single call is a new entry
+  mark(db, net, clock, "B3")
+  warm(db, net, clock, b"SELECT 13", params())
+  mark(db, net, clock, "C")
+  var qc = queries()
+  qc.add(b"DEALLOCATE ALL", params())
+  qc.add(b"SELECT 13", params())
+  db.batch(net, clock, qc)
+  val c1 = drain(db, net, clock)
+  mark(db, net, clock, "C1")
+  warm(db, net, clock, b"SELECT 13", params())
+  mark(db, net, clock, "C2")
+  var qd = queries()
+  qd.add(b"DISCARD ALL", params())
+  qd.add(b"SELECT 13", params())
+  db.pipeline(net, clock, qd)
+  val c2 = drain(db, net, clock)
+  mark(db, net, clock, "C3")
+  db.exec(net, clock, b"SELECT 13", params())
+  db.err()
+  db.exec(net, clock, b"SELECT 13", params())
+  db.err()
+  // D: an entry whose parameter the server took as text: a float meets it, so it is not a hit (the text is parsed again and says what it is)
+  warm(db, net, clock, b"SELECT $1", params().text("a"))
+  mark(db, net, clock, "D")
+  var qe = queries()
+  qe.add(b"SELECT $1", params().float8(1.5f64))
+  db.pipeline(net, clock, qe)
+  val d1 = drain(db, net, clock)
+  mark(db, net, clock, "E")
+  db.close(net)
+  results = "results A $a1 $a2 B $b1 $b2 C $c1 $c2 D $d1"
+  out.println(results)
+  0u8
+}

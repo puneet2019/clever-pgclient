@@ -1,0 +1,150 @@
+package seriesrb
+
+// Last points: a pipeline whose first statement fails, err() reads the failure, rollback() is true: the connection must take the next call, ok() is true and exec() works. The later statements of the
+// pipeline fail too (a block that failed: 25P02; a second failing statement outside a block) and the end of the series must not put their failure in front of the program.
+// Context 0: begin() in front, 1: outside a transaction; the failing statements: 1 (the first), 2 (the first and the last); the way to the failure: endResult() read, or the whole loop.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(3000u64)
+  var bad = 0u64
+  var cases = 0u64
+  for (ctx in 0u64 until 2u64) {
+    for (fails in 1u64 until 3u64) {
+      for (way in 0u64 until 2u64) {
+        var db = pgConnect(net, rng, clock, o.share(), b"")
+        if (ctx == 0u64) { db.begin() }
+        var q = queries()
+        q.add(b"SELECT 1/0", params())
+        q.add(b"SELECT 2", params())
+        if (fails == 2u64) { q.add(b"SELECT 1/0", params()) }
+        q.add(b"SELECT 3", params())
+        val s = db.pipeline(net, clock, q)
+        db.nextResult(net, clock)
+        val g = db.endResult(net, clock)
+        val e = db.err()
+        if (way == 1u64) {
+          for (k in 0u64 until 6u64) {
+            if (!db.nextResult(net, clock)) { break }
+            db.endResult(net, clock)
+            db.err()
+          }
+        }
+        val r = db.rollback(net, clock)
+        val okAfter = db.ok()
+        val x = db.exec(net, clock, b"SELECT 1", params())
+        val ex = db.err()
+        val st = db.status()
+        cases = cases + 1u64
+        val good = s && !g && e.failed() && r && okAfter && x && st == Tx.None
+        if (!good) {
+          bad = bad + 1u64
+          out.println("WRONG ctx $ctx fails $fails way $way: start $s endResult $g first [${e.describe()}] rollback $r ok() $okAfter exec $x [${ex.describe()}] status none ${st == Tx.None}")
+        }
+        db.close(net)
+        db.err()
+      }
+    }
+  }
+  // The series is over, the server's error waited behind a failure of the client's or came behind a refused call that was left unseen; the program leaves with rollback() true (three shapes), or with the end
+  // of transaction() (three ways): after that exit nothing is owed, and the next ordinary call works.
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(
+    net,
+    clock,
+    b"CREATE TABLE IF NOT EXISTS rb8d (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED, t text)",
+    params()
+  )
+  ck.exec(
+    net,
+    clock,
+    b"INSERT INTO rb8d SELECT 0, '' WHERE NOT EXISTS (SELECT 1 FROM rb8d)",
+    params()
+  )
+  ck.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE FUNCTION rb8_f(t text) RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  ck.err()
+  for (shape in 0u64 until 3u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    if (shape == 0u64) {
+      q.add(b"SELECT rb8_f('x')", params())
+      db.pipeline(net, clock, q)
+      db.nextResult(net, clock)
+      db.exec(net, clock, b"SELECT 1", params())
+      db.endResult(net, clock)
+    } else if (shape == 1u64) {
+      db.begin()
+      q.add(b"SELECT rb8_f('x')", params())
+      db.batch(net, clock, q)
+      db.nextResult(net, clock)
+      db.exec(net, clock, b"SELECT 1", params())
+      db.endResult(net, clock)
+    } else {
+      q.add(b"INSERT INTO rb8d VALUES (0, $1)", params().float8(1.5))
+      db.batch(net, clock, q)
+      db.nextResult(net, clock)
+      db.endResult(net, clock)
+    }
+    db.err()
+    val r8 = db.rollback(net, clock)
+    val f8 = db.ok()
+    val x8 = db.exec(net, clock, b"SELECT 1", params())
+    val ex8 = db.err()
+    cases = cases + 1u64
+    if (!(r8 && f8 && x8)) {
+      bad = bad + 1u64
+      out.println("WRONG owed shape $shape: rollback $r8 ok() $f8 exec $x8 [${ex8.describe()}]")
+    }
+    db.close(net)
+    db.err()
+  }
+  for (way in 0u64 until 3u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    val t8 = db.transaction(net, clock) { tx, n, c ->
+        var q = queries()
+      if (way == 2u64) { q.add(b"SAVEPOINT a", params()) }
+      q.add(b"SELECT rb8_f('x')", params())
+      if (way == 2u64) { q.add(b"ROLLBACK TO a", params()) }
+      tx.pipeline(n, c, q)
+      if (way == 2u64) {
+        tx.nextResult(n, c)
+        tx.endResult(n, c)
+      }
+      tx.nextResult(n, c)
+      tx.exec(n, c, b"SELECT 1", params())
+      tx.endResult(n, c)
+      tx.err()
+      if (way == 2u64) {
+        tx.nextResult(n, c)
+        tx.endResult(n, c)
+      }
+      way != 0u64
+    }
+    db.err()
+    val x8 = db.exec(net, clock, b"SELECT 1", params())
+    val ex8 = db.err()
+    cases = cases + 1u64
+    if (!x8) {
+      bad = bad + 1u64
+      out.println("WRONG owed transaction way $way: transaction $t8 exec $x8 [${ex8.describe()}]")
+    }
+    db.close(net)
+    db.err()
+  }
+  out.println("rb: $cases cases, $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,116 @@
+package seriesfp
+
+// The server's error of a pipeline statement, then the end of the connection (with a FATAL or without) before or after its ReadyForQuery; a later statement ran and is kept. Which call says so? `fp PORT_OF_fi`
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun nm(k: U64): String =
+  if (k == 0u64) { "exec" } else if (k == 1u64) { "close" } else if (k == 2u64) { "rollback" } else if (k == 3u64) { "finish" } else if (k == 4u64) { "begin" } else if (k == 5u64) { "batch" } else if (k == 6u64) { "nextResult" } else if (k == 7u64) { "transaction" } else if (k == 8u64) { "commit" } else if (k == 9u64) { "skip" } else { "next" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS fp (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var cases = 0u64
+  var hid = 0u64
+  var empty = 0u64
+  for (md in 0u64 until 4u64) {
+    val app =
+      if (md == 0u64) { b"f" } else if (md == 1u64) { b"h" } else if (md == 2u64) { b"g" } else { b"k" }
+    val an =
+      if (md == 0u64) { "error, FATAL, end" } else if (md == 1u64) { "error, end" } else if (md == 2u64) { "error, ready, FATAL, end" } else { "error, ready, end" }
+    for (ee in 0u64 until 2u64) {
+      for (k in 0u64 until 11u64) {
+        for (z in 0u64 until 2u64) {
+          var db = pgConnect(net, rng, clock, px.share().set(b"application_name", app), b"")
+          var q = queries()
+          q.add(b"SELECT 1/0", params())
+          q.add(b"INSERT INTO fp VALUES (1)", params())
+          q.add(b"SELECT 1", params())
+          db.pipeline(net, clock, q)
+          if (z == 1u64) { ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params()) }
+          var told = false
+          val r1 = db.nextResult(net, clock)
+          val r2 = db.endResult(net, clock)
+          var log = "nextResult $r1, endResult $r2"
+          if (ee == 1u64) {
+            val e = db.err()
+            if (e.mayHaveRun) { told = true }
+            val l = "$log [${e.describe()} ran ${e.mayHaveRun}]"
+            log = l
+          }
+          var r = false
+          if (k == 0u64) { r = db.exec(
+            net,
+            clock,
+            b"SELECT 1",
+            params()
+          ) } else if (k == 1u64) { r = db.close(net) } else if (k == 2u64) { r = db.rollback(
+            net,
+            clock
+          ) } else if (k == 3u64) { r = db.finish(
+            net,
+            clock
+          ) } else if (k == 4u64) { r = db.begin() } else if (k == 5u64) {
+            var q2 = queries()
+            q2.add(b"SELECT 1", params())
+            r = db.batch(net, clock, q2)
+          } else if (k == 6u64) { r = db.nextResult(
+            net,
+            clock
+          ) } else if (k == 7u64) { r = db.transaction(
+            net,
+            clock
+          ) { tx, n, c -> true } } else if (k == 8u64) { r = db.commit(
+            net,
+            clock
+          ) } else if (k == 9u64) { r = db.skip(net, clock) } else { r = db.next(net, clock) }
+          val fine = db.ok()
+          val e = db.err()
+          if (e.mayHaveRun) { told = true }
+          val name = nm(k)
+          val al = db.alive()
+          val c = db.close(net)
+          val e2 = db.err()
+          if (e2.mayHaveRun) { told = true }
+          for (y in 0u64 until 4000u64) {
+            ck.one(
+              net,
+              clock,
+              b"SELECT count(*), pg_sleep(0.0005) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+              params()
+            )
+            if (ck.int8(0u64) == 0i64) { break }
+          }
+          ck.one(net, clock, b"SELECT count(*) FROM fp", params())
+          val kept = ck.int8(0u64)
+          ck.exec(net, clock, b"DELETE FROM fp", params())
+          ck.err()
+          cases = cases + 1u64
+          var tag = "ok"
+          if (!r && fine && k != 6u64 && k != 10u64) { tag = "EMPTY"
+            empty = empty + 1u64 }
+          if (kept > 0i64 && !told) { tag = "HIDDEN"
+            hid = hid + 1u64 }
+          out.println("$tag [$an] seen $ee sleep $z: $log; $name $r [${e.describe()} ran ${e.mayHaveRun}] alive $al; close $c [${e2.describe()} ran ${e2.mayHaveRun}]; kept $kept")
+        }
+      }
+    }
+  }
+  out.println("fp: $cases cases, HIDDEN $hid, EMPTY $empty")
+  0u8
+}

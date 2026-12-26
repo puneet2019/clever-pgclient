@@ -1,0 +1,9 @@
+[package]
+name = "txkill"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "txkill"
+entry = "main.clvr"

@@ -1,0 +1,18 @@
+build_row cannot build
+copied cannot build, copy
+db_in_each `db` is passed as `&mut`
+moved was moved
+net_in_each `net` is passed as `&mut`
+password_in_options unknown method
+poke_failure is private
+poke_socket is private
+sql_literal slice parameter `sql`
+sql_string expected Slice<U8>, found String
+zero_for_null needs an optional value
+rowsstep `rowsStep` is internal
+login_call `login` is internal
+while_in_tx needs a termination measure
+net_in_tx `net` is passed as `&mut`
+begin_net too many arguments for `pgclient::Pg$begin`
+db_in_tx `db` is passed as `&mut`
+prepared_private is private

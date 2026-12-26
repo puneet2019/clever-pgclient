@@ -1,0 +1,112 @@
+package seriesnn
+
+// Is there a program for which two rules matter: a FATAL is folded for the series, and transaction() over an open series raises an earlier false? Prints one line for each case; compared with the expected lines.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun one(k: U64): String =
+  if (k == 0u64) { "CALL nn_t(1)" } else if (k == 1u64) { "SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(1)" } else if (k == 2u64) { "DO 'BEGIN INSERT INTO nn VALUES (1); COMMIT; PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); END'" } else { "INSERT INTO nn VALUES (1)" }
+// The session of the case is gone before anything is judged or cleaned (a session that goes on after close() can commit after the oracle has looked, or leave its locks): wait for it, 10 s, else the case is wrong
+fun gone(ck: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE nn (id int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE PROCEDURE nn_t(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO nn VALUES (i); COMMIT; PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (k in 0u64 until 4u64) {
+    for (kind in 1u64 until 4u64) {
+      for (pre in 0u64 until 4u64) {
+        for (way in 0u64 until 7u64) {
+          var db = pgConnect(net, rng, clock, o.share(), b"")
+          val p0 =
+            if (pre == 0u64) { "" } else if (pre == 1u64) { "SELECT 1" } else if (pre == 2u64) { "COMMIT" } else { "ROLLBACK" }
+          var q = queries()
+          var text = Bytes()
+          if (pre > 0u64) {
+            q.add(p0.utf8, params())
+            text.append(p0.utf8)
+            text.append(b"; ")
+          }
+          val t = one(k)
+          q.add(t.utf8, params())
+          text.append(t.utf8)
+          var r = false
+          if (way <= 2u64) {
+            if (kind == 1u64) { db.batch(
+              net,
+              clock,
+              q
+            ) } else if (kind == 2u64) { db.pipeline(
+              net,
+              clock,
+              q
+            ) } else { db.script(net, clock, text) }
+            db.finish(net, clock)
+            db.err()
+            r = if (way == 0u64) { db.finish(
+              net,
+              clock
+            ) } else if (way == 1u64) { db.rollback(net, clock) } else { db.nextResult(net, clock) }
+          } else {
+            r = db.transaction(net, clock) { tx, n, c ->
+                if (kind == 1u64) { tx.batch(
+                  n,
+                  c,
+                  q
+                ) } else if (kind == 2u64) { tx.pipeline(n, c, q) } else { tx.script(n, c, text) }
+              if (way == 3u64) {
+                tx.finish(n, c)
+                tx.err()
+              }
+              // the shapes of transaction() over an open series: the series is left open under an unseen failure of another kind
+              if (way == 4u64) { tx.exec(n, c, b"SELECT 1", params()) }
+              if (way == 5u64) { tx.setTimeout(0u64) }
+              way != 6u64
+            }
+          }
+          val e = db.err()
+          db.close(net)
+          db.err()
+          if (!gone(
+            ck,
+            net,
+            clock
+          )) { out.println("WRONG: the session of the case is still there after 10 s"); return 1u8 }
+          ck.one(net, clock, b"SELECT count(*), pg_sleep(0.01) FROM nn", params())
+          val n = ck.int8(0u64)
+          ck.exec(net, clock, b"DELETE FROM nn", params())
+          val hid = if (e.failed() && !e.mayHaveRun && n > 0i64) { "HIDDEN " } else { "" }
+          out.println("${hid}k $k kind $kind pre $pre way $way: $r ${e.describe()} ran ${e.mayHaveRun} kept $n")
+        }
+      }
+    }
+  }
+  0u8
+}

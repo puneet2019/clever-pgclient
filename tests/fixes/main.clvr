@@ -1,0 +1,521 @@
+package fixes
+
+// The tests of the first fixes, against a real PostgreSQL 17 server (tests/pg.sh
+// starts it): one for each early defect that a server can show, and one for each that a
+// mutation run found that no check had caught. `fixes MODE`: `all` (the checks), `leak` (300
+// connections, closed by pgWith, close() and a refused login, under a limit of open files).
+// Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+fun opts(port: U64, ms: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port % 65536u64).plaintext().trust().timeout(ms).statementCache(port / 65536u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port, 5000u64), b"")
+
+fun count(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (db.one(net, clock, sql, params())) { db.int8(0u64) } else { -1i64 }
+}
+
+fun st(db: &mut Pg): String {
+  val e = db.err()
+  "${e.sqlstate}"
+}
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { same = false }
+    }
+    if (same) { return true }
+  }
+  false
+}
+
+partial fun all(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE fxacc (id int8 PRIMARY KEY, v int8)", params())
+  db.exec(net, clock, b"INSERT INTO fxacc SELECT g, 100 FROM generate_series(1, 10) g", params())
+  db.exec(net, clock, b"CREATE TABLE fxins (n int8)", params())
+  db.exec(net, clock, b"CREATE TABLE fxtb (b bytea, n name)", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE pfail() LANGUAGE plpgsql AS 'BEGIN INSERT INTO fxins VALUES (1); COMMIT; PERFORM 1/0; END'",
+    params()
+  )
+  db.exec(net, clock, b"CREATE TABLE fxpar (id int8 PRIMARY KEY)", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE fxchi (p int8 REFERENCES fxpar DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+  val es = db.err()
+  t.want(out, "setup", es.kind == Fail.None, es.describe())
+
+  // a misfit after a seen failure is a new failure: text read as int8, err() read, goes on
+  db.one(net, clock, b"SELECT 'a'::text, '7'::text", params())
+  val a1 = db.int8(0u64)
+  db.err()
+  val id1 = db.int8(1u64)
+  val d1 = db.exec(net, clock, b"DELETE FROM fxacc WHERE id > $1", params().int8(id1))
+  val e1 = db.err()
+  t.want(
+    out,
+    "a second misfit after the first was seen",
+    a1 == 0i64 && !d1 && e1.kind == Fail.Decode &&
+      count(db, net, clock, b"SELECT count(*) FROM fxacc") == 10i64,
+    "not sent, 10 rows: ${e1.describe()}"
+  )
+  // a getter without a row after a failed exec that was looked at
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val z1 = db.int8(0u64)
+  val d1b = db.exec(net, clock, b"DELETE FROM fxacc WHERE id > $1", params().int8(z1))
+  val e1b = db.err()
+  t.want(
+    out,
+    "a getter without a row after a seen failure",
+    !d1b && e1b.kind == Fail.Decode &&
+      count(db, net, clock, b"SELECT count(*) FROM fxacc") == 10i64,
+    "not sent: ${e1b.describe()}"
+  )
+  // in a next() loop, after a seen failure: the loop's misfit ends it with the failure still there
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  db.query(net, clock, b"SELECT 'x'::text FROM generate_series(1, 3)", params())
+  var rows1 = 0u64
+  while (db.next(net, clock)) {
+    db.int8(0u64)
+    rows1 = rows1 + 1u64
+  }
+  t.want(
+    out,
+    "a misfit in a loop after a seen failure",
+    rows1 == 1u64 && !db.ok() && db.err().kind == Fail.Decode,
+    "the loop ends after $rows1 row, ok() false"
+  )
+  // the row of each() after a seen failure
+  var bad1 = true
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val r1d = db.each(net, clock, b"SELECT 'x'::text", params()) { row ->
+      row.int8(0u64)
+    bad1 = row.ok()
+  }
+  t.want(
+    out,
+    "the row of each() after a seen failure",
+    !r1d && !bad1 && db.err().kind == Fail.Decode,
+    "each is false, row.ok() false"
+  )
+
+  // ok() is a question: it looks at nothing
+  db.exec(net, clock, b"SELECT no_such", params())
+  val q1 = db.ok()
+  val q2 = db.ok()
+  val e2 = db.exec(net, clock, b"SELECT 1", params())
+  t.want(
+    out,
+    "ok() does not count as looking",
+    !q1 && !q2 && !e2 && st(db) == "42703" && db.exec(net, clock, b"SELECT 1", params()),
+    "still blocked after two ok(), free after err()"
+  )
+
+  // two failures, then err(): the first one
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.exec(net, clock, b"SELECT * FROM no_table", params())
+  t.want(out, "the first failure stays", st(db) == "42703", "42703")
+
+  // COMMIT and END of a failed transaction
+  db.exec(net, clock, b"BEGIN", params())
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val c3 = db.exec(net, clock, b"COMMIT", params())
+  val ec3 = db.err()
+  t.want(
+    out,
+    "COMMIT of a failed transaction",
+    !c3 && ec3.kind == Fail.Aborted && !ec3.mayHaveRun,
+    ec3.describe()
+  )
+  db.exec(net, clock, b"BEGIN", params())
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val c3b = db.exec(net, clock, b"END", params())
+  t.want(out, "END of a failed transaction", !c3b && db.err().kind == Fail.Aborted, "Aborted")
+  db.exec(net, clock, b"BEGIN", params())
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+  val r3 = db.exec(net, clock, b"ROLLBACK", params())
+  t.want(
+    out,
+    "ROLLBACK of a failed transaction is no failure",
+    r3 && db.err().kind == Fail.None && db.status() == Tx.None,
+    "true"
+  )
+  db.exec(net, clock, b"BEGIN", params())
+  val ok3 = db.exec(net, clock, b"COMMIT", params())
+  t.want(out, "COMMIT of a good transaction", ok3 && db.err().kind == Fail.None, "true")
+
+  // Untyped before the first row; a float for bytea and name
+  val q5 = db.query(
+    net,
+    clock,
+    b"SELECT ($1 > $2)::int4 FROM generate_series(1, 3)",
+    params().float8(9.0f64).float8(10.0f64)
+  )
+  var n5 = 0u64
+  while (db.next(net, clock)) { n5 = n5 + 1u64 }
+  val e5 = db.err()
+  t.want(
+    out,
+    "Untyped before any row is given out",
+    q5 && n5 == 0u64 && e5.kind == Fail.Untyped,
+    "$n5 rows, ${e5.kind == Fail.Untyped}"
+  )
+  val b9 = db.exec(net, clock, b"INSERT INTO fxtb (b) VALUES ($1)", params().float8(1.5f64))
+  val e9 = db.err()
+  val n9 = db.exec(net, clock, b"INSERT INTO fxtb (n) VALUES ($1)", params().float8(1.5f64))
+  val e9b = db.err()
+  t.want(
+    out,
+    "a float for bytea and for name",
+    !b9 && e9.kind == Fail.Untyped && !n9 && e9b.kind == Fail.Untyped && e9.mayHaveRun &&
+      e9b.mayHaveRun,
+    "refused: the statement has run, mayHaveRun true"
+  )
+  val ok9 = db.one(
+    net,
+    clock,
+    b"SELECT $1::numeric + 1, $2::float4 * 2, $3::float8 + $4::float8",
+    params().float8(1.5f64).float4(2.0f32).float8(0.5f64).float8(1.0f64)
+  )
+  t.want(
+    out,
+    "floats where the server types them as numbers",
+    ok9 && db.err().kind == Fail.None,
+    "numeric, float4, float8"
+  )
+
+  // a zero byte in a setting
+  var sx = pgConnect(
+    net,
+    rng,
+    clock,
+    opts(port, 2000u64).set(b"application_name", b"a\x00search_path\x00evil"),
+    b""
+  )
+  t.want(
+    out,
+    "a zero byte in a setting value",
+    sx.err().kind == Fail.Config && !sx.alive(),
+    "Config"
+  )
+  var sn = pgConnect(net, rng, clock, opts(port, 2000u64).set(b"a\x00b", b"c"), b"")
+  t.want(out, "a zero byte in a setting name", sn.err().kind == Fail.Config, "Config")
+
+  // lend() of a column that is not there
+  var lent = 0u64
+  db.one(net, clock, b"SELECT 1::int8", params())
+  db.lend(5u64) { b -> lent = lent + 1u64 }
+  val e7 = db.err()
+  t.want(
+    out,
+    "lend() of a column that is not there",
+    lent == 0u64 && e7.kind == Fail.Decode,
+    e7.describe()
+  )
+  db.one(net, clock, b"SELECT NULL::int8", params())
+  db.lend(0u64) { b -> lent = lent + 1u64 }
+  t.want(out, "lend() of NULL is no misfit and calls nothing", lent == 0u64 && db.ok(), "ok")
+
+  // a result left open
+  var d8 = open(net, rng, clock, port)
+  d8.query(net, clock, b"INSERT INTO fxins VALUES (2)", params())
+  val c8 = d8.close(net)
+  val e8 = d8.err()
+  t.want(
+    out,
+    "close() with a result open",
+    !c8 && e8.kind == Fail.State && has(e8.message, b"not read") && e8.mayHaveRun,
+    e8.describe()
+  )
+  val pe = pgWith(
+    net,
+    rng,
+    clock,
+    opts(port, 3000u64),
+    b""
+  ) { d, n, c -> d.query(n, c, b"INSERT INTO fxins VALUES (3)", params()) }
+  t.want(out, "pgWith that never read its result", pe.kind == Fail.State, pe.describe())
+
+  // a statement that committed and then loses the connection to a full buffer
+  var d2 = pgConnect(net, rng, clock, opts(port, 8000u64).maxMessage(1024u64), b"")
+  d2.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION nz() RETURNS int8 LANGUAGE plpgsql AS 'BEGIN INSERT INTO fxins VALUES (7); FOR i IN 1..200 LOOP RAISE NOTICE ''%'', repeat(''x'', 500); END LOOP; RETURN 7; END'",
+    params()
+  )
+  d2.err()
+  val v2 = d2.one(net, clock, b"SELECT nz()", params())
+  val ev2 = d2.err()
+  d2.close(net)
+  // the server session may be at work still: wait for it to end before the table is read
+  val wt = clock.now()
+  while (clock.now() - wt < 600000000u64) {}
+  val in2 = count(db, net, clock, b"SELECT count(*) FROM fxins WHERE n = 7")
+  t.want(
+    out,
+    "a lost statement that committed says mayHaveRun",
+    v2 || ev2.mayHaveRun || in2 == 0i64,
+    "ok=$v2, mayHaveRun ${ev2.mayHaveRun}, rows $in2, ${ev2.describe()}"
+  )
+
+  // an error after rows is not forgotten by next(); each() says so
+  db.query(net, clock, b"SELECT 10 / (5 - g)::int4 FROM generate_series(1, 10) g", params())
+  var n6 = 0u64
+  while (db.next(net, clock)) { n6 = n6 + 1u64 }
+  val ok6 = db.ok()
+  val e6 = db.err()
+  t.want(
+    out,
+    "an error after rows ends the loop with a failure",
+    n6 == 4u64 && !ok6 && e6.sqlstate == "22012",
+    "$n6 rows, ${e6.sqlstate}"
+  )
+  var seen7 = 0u64
+  val r7 = db.each(
+    net,
+    clock,
+    b"SELECT 10 / (5 - g)::int4 FROM generate_series(1, 10) g",
+    params()
+  ) { row ->
+      row.int4(0u64)
+    seen7 = seen7 + 1u64
+  }
+  t.want(
+    out,
+    "each() is false after an error behind its rows",
+    !r7 && seen7 == 4u64 && st(db) == "22012",
+    "false after $seen7 rows"
+  )
+  db.exec(net, clock, b"INSERT INTO fxchi VALUES (1)", params())
+  var n8 = 0u64
+  db.query(net, clock, b"INSERT INTO fxchi VALUES (2) RETURNING p", params())
+  while (db.next(net, clock)) { n8 = n8 + 1u64 }
+  t.want(
+    out,
+    "a deferred constraint after RETURNING rows",
+    st(db) == "23503" && !db.ok(),
+    "$n8 rows, then 23503"
+  )
+  var r9 = db.each(
+    net,
+    clock,
+    b"SELECT g FROM generate_series(1, 3) g",
+    params()
+  ) { row -> row.text(0u64) }
+  t.want(
+    out,
+    "each() is false after a misfit in the rows",
+    !r9 && db.err().kind == Fail.Decode,
+    "false"
+  )
+
+  // mayHaveRun against the table: a plain INSERT that fails, a CALL that commits and fails, a DO
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO fxins SELECT 1 / (g - 1) FROM generate_series(1, 2) g",
+    params()
+  )
+  val m1 = db.err().mayHaveRun
+  db.exec(net, clock, b"CALL pfail()", params())
+  val m2 = db.err().mayHaveRun
+  db.exec(
+    net,
+    clock,
+    b"DO 'BEGIN INSERT INTO fxins VALUES (5); COMMIT; PERFORM 1/0; END'",
+    params()
+  )
+  val m3 = db.err().mayHaveRun
+  t.want(out, "mayHaveRun: INSERT false, CALL true, DO true", !m1 && m2 && m3, "$m1 $m2 $m3")
+  // a FATAL in answer to a statement
+  var f5 = open(net, rng, clock, port)
+  f5.exec(net, clock, b"SELECT pg_terminate_backend(pg_backend_pid())", params())
+  val ef = f5.err()
+  t.want(
+    out,
+    "a FATAL in answer to a statement",
+    ef.kind == Fail.Closed && ef.mayHaveRun && ef.sqlstate == "57P01",
+    ef.describe()
+  )
+  f5.close(net)
+
+  // one() with exactly two rows is Count at once
+  val t4 = clock.now()
+  val o4 = db.one(net, clock, b"SELECT g FROM generate_series(1, 2) g", params())
+  val ms4 = (clock.now() - t4) / 1000000u64
+  t.want(out, "one() of two rows", !o4 && db.err().kind == Fail.Count && ms4 < 500u64, "$ms4 ms")
+  // the old row is gone when a new query starts; int8OrNull of NULL text
+  db.one(net, clock, b"SELECT 5::int8", params())
+  db.query(net, clock, b"SELECT 6::int8", params())
+  val old = db.int8(0u64)
+  t.want(
+    out,
+    "the old row cannot be read after query()",
+    old == 0i64 && !db.ok(),
+    "0, ok() false"
+  )
+  db.err()
+  db.skip(net, clock)
+  db.err()
+  db.one(net, clock, b"SELECT NULL::text", params())
+  val nn = db.int8OrNull(0u64)
+  t.want(
+    out,
+    "int8OrNull of a NULL text column",
+    nn == null && !db.ok() && db.err().kind == Fail.Decode,
+    "Decode"
+  )
+  // setTimeout holds for every query; affected() is the last statement's
+  var s3 = pgConnect(net, rng, clock, opts(port, 150u64), b"")
+  s3.setTimeout(3000u64)
+  val w1 = s3.exec(net, clock, b"SELECT pg_sleep(0.3)", params())
+  val w2 = s3.exec(net, clock, b"SELECT pg_sleep(0.3)", params())
+  t.want(out, "setTimeout holds for later queries too", w1 && w2, "both ran")
+  s3.exec(net, clock, b"UPDATE fxacc SET v = v + 1 WHERE id < 4", params())
+  val u1 = s3.affected()
+  s3.exec(net, clock, b"SELECT no_such", params())
+  val u3 = s3.affected()
+  s3.err()
+  s3.exec(net, clock, b"CREATE TEMP TABLE fxzz (a int8)", params())
+  val u2 = s3.affected()
+  t.want(
+    out,
+    "affected() is the last statement's",
+    u1 == 3u64 && u2 == 0u64 && u3 == 0u64,
+    "$u1 $u2 $u3"
+  )
+  s3.close(net)
+
+  // 65,536 parameters
+  var many = params()
+  for (i in 0u64 until 65536u64) { many = many.int8(1i64) }
+  val x17 = db.exec(net, clock, b"SELECT 1", many)
+  val e17 = db.err()
+  t.want(
+    out,
+    "65,536 parameters",
+    !x17 && e17.kind == Fail.Config && has(e17.message, b"65535"),
+    e17.describe()
+  )
+  // the text of the server is tamed: C1 controls and bidi marks
+  db.one(net, clock, b"SELECT 1", params())
+  db.exec(
+    net,
+    clock,
+    b"DO 'BEGIN RAISE EXCEPTION ''a\xc2\x9bb\xe2\x80\xaec'' USING ERRCODE = ''P0001''; END'",
+    params()
+  )
+  val e17b = db.err()
+  val m17 = "${e17b.message}"
+  t.want(
+    out,
+    "controls and direction marks in server text",
+    has(m17, b"a?b?c") || has(m17, b"P0001"),
+    m17
+  )
+  db.close(net)
+}
+
+partial fun leak(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var fine = 0u64
+  for (i in 0u64 until 300u64) {
+    val e = pgWith(
+      net,
+      rng,
+      clock,
+      opts(port, 3000u64),
+      b""
+    ) { d, n, c -> d.exec(n, c, b"SELECT 1", params()) }
+    var d = pgConnect(net, rng, clock, opts(port, 3000u64), b"")
+    val ok = d.ok()
+    d.close(net)
+    var w = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(b"127.0.0.1", b"app").port(port).plaintext().scram().timeout(3000u64),
+      b"nope"
+    )
+    w.err()
+    w.close(net)
+    if (e.kind == Fail.None && ok) { fine = fine + 1u64 }
+  }
+  t.want(
+    out,
+    "P8 300 rounds of pgWith, close() and a refused login under a limit of open files",
+    fine == 300u64,
+    "$fine of 300"
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432") + 65536u64 * num(args.env(b"CPG_CACHE") ?: b"0")
+  val mode = args.bytes(0u64)
+  if (mode == b"all") {
+    all(out, t, net, rng, clock, port)
+  } else if (mode == b"leak") {
+    leak(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

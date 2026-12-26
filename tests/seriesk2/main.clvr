@@ -1,0 +1,323 @@
+package seriesk2
+
+// Wider than kr: half of the rounds never call err() between the results; close() as a way out; the client's own time limit; answers that the client refuses (too large, COPY, client_encoding);
+// single calls that end or lose the block's transaction. HIDDEN is printed by shape. `k2 SEED ROUNDS CUTPORT MODE [MAX]`: random series against my own oracle. MODE 0 no cut, c/s: cut after a random number of bytes to the server/to the client, n: the backend gets SIGTERM.
+// The oracle: the first session's backend is gone (its pid was asked for in the session itself); then rows in kr_r (every INSERT), tables kr_tN (DDL), prepared transactions. Anything there = kept.
+// HIDDEN: the last word (finish(), or transaction(), or commit()) is a failure with mayHaveRun false and something was kept. RETRY: isRetryable() with something kept.
+// HIDDENRB: the same for err() straight after rollback(). NEEDLESS: mayHaveRun true and nothing kept.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun rnd(s: &mut U64, n: U64): U64 {
+  s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (s >> 33u64) % n
+}
+fun word(r: U64, id: U64): String {
+  if (r < 9u64) { return "INSERT INTO kr_r VALUES ($id)" }
+  if (r == 9u64) { return "INSERT INTO kr_u VALUES (0)" }
+  if (r == 10u64) { return "INSERT INTO kr_d VALUES (0)" }
+  if (r == 11u64) { return "INSERT INTO kr_s VALUES ($id)" }
+  if (r == 12u64) { return "SELECT 1/0" }
+  if (r == 13u64) { return "SELECT f40001()" }
+  if (r == 14u64) { return "SELEC 1" }
+  if (r == 15u64 || r == 16u64) { return "BEGIN" }
+  if (r == 17u64) { return "START TRANSACTION" }
+  if (r == 18u64) { return "BEGIN nonsense" }
+  if (r == 19u64 || r == 20u64) { return "COMMIT" }
+  if (r == 21u64) { return "/* a */ END" }
+  if (r == 22u64) { return "COMMIT AND CHAIN" }
+  if (r == 23u64) { return "ROLLBACK" }
+  if (r == 24u64) { return "abort" }
+  if (r == 25u64) { return "ROLLBACK AND CHAIN" }
+  if (r == 26u64) { return "SAVEPOINT a" }
+  if (r == 27u64) { return "ROLLBACK TO a" }
+  if (r == 28u64) { return "RELEASE a" }
+  if (r == 29u64) { return "PREPARE TRANSACTION 'kr$id'" }
+  if (r == 30u64) { return "COMMIT PREPARED 'kr${id - 1u64}'" }
+  if (r == 31u64) { return "ROLLBACK PREPARED 'kr${id - 1u64}'" }
+  if (r == 32u64) { return "CALL kr_c($id)" }
+  if (r == 33u64) { return "CALL kr_cf($id)" }
+  if (r == 34u64) { return "DO 'BEGIN INSERT INTO kr_r VALUES ($id); COMMIT; END'" }
+  if (r == 35u64) { return "DO 'BEGIN INSERT INTO kr_r VALUES ($id); COMMIT; PERFORM f40001(); END'" }
+  if (r == 36u64) { return "CREATE TABLE kr_t$id (a int)" }
+  if (r == 37u64) { return "SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(1)" }
+  if (r == 38u64) { return "SELECT pg_cancel_backend(pg_backend_pid()), pg_sleep(1)" }
+  if (r == 39u64) { return "WITH x AS (INSERT INTO kr_r VALUES ($id) RETURNING id) SELECT * FROM x" }
+  if (r == 40u64) { return "SET LOCAL work_mem = '1MB'" }
+  if (r == 41u64) { return "SELECT pg_sleep(0.5)" }
+  if (r == 42u64) { return "SELECT repeat('x', 3000000)" }
+  if (r == 43u64) { return "SET client_encoding = 'LATIN1'" }
+  if (r == 44u64) { return "COPY kr_u TO STDOUT" }
+  if (r == 45u64) { return "" }
+  "SELECT $id"
+}
+fun readSome(tx: &mut Pg, n: &mut Net, c: &mut Clock, half: U64, quiet: Bool) {
+  for (k in 0u64 until half) {
+    if (!tx.nextResult(n, c)) { break }
+    if (k % 2u64 == 0u64) { tx.next(n, c) }
+    tx.endResult(n, c)
+    if (!quiet) { tx.err() }
+  }
+}
+fun go(tx: &mut Pg, n: &mut Net, c: &mut Clock, kind: U64, q: &Queries, s: &Bytes) {
+  if (kind == 1u64) { tx.batch(
+    n,
+    c,
+    q
+  ) } else if (kind == 2u64) { tx.pipeline(n, c, q) } else { tx.script(n, c, s) }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var s = num(args.bytes(0u64)) *% 7919u64 +% 17u64
+  val rounds = num(args.bytes(1u64))
+  val via = num(args.bytes(2u64))
+  val mode = args.bytes(3u64)
+  val cuts = !(mode == b"0")
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+  val setup = [
+    b"CREATE TABLE IF NOT EXISTS kr_r (id int8)",
+    b"CREATE TABLE IF NOT EXISTS kr_u (id int8 PRIMARY KEY)",
+    b"INSERT INTO kr_u VALUES (0) ON CONFLICT DO NOTHING",
+    b"CREATE TABLE IF NOT EXISTS kr_d (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    b"INSERT INTO kr_d SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM kr_d)",
+    b"CREATE TABLE IF NOT EXISTS kr_s (id int8)",
+    b"CREATE OR REPLACE FUNCTION f40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    b"CREATE OR REPLACE FUNCTION kr_trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM f40001(); RETURN NULL; END'",
+    b"DROP TRIGGER IF EXISTS kr_tr ON kr_s",
+    b"CREATE CONSTRAINT TRIGGER kr_tr AFTER INSERT ON kr_s DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kr_trg()",
+    b"CREATE OR REPLACE PROCEDURE kr_c(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO kr_r VALUES (i); COMMIT; END'",
+    b"CREATE OR REPLACE PROCEDURE kr_cf(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO kr_r VALUES (i); COMMIT; PERFORM 1/0; END'",
+    b"CREATE OR REPLACE PROCEDURE kr_clean() LANGUAGE plpgsql AS 'DECLARE t text; BEGIN FOR t IN SELECT tablename FROM pg_tables WHERE tablename ~ ''^kr_t[0-9]'' LOOP EXECUTE ''DROP TABLE '' || t; END LOOP; TRUNCATE kr_r, kr_s; END'"
+  ]
+  for (i in 0u64 until 13u64) {
+    ck.exec(net, clock, setup[i], params())
+    if (!ck.ok()) { out.println("setup $i ${ck.err().describe()}"); return 1u8 }
+  }
+  var hidden: Array<U64, 4> = [0; 4]
+  var needless: Array<U64, 4> = [0; 4]
+  var exactN: Array<U64, 4> = [0; 4]
+  var falses: Array<U64, 4> = [0; 4]
+  var cases: Array<U64, 4> = [0; 4]
+  var keptN = 0u64
+  var shapes: Array<U64, 4> = [0; 4]
+  var retry = 0u64
+  var retryOk = 0u64
+  var hiddenRb = 0u64
+  var lost = 0u64
+  var slow = 0u64
+  var said = 0u64
+  for (round in 0u64 until rounds) {
+    val kind = 1u64 + rnd(s, 3u64)
+    val ctx = rnd(s, 11u64)
+    val big = rnd(s, 12u64)
+    val len = if (big == 0u64) { 57u64 + rnd(s, 110u64) } else { 1u64 + rnd(s, 9u64) }
+    var q = queries()
+    var sc = Bytes()
+    var text = ""
+    var bytes = 0u64
+    var ctl = false
+    var singles = Buf<Bytes>()
+    for (i in 0u64 until len) {
+      // a long series is mostly quiet, so that it lives
+      val r = if (len > 20u64 && rnd(s, 8u64) != 0u64) { 60u64 } else { rnd(s, 50u64) }
+      val w = word(r, i + 1u64)
+      if ((r >= 15u64 && r <= 25u64) || (r >= 29u64 && r <= 31u64)) { ctl = true }
+      if (big == 1u64 && r < 9u64 && kind != 3u64) {
+        val pad = Bytes.zeros(20000u64 + rnd(s, 90000u64))
+        val wl = "WITH y AS (SELECT length(\$1)) INSERT INTO kr_r SELECT ${i + 1u64} FROM y"
+        bytes = bytes + pad.len
+        q.add(wl.utf8, params().bytea(pad))
+      } else { q.add(w.utf8, params()) }
+      var wb = Bytes()
+      wb.append(w.utf8)
+      singles.push(wb)
+      sc.append(w.utf8)
+      sc.append(b"; ")
+      bytes = bytes + w.utf8.len + (if (kind == 3u64) { 2u64 } else { 45u64 })
+      if (i < 14u64 || r != 60u64) { text = "$text$w; " }
+    }
+    val half = if (rnd(s, 2u64) == 0u64) { 0u64 } else { rnd(s, len + 2u64) }
+    val ret = rnd(s, 3u64) != 0u64
+    val quiet = rnd(s, 2u64) == 0u64
+    val single = rnd(s, 5u64)
+    val limit = if (rnd(s, 6u64) == 0u64) { 300u64 } else { 6000u64 }
+    val k = 1u64 + rnd(
+      s,
+      if (mode == b"c") { bytes + 60u64 } else if (mode == b"n") { 25u64 } else { 30u64 + len * 45u64 }
+    )
+    val app =
+      if (mode == b"c") { "c$k" } else if (mode == b"s") { "s$k" } else if (mode == b"n") { "n$k" } else { "kr" }
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).plaintext().trust().timeout(limit).maxMessage(1048576u64).port(if (cuts) { via } else { port }).set(
+        b"application_name",
+        app.utf8
+      ),
+      b""
+    )
+    if (!db.one(
+      net,
+      clock,
+      b"SELECT pg_backend_pid()::int8 /*skip*/",
+      params()
+    )) { out.println("no login ${db.err().describe()}"); return 1u8 }
+    val pid = db.int8(0u64)
+    val t0 = clock.now()
+    var last = false
+    var rb = false
+    var e = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+    if (ctx <= 2u64) {
+      go(db, net, clock, kind, q, sc)
+      if (!quiet) { db.err() }
+      if (ctx == 1u64) { readSome(db, net, clock, half, quiet) }
+      if (ctx == 2u64) {
+        readSome(db, net, clock, half, quiet)
+        db.rollback(net, clock)
+        e = db.err()
+        rb = true
+      }
+      last = db.finish(net, clock)
+    } else if (ctx <= 6u64) {
+      last = db.transaction(net, clock) { tx, n, c ->
+          if (ctx % 2u64 == 0u64) { tx.exec(n, c, b"SELECT 1", params()) }
+        if (tx.ok()) {
+          go(tx, n, c, kind, q, sc)
+          if (ctx <= 4u64) {
+            if (!quiet) { tx.err() }
+            readSome(tx, n, c, half, quiet)
+            tx.finish(n, c)
+            // statements after the series: does the block still know where it is?
+            if (single == 0u64) {
+              tx.err()
+              tx.exec(n, c, b"INSERT INTO kr_r VALUES (900)", params())
+              if (!quiet) { tx.err() }
+            }
+          } else { readSome(tx, n, c, half, quiet) }
+        }
+        ret
+      }
+    } else if (ctx == 9u64) {
+      if (single <= 1u64) { db.begin() }
+      go(db, net, clock, kind, q, sc)
+      if (!quiet) { db.err() }
+      readSome(db, net, clock, half, quiet)
+      last = db.close(net)
+    } else if (ctx == 10u64) {
+      last = db.transaction(net, clock) { tx, n, c ->
+          for (j in 0u64 until (if (len < 12u64) { len } else { 12u64 })) {
+            tx.exec(n, c, singles[j], params())
+            if (!quiet || j % 2u64 == 0u64) { tx.err() }
+          }
+        ret
+      }
+    } else {
+      db.begin()
+      go(db, net, clock, kind, q, sc)
+      if (!quiet) { db.err() }
+      readSome(db, net, clock, half, quiet)
+      if (ctx == 7u64) {
+        db.rollback(net, clock)
+        e = db.err()
+        rb = true
+        last = db.finish(net, clock)
+      } else {
+        last = db.finish(net, clock)
+        // commit() speaks for the transaction that is open now, not for what the series ended and said true for
+        if (last && !db.commit(net, clock)) { last = ctl }
+      }
+    }
+    val f = db.err()
+    val ms = (clock.now() - t0) / 1000000u64
+    if (ms > 5500u64) {
+      slow = slow + 1u64
+      if (slow <= 3u64) { out.println("SLOW round $round $ms ms kind $kind ctx $ctx half $half $app: $text") }
+    }
+    if (!db.alive()) { lost = lost + 1u64 }
+    db.close(net)
+    db.err()
+    var gone = false
+    for (z in 0u64 until 8000u64) {
+      ck.one(
+        net,
+        clock,
+        b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE pid = $1",
+        params().int8(pid)
+      )
+      if (ck.int8(0u64) == 0i64) { gone = true; break }
+    }
+    if (!gone) { out.println("WRONG round $round: the session $pid stays: $text"); return 1u8 }
+    ck.one(
+      net,
+      clock,
+      b"SELECT (SELECT count(*) FROM kr_r) + (SELECT count(*) FROM kr_s) + (SELECT count(*) FROM pg_tables WHERE tablename ~ '^kr_t[0-9]') + (SELECT count(*) FROM pg_prepared_xacts)",
+      params()
+    )
+    val rows = ck.int8(0u64)
+    if (rows > 0i64) {
+      for (z in 0u64 until 20u64) {
+        val any = ck.maybe(net, clock, b"SELECT gid FROM pg_prepared_xacts LIMIT 1", params())
+        val g = if (any) { ck.text(0u64) } else { "" }
+        if (g.utf8.len == 0u64) { break }
+        val rp = "ROLLBACK PREPARED '$g'"
+        ck.err()
+        ck.exec(net, clock, rp.utf8, params())
+      }
+      ck.err()
+      ck.exec(net, clock, b"CALL kr_clean()", params())
+      keptN = keptN + 1u64
+    }
+    if (!ck.ok()) { out.println("check round $round ${ck.err().describe()} ${ck.err().message.share()}: $text"); return 1u8 }
+    cases[kind] = cases[kind] + 1u64
+    if (!last) {
+      said = said + 1u64
+      if (!f.mayHaveRun) { falses[kind] = falses[kind] + 1u64 }
+      if (rows > 0i64 && !f.mayHaveRun) {
+        hidden[kind] = hidden[kind] + 1u64
+        val shape =
+          if (!f.failed()) { 0u64 } else if (f.kind == Fail.Aborted) { 1u64 } else if (quiet && kind == 2u64 && f.kind == Fail.Server) { 2u64 } else { 3u64 }
+        shapes[shape] = shapes[shape] + 1u64
+        if (shapes[shape] <= 3u64) { out.println("HIDDEN shape $shape round $round quiet $quiet limit $limit single $single kind $kind ctx $ctx half $half ret $ret $app: $rows kept; ${f.describe()} at ${f.query}: $text") }
+      }
+      if (rows == 0i64 && f.mayHaveRun) {
+        needless[kind] = needless[kind] + 1u64
+        // inside begin() or transaction(), nothing in the text that ends or begins a transaction: a loss or an error undoes everything
+        if (ctx >= 3u64 && !ctl) {
+          exactN[kind] = exactN[kind] + 1u64
+          if (exactN[kind] <= 2u64) { out.println("EXACT round $round kind $kind ctx $ctx half $half ret $ret $app: ${f.describe()} at ${f.query}: $text") }
+        }
+      }
+      if (f.isRetryable()) {
+        retryOk = retryOk + 1u64
+        if (rows > 0i64) {
+          retry = retry + 1u64
+          if (retry <= 3u64) { out.println("RETRY quiet $quiet round $round kind $kind ctx $ctx: $text") }
+        }
+      }
+    }
+    if (rb && rows > 0i64 && e.failed() && !e.mayHaveRun) {
+      hiddenRb = hiddenRb + 1u64
+      if (hiddenRb <= 3u64) { out.println("HIDDENRB round $round kind $kind ctx $ctx half $half $app: $rows kept, err() after rollback(): ${e.describe()} at ${e.query}: $text") }
+    }
+  }
+  out.println("seed ${num(args.bytes(0u64))} mode ${mode.len}: $rounds rounds, $keptN kept something, $said failures, $lost lost, $slow slow, retryable $retryOk of which wrong $retry, HIDDENRB $hiddenRb; shapes: no error ${shapes[0]}, aborted ${shapes[1]}, unseen error of a pipeline ${shapes[2]}, other ${shapes[3]}")
+  for (k in 1u64 until 4u64) { out.println("  kind $k: ${cases[k]} cases, HIDDEN ${hidden[k]}, false ${falses[k]}, needless true ${needless[k]} (inside a block, no control word: ${exactN[k]})") }
+  if (hidden[1] + hidden[2] + hidden[3] + retry + hiddenRb + slow == 0u64) { 0u8 } else { 1u8 }
+}

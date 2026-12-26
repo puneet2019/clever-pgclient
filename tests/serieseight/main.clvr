@@ -1,0 +1,182 @@
+package serieseight
+
+// Directed cases. `e8 PORT_of_cut`; parts A to H, each line says what a program sees
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun sh(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()} state '${e.sqlstate}' ran ${e.mayHaveRun} retry ${e.isRetryable()}]" } else { "[-]" }
+fun quiet(ck: &mut Pg, net: &mut Net, clock: &mut Clock, others: I64): I64 {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) <= others) { break }
+  }
+  ck.one(net, clock, b"SELECT count(*) FROM e8", params())
+  val n = ck.int8(0u64)
+  ck.exec(net, clock, b"DELETE FROM e8", params())
+  ck.err()
+  n
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64).statementCache(num(args.env(b"CC") ?: b"0"))
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE e8 (id int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE TABLE e8d (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED, t text)",
+    params()
+  )
+  ck.exec(net, clock, b"INSERT INTO e8d VALUES (0, '')", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION e8_f(t text) RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  // A: the series is over, its server's error waits behind a failure of the client's that was seen; then a way out, then an ordinary call
+  for (shape in 0u64 until 3u64) {
+    for (way in 0u64 until 6u64) {
+      var db = pgConnect(net, rng, clock, o.share(), b"")
+      var q = queries()
+      if (shape == 0u64) {
+        // one statement fails at the server; a refused call (Busy) is left unseen before endResult()
+        q.add(b"SELECT e8_f('x')", params())
+        db.pipeline(net, clock, q)
+        db.nextResult(net, clock)
+        db.exec(net, clock, b"SELECT 1", params())
+        db.endResult(net, clock)
+      } else if (shape == 1u64) {
+        // the same inside a transaction
+        db.begin()
+        q.add(b"SELECT e8_f('x')", params())
+        db.batch(net, clock, q)
+        db.nextResult(net, clock)
+        db.exec(net, clock, b"SELECT 1", params())
+        db.endResult(net, clock)
+      } else {
+        // a float taken for text in the last statement, a deferred constraint at the Sync
+        q.add(b"INSERT INTO e8d VALUES (0, $1)", params().float8(1.5))
+        db.batch(net, clock, q)
+        db.nextResult(net, clock)
+        db.endResult(net, clock)
+      }
+      val e1 = db.err()
+      var r = true
+      var name = "exec()"
+      if (way == 0u64) { name = "rollback()"
+        r = db.rollback(net, clock) } else if (way == 1u64) { name = "finish()"
+          r = db.finish(net, clock) } else if (way == 2u64) { name = "nextResult()"
+            r = db.nextResult(net, clock) } else if (way == 3u64) { name = "close()"
+              r = db.close(net) } else if (way == 4u64) { name = "commit()"
+                r = db.commit(net, clock) }
+      val fine = db.ok()
+      val e2 = if (way == 0u64) { ck.err() } else { db.err() }
+      val x = db.exec(net, clock, b"SELECT 1", params())
+      val e3 = db.err()
+      val y = db.exec(net, clock, b"SELECT 1", params())
+      out.println("A shape $shape: saw ${sh(e1)}; $name $r ok() $fine ${sh(e2)}; then exec $x ${sh(e3)}; exec $y")
+      db.close(net)
+      db.err()
+    }
+  }
+  // A2: the same debt at the end of transaction(): the block sees the client's failure and leaves; then an ordinary call
+  for (way in 0u64 until 3u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    val r = db.transaction(net, clock) { tx, n, c ->
+        var q = queries()
+      if (way == 2u64) { q.add(b"SAVEPOINT a", params()) }
+      q.add(b"SELECT e8_f('x')", params())
+      if (way == 2u64) { q.add(b"ROLLBACK TO a", params()) }
+      tx.pipeline(n, c, q)
+      if (way == 2u64) { tx.nextResult(n, c)
+        tx.endResult(n, c) }
+      tx.nextResult(n, c)
+      tx.exec(n, c, b"SELECT 1", params())
+      tx.endResult(n, c)
+      tx.err()
+      if (way == 2u64) { tx.nextResult(n, c)
+        tx.endResult(n, c) }
+      way != 0u64
+    }
+    val fine = db.ok()
+    val e = db.err()
+    val x = db.exec(net, clock, b"SELECT 1", params())
+    val e2 = db.err()
+    val z = db.exec(net, clock, b"SELECT 1", params())
+    out.println("A2 way $way (0 false, 1 true, 2 a savepoint undoes it, true): transaction() $r ok() $fine ${sh(e)}; exec $x ${sh(e2)}; exec $z")
+    db.close(net)
+    db.err()
+  }
+  // B: a handle whose result is read whole in the buffer (the flight is over) but not by the program; a copy takes over
+  for (way in 0u64 until 4u64) {
+    var a = pgConnect(net, rng, clock, o.share(), b"")
+    a.query(net, clock, b"INSERT INTO e8 VALUES (1), (2), (3) RETURNING id", params())
+    var got = false
+    if (way >= 1u64) { got = a.next(net, clock) }
+    var b = a.share()
+    b.skip(net, clock)
+    b.exec(net, clock, b"SELECT 1", params())
+    var name = "next()"
+    var r = false
+    if (way <= 1u64) { r = a.next(net, clock) } else if (way == 2u64) { name = "skip()"
+      r = a.skip(net, clock) } else { name = "close()"
+        r = a.close(net) }
+    val e = a.err()
+    a.close(net)
+    a.err()
+    b.close(net)
+    b.err()
+    val n = quiet(ck, net, clock, 0i64)
+    val h = if (n > 0i64 && e.failed() && !e.mayHaveRun) { "HIDDEN " } else { "" }
+    out.println("${h}B way $way: first row read $got; after the copy's call $name $r ${sh(e)}; kept $n")
+  }
+  // C
+  for (len in 2u64 until 5u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    for (i in 0u64 until len) { q.add(b"SELECT 1/0", params()) }
+    db.pipeline(net, clock, q)
+    ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params())
+    db.nextResult(net, clock)
+    db.endResult(net, clock)
+    db.err()
+    val c = db.close(net)
+    out.println("C1 pipeline of $len SELECT 1/0, one read and seen, close() $c ${sh(db.err())}")
+  }
+  for (second in 0u64 until 2u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    var q = queries()
+    q.add(b"SELECT e8_f('x')", params())
+    if (second == 1u64) { q.add(b"INSERT INTO e8 VALUES (1)", params()) }
+    db.pipeline(net, clock, q)
+    db.nextResult(net, clock)
+    db.exec(net, clock, b"SELECT 1", params())
+    db.endResult(net, clock)
+    val e1 = db.err()
+    val f = db.finish(net, clock)
+    val e2 = db.err()
+    val x = db.exec(net, clock, b"SELECT 1", params())
+    val e3 = db.err()
+    db.close(net)
+    db.err()
+    out.println("C2 statements ${second + 1u64}: saw ${sh(e1)}; finish() $f ${sh(e2)}; exec $x ${sh(e3)}; kept ${quiet(ck, net, clock, 0i64)}")
+  }
+  0u8
+}

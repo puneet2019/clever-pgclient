@@ -1,0 +1,79 @@
+package unit
+
+import pgclient.*
+
+// A user of the pgclient package's whole public surface: clever.lock pins the trust surface
+// (code and spec hashes, laws and their status, intrinsics) of every definition these
+// reach, so a change to any of them shows up as a lock difference (tests/run.sh).
+
+fun options(): PgOptions =
+  pgOptions(b"h", b"u").port(5432u64).database(b"d").plaintext().scram().trust()
+  .scramIterations(4096u64, 1000000u64).set(b"application_name", b"x").connectTimeout(NO_LIMIT)
+  .timeout(30000u64).maxMessage(1048576u64).statementCache(256u64).cacheHashMask(0xFFFFu64)
+
+fun parameters(): Params =
+  params().int4(1i32).int8(2i64).bool(true).float4(1.5f32).float8(2.5f64).text("a").textOrNull(null)
+  .bytea(b"b").byteaOrNull(null).numeric("1.5").numericOrNull(null).clear()
+
+fun failure(e: &PgError): U64 =
+  e.position + e.query + e.step + (if (e.failed()) { 1u64 } else { 0u64 }) +
+  (if (e.isUniqueViolation() || e.isRetryable() || e.mayHaveRun) { 1u64 } else { 0u64 }) +
+  e.describe().utf8.len + e.sqlstate.utf8.len + e.message.utf8.len + e.detail.utf8.len +
+  e.hint.utf8.len + e.constraint.utf8.len
+
+fun use(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  var n = 0u64
+  db.query(net, clock, b"SELECT 1", params())
+  for (k in 0u64 until 4u64) {
+    if (!db.next(net, clock)) { break }
+    n = n + db.int8(0u64).truncU64() + db.int4(0u64).truncU32().toU64()
+  }
+  db.skip(net, clock)
+  db.uncached()
+  val ps = db.prepare(net, clock, b"SELECT 1", params())
+  if (ps != null) {
+    if (db.queryPrepared(net, clock, ps, params())) { n = n + 1u64 }
+    db.closePrepared(ps)
+  }
+  if (db.begin() && db.commit(net, clock) && db.rollback(net, clock)) { n = n + 1u64 }
+  if (db.transaction(net, clock) { tx, n2, c2 -> tx.exec(
+    n2,
+    c2,
+    b"SELECT 1",
+    params()
+  ) }) { n = n + 1u64 }
+  db.each(net, clock, b"SELECT 1", params()) { row -> n = n + row.int8(0u64).truncU64() }
+  db.one(net, clock, b"SELECT 1", params())
+  db.maybe(net, clock, b"SELECT 1", params())
+  db.exec(net, clock, b"SELECT 1", parameters())
+  n = n + db.affected() + db.column(b"x")
+  if (db.bool(0u64) || db.alive() || db.encrypted() || db.ok()) { n = n + 1u64 }
+  val f = db.float4(0u64).toBits().toU64() + db.float8(0u64).toBits() + db.text(0u64).utf8.len +
+    db.bytes(0u64).len
+  val g = db.int4OrNull(0u64) ?: 0i32
+  val h = db.int8OrNull(0u64) ?: 0i64
+  val i = db.boolOrNull(0u64) ?: false
+  val j = db.float4OrNull(0u64) ?: F32.fromBits(0u32)
+  val k = db.float8OrNull(0u64) ?: F64.fromBits(0u64)
+  val l = db.textOrNull(0u64) ?: ""
+  val m = db.bytesOrNull(0u64) ?: Bytes()
+  db.lend(0u64) { b -> n = n + b.len }
+  db.setTimeout(NO_LIMIT)
+  db.timeoutOnce(1000u64)
+  if (db.status() == Tx.Open || db.status() == Tx.Failed) { n = n + 1u64 }
+  val e = db.err()
+  n = n + failure(e) + f + g.truncU32().toU64() + h.truncU64() + (if (i) { 1u64 } else { 0u64 }) +
+    j.toBits().toU64() + k.toBits() + l.utf8.len + m.len
+  if (db.close(net)) { n } else { n + 1u64 }
+}
+
+fun connected(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
+  val e = pgWith(net, rng, clock, options(), b"pw") { db, n, c -> use(db, n, c) }
+  var db = pgConnect(net, rng, clock, options(), b"pw")
+  val kinds = Fail.None == e.kind || Fail.Config == e.kind || Fail.Connect == e.kind ||
+    Fail.Server == e.kind || Fail.Decode == e.kind || Fail.Untyped == e.kind ||
+    Fail.Count == e.kind || Fail.Busy == e.kind || Fail.State == e.kind ||
+    Fail.Aborted == e.kind || Fail.TooLarge == e.kind || Fail.Timeout == e.kind ||
+    Fail.Closed == e.kind || Fail.Protocol == e.kind
+  use(db, net, clock) + (if (kinds) { 1u64 } else { 0u64 })
+}

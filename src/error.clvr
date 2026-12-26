@@ -1,0 +1,79 @@
+package pgclient
+
+// Failures (docs/DESIGN.md "Failures"): what went wrong as a value of its own, with the
+// SQLSTATE and the text of the server's ErrorResponse when there was one. Nothing here holds the
+// password, and no message of ours holds a value of a parameter; the server's own message can
+// quote one (class 22), which describe() leaves out.
+
+enum Fail {
+  None,
+  Config,      // the options, or a parameter that cannot be sent; nothing was sent
+  Connect,     // no connection, or the login was refused
+  Server,      // an ErrorResponse: sqlstate and what follows
+  Decode,      // a getter that does not fit the column, NULL where none was expected, or bad UTF-8
+  Untyped,     // the server took a float parameter for text: write $1::float8
+  Count,       // one() found no row or more than one, maybe() more than one
+  Busy,        // a result is open: read it to its end or skip() it; nothing was sent
+  State,       // begin() in a transaction, commit() outside one, next() without a result, close() in one
+  Aborted,     // COMMIT of a failed transaction: the server rolled it back
+  TooLarge,    // a message over maxMessage()
+  Timeout,
+  Closed,      // the connection ended, was closed, or was used through a copy of it
+  Protocol     // the server broke the protocol, or set another client_encoding
+}
+
+// A value of its own: its fields can be read, and changing them changes no connection.
+// mayHaveRun: the statement may have taken effect; false only when it certainly did not
+// (sequences advance all the same). query: its place in a batch or pipeline, from 0. step: the
+// message that failed (P, B, E, S ..).
+data PgError(val kind: Fail, val sqlstate: String, val message: String, val detail: String,
+  val hint: String, val constraint: String, val position: U64, val query: U64, val step: U64,
+  val mayHaveRun: Bool)
+
+internal fun noError(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+
+// a failure of ours: kind, what happened (no parameter values), and whether it may have run
+internal fun failed(kind: Fail, why: &String, ran: Bool): PgError {
+  val m = "$why"
+  PgError(kind, "", m, "", "", "", 0u64, 0u64, 0u64, ran)
+}
+fun PgError.failed(&this): Bool = this.kind != Fail.None
+fun PgError.isUniqueViolation(&this): Bool = this.sqlstate == "23505"
+// 40001 or 40P01: the transaction can be run again from its start
+// and only when the statement cannot have run: a COMMIT that may have been taken is never run again
+fun PgError.isRetryable(&this): Bool =
+  !this.mayHaveRun && (this.sqlstate == "40001" || this.sqlstate == "40P01")
+
+internal fun kindName(k: Fail): String {
+  if (k == Fail.None) { return "no error" }
+  if (k == Fail.Config) { return "configuration" }
+  if (k == Fail.Connect) { return "connect" }
+  if (k == Fail.Server) { return "server" }
+  if (k == Fail.Decode) { return "decode" }
+  if (k == Fail.Untyped) { return "untyped parameter" }
+  if (k == Fail.Count) { return "count" }
+  if (k == Fail.Busy) { return "busy" }
+  if (k == Fail.State) { return "state" }
+  if (k == Fail.Aborted) { return "aborted" }
+  if (k == Fail.TooLarge) { return "too large" }
+  if (k == Fail.Timeout) { return "timeout" }
+  if (k == Fail.Closed) { return "closed" }
+  "protocol"
+}
+
+// Is the SQLSTATE of class 22 (data exception)? The server quotes parameters in those.
+internal fun quotesData(s: &String): Bool {
+  val u = s.utf8
+  u.len >= 2u64 && u[0] == 50u8 && u[1] == 50u8
+}
+
+// One line for a log: the SQLSTATE, the message and the place. For class 22 the message is left
+// out, because the server quotes the parameter there; it is still in `message`.
+fun PgError.describe(&this): String {
+  val at = if (this.position > 0u64) { " at position ${this.position}" } else { "" }
+  if (this.sqlstate == "") { return "${kindName(this.kind)}: ${this.message}" }
+  if (quotesData(this.sqlstate)) {
+    return "${this.sqlstate} (the message is left out: it can quote a value)$at"
+  }
+  "${this.sqlstate} ${this.message}$at"
+}

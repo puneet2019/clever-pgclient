@@ -1,0 +1,9 @@
+[package]
+name = "sql_string"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "sql_string"
+entry = "main.clvr"

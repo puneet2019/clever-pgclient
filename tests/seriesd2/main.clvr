@@ -1,0 +1,237 @@
+package seriesd2
+
+// Two calls after a phase of a series, then close(). `d2 PORT_OF_px FROM TO` (phases)
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+data W(val told: Bool, val okd: Bool, val good: I64, val log: String, val bad: String, val rb: Bool)
+fun show(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()}; ran ${e.mayHaveRun}]" } else { "[-]" }
+fun list(kind: U64, ph: U64): Queries {
+  var q = queries()
+  q.add(b"SELECT 1", params())
+  if (kind == 2u64 || ph == 9u64) { q.add(
+    b"SELECT 1/0",
+    params()
+  ) } else { q.add(b"SELECT 2", params()) }
+  q.add(b"INSERT INTO d2 VALUES (1)", params())
+  q.add(b"INSERT INTO d2 VALUES (2)", params())
+  if (ph == 7u64) { q.add(b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+  if (ph == 5u64 || ph == 6u64) {
+    if (kind == 1u64) { q.add(b"COMMIT", params()) }
+    q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  } else { q.add(b"SELECT 3", params()) }
+  q
+}
+fun nm(k: U64): String =
+  if (k == 0u64) { "finish" } else if (k == 1u64) { "rollback" } else if (k == 2u64) { "close" } else if (k == 3u64) { "exec" } else if (k == 4u64) { "nextResult" } else if (k == 5u64) { "endResult" } else if (k == 6u64) { "next" } else if (k == 7u64) { "skip" } else if (k == 8u64) { "begin" } else if (k == 9u64) { "commit" } else if (k == 10u64) { "transaction" } else if (k == 11u64) { "batch+finish" } else if (k == 12u64) { "script+finish" } else { "pipeline+finish" }
+partial fun call(p: &mut Pg, n: &mut Net, c: &mut Clock, k: U64, ee: U64, w: &mut W) {
+  val t0 = c.now()
+  var r = false
+  if (k == 0u64) { r = p.finish(
+    n,
+    c
+  ) } else if (k == 1u64) { r = p.rollback(
+    n,
+    c
+  ) } else if (k == 2u64) { r = p.close(n) } else if (k == 3u64) { r = p.exec(
+    n,
+    c,
+    b"SELECT 1",
+    params()
+  ) } else if (k == 4u64) { r = p.nextResult(
+    n,
+    c
+  ) } else if (k == 5u64) { r = p.endResult(
+    n,
+    c
+  ) } else if (k == 6u64) { r = p.next(
+    n,
+    c
+  ) } else if (k == 7u64) { r = p.skip(
+    n,
+    c
+  ) } else if (k == 8u64) { r = p.begin() } else if (k == 9u64) { r = p.commit(
+    n,
+    c
+  ) } else if (k == 10u64) {
+    r = p.transaction(n, c) { tx, nn, cc -> tx.exec(nn, cc, b"SELECT 1", params()) }
+  } else {
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    r = if (k == 11u64) { p.batch(
+      n,
+      c,
+      q
+    ) } else if (k == 12u64) { p.script(n, c, b"SELECT 1") } else { p.pipeline(n, c, q) }
+    if (r) { r = p.finish(n, c) }
+  }
+  val ms = (c.now() - t0) / 1000000u64
+  val fine = p.ok()
+  val name = nm(k)
+  if (!r && fine && k != 4u64 && k != 6u64) { val b = "${w.bad} EMPTY($name)"
+    w.bad = b }
+  if (ms > 2000u64) { val b = "${w.bad} SLOW($name $ms ms)"
+    w.bad = b }
+  if (k == 0u64 && r) { w.okd = true }
+  if ((k == 5u64 || k == 7u64) && r) { w.good = w.good + 1i64 }
+  if (k == 6u64 && !r && fine) { w.good = w.good + 1i64 }
+  if (k == 1u64 && r) {
+    w.rb = true
+  }
+  var s = ""
+  if (ee == 1u64) {
+    val e = p.err()
+    if (e.mayHaveRun) { w.told = true }
+    s = show(e)
+    // the wall ("internal: no progress") is never a normal way out of a call
+    if (e.message.contains("no progress")) {
+      val b = "${w.bad} WALL($name)"
+      w.bad = b
+    }
+  }
+  val l = "${w.log}; $name $r $s"
+  w.log = l
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(3000u64)
+  val from = num(args.bytes(1u64))
+  val to = num(args.bytes(2u64))
+  val most = num(args.env(b"MOST") ?: b"6")
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS d2 (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (ph in from until to) {
+    for (kind in 1u64 until 4u64) {
+      for (ctx in 0u64 until 2u64) {
+        val skip = kind == 3u64 && (ph == 5u64 || ph == 6u64)
+        if (!skip) {
+          var cases = 0u64
+          var hid = 0u64
+          var bads = 0u64
+          var unus = 0u64
+          var shown = 0u64
+          for (c1 in 0u64 until 14u64) {
+            for (c2 in 0u64 until 14u64) {
+              for (ee in 0u64 until 2u64) {
+                var db = pgConnect(
+                  net,
+                  rng,
+                  clock,
+                  px.share().set(
+                    b"application_name",
+                    if (ph == 5u64 || ph == 6u64) { b"w100000" } else { b"-" }
+                  ),
+                  b""
+                )
+                var w = W(false, false, 0i64, "", "", false)
+                if (ctx == 1u64) { db.begin() }
+                val t =
+                  if (ph == 7u64) { "SELECT 1; SELECT 2; INSERT INTO d2 VALUES (1); INSERT INTO d2 VALUES (2); SELECT pg_terminate_backend(pg_backend_pid()); SELECT 3" } else if (ph == 9u64) { "SELECT 1; SELECT 1/0; INSERT INTO d2 VALUES (1); INSERT INTO d2 VALUES (2); SELECT 3" } else { "SELECT 1; SELECT 2; INSERT INTO d2 VALUES (1); INSERT INTO d2 VALUES (2); SELECT 3" }
+                val st = if (kind == 1u64) { db.batch(
+                  net,
+                  clock,
+                  list(kind, ph)
+                ) } else if (kind == 2u64) { db.pipeline(
+                  net,
+                  clock,
+                  list(kind, ph)
+                ) } else { db.script(net, clock, t.utf8) }
+                // 0 nothing read; 1 inside the first result; 2 between two; 3 the failure of the second is seen; 4 a refused call is seen; 5 the loss is met by a send, the failure before it is seen; 6 the same, nothing seen;
+                // 7 the session ends at the end; 8 all read; 9 the server's failure in every kind, seen
+                if (ph == 1u64) { db.nextResult(net, clock) } else if (ph == 2u64) {
+                  db.nextResult(net, clock)
+                  db.endResult(net, clock)
+                } else if (ph == 3u64 || ph == 9u64) {
+                  db.nextResult(net, clock)
+                  db.endResult(net, clock)
+                  db.nextResult(net, clock)
+                  db.endResult(net, clock)
+                  if (db.err().mayHaveRun) { w.told = true }
+                } else if (ph == 4u64) {
+                  db.nextResult(net, clock)
+                  db.exec(net, clock, b"SELECT 1", params())
+                  db.err()
+                } else if (ph == 5u64 || ph == 6u64) {
+                  db.nextResult(net, clock)
+                  if (kind == 1u64 && ph == 5u64) {
+                    db.exec(net, clock, b"SELECT 1", params())
+                    db.err()
+                  }
+                  ck.exec(net, clock, b"SELECT pg_sleep(0.12)", params())
+                  db.endResult(net, clock)
+                  if (kind == 2u64) {
+                    db.nextResult(net, clock)
+                    db.endResult(net, clock)
+                    if (ph == 5u64) { if (db.err().mayHaveRun) { w.told = true } }
+                  }
+                } else if (ph == 7u64) { db.nextResult(net, clock) } else if (ph == 8u64) {
+                  for (z in 0u64 until 9u64) {
+                    if (!db.nextResult(net, clock)) { break }
+                    if (db.endResult(
+                      net,
+                      clock
+                    )) { w.good = w.good + 1i64 } else { if (db.err().mayHaveRun) { w.told = true } }
+                  }
+                }
+                call(db, net, clock, c1, ee, w)
+                call(db, net, clock, c2, ee, w)
+                val eL = db.err()
+                if (eL.mayHaveRun) { w.told = true }
+                if (w.rb && ph != 5u64 && ph != 6u64 && c2 == 1u64 && db.alive()) {
+                  if (!db.exec(net, clock, b"SELECT 1", params())) { unus = unus + 1u64
+                    if (shown < most) { shown = shown + 1u64
+                      out.println("UNUSABLE ph $ph kind $kind ctx $ctx ee $ee${w.log}: ${show(db.err())}") } }
+                  db.err()
+                }
+                val cr = db.close(net)
+                val e3 = db.err()
+                if (e3.mayHaveRun) { w.told = true }
+                for (z in 0u64 until 4000u64) {
+                  ck.one(
+                    net,
+                    clock,
+                    b"SELECT count(*), pg_sleep(0.0005) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+                    params()
+                  )
+                  if (ck.int8(0u64) == 0i64) { break }
+                }
+                ck.one(net, clock, b"SELECT count(*) FROM d2", params())
+                val kept = ck.int8(0u64)
+                if (kept > 0i64) { ck.exec(net, clock, b"DELETE FROM d2", params()) }
+                ck.err()
+                cases = cases + 1u64
+                if (kept > w.good && !w.told && !w.okd && !(ph == 8u64)) {
+                  hid = hid + 1u64
+                  if (shown < most) { shown = shown + 1u64
+                    out.println("HIDDEN ph $ph kind $kind ctx $ctx ee $ee start $st${w.log}; last err ${show(eL)}; close $cr ${show(e3)}; kept $kept") }
+                }
+                if (w.bad.len > 0u64) {
+                  bads = bads + 1u64
+                  if (shown < most) { shown = shown + 1u64
+                    out.println("BAD${w.bad} ph $ph kind $kind ctx $ctx ee $ee${w.log}") }
+                }
+              }
+            }
+          }
+          out.println("d2 ph $ph kind $kind ctx $ctx: $cases cases, HIDDEN $hid BAD $bads UNUSABLE $unus")
+        }
+      }
+    }
+  }
+  0u8
+}

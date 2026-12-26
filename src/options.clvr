@@ -1,0 +1,167 @@
+package pgclient
+
+// How to reach the server (docs/DESIGN.md "Options"): a value that holds no password, built by
+// chained methods that return a changed copy. Two things have no default and make pgConnect
+// fail until they are said: plaintext() (this version cannot encrypt) and a way to log in.
+// Every field is private to this file; the connection reads them through the internal
+// functions at the end.
+
+// no limit, for timeout(), setTimeout() and timeoutOnce(); 0 is refused, for it could mean both
+const NO_LIMIT: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+data PgOptions(private val host: Bytes, private val user: Bytes, private val port: U64,
+  private val database: Bytes, private val settings: Bytes, private val clear: Bool,
+  private val accept: U64, private val connectMs: U64, private val queryMs: U64,
+  private val maxMessage: U64, private val leastIter: U64, private val mostIter: U64,
+  private val nul: Bool, private val cacheN: U64, private val hashMask: U64)
+
+// options for the server at host (a name or an address), logging in as user
+fun pgOptions(host: &Bytes, user: &Bytes): PgOptions {
+  var h = Bytes()
+  h.append(host)
+  var u = Bytes()
+  u.append(user)
+  PgOptions(
+    h,
+    u,
+    5432u64,
+    Bytes(),
+    Bytes(),
+    false,
+    0u64,
+    10000u64,
+    30000u64,
+    16777216u64,
+    4096u64,
+    1000000u64,
+    false,
+    0u64,
+    0xFFFF_FFFF_FFFF_FFFFu64
+  )
+}
+fun PgOptions.port(this, port: U64): PgOptions = this.copy(port = port)
+fun PgOptions.database(this, name: Bytes): PgOptions = this.copy(database = name)
+// every byte can be read and changed on the way
+fun PgOptions.plaintext(this): PgOptions = this.copy(clear = true)
+// the server must prove that it knows the password, and we do
+fun PgOptions.scram(this): PgOptions = this.copy(accept = this.accept | 32u64)
+// the server may let us in without asking for anything
+fun PgOptions.trust(this): PgOptions = this.copy(accept = this.accept | 1u64)
+// the least and the most SCRAM iterations taken from the server: 4096 and 1,000,000 unless said
+fun PgOptions.scramIterations(this, least: U64, most: U64): PgOptions =
+  this.copy(leastIter = least, mostIter = most)
+// a setting of the session, sent with the first message: application_name, search_path,
+// statement_timeout .. client_encoding is always UTF8 and is refused when the connection is made
+fun PgOptions.set(this, name: &Bytes, value: &Bytes): PgOptions {
+  var bad = this.nul
+  for (c in name) { if (c == 0u8) { bad = true } }
+  for (c in value) { if (c == 0u8) { bad = true } }
+  var s = this.settings.share()
+  s.append(name)
+  s.push(0u8)
+  s.append(value)
+  s.push(0u8)
+  this.copy(settings = s, nul = bad)
+}
+// name lookup, connection and login together; 10 s unless said
+fun PgOptions.connectTimeout(this, ms: U64): PgOptions = this.copy(connectMs = ms)
+// how long one query may keep the program waiting for the server, in all; 30 s unless said
+fun PgOptions.timeout(this, ms: U64): PgOptions = this.copy(queryMs = ms)
+// the longest message (a row, mostly) taken from the server; 16 MiB unless said. It must fit the
+// program's heap (`@limits(heap = ..)`, 64 MiB unless said)
+// The statement cache (docs/DESIGN.md "The statement cache"): n entries (at most 4,096; 256 is a good number), off when n is 0, which is
+// the default. A statement that is used a second time is parsed under a name and then run without a Parse. A pooler that says
+// `pgbouncer.pool_mode` transaction with `pgbouncer.max_prepared_statements` 0 turns it off whatever n is.
+fun PgOptions.statementCache(this, n: U64): PgOptions = this.copy(cacheN = n)
+// for the tests of the cache only: the mask applied to the 64-bit hash of a statement's key, to force collisions
+fun PgOptions.cacheHashMask(this, mask: U64): PgOptions = this.copy(hashMask = mask)
+fun PgOptions.maxMessage(this, bytes: U64): PgOptions = this.copy(maxMessage = bytes)
+
+// ---- what the connection reads ---------------------------------------------------------------
+
+// Does b[at, at + n) spell w, letters of either case?
+internal fun sameNoCase(b: &Bytes, at: U64, n: U64, w: &Bytes): Bool {
+  if (n != w.len || at > b.len || n > b.len - at) { return false }
+  for (i in 0u64 until n) {
+    var c = b[at + i]
+    if (c >= 65u8 && c <= 90u8) { c = c + 32u8 }
+    if (c != w[i]) { return false }
+  }
+  true
+}
+
+// Does the settings text (name, zero, value, zero, ..) set `name`?
+internal fun sets(s: &Bytes, name: &Bytes): Bool {
+  var isName = true
+  var start = 0u64
+  for (i in 0u64 until s.len) {
+    if (s[i] == 0u8) {
+      if (isName && sameNoCase(s, start, i - start, name)) { return true }
+      isName = !isName
+      start = i + 1u64
+    }
+  }
+  false
+}
+
+// "" when the options can be used, else why not (a Fail.Config message)
+internal fun optProblem(o: &PgOptions): String {
+  if (!o.clear) {
+    return "this version cannot encrypt: say plaintext() to accept that every byte can be read"
+  }
+  if (o.accept == 0u64) { return "no way to log in: say scram() or trust()" }
+  if (o.host.len == 0u64) { return "no host" }
+  if (o.port == 0u64 || o.port > 65535u64) { return "the port is not 1 to 65535" }
+  if (o.connectMs == 0u64 || o.queryMs == 0u64) {
+    return "0 is not a time limit: use NO_LIMIT for none"
+  }
+  if (o.maxMessage < 1024u64 || o.maxMessage > 0x4000_0000u64) {
+    return "maxMessage is 1024 to 1073741824 bytes"
+  }
+  if (o.leastIter == 0u64 || o.mostIter < o.leastIter || o.mostIter > 2147483647u64) {
+    return "scramIterations: 1 <= least <= most <= 2147483647"
+  }
+  if (o.nul) { return "a setting has a zero byte in its name or value" }
+  if (sets(o.settings, b"client_encoding")) {
+    return "client_encoding is always UTF8 and cannot be set"
+  }
+  ""
+}
+internal fun optHost(o: &PgOptions): Bytes {
+  var b = Bytes()
+  b.append(o.host)
+  b
+}
+internal fun optUser(o: &PgOptions): Bytes {
+  var b = Bytes()
+  b.append(o.user)
+  b
+}
+internal fun optDatabase(o: &PgOptions): Bytes {
+  var b = Bytes()
+  b.append(o.database)
+  b
+}
+// the startup parameters: client_encoding and DateStyle first, then the program's settings
+internal fun optStartup(o: &PgOptions): Bytes {
+  var b = Bytes()
+  b.append(b"client_encoding")
+  b.push(0u8)
+  b.append(b"UTF8")
+  b.push(0u8)
+  b.append(b"DateStyle")
+  b.push(0u8)
+  b.append(b"ISO")
+  b.push(0u8)
+  b.append(o.settings)
+  b
+}
+internal fun optPort(o: &PgOptions): U64 = o.port
+internal fun optAccept(o: &PgOptions): U64 = o.accept
+internal fun optConnectMs(o: &PgOptions): U64 = o.connectMs
+internal fun optQueryMs(o: &PgOptions): U64 = o.queryMs
+internal fun optMaxMessage(o: &PgOptions): U64 = o.maxMessage
+internal fun optCache(o: &PgOptions): U64 = o.cacheN
+internal fun optHashMask(o: &PgOptions): U64 = o.hashMask
+internal fun optLeast(o: &PgOptions): U64 = o.leastIter
+internal fun optMost(o: &PgOptions): U64 = o.mostIter

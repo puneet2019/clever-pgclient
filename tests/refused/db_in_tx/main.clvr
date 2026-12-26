@@ -1,0 +1,10 @@
+package db_in_tx
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  db.transaction(net, clock) { tx, n, c -> db.exec(n, c, b"SELECT 1", params()) }
+  0u8
+}

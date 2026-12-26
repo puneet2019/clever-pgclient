@@ -1,0 +1,155 @@
+package table
+
+// The table of every call in every state (written in this file), against a real
+// PostgreSQL 17 server (tests/pg.sh starts it): six states, four calls (exec stands for
+// query, one, maybe and exec; begin, commit and rollback are in the tx suite). Every cell is made
+// on a connection of its own and checked against the table: what the call returns, which
+// failure err() then names (`-`: not part of the table), whether the connection is open, that
+// a call that "keeps the failure" sent nothing (a counter table is not changed), and that
+// skip() then err() lead out of the state: a query works, or the connection is closed. Exits 1
+// if any cell differs.
+import pgclient.*
+
+data T(val bad: U64, val total: U64)
+
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+
+fun kind(k: Fail): String {
+  if (k == Fail.None) { return "None" }
+  if (k == Fail.Busy) { return "Busy" }
+  if (k == Fail.State) { return "State" }
+  if (k == Fail.Closed) { return "Closed" }
+  if (k == Fail.Server) { return "Server" }
+  if (k == Fail.Decode) { return "Decode" }
+  "other"
+}
+
+fun portOf(args: &Args): U64 {
+  var x = 0u64
+  val p = args.env(b"PGPORT") ?: b"5432"
+  for (c in p) { x = x * 10u64 + (c - 48u8).toU64() }
+  var y = 0u64
+  val cenv = args.env(b"CPG_CACHE") ?: b"0"
+  for (c in cenv) { y = y * 10u64 + (c - 48u8).toU64() }
+  x = x + 65536u64 * y
+  x
+}
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port % 65536u64).plaintext().trust().timeout(3000u64).statementCache(port / 65536u64),
+    b""
+  )
+
+// a connection in state s: 0 idle, 1 result open, 2 failure unseen, 3 failure unseen with a
+// result open, 4 closed with the failure seen, 5 closed with the failure unseen
+fun into(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, s: U64): Pg {
+  var d = open(net, rng, clock, port)
+  if (s == 1u64) {
+    d.query(net, clock, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    d.next(net, clock)
+  }
+  if (s == 2u64) { d.exec(net, clock, b"SELECT no_such", params()) }
+  if (s == 3u64) {
+    d.query(net, clock, b"SELECT g::int8 FROM generate_series(1, 3) g", params())
+    d.next(net, clock)
+    d.text(0u64)
+  }
+  if (s == 4u64 || s == 5u64) {
+    d.exec(net, clock, b"SELECT pg_terminate_backend(pg_backend_pid())", params())
+  }
+  if (s == 4u64) { d.err() }
+  d
+}
+
+fun act(d: &mut Pg, net: &mut Net, clock: &mut Clock, a: U64): Bool {
+  if (a == 0u64) { return d.exec(net, clock, b"INSERT INTO ticks VALUES (1)", params()) }
+  if (a == 1u64) { return d.next(net, clock) }
+  if (a == 2u64) { return d.skip(net, clock) }
+  d.close(net)
+}
+
+fun count(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): I64 {
+  var d = open(net, rng, clock, port)
+  var n = -1i64
+  if (d.one(net, clock, b"SELECT count(*) FROM ticks", params())) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = portOf(args)
+  var d0 = open(net, rng, clock, port)
+  d0.exec(net, clock, b"CREATE TABLE ticks (n int8)", params())
+  d0.close(net)
+  val states = [
+    "idle",
+    "result open",
+    "failure unseen",
+    "failure unseen, result open",
+    "closed, failure seen",
+    "closed, failure unseen"
+  ]
+  val calls = ["exec", "next", "skip", "close"]
+  // the table: the call's result, the failure err() names afterwards (`-`: not in the table), and
+  // whether the connection is open after it
+  val wantRet = [true, false, true, true, false, true, true, false, false, false, false, false,
+    false, false, false, false, false, false, true, true, false, false, false, false]
+  val wantKind =
+    ["None", "State", "None", "None", "Busy", "None", "None", "State", "Server", "Server",
+      "Server", "Server", "Decode", "Decode", "Decode", "Decode", "Closed", "Closed", "-", "-", "Closed",
+      "Closed", "Closed", "Closed"]
+  val wantOpen = [true, true, true, false, true, true, true, false, true, true, true, false, true,
+    true, true, false, false, false, false, false, false, false, false, false]
+  var inserted = 0i64
+  for (s in 0u64 until states.len) {
+    for (a in 0u64 until calls.len) {
+      var d = into(net, rng, clock, port, s)
+      val r = act(d, net, clock, a)
+      val alive = d.alive()
+      val e = d.err()
+      var k = kind(e.kind)
+      val i = s * 4u64 + a
+      val wk = wantKind[i].share()
+      if (wk == "-") { k = "-" }
+      val cell = "$r $k $alive"
+      var good = r == wantRet[i] && k == wk && alive == wantOpen[i]
+      // next() and skip() that end a result leave the connection free for the next statement
+      if ((s == 1u64 || s == 3u64) && (a == 1u64 || a == 2u64) && (s == 3u64 || a == 2u64)) {
+        d.err()
+        if (!d.exec(net, clock, b"SELECT 1", params())) { good = false }
+        d.err()
+      }
+      // the way out: skip(), then err(); then a query works, or the connection is closed
+      d.skip(net, clock)
+      d.err()
+      val works = d.one(net, clock, b"SELECT 42", params()) && d.int8(0u64) == 42i64
+      if (d.alive() != works) { good = false }
+      d.err()
+      if (!d.close(net)) { good = false }
+      if (a == 0u64 && r) { inserted = inserted + 1i64 }
+      t.total = t.total + 1u64
+      if (!good) { t.bad = t.bad + 1u64 }
+      val mark = mark(good)
+      val sn = states[s].share()
+      val cn = calls[a].share()
+      out.println("$mark $sn / $cn: $cell (want ${wantRet[i]} $wk ${wantOpen[i]})")
+    }
+  }
+  // the calls that keep the failure sent nothing: only the idle exec and the result-open ones (close() with a result open is a failure)
+  val rows = count(net, rng, clock, port)
+  t.total = t.total + 1u64
+  if (rows != inserted) { t.bad = t.bad + 1u64 }
+  val m2 = mark(rows == inserted)
+  out.println("$m2 nothing sent by a refused call: $rows rows, $inserted inserts expected")
+  out.println("${t.total} cells, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

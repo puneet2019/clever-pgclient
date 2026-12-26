@@ -1,0 +1,56 @@
+package serieslow
+
+// An ErrorResponse of statement 0 was read WITHOUT its ReadyForQuery and then the session ends (the proxy fi.pl mode f: the error, then a FATAL of its own and the end). The loss of the
+// series belongs to the NEXT statement (place 1), not to the statement that already failed (place 0). The failure that says the loss is asked for in three ways (finish(), exec(), close()).
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun sh(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()} place ${e.query} ran ${e.mayHaveRun}]" } else { "[-]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(3000u64)
+  var cases = 0u64
+  for (kind in 1u64 until 3u64) {
+    for (way in 0u64 until 4u64) {
+      var a = pgConnect(net, rng, clock, px.share().set(b"application_name", b"f"), b"")
+      var q = queries()
+      q.add(b"SELECT 1/0", params())
+      q.add(b"SELECT 2", params())
+      q.add(b"SELECT 3", params())
+      val st = if (kind == 1u64) { a.batch(net, clock, q) } else { a.pipeline(net, clock, q) }
+      var line = "kind $kind way $way: started $st"
+      for (z in 0u64 until 5u64) {
+        val m = a.nextResult(net, clock)
+        val d = if (m) { a.endResult(net, clock) } else { false }
+        val e = a.err()
+        line = "$line; next $m $d ${sh(e)}"
+        if (!m) { break }
+      }
+      var r = false
+      if (way == 0u64) { r = a.finish(net, clock) } else if (way == 1u64) { r = a.exec(
+        net,
+        clock,
+        b"SELECT 1",
+        params()
+      ) } else if (way == 2u64) { r = a.close(net) } else { r = a.rollback(net, clock) }
+      val e2 = a.err()
+      line = "$line; call $r ${sh(e2)}"
+      cases = cases + 1u64
+      out.println(line)
+      a.close(net)
+      a.err()
+    }
+  }
+  out.println("low: $cases cases")
+  0u8
+}

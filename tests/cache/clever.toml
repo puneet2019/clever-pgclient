@@ -1,0 +1,9 @@
+[package]
+name = "cache"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "cache"
+entry = "main.clvr"

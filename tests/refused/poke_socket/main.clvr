@@ -1,0 +1,10 @@
+package poke_socket
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  db.core.h = 7u64
+  0u8
+}

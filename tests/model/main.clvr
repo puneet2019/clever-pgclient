@@ -1,0 +1,639 @@
+package model
+
+// Random API calls against PostgreSQL, compared with a model of the state table and of the data (ok()
+// looks at nothing, and op 17 asks for a misfit after a seen failure). `model SEED STEPS [1]`: with 1 the model
+// takes ok() for looking, as an earlier version of the code did. Transactions: begin, commit, rollback, transaction (six kinds of block)
+// and close with a reconnect are in it, and at the end of the run the table is compared with the model through
+// a second connection. The cache: `model SEED STEPS OKLOOKS CACHE`: with CACHE above 0 the statement cache is on (1, 2 and 3 evict all the time), and
+// ops 24 to 27 are DDL with SELECT *, DISCARD ALL, DEALLOCATE ALL and DEALLOCATE by name. Exits 1 at the first wrong step.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun rnd(s: &mut Array<U64, 1>, n: U64): U64 {
+  var x = s[0]
+  x = x ^ (x << 13u64)
+  x = x ^ (x >> 7u64)
+  x = x ^ (x << 17u64)
+  s[0] = x
+  (x >> 11u64) % n
+}
+// what the model knows. fail: 0 none, else the kind expected; seen; inside: a result is open; id: its
+// tag; next: rows taken; total: rows it has; bad: ends in an error; tx: 0 none 1 open 2 failed;
+// kept: rows committed; mine: rows of the open transaction; ksum, msum: the sums of their ids; tx 3: begun, nothing sent
+data M(val fail: U64, val seen: Bool, val inside: Bool, val id: I64, val taken: I64, val total: I64, val bad: Bool, val tx: U64,
+  val kept: I64, val mine: I64, val width: I64, val ksum: I64, val msum: I64)
+const DECODE: U64 = 1u64
+const SERVER: U64 = 2u64
+const BUSY: U64 = 3u64
+const STATE: U64 = 4u64
+const COUNT: U64 = 5u64
+const CONFIG: U64 = 6u64
+const ABORTED: U64 = 7u64
+fun kindOf(k: Fail): U64 {
+  if (k == Fail.None) { return 0u64 }
+  if (k == Fail.Decode) { return DECODE }
+  if (k == Fail.Server) { return SERVER }
+  if (k == Fail.Busy) { return BUSY }
+  if (k == Fail.State) { return STATE }
+  if (k == Fail.Count) { return COUNT }
+  if (k == Fail.Config) { return CONFIG }
+  if (k == Fail.Aborted) { return ABORTED }
+  99u64
+}
+fun M.blocked(&this): Bool = this.fail != 0u64 && !this.seen
+fun M.failed(&mut this, k: U64) {
+  if (this.fail == 0u64 || this.seen) {
+    this.fail = k
+    this.seen = false
+  }
+}
+// a call that starts something, and sends nothing of its own: may it go on?
+fun M.startRaw(&mut this): Bool {
+  if (this.blocked()) { return false }
+  this.fail = 0u64
+  this.seen = false
+  if (this.inside) {
+    this.failed(BUSY)
+    return false
+  }
+  true
+}
+// a call that sends a statement: BEGIN goes ahead of it when begin() was called
+fun M.start(&mut this): Bool {
+  if (!this.startRaw()) { return false }
+  if (this.tx == 3u64) { this.tx = 1u64 }
+  true
+}
+// three rows with the ids `id`, in the open transaction or on their own
+fun M.add3(&mut this, id: I64) {
+  if (this.tx == 1u64) {
+    this.mine = this.mine + 3i64
+    this.msum = this.msum + 3i64 * id
+  } else {
+    this.kept = this.kept + 3i64
+    this.ksum = this.ksum + 3i64 * id
+  }
+}
+fun M.commitAll(&mut this) {
+  this.kept = this.kept + this.mine
+  this.ksum = this.ksum + this.msum
+  this.mine = 0i64
+  this.msum = 0i64
+  this.tx = 0u64
+}
+fun M.dropAll(&mut this) {
+  this.mine = 0i64
+  this.msum = 0i64
+  this.tx = 0u64
+}
+// the server ran a statement that fails / succeeds
+fun M.err(&mut this) {
+  if (this.tx == 1u64) { this.tx = 2u64 }
+  this.failed(SERVER)
+}
+// the open result was read to its end by the client (not by the program)
+fun M.finish(&mut this) {
+  if (this.inside) {
+    this.inside = false
+    if (this.bad) { this.err() }
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val seed = num(args.bytes(0u64))
+  val steps = num(args.bytes(1u64))
+  val okLooks = num(args.bytes(2u64)) == 1u64
+  val cache = num(args.bytes(3u64))
+  var s: Array<U64, 1> = [seed * 7919u64 + 88172645463325252u64]
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).statementCache(cache)
+  var db = pgConnect(net, rng, clock, o, b"")
+  var ck = pgConnect(net, rng, clock, o, b"")
+  db.exec(net, clock, b"DROP TABLE IF EXISTS m", params())
+  db.exec(net, clock, b"CREATE TABLE m (id int8)", params())
+  db.exec(net, clock, b"DROP TABLE IF EXISTS md", params())
+  db.exec(net, clock, b"CREATE TABLE md (a int8 DEFAULT 5)", params())
+  db.exec(net, clock, b"INSERT INTO md DEFAULT VALUES", params())
+  var mdCols = 1u64
+  if (!db.ok() || !ck.ok()) {
+    out.println(db.err().describe())
+    return 1u8
+  }
+  var m = M(0u64, false, false, 0i64, 0i64, 0i64, false, 0u64, 0i64, 0i64, 0i64, 0i64, 0i64)
+  var wrong = 0u64
+  var rows = 0u64
+  var id = 0i64
+  var counts: Array<U64, 32> = [0; 32]
+  val sel =
+    b"SELECT $1::int8, g::int8, repeat(chr(65 + (($1 + g) % 26)::int), $3::int) FROM generate_series(1, $2) g"
+  val selBad =
+    b"SELECT $1::int8, g::int8, repeat(chr(65 + (($1 + g) % 26)::int), (1 / ($4 - g) * 0 + $3)::int) FROM generate_series(1, $2) g"
+  for (k in 0u64 until steps) {
+    if (wrong > 5u64) { break }
+    var op = rnd(s, 28u64)
+    if (m.fail != 0u64 && m.seen && rnd(s, 3u64) == 0u64) { op = 17u64 }
+    if (m.blocked() && rnd(s, 4u64) != 0u64) { op = 9u64 + rnd(s, 2u64) }
+    if (m.tx == 2u64 && !m.blocked() && !m.inside && rnd(s, 2u64) == 0u64) { op = 14u64 }
+    if (m.inside && !m.blocked() && rnd(s, 2u64) == 0u64) { op = 5u64 }
+    counts[op] = counts[op] + 1u64
+    var good = true
+    var what = ""
+    id = id + 1i64
+    val sizes = [0i64, 1i64, 2i64, 5i64, 63i64, 64i64, 65i64, 130i64, 300i64]
+    val n = sizes[rnd(s, sizes.len)]
+    val ws = [0i64, 3i64, 200i64, 9000i64]
+    val w = if (n < 100i64) { ws[rnd(s, 4u64)] } else { ws[rnd(s, 3u64)] }
+    if (op <= 1u64) {
+      // query, good or failing at row e
+      val bad = rnd(s, 3u64) == 0u64
+      val e = if (n == 0i64) { 1i64 } else { 1i64 + rnd(s, n.truncU64()).checkedI64() }
+      val r =
+        if (bad) { db.query(net, clock, selBad, params().int8(id).int8(n).int8(w).int8(e)) } else {
+          db.query(net, clock, sel, params().int8(id).int8(n).int8(w))
+        }
+      what = "query n=$n w=$w bad=$bad at $e"
+      val st = m.start()
+      if (r != st) { good = false }
+      if (st) {
+        m.inside = true
+        m.id = id
+        m.taken = 0i64
+        m.width = w
+        // in a failed transaction, and when the constant is folded (n = 0 gives no rows), what comes is known
+        if (m.tx == 2u64) {
+          m.total = 0i64
+          m.bad = true
+        } else if (bad && n > 0i64) {
+          m.total = e - 1i64
+          m.bad = true
+        } else {
+          m.total = n
+          m.bad = false
+        }
+      }
+    } else if (op <= 7u64) {
+      // next, up to many times
+      val times = [1u64, 1u64, 3u64, 64u64, 1000u64]
+      val t = times[rnd(s, 5u64)]
+      what = "next up to $t"
+      for (j in 0u64 until t) {
+        val r = db.next(net, clock)
+        var want = false
+        if (m.blocked()) {
+          m.finish()
+        } else if (!m.inside) {
+          m.fail = 0u64
+          m.failed(STATE)
+        } else {
+          m.fail = 0u64
+          m.seen = false
+          if (m.taken < m.total) {
+            m.taken = m.taken + 1i64
+            want = true
+          } else {
+            m.finish()
+          }
+        }
+        if (r != want) {
+          good = false
+          what = "next gave $r"
+          break
+        }
+        if (!r) { break }
+        rows = rows + 1u64
+        val a = db.int8(0u64)
+        val b = db.int8(1u64)
+        val x = db.text(2u64)
+        val c = (65i64 + (m.id + m.taken) % 26i64).truncU64().truncU8()
+        val xu = x.utf8
+        if (a != m.id || b != m.taken || x.len.checkedI64() != m.width || (x.len > 0u64 && (xu[0] != c || xu[xu.len - 1u64] != c))) {
+          good = false
+          what = "row is ($a, $b, ${x.len} bytes), not (${m.id}, ${m.taken}, ${m.width})"
+        }
+        if (rnd(s, 150u64) == 0u64) {
+          if (rnd(s, 2u64) == 0u64) { db.int8(2u64) } else { db.text(7u64) }
+          m.failed(DECODE)
+          break
+        }
+      }
+    } else if (op == 8u64) {
+      what = "skip"
+      val r = db.skip(net, clock)
+      m.finish()
+      if (r != !m.blocked()) { good = false }
+    } else if (op == 9u64) {
+      what = "ok"
+      val r = db.ok()
+      if (r != (m.fail == 0u64)) { good = false }
+      if (okLooks) { m.seen = m.fail != 0u64 }
+    } else if (op == 10u64) {
+      what = "err"
+      val e = db.err()
+      val g = kindOf(e.kind)
+      if (g != m.fail) { good = false }
+      what = "err gave $g"
+      m.seen = m.fail != 0u64
+    } else if (op == 11u64) {
+      // one or maybe with 0, 1, 2 or 65 rows, failing after them now and then
+      val ns = [0i64, 1i64, 1i64, 1i64, 2i64, 65i64]
+      val q = ns[rnd(s, 6u64)]
+      val exact = rnd(s, 2u64) == 0u64
+      val r = if (exact) { db.one(
+        net,
+        clock,
+        sel,
+        params().int8(id).int8(q).int8(w)
+      ) } else { db.maybe(net, clock, sel, params().int8(id).int8(q).int8(w)) }
+      what = "one/maybe $exact of $q rows gave $r"
+      if (m.start()) {
+        if (m.tx == 2u64) {
+          m.err()
+          if (r) { good = false }
+        } else if (q > 1i64 || (q == 0i64 && exact)) {
+          m.failed(COUNT)
+          if (r) { good = false }
+        } else if (r != (q == 1i64)) {
+          good = false
+        }
+        if (r && (db.int8(0u64) != id || db.int8(1u64) != 1i64 || db.text(2u64).len.checkedI64() != w)) { good = false }
+      } else if (r) { good = false }
+    } else if (op == 12u64) {
+      // insert, one or three rows with RETURNING dropped by exec
+      val r = db.exec(
+        net,
+        clock,
+        b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+        params().int8(id)
+      )
+      what = "insert gave $r"
+      val st = m.start()
+      if (st && m.tx == 2u64) { m.err() } else if (st) { m.add3(id) }
+      if (r != (st && m.tx != 2u64)) { good = false }
+      if (r && db.affected() != 3u64) { good = false }
+    } else if (op == 13u64) {
+      // a statement that fails, at Parse, at Bind or at Execute, after it inserted
+      val e = rnd(s, 3u64)
+      val r = if (e == 0u64) { db.exec(
+        net,
+        clock,
+        b"SELECT nosuch",
+        params()
+      ) } else if (e == 1u64) { db.exec(
+        net,
+        clock,
+        b"SELECT $1::uuid",
+        params().text("no")
+      ) } else {
+        db.exec(
+          net,
+          clock,
+          b"WITH x AS (INSERT INTO m SELECT 1 FROM generate_series(1, 5) RETURNING id) SELECT 1 / (count(*) - 5) FROM x",
+          params()
+        )
+      }
+      what = "failing statement gave $r"
+      if (r) { good = false }
+      if (m.start()) { m.err() }
+    } else if (op == 14u64 || op == 15u64) {
+      val z = rnd(s, 3u64)
+      what = "transaction word $z"
+      val r = if (z == 0u64) { db.exec(
+        net,
+        clock,
+        b"BEGIN",
+        params()
+      ) } else if (z == 1u64) { db.exec(
+        net,
+        clock,
+        b"COMMIT",
+        params()
+      ) } else { db.exec(net, clock, b"ROLLBACK", params()) }
+      val st = m.start()
+      if (!st) { if (r) { good = false } } else if (z == 0u64) {
+        if (m.tx == 2u64) {
+          m.err()
+          if (r) { good = false }
+        } else {
+          if (!r) { good = false }
+          m.tx = 1u64
+        }
+      } else if (z == 1u64 && m.tx == 2u64) {
+        // COMMIT of a failed transaction: the server rolls it back, and that is Aborted
+        if (r) { good = false }
+        m.failed(ABORTED)
+        m.dropAll()
+      } else {
+        if (!r) { good = false }
+        if (z == 1u64 && m.tx == 1u64) { m.commitAll() } else { m.dropAll() }
+      }
+    } else if (op == 17u64) {
+      // a misfit, whatever was looked at before: a new failure, or the one that is still unseen
+      val which = rnd(s, 3u64)
+      what = "misfit $which"
+      if (which == 0u64) {
+        db.text(9u64)
+      } else if (which == 1u64) {
+        db.int8(9u64)
+      } else {
+        db.lend(9u64) { b -> good = false }
+      }
+      m.failed(DECODE)
+    } else if (op == 18u64) {
+      // begin(): no I/O
+      val r = db.begin()
+      what = "begin gave $r"
+      val st = m.startRaw()
+      if (!st) {
+        if (r) { good = false }
+      } else if (m.tx != 0u64) {
+        m.failed(STATE)
+        if (r) { good = false }
+      } else {
+        m.tx = 3u64
+        if (!r) { good = false }
+      }
+    } else if (op == 19u64) {
+      // commit()
+      val r = db.commit(net, clock)
+      what = "commit gave $r"
+      val st = m.startRaw()
+      if (!st) {
+        if (r) { good = false }
+      } else if (m.tx == 0u64) {
+        m.failed(STATE)
+        if (r) { good = false }
+      } else if (m.tx == 3u64) {
+        m.tx = 0u64
+        if (!r) { good = false }
+      } else if (m.tx == 1u64) {
+        m.commitAll()
+        if (!r) { good = false }
+      } else {
+        m.failed(ABORTED)
+        m.dropAll()
+        if (r) { good = false }
+      }
+    } else if (op == 20u64) {
+      // rollback(): leads out of every state; an unseen failure stays, and an open result is dropped
+      val r = db.rollback(net, clock)
+      what = "rollback gave $r"
+      m.finish()
+      if (!m.blocked()) {
+        m.fail = 0u64
+        m.seen = false
+      }
+      m.dropAll()
+      if (!r) { good = false }
+    } else if (op == 21u64) {
+      // transaction() with a block of one of seven kinds
+      val z = rnd(s, 7u64)
+      what = "transaction block $z"
+      var ran = 0u64
+      var inner = true
+      val r = db.transaction(net, clock) { tx, n, c ->
+          ran = 1u64
+        if (z == 0u64) {
+          inner = tx.exec(
+            n,
+            c,
+            b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+            params().int8(id)
+          )
+          true
+        } else if (z == 1u64) {
+          tx.exec(
+            n,
+            c,
+            b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+            params().int8(id)
+          )
+          false
+        } else if (z == 2u64) {
+          tx.exec(
+            n,
+            c,
+            b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+            params().int8(id)
+          )
+          tx.exec(n, c, b"SELECT nosuch", params())
+          true
+        } else if (z == 3u64) {
+          tx.exec(
+            n,
+            c,
+            b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+            params().int8(id)
+          )
+          tx.exec(n, c, b"SELECT nosuch", params())
+          tx.err()
+          true
+        } else if (z == 4u64) {
+          tx.exec(
+            n,
+            c,
+            b"INSERT INTO m SELECT $1 FROM generate_series(1, 3) RETURNING id",
+            params().int8(id)
+          )
+          tx.exec(n, c, b"COMMIT", params())
+          true
+        } else if (z == 5u64) {
+          tx.query(n, c, b"SELECT g FROM generate_series(1, 5) g", params())
+          tx.next(n, c)
+          true
+        } else {
+          tx.begin()
+        }
+      }
+      val st = m.startRaw()
+      if (!st || m.tx != 0u64) {
+        // begin() refused it: the block did not run
+        if (r || ran != 0u64) { good = false }
+        if (st) { m.failed(STATE) }
+      } else {
+        m.tx = 1u64
+        if (ran != 1u64) { good = false }
+        if (z == 0u64) {
+          m.add3(id)
+          m.commitAll()
+          if (!r || !inner) { good = false }
+        } else if (z == 1u64) {
+          m.dropAll()
+          if (r) { good = false }
+        } else if (z == 2u64) {
+          m.dropAll()
+          m.failed(SERVER)
+          if (r) { good = false }
+        } else if (z == 3u64) {
+          m.dropAll()
+          m.failed(ABORTED)
+          if (r) { good = false }
+        } else if (z == 4u64) {
+          m.add3(id)
+          m.commitAll()
+          m.failed(STATE)
+          if (r) { good = false }
+        } else if (z == 5u64) {
+          m.dropAll()
+          m.failed(STATE)
+          if (r) { good = false }
+        } else {
+          m.dropAll()
+          m.failed(STATE)
+          if (r) { good = false }
+        }
+      }
+    } else if (op == 22u64 || op == 23u64) {
+      // close(), and a new connection: what a closed session leaves is rolled back
+      val r = db.close(net)
+      what = "close gave $r"
+      val wantClose = !m.blocked() && !m.inside && m.tx != 1u64 && m.tx != 2u64
+      if (r != wantClose) { good = false }
+      if (db.alive()) { good = false }
+      db = pgConnect(net, rng, clock, o, b"")
+      m.fail = 0u64
+      m.seen = false
+      m.inside = false
+      m.dropAll()
+    } else if (op == 24u64) {
+      // DDL on a table whose rows the program reads with SELECT *: the cached statement must give the new shape, never the old
+      if (m.tx == 0u64 && !m.blocked() && !m.inside) {
+        val r0 = if (mdCols == 1u64) { db.exec(
+          net,
+          clock,
+          b"ALTER TABLE md ADD COLUMN x int8 DEFAULT 9",
+          params()
+        ) } else {
+          db.exec(net, clock, b"ALTER TABLE md DROP COLUMN x", params())
+        }
+        m.start()
+        if (!r0) { good = false }
+        mdCols = if (mdCols == 1u64) { 2u64 } else { 1u64 }
+        val r1 = db.one(net, clock, b"SELECT * FROM md", params())
+        val st1 = m.start()
+        what = "ddl, then select * gave $r1 ($mdCols columns)"
+        if (!r1 || !st1 || db.int8(0u64) != 5i64 || (mdCols == 2u64 && db.int8(1u64) != 9i64) || !db.ok()) { good = false }
+      } else {
+        what = "ok (ddl skipped)"
+        val r = db.ok()
+        if (r != (m.fail == 0u64)) { good = false }
+      }
+    } else if (op == 25u64 || op == 26u64) {
+      // DISCARD ALL (not in a transaction block) and DEALLOCATE ALL empty the server's prepared statements: the client forgets its entries
+      val r = if (op == 25u64) { db.exec(
+        net,
+        clock,
+        b"DISCARD ALL",
+        params()
+      ) } else { db.exec(net, clock, b"DEALLOCATE ALL", params()) }
+      what = "discard or deallocate all gave $r"
+      val st = m.start()
+      if (!st) {
+        if (r) { good = false }
+      } else if (m.tx == 2u64 || (op == 25u64 && m.tx == 1u64)) {
+        m.err()
+        if (r) { good = false }
+      } else if (!r) {
+        good = false
+      }
+    } else if (op == 27u64) {
+      // DEALLOCATE by name of one of the connection's own cached statements
+      val q = db.maybe(
+        net,
+        clock,
+        b"SELECT name FROM pg_prepared_statements WHERE name ~ '^c[0-9a-f]{16}_' LIMIT 1",
+        params()
+      )
+      val st = m.start()
+      what = "deallocate by name: query gave $q"
+      if (!st) {
+        if (q) { good = false }
+      } else if (m.tx == 2u64) {
+        m.err()
+        if (q) { good = false }
+      } else {
+        if (!db.ok()) { good = false }
+        if (q) {
+          val nm = db.text(0u64)
+          val r = db.exec(net, clock, "DEALLOCATE $nm".utf8, params())
+          m.start()
+          if (!r) { good = false }
+          // the client's entry for that name is stale now; inside a transaction its use would be 26000 (not repeated, by design: the
+          // wire and live tests have that case), so the model has the server forget all of them at once
+          val r2 = db.exec(net, clock, b"DEALLOCATE ALL", params())
+          m.start()
+          if (!r2) { good = false }
+        }
+      }
+    } else {
+      // each, with a misfit in it now and then; the row's own number checked
+      val miss = rnd(s, 4u64) == 0u64
+      var seen = 0i64
+      var fine = true
+      val r = db.each(net, clock, sel, params().int8(id).int8(n).int8(3i64)) { row ->
+          seen = seen + 1i64
+        if (row.int8(0u64) != id || row.int8(1u64) != seen) { fine = false }
+        if (miss && seen == 2i64) { row.int4(1u64) }
+      }
+      what = "each of $n gave $r after $seen"
+      if (!fine) { good = false }
+      if (m.start()) {
+        if (m.tx == 2u64) {
+          m.err()
+          if (r) { good = false }
+        } else if (miss && n >= 2i64) {
+          m.failed(DECODE)
+          if (r || seen != 2i64) { good = false }
+        } else if (!r || seen != n) { good = false }
+      } else if (r || seen != 0i64) { good = false }
+    }
+    if (!db.alive()) { good = false }
+    if (!m.inside) {
+      val t = db.status()
+      if ((t == Tx.Open) != (m.tx == 1u64 || m.tx == 3u64) || (t == Tx.Failed) != (m.tx == 2u64)) {
+        good = false
+        what = "$what; status differs, the model says ${m.tx}"
+      }
+    }
+    if (k % 50u64 == 0u64 && !m.inside) {
+      ck.one(net, clock, b"SELECT count(*), coalesce(sum(id), 0)::int8 FROM m", params())
+      val c = ck.int8(0u64)
+      val sm = ck.int8(1u64)
+      if (c != m.kept || sm != m.ksum || !ck.ok()) {
+        good = false
+        what = "$what; table has $c rows, sum $sm, the model ${m.kept}, ${m.ksum}"
+      }
+    }
+    if (!good) {
+      wrong = wrong + 1u64
+      val al = db.alive()
+      out.println("WRONG seed $seed step $k op $op: $what; model fail=${m.fail} seen=${m.seen} inside=${m.inside} tx=${m.tx}, alive=$al ${db.err().describe()}")
+      break
+    }
+  }
+  var cs = ""
+  for (i in 0u64 until 28u64) { cs = "$cs ${counts[i]}" }
+  // the end of the run: what the second connection finds after the first has closed (a transaction open at
+  // the end is rolled back) is what the model says
+  db.err()
+  db.close(net)
+  if (wrong == 0u64) {
+    ck.one(net, clock, b"SELECT count(*), coalesce(sum(id), 0)::int8 FROM m", params())
+    val c = ck.int8(0u64)
+    val sm = ck.int8(1u64)
+    if (c != m.kept || sm != m.ksum || !ck.ok()) {
+      wrong = wrong + 1u64
+      out.println("WRONG seed $seed at the end: table has $c rows, sum $sm, the model ${m.kept}, ${m.ksum}")
+    }
+  }
+  out.println("seed $seed: $rows rows checked, $wrong wrong, calls by kind$cs")
+  ck.close(net)
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

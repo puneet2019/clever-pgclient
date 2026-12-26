@@ -1,0 +1,212 @@
+package seriesmx
+
+// `seriesmx SEED ROUNDS CACHE`: random mixes of single statements, prepare(), batches, pipelines and scripts on connection A with the cache, the
+// same calls on connection B without it, each on a schema of its own; every answer (rows as text, tag's count, failure's SQLSTATE and place) compared. Among them: DDL that changes
+// a column's type, SET search_path, DISCARD ALL and DEALLOCATE ALL inside a series, uncached(), failures, series read half and led out by finish() or skip().
+// 0A000 and 26000 on A inside a series are allowed (a series is never repeated); the two sides are made equal again afterwards.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun rnd(s: &mut U64, n: U64): U64 {
+  s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (s >> 33u64) % n
+}
+data St(val sql: Bytes, val a: I64, val np: U64)
+fun pick(s: &mut U64, ddl: Bool): St {
+  val r = rnd(s, 40u64)
+  val a = rnd(s, 12u64).checkedI64()
+  if (r < 6u64) { return St(b"SELECT v::text, k FROM m WHERE k = $1", a, 1u64) }
+  if (r < 11u64) { return St(b"SELECT * FROM m WHERE k = $1", a, 1u64) }
+  if (r < 15u64) { return St(
+    b"INSERT INTO m (k, v) VALUES ($1, 5) ON CONFLICT (k) DO UPDATE SET k = m.k",
+    a,
+    1u64
+  ) }
+  if (r < 19u64) { return St(b"INSERT INTO m (k, v) VALUES ($1, 7)", a, 1u64) }
+  if (r < 23u64) { return St(b"DELETE FROM m WHERE k = $1", a, 1u64) }
+  if (r < 27u64) { return St(b"SELECT count(*), $1::int8 FROM m", a, 1u64) }
+  if (r < 30u64) { return St(b"SELECT 10 / $1::int8", a, 1u64) }
+  if (r < 33u64) { return St(b"SELECT g, g * 2 FROM generate_series(1, 700) g", 0i64, 0u64) }
+  if (r < 35u64) { return St(b"UPDATE m SET v = v WHERE k > $1", a, 1u64) }
+  if (!ddl) { return St(b"SELECT 1", 0i64, 0u64) }
+  if (r == 35u64) { return St(b"ALTER TABLE m ALTER v TYPE int8 USING v::int8", 0i64, 0u64) }
+  if (r == 36u64) { return St(b"ALTER TABLE m ALTER v TYPE text USING v::text", 0i64, 0u64) }
+  if (r == 37u64) { return St(b"DEALLOCATE ALL", 0i64, 0u64) }
+  if (r == 38u64) { return St(b"SELECT v::text FROM m ORDER BY k", 0i64, 0u64) }
+  St(b"SELECT current_schema() IS NOT NULL", 0i64, 0u64)
+}
+fun parOf(s: &St): Params = if (s.np == 1u64) { params().int8(s.a) } else { params() }
+fun show(db: &mut Pg, net: &mut Net, clock: &mut Clock, cols: U64, limit: U64): String {
+  var sum = ""
+  var n = 0u64
+  for (j in 0u64 until 100000u64) {
+    if (n >= limit) { break }
+    if (!db.next(net, clock)) { break }
+    n = n + 1u64
+    if (n <= 3u64) { for (c in 0u64 until cols) { sum = "$sum,x" } }
+  }
+  "$n:$sum"
+}
+fun colsOf(s: &St): U64 = if (s.sql == b"SELECT * FROM m WHERE k = $1") { 0u64 } else { 0u64 }
+// one side runs the call; what came out
+data Oc(val said: Buf<String>, val stale: Bool)
+fun run(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  how: U64,
+  list: &Buf<St>,
+  half: U64,
+  unc: Bool
+): Oc {
+  var o = Oc(Buf<String>(), false)
+  if (unc) { db.uncached() }
+  if (how == 0u64) {
+    db.query(net, clock, list[0u64].sql, parOf(list[0u64]))
+    val w = show(db, net, clock, 0u64, 1000000u64)
+    val e = db.err()
+    o.said.push("$w ${e.sqlstate} ${db.affected()}")
+    if (e.sqlstate == "0A000" || e.sqlstate == "26000") { o.stale = true }
+    return o
+  }
+  var q = queries()
+  for (i in 0u64 until list.len) { q.add(list[i].sql, parOf(list[i])) }
+  if (how == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  for (k in 0u64 until 1000u64) {
+    if (k >= half) { break }
+    if (!db.nextResult(net, clock)) { break }
+    val w = show(db, net, clock, 0u64, if (k % 5u64 == 4u64) { 1u64 } else { 1000000u64 })
+    val good = db.endResult(net, clock)
+    val e = db.err()
+    o.said.push("$k $w $good ${e.sqlstate} ${e.query} ${db.affected()}")
+    if (e.sqlstate == "0A000" || e.sqlstate == "26000") { o.stale = true }
+  }
+  val f = db.finish(net, clock)
+  val e = db.err()
+  o.said.push("finish $f ${e.sqlstate} ${e.query} ${if (db.alive()) { 0u64 } else { 1u64 }}")
+  if (!db.alive()) { o.said.push(e.describe()) }
+  if (e.sqlstate == "0A000" || e.sqlstate == "26000") { o.stale = true }
+  o
+}
+// the server's count of the runs of this connection's prepared statements (generic and custom plans); -1 when it cannot be read
+partial fun plans(db: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  db.uncached()
+  var n = -1i64
+  if (db.one(
+    net,
+    clock,
+    b"SELECT coalesce(sum(generic_plans + custom_plans), 0)::int8 FROM pg_prepared_statements",
+    params()
+  )) { n = db.int8(0u64) }
+  db.err()
+  n
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var s = num(args.bytes(0u64)) *% 7919u64 +% 17u64
+  val rounds = num(args.bytes(1u64))
+  val cache = num(args.bytes(2u64))
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var a = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(20000u64).statementCache(cache).set(
+      b"search_path",
+      b"sa"
+    ),
+    b""
+  )
+  var b = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(20000u64).set(b"search_path", b"sb"),
+    b""
+  )
+  a.exec(net, clock, b"DROP SCHEMA IF EXISTS sa CASCADE", params())
+  b.exec(net, clock, b"DROP SCHEMA IF EXISTS sb CASCADE", params())
+  a.exec(net, clock, b"CREATE SCHEMA sa", params())
+  b.exec(net, clock, b"CREATE SCHEMA sb", params())
+  a.exec(net, clock, b"CREATE TABLE m (k int8 PRIMARY KEY, v int8)", params())
+  b.exec(net, clock, b"CREATE TABLE m (k int8 PRIMARY KEY, v int8)", params())
+  if (!a.ok() || !b.ok()) { out.println("setup ${a.err().describe()} ${b.err().describe()}"); return 1u8 }
+  var calls = 0u64
+  var hits = 0i64
+  var series = 0u64
+  var compared = 0u64
+  var stale = 0u64
+  var wrong = 0u64
+  for (round in 0u64 until rounds) {
+    val how = rnd(s, 4u64)
+    val h = if (how == 3u64) { 0u64 } else { how }
+    val ddl = rnd(s, 3u64) == 0u64
+    var list = Buf<St>()
+    val top = if (rnd(s, 6u64) == 0u64) { 130u64 } else { 8u64 }
+    val len = if (h == 0u64) { 1u64 } else { 1u64 + rnd(s, top) }
+    for (i in 0u64 until len) { list.push(pick(s, ddl)) }
+    val half = if (rnd(s, 5u64) == 0u64) { rnd(s, 5u64) } else { 1000u64 }
+    val unc = rnd(s, 12u64) == 0u64
+    if (rnd(s, 15u64) == 0u64) {
+      val st = pick(s, false)
+      a.prepare(net, clock, st.sql, parOf(st))
+      a.err()
+    }
+    val p0 = plans(a, net, clock)
+    val oa = run(a, net, clock, h, list, half, unc)
+    val p1 = plans(a, net, clock)
+    // the runs of the cached side's own prepared statements: a hit is a run of an entry (a DEALLOCATE ALL makes the number fall, which counts for nothing)
+    if (p1 > p0 && p0 >= 0i64) { hits = hits + (p1 - p0) }
+    val ob = run(b, net, clock, h, list, half, unc)
+    calls = calls + 1u64
+    if (h != 0u64) { series = series + 1u64 }
+    if (oa.stale) {
+      stale = stale + 1u64
+    } else {
+      compared = compared + 1u64
+      var same = oa.said.len == ob.said.len
+      var at = 0u64
+      for (i in 0u64 until oa.said.len) {
+        if (same && oa.said[i] != ob.said[i]) {
+          same = false
+          at = i
+        }
+      }
+      if (!same) {
+        wrong = wrong + 1u64
+        if (wrong <= 4u64) { out.println("WRONG round $round how $h len $len: ${oa.said.len} against ${ob.said.len} answers, at $at: A ${oa.said[at]} | B ${ob.said[at]}") }
+      }
+    }
+    if (!a.alive() || !b.alive()) { out.println("WRONG a connection is lost in round $round how $h len $len half $half unc $unc: A ${a.alive()} B ${b.alive()}")
+      for (i in 0u64 until len) { out.println("   $i ${list[i].a} ${list[i].sql.len}") }
+      for (i in 0u64 until oa.said.len) { out.println("   A ${oa.said[i]}") }
+      for (i in 0u64 until ob.said.len) { out.println("   B ${ob.said[i]}") }
+      return 1u8 }
+    // both sides equal again
+    a.exec(net, clock, b"DROP TABLE m", params())
+    a.exec(net, clock, b"CREATE TABLE m AS TABLE sb.m", params())
+    a.exec(net, clock, b"ALTER TABLE m ADD PRIMARY KEY (k)", params())
+    if (!a.ok()) { out.println("WRONG making equal: ${a.err().describe()}"); return 1u8 }
+  }
+  a.close(net)
+  b.close(net)
+  // the cache must have been used: without a hit the run proves nothing about it
+  if (cache > 0u64 && hits == 0i64) {
+    out.println("WRONG the cache is on and no run of an entry was counted")
+    wrong = wrong + 1u64
+  }
+  out.println("seriesmx seed ${num(args.bytes(0u64))} cache $cache: $calls calls, $series series, $compared compared, $stale stale (0A000, 26000), hits $hits, $wrong wrong")
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

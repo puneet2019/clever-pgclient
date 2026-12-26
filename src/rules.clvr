@@ -1,0 +1,402 @@
+package pgclient
+
+// The rules that need no I/O, each a function a law can speak about (laws.clvr): what a call
+// that starts something meets (docs/DESIGN.md "State"), whether a statement may have run, how
+// much of a time limit is left, which SCRAM iteration counts are taken, how many rows are read
+// at once. Nothing here touches the network, the clock or a connection.
+
+// ---- may it have run -------------------------------------------------------------------------
+
+// May the statement have taken effect? Only a certain "no" is false.
+// sent: the last byte of its Execute left. reported: the server gave an error and then
+// ReadyForQuery. early: the failed step is Parse, Bind or Describe. before: another statement of
+// the flight had completed. block: a transaction was open, or BEGIN went ahead of it. plain: its
+// first word is SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES or TABLE.
+internal fun mayRun(sent: Bool, reported: Bool, early: Bool, before: Bool, block: Bool,
+  plain: Bool): Bool =
+  sent && !(block && (reported || plain)) && !(reported && !before && (early || plain))
+
+// the letter in capitals
+internal fun upper(b: U8): U8 = if (b >= 97u8 && b <= 122u8) { b -% 32u8 } else { b }
+
+// Where the statement begins in s: after white space (space, tab, newline, return, vertical tab, form
+// feed), `;`, `--` to the end of the line and comments `/* */` that may nest, as the server reads
+// them. An unterminated comment runs to the end: the result is s.len. Every pass of the loop takes
+// at least one byte, so s.len passes are enough.
+internal fun statementAt(s: &Bytes): U64 = skipFrom(s, 0u64)
+
+// the same from position i0: where the next word begins
+internal fun skipFrom(s: &Bytes, i0: U64): U64 {
+  var i = i0
+  var depth = 0u64
+  var line = false
+  for (k in 0u64 until s.len) {
+    if (i >= s.len) { break }
+    val c = s[i]
+    val more = i + 1u64 < s.len
+    if (line) {
+      if (c == 10u8 || c == 13u8) { line = false }
+      i = i + 1u64
+    } else if (depth > 0u64) {
+      if (c == 42u8 && more && s[i + 1u64] == 47u8) {
+        depth = depth - 1u64
+        i = i + 2u64
+      } else if (c == 47u8 && more && s[i + 1u64] == 42u8) {
+        depth = depth + 1u64
+        i = i + 2u64
+      } else {
+        i = i + 1u64
+      }
+    } else if (c == 32u8 || (c >= 9u8 && c <= 13u8) || c == 59u8) {
+      i = i + 1u64
+    } else if (c == 45u8 && more && s[i + 1u64] == 45u8) {
+      line = true
+      i = i + 2u64
+    } else if (c == 47u8 && more && s[i + 1u64] == 42u8) {
+      depth = 1u64
+      i = i + 2u64
+    } else {
+      break
+    }
+  }
+  i
+}
+
+// Is the first word of s (after white space, `;` and comments: statementAt) w, a word in capitals,
+// and not the start of a longer one?
+internal fun firstWord(s: &Bytes, w: &Bytes): Bool = wordAt(s, statementAt(s), w) != NO_WORD
+
+internal const NO_WORD: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Is the word w (in capitals) at s[i ..] and not the start of a longer one? Where it ends, or NO_WORD.
+internal fun wordAt(s: &Bytes, i: U64, w: &Bytes): U64 {
+  if (i > s.len || w.len > s.len - i) { return NO_WORD }
+  for (k in 0u64 until w.len) {
+    if (upper(s[i + k]) != w[k]) { return NO_WORD }
+  }
+  if (i + w.len == s.len) { return i + w.len }
+  val c = upper(s[i + w.len])
+  if (!(c >= 65u8 && c <= 90u8) && c != 95u8 && !(c >= 48u8 && c <= 57u8)) { i + w.len } else { NO_WORD }
+}
+
+// Does the statement end the transaction it runs in, when it works? COMMIT, END, ABORT, ROLLBACK
+// (not ROLLBACK TO, which goes back to a savepoint and goes on, however it is spelled: ROLLBACK [WORK |
+// TRANSACTION] TO [SAVEPOINT] name) and PREPARE TRANSACTION. With AND CHAIN a new transaction
+// follows at once: the text says that it was ended, the state of the server does not.
+internal fun endsTx(s: &Bytes): Bool {
+  val i = statementAt(s)
+  // COMMIT PREPARED and ROLLBACK PREPARED finish another session's prepared transaction: no transaction of ours ends, and an effect is kept
+  // (COMMIT PREPARED taken for a COMMIT would give the same answer everywhere, since it cannot run inside a transaction; the word is kept apart so that commitWord() means: ends OUR transaction)
+  val c1 = wordAt(s, i, b"COMMIT")
+  val r1 = wordAt(s, i, b"ROLLBACK")
+  val af = if (c1 != NO_WORD) { c1 } else { r1 }
+  if (af != NO_WORD && wordAt(s, skipFrom(s, af), b"PREPARED") != NO_WORD) { return false }
+  if (firstWord(s, b"COMMIT") || firstWord(s, b"END") || firstWord(s, b"ABORT")) { return true }
+  if (firstWord(s, b"PREPARE")) {
+    return wordAt(s, skipFrom(s, wordAt(s, i, b"PREPARE")), b"TRANSACTION") != NO_WORD
+  }
+  val r = wordAt(s, i, b"ROLLBACK")
+  if (r == NO_WORD) { return false }
+  var j = skipFrom(s, r)
+  val w = wordAt(s, j, b"WORK")
+  if (w != NO_WORD) {
+    j = skipFrom(s, w)
+  } else {
+    val t = wordAt(s, j, b"TRANSACTION")
+    if (t != NO_WORD) { j = skipFrom(s, t) }
+  }
+  wordAt(s, j, b"TO") == NO_WORD
+}
+
+// Transaction control is never an entry of the statement cache (a server or pooler that lost it would fail every later transaction):
+// whatever endsTx says, and BEGIN, START, SAVEPOINT, RELEASE, ROLLBACK (also TO), PREPARE TRANSACTION, with comments and spaces in front.
+internal fun txControl(s: &Bytes): Bool =
+  endsTx(s) || firstWord(s, b"BEGIN") || firstWord(s, b"START") || firstWord(s, b"SAVEPOINT") ||
+  firstWord(s, b"RELEASE") ||
+  firstWord(s, b"ROLLBACK") || firstWord(s, b"COMMIT") || firstWord(s, b"END") ||
+  firstWord(s, b"ABORT") || firstWord(s, b"PREPARE")
+
+// Has the Execute of a flight left? For a COMMIT any byte that left counts: the end of the stream may
+// have come before or after the server's own decision, and a commit that may have been taken is
+// never run again.
+internal fun executeSent(isCommit: Bool, flight: U64, pushed: U64): Bool =
+  if (isCommit) { pushed > 0u64 } else { flight >= 5u64 && pushed >= flight - 5u64 }
+
+// Is the statement one that cannot commit by itself?
+internal fun plainWord(s: &Bytes): Bool =
+  firstWord(s, b"SELECT") || firstWord(s, b"INSERT") || firstWord(s, b"UPDATE") ||
+  firstWord(s, b"DELETE") || firstWord(s, b"MERGE") || firstWord(s, b"WITH") ||
+  firstWord(s, b"VALUES") || firstWord(s, b"TABLE")
+
+// ---- the end of a result and of a series (the rule by positive evidence) -------------
+
+// A result ends well only where the parser has read its end, and no failure came with it.
+internal fun resultWell(ended: Bool, failed: Bool): Bool = ended && !failed
+// A series ends well only when its last ReadyForQuery was read and parsed, every statement has its answer, and the server did not fail a batch or a script as a whole.
+internal fun seriesWell(ready: Bool, answered: Bool, wholeFailed: Bool): Bool =
+  ready && answered && !wholeFailed
+
+// ---- what a series may have kept: ONE function over the facts of each statement ---------------
+
+// mayHaveRun of a series is false only with positive evidence that nothing was kept: nothing of an Execute (or of the script) has left; or the server answered every statement that left and each is an
+// error, or ran inside a transaction that was undone or is still open (the loss undoes it); or a batch or script whose implicit transaction the server failed, with no COMMIT-like end before. Everything
+// else is true. The facts of a statement: its class, `inside` (an explicit transaction is open before it), and its outcome. The state: `work` (done in the transaction that is open, an implicit one of a
+// batch or script or an explicit one, and not committed) and `kept` (kept, or perhaps kept).
+// class of a statement by its text: 0 plain, 1 not plain (a CALL, DO, CREATE INDEX CONCURRENTLY ..: it may commit by itself), 2 ends a transaction by COMMIT (PREPARE TRANSACTION too), 3 ends it by
+// ROLLBACK, 4 begins one. outcome: 0 worked (its tag was read), 1 an error of the server, 2 left, no answer.
+internal fun stmtClass(s: &Bytes): U64 =
+  if (beginWord(s)) { 4u64 } else if (commitWord(s)) { 2u64 } else if (rollbackEnds(s)) { 3u64 } else if (plainWord(s)) { 0u64 } else { 1u64 }
+
+// A block has ended when its end was seen in either way: the tag of an ending statement (tagEnds), or a ReadyForQuery that says outside while a block was open (not now); an ErrorResponse is no evidence (COMMIT foo leaves the block open). Counted
+// once by the callers: after the first sight `was` is false. The single flight and the series use this one function.
+internal fun blockEnded(was: Bool, now: Bool, tagEnds: Bool): Bool = was && (!now || tagEnds)
+
+// Did a turn of a loop make progress? The deltas of one turn: bytes parsed, received, sent, and waits on the clock. A turn with none of them is no progress; NO_PROGRESS_MAX of them in a row end the call.
+internal fun madeProgress(parsed: U64, received: U64, sent: U64, waited: U64): Bool =
+  parsed > 0u64 || received > 0u64 || sent > 0u64 || waited > 0u64
+
+// Does a wait count as work? Only when it really waited: the clock moved by a millisecond or more across it. A wait that returns at once counts for nothing; the bytes that made it return are counted by the receive and the send.
+internal fun waitCounts(ns: U64): Bool = ns >= 1000000u64
+
+// `kept` after one statement. pipeline: each statement has its Sync, so outside a transaction it commits by itself.
+internal fun keptAfter(pipeline: Bool, inside: Bool, kept: Bool, cls: U64, outcome: U64): Bool =
+  kept || (if (outcome == 1u64) {
+    cls == 1u64 && !inside
+  } else if (cls == 2u64) {
+    true
+  } else if (cls == 3u64 || cls == 4u64 || inside) {
+    false
+  } else {
+    pipeline || cls == 1u64
+  })
+
+// (if a ROLLBACK did not leave the work undone this would only make mayHaveRun true more often than needed: the safe side; the server's table, tests/tagtable, says it does)
+// `work` after one statement: an error, a COMMIT and a ROLLBACK leave nothing uncommitted; BEGIN changes nothing; any other statement adds to it
+internal fun workAfter(work: Bool, cls: U64, outcome: U64): Bool =
+  if (outcome == 1u64 || cls == 2u64 || cls == 3u64) { false } else if (cls == 4u64) { work } else { true }
+
+// at the end of an implicit transaction (the ReadyForQuery of a batch or script that says idle, or the Sync that has left): what was done in it is committed
+internal fun keptEnd(inside: Bool, work: Bool, kept: Bool): Bool = kept || (work && !inside)
+
+// ---- which calls start -----------------------------------------------------------------------
+
+// What a call that starts something meets: 0 go on, 1 the unseen failure stays, 2 Closed, 3 Busy.
+// alive: the socket is open. inside: a result was started and next() has not returned false.
+internal fun meets(unseen: Bool, alive: Bool, inside: Bool): U64 =
+  if (unseen) { 1u64 } else if (!alive) { 2u64 } else if (inside) { 3u64 } else { 0u64 }
+
+// ---- time ------------------------------------------------------------------------------------
+
+internal const NS_PER_MS: U64 = 1000000u64
+internal const MS_CAP: U64 = 1000000000000u64      // longer limits are cut to this (31 years)
+
+// a limit in milliseconds as nanoseconds; NO_LIMIT stays
+internal fun limitNs(ms: U64): U64 =
+  if (ms == NO_LIMIT) { NO_LIMIT } else if (ms > MS_CAP) { MS_CAP * NS_PER_MS } else {
+    ms * NS_PER_MS
+  }
+
+// what is left of a limit after `spent` nanoseconds
+internal fun leftNs(limit: U64, spent: U64): U64 =
+  if (limit == NO_LIMIT) { NO_LIMIT } else if (spent >= limit) { 0u64 } else { limit - spent }
+
+// milliseconds to wait for `left` nanoseconds: rounded up, so that a time that is left is never
+// waited for as 0; NO_LIMIT is the Net's "forever"
+internal fun waitMs(left: U64): U64 =
+  if (left == NO_LIMIT) {
+    NO_LIMIT
+  } else {
+    left / NS_PER_MS + (if (left % NS_PER_MS == 0u64) { 0u64 } else { 1u64 })
+  }
+
+// ---- SCRAM -----------------------------------------------------------------------------------
+
+// SCRAM iterations this machine computes in one millisecond, at the least (it does about 1,180):
+// a count over this many times the milliseconds left is not started, for nothing can interrupt it
+internal const ITER_PER_MS: U64 = 250u64
+
+// Is a server's iteration count taken? Between the least and the most, and not more than can be
+// computed in the time left (leftMs: 8e15 or more: no limit).
+internal fun iterOk(n: U64, least: U64, most: U64, leftMs: U64): Bool =
+  n >= least && n <= most && (leftMs >= 8000000000000000u64 || n <= ITER_PER_MS * leftMs)
+
+// ---- buffers and rows ------------------------------------------------------------------------
+
+// how many rows one read of the buffer takes: at most 64 and 4,096 values, but one at least
+internal fun rowsCap(width: U64): U64 =
+  if (width == 0u64) { 64u64 } else if (width >= 4096u64) { 1u64 } else {
+    if (4096u64 / width > 64u64) { 64u64 } else { 4096u64 / width }
+  }
+
+// the end of the bytes that are left when those before `at` are dropped
+internal fun tailEnd(at: U64, end: U64): U64 = if (at > end) { 0u64 } else { end - at }
+
+// the buffer's size for a message that needs `need` bytes from its start: the double of what it
+// is, or what is needed if that is more, and at most `cap`; the size itself when it is at the cap
+internal fun grown(size: U64, need: U64, cap: U64): U64 =
+  if (size >= cap) { size } else {
+    val twice = if (size > (cap >> 1u64)) { cap } else { size * 2u64 }
+    val want = if (need > twice) { need } else { twice }
+    if (want > cap) { cap } else { want }
+  }
+
+// the milliseconds of a text of digits at buf[at, at + n) read as a number, 0 at a non-digit
+internal fun digits(b: &Bytes, at: U64, n: U64): U64 {
+  if (at > b.len || n > b.len - at) { return 0u64 }
+  var x = 0u64
+  for (i in 0u64 until n) {
+    val c = b[at + i]
+    if (c < 48u8 || c > 57u8) { return 0u64 }
+    if (x > 1000000000000000u64) { return 0u64 }
+    x = x * 10u64 + (c - 48u8).toU64()
+  }
+  x
+}
+
+// the number after the last space of a CommandComplete tag ("INSERT 0 5": 5), 0 if none
+internal fun tagCount(b: &Bytes, at: U64, n: U64): U64 {
+  if (at > b.len || n > b.len - at) { return 0u64 }
+  var from = 0u64
+  for (i in 0u64 until n) {
+    if (b[at + i] == 32u8) { from = i + 1u64 }
+  }
+  digits(b, at + from, n - from)
+}
+
+// the iteration count i= of a SCRAM server-first message, or 0 when there is none or more than one
+// (clever-sasl would compute the first and a guard that judged the last would be wrong, V4)
+internal fun iterationsOf(m: &Bytes): U64 {
+  var found = 0u64
+  var count = 0u64
+  var start = 0u64
+  for (k in 0u64 until m.len + 1u64) {
+    if (k == m.len || m[k] == 44u8) {
+      if (k >= start + 2u64 && m[start] == 105u8 && m[start + 1u64] == 61u8) {
+        count = count + 1u64
+        found = digits(m, start + 2u64, k - start - 2u64)
+      }
+      start = k + 1u64
+    }
+  }
+  if (count == 1u64) { found } else { 0u64 }
+}
+
+// ---- text from the server --------------------------------------------------------------------
+
+// buf[at, at + n) as text for a log: a control character (a terminal's escape included) is
+// replaced by `?`, and bytes that are not UTF-8 make the whole a `?`
+internal fun tame(b: &Bytes, at: U64, n: U64): String {
+  if (at > b.len || n > b.len - at) { return "" }
+  var t = Bytes()
+  var i = 0u64
+  for (k in 0u64 until n) {
+    if (i >= n) { break }
+    val c = b[at + i]
+    val c1 = if (i + 1u64 < n) { b[at + i + 1u64] } else { 0u8 }
+    val c2 = if (i + 2u64 < n) { b[at + i + 2u64] } else { 0u8 }
+    if (c < 32u8 || c == 127u8) {
+      t.push(63u8)
+      i = i + 1u64
+    } else if (c == 194u8 && c1 >= 128u8 && c1 <= 159u8) {
+      // U+0080 to U+009F: the C1 controls, among them the CSI that some terminals take for an escape
+      t.push(63u8)
+      i = i + 2u64
+    } else if (c == 226u8 && ((c1 == 128u8 && (c2 == 142u8 || c2 == 143u8 || (c2 >= 170u8 && c2 <= 174u8))) || (c1 == 129u8 && c2 >= 166u8 && c2 <= 169u8))) {
+      // the direction marks and overrides of bidirectional text (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069)
+      t.push(63u8)
+      i = i + 3u64
+    } else {
+      t.push(c)
+      i = i + 1u64
+    }
+  }
+  String.fromUtf8(t) ?: "?"
+}
+
+// ---- more rules ------------------------------------------------------------------------------
+
+// rows a read may take: rowsCap, but two at least, so that one() can see that there is a second
+internal fun rowsHeld(width: U64): U64 = if (rowsCap(width) < 2u64) { 2u64 } else { rowsCap(width) }
+
+// Is a float, sent as text with its type open, given a type that reads it right? float4, float8,
+// numeric and the whole numbers: anything else (text, varchar, bytea, name, unknown ..) stores or
+// compares its digits as text.
+internal fun floatFits(oid: U64): Bool =
+  oid == 700u64 || oid == 701u64 || oid == 1700u64 || oid == 21u64 || oid == 23u64 || oid == 20u64
+
+// Is the statement a ROLLBACK or an ABORT? Those are the statements whose tag may say ROLLBACK and be
+// right: for any other statement (COMMIT, END, PREPARE TRANSACTION, however it is spelled) the tag
+// ROLLBACK means that the server kept nothing.
+internal fun rollbackWord(s: &Bytes): Bool = firstWord(s, b"ROLLBACK") || firstWord(s, b"ABORT")
+
+// A statement that is not a rollback, answered with the tag ROLLBACK, kept nothing.
+internal fun abortedBy(keeps: Bool, tagRollback: Bool): Bool = keeps && tagRollback
+
+// A failure is not seen: it is unseen, or a getter missed after the last look (misses grew).
+internal fun holds(unseenFailure: Bool, misses: U64, seenMisses: U64): Bool =
+  unseenFailure || misses > seenMisses
+
+// ---- the statement cache ---------------------------------------------------------------------------
+
+internal const CACHE_N_MAX: U64 = 4096u64
+
+// the cache's size is never above the limit
+internal fun cacheCap(n: U64): U64 = if (n > CACHE_N_MAX) { CACHE_N_MAX } else { n }
+
+// the number of entries the program asked for, as the pooler allows: 0 in transaction mode with no prepared statements
+internal fun cacheAllowed(n: U64, poolTx: Bool, known: Bool, max: U64): U64 =
+  if (known && poolTx && max == 0u64) {
+    0u64
+  } else if (known && max > 0u64 && max < cacheCap(n)) {
+    max
+  } else {
+    cacheCap(n)
+  }
+
+// ---- series: where a transaction begins and ends ---------------------------------------------------------------------------------------
+internal fun beginWord(s: &Bytes): Bool = firstWord(s, b"BEGIN") || firstWord(s, b"START")
+// COMMIT, END, PREPARE TRANSACTION: ends a transaction and keeps what it did
+internal fun commitWord(s: &Bytes): Bool = endsTx(s) && !rollbackWord(s)
+// ROLLBACK or ABORT without TO: ends a transaction and undoes it
+internal fun rollbackEnds(s: &Bytes): Bool = endsTx(s) && rollbackWord(s)
+// does the text end with the words AND CHAIN? Read as words: comments (also /* */ nested), strings and punctuation are not words and break the pair.
+internal fun endsChain(s: &Bytes): Bool {
+  var last = NO_WORD
+  var prev = NO_WORD
+  var i = skipFrom(s, 0u64)
+  for (k in 0u64 until s.len + 1u64) {
+    if (i >= s.len) { break }
+    val c = s[i]
+    if (wordChar(c)) {
+      prev = last
+      last = i
+      var j = i
+      for (z in 0u64 until s.len) {
+        if (j >= s.len || !wordChar(s[j])) { break }
+        j = j + 1u64
+      }
+      i = skipFrom(s, j)
+    } else if (c == 39u8 || c == 34u8) {
+      var j = i + 1u64
+      for (z in 0u64 until s.len) {
+        if (j >= s.len) { break }
+        if (s[j] == c) {
+          j = j + 1u64
+          break
+        }
+        j = j + 1u64
+      }
+      prev = NO_WORD
+      last = NO_WORD
+      i = skipFrom(s, j)
+    } else {
+      prev = NO_WORD
+      last = NO_WORD
+      i = skipFrom(s, i + 1u64)
+    }
+  }
+  last != NO_WORD && prev != NO_WORD && wordAt(s, last, b"CHAIN") != NO_WORD &&
+    wordAt(s, prev, b"AND") != NO_WORD
+}
+private fun wordChar(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8

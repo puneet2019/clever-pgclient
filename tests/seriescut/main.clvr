@@ -1,0 +1,317 @@
+package seriescut
+
+// A result cut in the middle of its rows, and the rule by positive evidence: whenever endResult(), the end of
+// nextResult() (false with ok() true) or finish() says well, the rows and sums of every result are complete.
+// seriescut cut CUTPORT        the connection is cut after K bytes to the client, counted from the series (tests/kill/cut.pl on CUTPORT, mode g), K dense at the start and then spread over the answers
+// seriescut slow PORT          the time limit strikes while rows arrive slowly (pg_sleep in each row); with the cache on the series statement is a hit of an entry made by three quick calls of the same text (checked: VACUOUS otherwise)
+// seriescut kill PORT          the session is killed at the Sync by a deferred trigger, after the rows of the first statement
+// Kinds: 1 batch, 2 pipeline, 3 script (rows in text); cache 0 / 1 (statementCache; the entry is made by three single calls first, so the series hits it; a script has none);
+// shapes: A 200 rows of 1 KB, B 3,000 small rows. Three statements of the same shape in a series.
+// SHORT: endResult() (or skip(), in every second case) true with rows or sums missing. SILENT: the loop ended with nextResult() false and ok() true with a result missing. FIN: finish() true though a result was missing or short.
+// A control without a cut must be good all through (CONTROL), and a combination in which no cut ever stopped a result in its rows proves nothing (VACUOUS).
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun shapeSql(shape: U64, slow: Bool): Bytes {
+  if (slow) { return b"SELECT g::int8, repeat('x', 1000), pg_sleep(0.01) FROM generate_series(1, 200) g" }
+  if (shape == 0u64) { b"SELECT g::int8, repeat('x', 1000) FROM generate_series(1, 200) g" } else { b"SELECT g::int8, 'ab' FROM generate_series(1, 3000) g" }
+}
+fun wantRows(shape: U64): U64 = if (shape == 0u64) { 200u64 } else { 3000u64 }
+fun wantSum(shape: U64): I64 = if (shape == 0u64) { 20100i64 } else { 4501500i64 }
+fun wantLen(shape: U64): U64 = if (shape == 0u64) { 1000u64 } else { 2u64 }
+fun open(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  ms: U64,
+  cache: U64,
+  app: String
+): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).plaintext().trust().timeout(ms).port(port).statementCache(cache).set(
+      b"application_name",
+      app.utf8
+    ),
+    b""
+  )
+partial fun warmP(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params) {
+  for (i in 0u64 until 3u64) {
+    db.query(net, clock, sql, p)
+    for (j in 0u64 until 100000u64) { if (!db.next(net, clock)) { break } }
+  }
+}
+partial fun warm(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes) {
+  for (i in 0u64 until 3u64) {
+    db.query(net, clock, sql, params())
+    for (j in 0u64 until 100000u64) { if (!db.next(net, clock)) { break } }
+  }
+}
+// the first value of the row: an int8, or digits of text in a script
+fun first(db: &mut Pg, kind: U64): I64 {
+  if (kind == 3u64) { num(db.bytes(0u64)).checkedI64() } else { db.int8(0u64) }
+}
+data Case(
+  val good: U64,
+  val shorts: U64,
+  val partial: Bool,
+  val silent: Bool,
+  val fin: Bool,
+  val finBad: Bool,
+  val lost: Bool
+)
+// way 0 ends each result with endResult(), way 1 with skip() after its rows were read by next(): both say true only for a result whose end was read
+partial fun runCase(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  kind: U64,
+  shape: U64,
+  sql: &Bytes,
+  n: U64,
+  way: U64,
+  par: &Params
+): Case {
+  var q = queries()
+  for (i in 0u64 until n) { q.add(sql, par) }
+  if (kind == 1u64) {
+    db.batch(net, clock, q)
+  } else if (kind == 2u64) {
+    db.pipeline(net, clock, q)
+  } else {
+    var s = Bytes()
+    for (i in 0u64 until n) {
+      s.append(sql)
+      s.append(b"; ")
+    }
+    db.script(net, clock, s)
+  }
+  var good = 0u64
+  var shorts = 0u64
+  var partial = false
+  for (z in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    var rows = 0u64
+    var sum = 0i64
+    var badLen = 0u64
+    for (j in 0u64 until 100000u64) {
+      if (!db.next(net, clock)) { break }
+      rows = rows + 1u64
+      sum = sum + first(db, kind)
+      if (db.bytes(1u64).len != wantLen(shape)) { badLen = badLen + 1u64 }
+    }
+    val complete = rows == wantRows(shape) && sum == wantSum(shape) && badLen == 0u64
+    val endedWell = if (way == 0u64) { db.endResult(net, clock) } else { db.skip(net, clock) }
+    if (endedWell) {
+      good = good + 1u64
+      if (!complete) { shorts = shorts + 1u64 }
+    } else {
+      if (rows > 0u64 && !complete) { partial = true }
+      break
+    }
+  }
+  val okEnd = db.ok()
+  val silent = okEnd && good < n
+  val fin = db.finish(net, clock)
+  db.err()
+  val fin2 = db.finish(net, clock)
+  db.err()
+  val finBad = (fin || fin2) && (good < n || shorts > 0u64)
+  Case(good, shorts, partial, silent, fin && fin2, finBad, !db.alive())
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val mode = args.bytes(0u64)
+  var all = 0u64
+  if (mode == b"cut") {
+    val cut = num(args.bytes(1u64))
+    for (shape in 0u64 until 2u64) {
+      for (kind in 1u64 until 4u64) {
+        for (cache in 0u64 until 2u64) {
+          if (kind == 3u64 && cache == 1u64) {
+          } else {
+            val sql = shapeSql(shape, false)
+            var cases = 0u64
+            var lost = 0u64
+            var short = 0u64
+            var silent = 0u64
+            var finWrong = 0u64
+            var partials = 0u64
+            val step = if (shape == 0u64) { 5233u64 } else { 1327u64 }
+            for (x in 0u64 until 190u64) {
+              // the first 70 cuts are every byte at the start of the answers, the rest are spread over all of them
+              val k = if (x < 70u64) { 1u64 + x } else { 70u64 + (x - 69u64) * step }
+              cases = cases + 1u64
+              var db = open(net, rng, clock, cut, 9000u64, cache * 64u64, "g$k")
+              if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+              if (cache == 1u64) { warm(db, net, clock, sql) }
+              // the bytes are counted from the answer to this call (cut.pl, mode g)
+              db.one(net, clock, b"SELECT 1 /*go*/", params())
+              val c = runCase(db, net, clock, kind, shape, sql, 3u64, x % 2u64, params())
+              if (c.lost) { lost = lost + 1u64 }
+              if (c.shorts > 0u64) {
+                short = short + 1u64
+                if (short <= 2u64) { out.println("SHORT kind $kind cache $cache shape $shape cut $k: ${c.good} results called good, ${c.shorts} of them short") }
+              }
+              if (c.silent) {
+                silent = silent + 1u64
+                if (silent <= 2u64) { out.println("SILENT kind $kind cache $cache shape $shape cut $k: the loop ended with ok() and ${c.good} of 3 results") }
+              }
+              if (c.finBad) {
+                finWrong = finWrong + 1u64
+                if (finWrong <= 2u64) { out.println("FIN kind $kind cache $cache shape $shape cut $k: finish() true with ${c.good} of 3 good, ${c.shorts} short") }
+              }
+              if (c.partial) { partials = partials + 1u64 }
+              db.close(net)
+              db.err()
+            }
+            // the control: nothing is cut
+            var dc = open(net, rng, clock, port, 20000u64, cache * 64u64, "ctl")
+            if (cache == 1u64) { warm(dc, net, clock, sql) }
+            val cc = runCase(dc, net, clock, kind, shape, sql, 3u64, 0u64, params())
+            val control = cc.good == 3u64 && cc.shorts == 0u64 && cc.fin && !cc.lost
+            dc.close(net)
+            dc.err()
+            val vacuous = partials == 0u64 || lost == 0u64
+            val cw = if (control) { "ok" } else { "WRONG" }
+            val vw = if (vacuous) { "WRONG" } else { "no" }
+            out.println("seriescut cut kind $kind cache $cache shape $shape: $cases cases, $lost lost, partial $partials, SHORT $short, SILENT $silent, FIN $finWrong, CONTROL $cw, VACUOUS $vw")
+            all = all + short + silent + finWrong + (if (control) { 0u64 } else { 1u64 }) +
+              (if (vacuous) { 1u64 } else { 0u64 })
+          }
+        }
+      }
+    }
+  } else if (mode == b"slow") {
+    for (kind in 1u64 until 4u64) {
+      for (cache in 0u64 until 2u64) {
+        if (kind == 3u64 && cache == 1u64) {
+        } else {
+          // the series statement and the statement that makes the entry have the same text (a hit needs it): the pause is a parameter, 0.01 s in the series and 0 in the three quick calls; a script has no
+          // parameters and no cache, its pause is written in the text
+          val sql =
+            if (kind == 3u64) { b"SELECT g::int8, repeat('x', 1000), pg_sleep(0.01) FROM generate_series(1, 200) g" } else { b"SELECT g::int8, repeat('x', 1000), pg_sleep($1::float8) FROM generate_series(1, 200) g" }
+          var noEntry = 0u64
+          var cases = 0u64
+          var lost = 0u64
+          var short = 0u64
+          var silent = 0u64
+          var finWrong = 0u64
+          var partials = 0u64
+          for (x in 0u64 until 12u64) {
+            cases = cases + 1u64
+            var db = open(net, rng, clock, port, 300u64 + 23u64 * x, cache * 64u64, "slow")
+            if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+            if (cache == 1u64) {
+              // the entry is made by three quick calls, without the sleep
+              warmP(db, net, clock, sql, params().float8(0.0f64))
+              // the entry must be there, with this text
+              db.one(
+                net,
+                clock,
+                b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%pg_sleep($1::float8)%'",
+                params()
+              )
+              if (db.int8(0u64) < 1i64) { noEntry = noEntry + 1u64 }
+              db.err()
+            }
+            val c =
+              runCase(db, net, clock, kind, 0u64, sql, 3u64, x % 2u64, params().float8(0.01f64))
+            if (c.lost) { lost = lost + 1u64 }
+            if (c.shorts > 0u64) { short = short + 1u64 }
+            if (c.silent) { silent = silent + 1u64 }
+            if (c.finBad) { finWrong = finWrong + 1u64 }
+            if (c.partial) { partials = partials + 1u64 }
+            db.close(net)
+            db.err()
+          }
+          val vacuous = partials == 0u64 || lost == 0u64 || noEntry > 0u64
+          val vw = if (vacuous) { "WRONG" } else { "no" }
+          out.println("seriescut slow kind $kind cache $cache: $cases cases, $lost lost, partial $partials, SHORT $short, SILENT $silent, FIN $finWrong, VACUOUS $vw")
+          all = all + short + silent + finWrong + (if (vacuous) { 1u64 } else { 0u64 })
+        }
+      }
+    }
+  } else {
+    var ck = open(net, rng, clock, port, 9000u64, 0u64, "ck")
+    ck.exec(net, clock, b"CREATE TABLE kd (a int8)", params())
+    ck.exec(
+      net,
+      clock,
+      b"CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NULL; END'",
+      params()
+    )
+    ck.exec(
+      net,
+      clock,
+      b"CREATE CONSTRAINT TRIGGER kt AFTER INSERT ON kd DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kf()",
+      params()
+    )
+    if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+    for (kind in 1u64 until 4u64) {
+      for (cache in 0u64 until 2u64) {
+        if (kind == 3u64 && cache == 1u64) {
+        } else {
+          var db = open(net, rng, clock, port, 9000u64, cache * 64u64, "kill")
+          val sql = shapeSql(0u64, false)
+          if (cache == 1u64) { warm(db, net, clock, sql) }
+          var q = queries()
+          q.add(sql, params())
+          q.add(b"INSERT INTO kd VALUES (1)", params())
+          if (kind == 1u64) {
+            db.batch(net, clock, q)
+          } else if (kind == 2u64) {
+            db.pipeline(net, clock, q)
+          } else {
+            var s = Bytes()
+            s.append(sql)
+            s.append(b"; INSERT INTO kd VALUES (1)")
+            db.script(net, clock, s)
+          }
+          var good = 0u64
+          var shorts = 0u64
+          var sawEnd = false
+          for (z in 0u64 until 10u64) {
+            if (!db.nextResult(net, clock)) { break }
+            var rows = 0u64
+            for (j in 0u64 until 100000u64) {
+              if (!db.next(net, clock)) { break }
+              rows = rows + 1u64
+            }
+            val okr = db.endResult(net, clock)
+            if (okr && z == 0u64 && rows != 200u64) { shorts = shorts + 1u64 }
+            if (okr) { good = good + 1u64 }
+          }
+          // the end of the loop says "well" (ok() true) only with the series read to its ReadyForQuery: here it never was
+          val silent = db.ok()
+          val e1 = db.err()
+          val f1 = db.finish(net, clock)
+          val e2 = db.err()
+          val f2 = db.finish(net, clock)
+          val e3 = db.err()
+          val alive = db.alive()
+          val wrong = silent || f1 || f2 || shorts > 0u64 || !e2.failed() || !e3.failed()
+          val ww = if (wrong) { "WRONG" } else { "ok" }
+          out.println("seriescut kill kind $kind cache $cache: $ww: $good results good, ok() after the loop $silent, finish $f1 / $f2 (${e2.describe()} / ${e3.describe()}), alive $alive; ${e1.describe()}")
+          if (wrong) { all = all + 1u64 }
+          db.close(net)
+          db.err()
+        }
+      }
+    }
+  }
+  if (all == 0u64) { 0u8 } else { 1u8 }
+}

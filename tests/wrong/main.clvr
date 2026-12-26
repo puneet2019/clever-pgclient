@@ -1,0 +1,398 @@
+package wrong
+
+// The wrong programs, against a real PostgreSQL 17 server (tests/pg.sh starts it). Every line
+// says what must come out; WRONG is a program that lost data or got wrong data while ok() was
+// true, or a connection that nobody can use. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val mark = if (good) { "ok    " } else { "WRONG " }
+  out.println("$mark$name: $seen")
+}
+
+fun portOf(args: &Args): U64 {
+  var x = 0u64
+  val p = args.env(b"PGPORT") ?: b"5432"
+  for (c in p) { x = x * 10u64 + (c - 48u8).toU64() }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, ms: U64): Pg {
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(ms)
+  pgConnect(net, rng, clock, o, b"")
+}
+fun num(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (db.one(net, clock, sql, params())) { db.int8(0u64) } else { -1i64 }
+}
+fun code(db: &mut Pg, want: String): Bool {
+  val e = db.err()
+  e.sqlstate == want
+}
+// after a failure: the way out is skip(), then err(); then a query works
+fun back(db: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  db.skip(net, clock)
+  db.err()
+  num(db, net, clock, b"SELECT 42") == 42i64
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = portOf(args)
+  var db = open(net, rng, clock, port, 5000u64)
+  if (!db.ok()) {
+    out.println(db.err().describe())
+    return 1u8
+  }
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE jobs AS SELECT g::int8 AS id, 'new'::text AS state FROM generate_series(1, 1000) g",
+    params()
+  )
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE acc AS SELECT g::int8 AS id, 100::int8 AS balance FROM generate_series(1, 10) g",
+    params()
+  )
+  db.exec(net, clock, b"ALTER TABLE acc ADD PRIMARY KEY (id)", params())
+  t.want(out, "setup", db.ok(), "tables made")
+
+  // an UPDATE inside the loop
+  var rounds = 0u64
+  db.query(net, clock, b"SELECT id FROM jobs WHERE state = 'new' ORDER BY id", params())
+  while (db.next(net, clock)) {
+    val id = db.int8(0u64)
+    db.exec(net, clock, b"UPDATE jobs SET state = 'done' WHERE id = $1", params().int8(id))
+    rounds = rounds + 1u64
+  }
+  val o1 = db.ok()
+  val e1 = db.err()
+  t.want(
+    out,
+    "update in the loop",
+    !o1 && e1.kind == Fail.Busy && !e1.mayHaveRun && rounds == 1u64 &&
+      num(db, net, clock, b"SELECT count(*) FROM jobs WHERE state = 'done'") == 0i64,
+    "ok=$o1 after $rounds round, 0 updated, ${e1.describe()}"
+  )
+
+  // the same, the program looks at every failure and goes on: all are refused, none is silent
+  var refused = 0u64
+  rounds = 0u64
+  db.query(net, clock, b"SELECT id FROM jobs ORDER BY id", params())
+  while (db.next(net, clock)) {
+    val id = db.int8(0u64)
+    if (!db.exec(net, clock, b"UPDATE jobs SET state = 'done' WHERE id = $1", params().int8(id))) {
+      if (db.err().kind == Fail.Busy) { refused = refused + 1u64 }
+    }
+    rounds = rounds + 1u64
+  }
+  t.want(
+    out,
+    "looked at each time",
+    refused == 1000u64 && rounds == 1000u64 && db.ok(),
+    "$refused refusals seen in $rounds rounds"
+  )
+
+  // one row only: refused as well, or a program tested on one row would break on two
+  db.query(net, clock, b"SELECT 1::int8", params())
+  val n1 = db.next(net, clock)
+  val x1 = db.exec(net, clock, b"SELECT 2", params())
+  val b1 = db.err().kind == Fail.Busy
+  t.want(
+    out,
+    "a query at the last row",
+    n1 && !x1 && b1 && db.skip(net, clock) && back(db, net, clock),
+    "refused; skip() leaves"
+  )
+
+  // the first query's mistake, then another query
+  var total = 0i64
+  if (db.one(net, clock, b"SELECT sum(balance) FROM acc", params())) { total = db.int8(0u64) }
+  val b2 = num(db, net, clock, b"SELECT balance FROM acc WHERE id = 7")
+  val o2 = db.ok()
+  t.want(
+    out,
+    "sum() read by int8",
+    !o2 && b2 == -1i64 && db.err().kind == Fail.Decode && back(db, net, clock),
+    "total $total, ok=$o2, next query refused"
+  )
+  num(db, net, clock, b"SELECT count(*) FROM no_such_table")
+  num(db, net, clock, b"SELECT balance FROM acc WHERE id = 7")
+  val e3 = db.err()
+  t.want(
+    out,
+    "a missing table",
+    e3.sqlstate == "42P01" && !e3.mayHaveRun && back(db, net, clock),
+    e3.describe()
+  )
+
+  // a misread value as a key
+  db.one(net, clock, b"SELECT '7'::numeric", params())
+  val id = db.int8(0u64)
+  val d5 = db.exec(net, clock, b"DELETE FROM acc WHERE id > $1", params().int8(id))
+  db.err()
+  t.want(
+    out,
+    "DELETE with a misread key",
+    !d5 && num(db, net, clock, b"SELECT count(*) FROM acc") == 10i64,
+    "refused, 10 rows left"
+  )
+
+  // a second reference to the connection, both ways round
+  var x = open(net, rng, clock, port, 1000u64)
+  var twin = x.share()
+  x.query(net, clock, b"SELECT 1::int8 FROM generate_series(1, 5000)", params())
+  val t6 = twin.one(net, clock, b"SELECT 2::int8", params())
+  val k6 = twin.err().kind
+  var n6 = 0i64
+  while (x.next(net, clock)) { n6 = n6 + x.int8(0u64) }
+  t.want(
+    out,
+    "a copy used inside a result",
+    !t6 && k6 == Fail.Closed && n6 == 5000i64 && x.ok() && !twin.alive(),
+    "copy refused, the original read $n6 rows"
+  )
+  twin.close(net)
+  var twin2 = x.share()
+  val t6b = twin2.one(net, clock, b"SELECT 2::int8", params())
+  val v6b = twin2.int8(0u64)
+  val o6b = x.one(net, clock, b"SELECT 3::int8", params())
+  t.want(
+    out,
+    "the copy first, then the original",
+    t6b && v6b == 2i64 && !o6b && !x.ok(),
+    "copy works, the original is refused"
+  )
+  x.close(net)
+  twin2.close(net)
+
+  // a query inside a big result
+  var y = open(net, rng, clock, port, 5000u64)
+  y.query(net, clock, b"SELECT generate_series(1, 5000000), repeat('x', 100)", params())
+  y.next(net, clock)
+  val t0 = clock.now()
+  val s7 = y.exec(net, clock, b"SELECT 1", params())
+  val ms = (clock.now() - t0) / 1000000u64
+  t.want(
+    out,
+    "a query inside a big result",
+    !s7 && ms < 5u64 && y.err().kind == Fail.Busy && y.alive(),
+    "refused after $ms ms"
+  )
+  y.close(net)
+  // leaving a result that goes on past the time limit
+  var y8 = open(net, rng, clock, port, 500u64)
+  y8.query(
+    net,
+    clock,
+    b"SELECT g::int8, pg_sleep(0.01), repeat('x', 8000) FROM generate_series(1, 1000) g",
+    params()
+  )
+  y8.next(net, clock)
+  val t8 = clock.now()
+  val s8 = y8.skip(net, clock)
+  val ms8 = (clock.now() - t8) / 1000000u64
+  val e8 = y8.err()
+  t.want(
+    out,
+    "skip() beyond the time limit",
+    !s8 && e8.kind == Fail.Timeout && !y8.alive() && ms8 >= 400u64 && ms8 < 700u64,
+    "$ms8 ms, ${e8.describe()}"
+  )
+  y8.close(net)
+
+  // floats
+  db.one(net, clock, b"SELECT ($1 < $2)::int4 AS less", params().float8(9.0f64).float8(10.0f64))
+  db.int8(0u64)
+  val ef = db.err()
+  t.want(
+    out,
+    "two floats compared",
+    ef.kind == Fail.Untyped && back(db, net, clock),
+    ef.describe()
+  )
+  t.want(
+    out,
+    "with the casts",
+    db.one(
+      net,
+      clock,
+      b"SELECT ($1::float8 < $2::float8)::int4",
+      params().float8(9.0f64).float8(10.0f64)
+    ) && db.int8(0u64) == 1i64,
+    "1"
+  )
+  db.exec(net, clock, b"CREATE TABLE f(x real, n numeric)", params())
+  db.exec(net, clock, b"INSERT INTO f VALUES (0.1, 12345678901234567.89)", params())
+  t.want(
+    out,
+    "a real column = 0.1",
+    db.one(net, clock, b"SELECT count(*) FROM f WHERE x = $1", params().float8(0.1f64)) &&
+      db.int8(0u64) == 1i64,
+    "found"
+  )
+  val f4 = db.one(net, clock, b"SELECT (n + $1)::text FROM f", params().float8(0.01f64))
+  val s4 = db.text(0u64)
+  t.want(out, "numeric + 0.01", f4 && s4 == "12345678901234567.90", s4)
+  t.want(
+    out,
+    "a NULL float",
+    db.one(net, clock, b"SELECT count(*) FROM f WHERE $1 IS NULL", params().float8(null)) &&
+      db.int8(0u64) == 1i64,
+    "1"
+  )
+
+  // getters
+  db.query(net, clock, b"SELECT NULL::int8 FROM generate_series(1, 3)", params())
+  var rows = 0u64
+  while (db.next(net, clock)) {
+    db.int8(0u64)
+    rows = rows + 1u64
+  }
+  t.want(
+    out,
+    "NULL read by int8",
+    rows == 1u64 && db.err().kind == Fail.Decode,
+    "the loop ends after $rows row"
+  )
+  val g2 = db.one(net, clock, b"SELECT NULL::int8", params())
+  t.want(
+    out,
+    "NULL read by int8OrNull",
+    g2 && db.int8OrNull(0u64) == null && db.ok(),
+    "null, ok"
+  )
+  db.exec(net, clock, b"SELECT 1", params())
+  db.int8(0u64)
+  t.want(out, "a row read after exec", !db.ok(), "refused")
+  db.err()
+  db.maybe(net, clock, b"SELECT balance FROM acc WHERE id = 99", params())
+  t.want(out, "maybe() without a row, then ok()", db.ok(), "no row, ok")
+  db.int8(0u64)
+  t.want(out, "the value read after it", !db.ok(), "refused")
+  db.err()
+  val g5 = db.one(net, clock, b"SELECT id FROM acc", params())
+  t.want(out, "one() of ten rows", !g5 && db.err().kind == Fail.Count, db.err().describe())
+  db.exec(net, clock, b"SELECT id FROM acc", params())
+  var g6 = 0u64
+  while (db.next(net, clock)) { g6 = g6 + 1u64 }
+  t.want(
+    out,
+    "exec() of a SELECT, then the loop",
+    g6 == 0u64 && db.err().kind == Fail.State && back(db, net, clock),
+    "refused"
+  )
+
+  // time limits and the end
+  var z = open(net, rng, clock, port, 200u64)
+  val t3 = clock.now()
+  z.exec(net, clock, b"SELECT pg_sleep(1)", params())
+  val ms3 = (clock.now() - t3) / 1000000u64
+  val e3b = z.err()
+  t.want(
+    out,
+    "time out",
+    e3b.kind == Fail.Timeout && e3b.mayHaveRun && !z.alive() && ms3 < 300u64,
+    "$ms3 ms, mayHaveRun ${e3b.mayHaveRun}"
+  )
+  z.close(net)
+  // a slow program, not a slow server: 400 ms of its own work, limit 200
+  z = open(net, rng, clock, port, 200u64)
+  z.query(net, clock, b"SELECT g::int8 FROM generate_series(1, 20000) g", params())
+  var sl = 0u64
+  while (z.next(net, clock)) {
+    if (sl == 10u64) {
+      val u = clock.now()
+      while (clock.now() - u < 400000000u64) {}
+    }
+    sl = sl + 1u64
+  }
+  t.want(out, "the program is slow, the server is not", sl == 20000u64 && z.ok(), "$sl rows")
+  z.close(net)
+  z = open(net, rng, clock, port, 2000u64)
+  z.exec(net, clock, b"SELECT no_such", params())
+  val c2 = z.close(net)
+  t.want(
+    out,
+    "close() with a failure nobody saw",
+    !c2 && code(z, "42703") && !z.alive(),
+    "false, 42703"
+  )
+  // a message over maxMessage, T8 COPY: both end the connection, with their own kinds
+  val small =
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().maxMessage(1024u64)
+  var big = pgConnect(net, rng, clock, small, b"")
+  big.exec(net, clock, b"SELECT repeat('x', 2000)", params())
+  val eb = big.err()
+  t.want(out, "a row over maxMessage", eb.kind == Fail.TooLarge && !big.alive(), eb.describe())
+  big.close(net)
+  var cp = open(net, rng, clock, port, 2000u64)
+  cp.exec(net, clock, b"COPY (SELECT 1) TO STDOUT", params())
+  val ecp = cp.err()
+  t.want(out, "a COPY statement", ecp.kind == Fail.Protocol && !cp.alive(), ecp.describe())
+  cp.close(net)
+  // timeoutOnce is for the next query only; setTimeout(0) is refused
+  z = open(net, rng, clock, port, 200u64)
+  z.timeoutOnce(3000u64)
+  val once = z.exec(net, clock, b"SELECT pg_sleep(0.5)", params())
+  val again = z.exec(net, clock, b"SELECT pg_sleep(0.5)", params())
+  t.want(
+    out,
+    "timeoutOnce, then the limit again",
+    once && !again && z.err().kind == Fail.Timeout,
+    "first ok, second Timeout"
+  )
+  z.close(net)
+  z = open(net, rng, clock, port, 2000u64)
+  z.setTimeout(0u64)
+  val s0 = z.exec(net, clock, b"SELECT 1", params())
+  val e0 = z.err()
+  t.want(
+    out,
+    "setTimeout(0) is refused",
+    !s0 && e0.kind == Fail.Config && z.alive(),
+    e0.describe()
+  )
+  val s1 = z.exec(net, clock, b"SELECT 1", params())
+  t.want(out, "and the connection goes on", s1 && z.ok(), "ok")
+  // S the status of the transaction, as the server reports it, and the rows changed
+  z.exec(net, clock, b"BEGIN", params())
+  val open1 = z.status() == Tx.Open
+  z.exec(net, clock, b"SELECT no_such", params())
+  val failed1 = z.status() == Tx.Failed
+  z.err()
+  z.exec(net, clock, b"ROLLBACK", params())
+  t.want(
+    out,
+    "S status() Open, Failed, None",
+    open1 && failed1 && z.status() == Tx.None && z.ok(),
+    "as the server says"
+  )
+  z.exec(
+    net,
+    clock,
+    b"CREATE TEMP TABLE aff AS SELECT g::int8 AS g FROM generate_series(1, 7) g",
+    params()
+  )
+  val a1 = z.affected()
+  z.exec(net, clock, b"UPDATE aff SET g = g + 1 WHERE g < 4", params())
+  val a2 = z.affected()
+  z.exec(net, clock, b"INSERT INTO aff VALUES (100), (101)", params())
+  val a3 = z.affected()
+  t.want(
+    out,
+    "A affected() is the server's count",
+    a1 == 7u64 && a2 == 3u64 && a3 == 2u64,
+    "7, 3, 2"
+  )
+  z.close(net)
+  out.println("${t.total} checks, ${t.bad} wrong")
+  out.println(if (t.bad == 0u64) { "ALL AS EXPECTED" } else { "${t.bad} WRONG" })
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

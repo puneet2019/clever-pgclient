@@ -1,0 +1,429 @@
+package seriestx
+
+// A batch, a pipeline or a script and the transaction around it: every way out of a block with a series
+// open, a series of a few statements and of several pieces, and the table is compared each time; then the cases of the end of a block (rollback() of a batch of
+// which a part has left, COMMIT AND CHAIN in a pipeline, a BEGIN with an error in it, ROLLBACK and COMMIT inside a series, a failure that only the client sees).
+// ways        the matrix of ways out
+// rulings     the single cases
+// Exits 1 if any check fails. `seriestx MODE`.
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+fun say(e: &PgError): String = e.describe()
+
+// the statements: `many` INSERTs with RETURNING (so that every result has a row), the 2nd one a division by zero when `failing`
+fun listOf(many: U64, failing: Bool, base: I64): Queries {
+  var q = queries()
+  for (i in 0u64 until many) {
+    if (failing && i == 1u64) {
+      q.add(b"SELECT 1/0", params())
+    } else {
+      q.add(b"INSERT INTO sx VALUES ($1) RETURNING id", params().int8(base + i.checkedI64()))
+    }
+  }
+  q
+}
+fun scriptOf(many: U64, failing: Bool, base: I64): Bytes {
+  var s = Bytes()
+  for (i in 0u64 until many) {
+    if (failing && i == 1u64) {
+      s.append(b"SELECT 1/0; ")
+    } else {
+      val one = "INSERT INTO sx VALUES (${base + i.checkedI64()}) RETURNING id; "
+      s.append(one.utf8)
+    }
+  }
+  s
+}
+
+// No other session is still running a statement (a session that goes on after close() can commit after the oracle has looked): wait for it, 10 s
+fun quiet(d: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    d.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (d.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+
+partial fun rows(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  lo: I64,
+  hi: I64
+): I64 {
+  var d = open(net, rng, clock, port)
+  var n = -1i64
+  if (quiet(d, net, clock) && d.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM sx WHERE id >= $1 AND id < $2",
+    params().int8(lo).int8(hi)
+  )) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+partial fun ways(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(net, clock, b"DROP TABLE IF EXISTS sx", params())
+  adm.exec(net, clock, b"CREATE TABLE sx (id int8 PRIMARY KEY)", params())
+  var base = 0i64
+  for (kind in 1u64 until 4u64) {
+    for (sz in 0u64 until 2u64) {
+      for (way in 0u64 until 8u64) {
+        base = base + 1000i64
+        val many = if (sz == 0u64) { 3u64 } else { 120u64 }
+        val b0 = base
+        var db = open(net, rng, clock, port)
+        val failing = way == 5u64 || way == 6u64
+        val r = db.transaction(net, clock) { tx, n, c ->
+            if (kind == 3u64) {
+              tx.script(n, c, scriptOf(many, failing, b0))
+            } else if (kind == 1u64) {
+              tx.batch(n, c, listOf(many, failing, b0))
+            } else {
+              tx.pipeline(n, c, listOf(many, failing, b0))
+            }
+          var ret = true
+          if (way == 1u64) {
+            ret = false
+          } else if (way == 2u64) {
+            tx.rollback(n, c)
+          } else if (way == 3u64) {
+            tx.commit(n, c)
+            tx.err()
+          } else if (way == 4u64) {
+            tx.nextResult(n, c)
+            while (tx.next(n, c)) { val b = tx.bool(0u64) }
+            tx.endResult(n, c)
+          } else if (way == 5u64 || way == 6u64) {
+            for (k in 0u64 until 200u64) {
+              if (!tx.nextResult(n, c)) { break }
+              while (tx.next(n, c)) {}
+              if (!tx.endResult(n, c) && way == 5u64) {
+                tx.err()
+                ret = false
+              }
+            }
+          } else if (way == 7u64) {
+            tx.nextResult(n, c)
+            tx.next(n, c)
+          }
+          ret
+        }
+        val e = db.err()
+        val st = db.status()
+        val alive = db.alive()
+        var usable = false
+        if (alive) {
+          usable = db.exec(net, clock, b"SELECT 1", params())
+          db.err()
+        }
+        val there = rows(net, rng, clock, port, b0, b0 + 1000i64)
+        val kn =
+          if (kind == 1u64) { "batch" } else if (kind == 2u64) { "pipeline" } else { "script" }
+        val wn =
+          if (way == 0u64) { "returns true, series unread" } else if (way == 1u64) { "returns false, series unread" } else if (way == 2u64) { "rollback() in the middle" } else if (way == 3u64) { "commit() in the middle" } else if (way == 4u64) { "getter misfit unseen" } else if (way == 5u64) { "failure seen, returns false" } else if (way == 6u64) { "failure unseen, returns true" } else { "result half read" }
+        val good = !r && st == Tx.None && alive && usable && there == 0i64
+        t.want(
+          out,
+          "ways: $kn of $many, block $wn: transaction() fails, outside a transaction, the connection works, 0 rows",
+          good,
+          "r $r, rows $there, alive $alive, usable $usable, ${say(e)}"
+        )
+        db.close(net)
+      }
+    }
+  }
+  adm.close(net)
+}
+
+partial fun rulings(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(net, clock, b"DROP TABLE IF EXISTS sx, dc", params())
+  adm.exec(net, clock, b"CREATE TABLE sx (id int8 PRIMARY KEY)", params())
+  adm.exec(
+    net,
+    clock,
+    b"CREATE TABLE dc (a int8, CONSTRAINT dcu UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+
+  // d: a batch of 3,000 INSERTs (more than the window of 1,016 statements) outside a transaction, rollback() after the first pieces: the connection is closed without the Sync, 0 rows, false
+  var d1 = open(net, rng, clock, port)
+  d1.batch(net, clock, listOf(3000u64, false, 100000i64))
+  val rb = d1.rollback(net, clock)
+  val e1 = d1.err()
+  t.want(
+    out,
+    "d: batch of 3,000 outside a transaction, rollback() after the first pieces: false, Closed, the connection is gone, 0 rows",
+    !rb && e1.kind == Fail.Closed && !d1.alive() &&
+      rows(net, rng, clock, port, 100000i64, 103000i64) == 0i64,
+    say(e1)
+  )
+
+  // a: pipeline in a transaction with a deferred constraint: [INSERT that breaks it, COMMIT AND CHAIN, INSERT]: the COMMIT fails, the transaction is gone, the
+  // INSERT commits by itself and is kept; transaction() does not commit and says mayHaveRun true
+  adm.exec(net, clock, b"INSERT INTO dc VALUES (1)", params())
+  var d2 = open(net, rng, clock, port)
+  var seenFail = 0u64
+  val r2 = d2.transaction(net, clock) { tx, n, c ->
+      var q = queries()
+    q.add(b"INSERT INTO dc VALUES (1)", params())
+    q.add(b"COMMIT AND CHAIN", params())
+    q.add(b"INSERT INTO sx VALUES (200000)", params())
+    tx.pipeline(n, c, q)
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      if (!tx.endResult(n, c)) {
+        tx.err()
+        seenFail = seenFail + 1u64
+      }
+    }
+    true
+  }
+  val e2 = d2.err()
+  t.want(
+    out,
+    "a: pipeline [INSERT breaking a deferred constraint, COMMIT AND CHAIN, INSERT] in transaction(): the COMMIT fails once, the last INSERT is kept (1 row), transaction() does not commit and says mayHaveRun true",
+    !r2 && seenFail == 1u64 && e2.mayHaveRun &&
+      rows(net, rng, clock, port, 200000i64, 200001i64) == 1i64,
+    say(e2)
+  )
+
+  // pipeline [BEGIN with an error in it, INSERT]: the INSERT runs outside a transaction and is kept
+  var d3 = open(net, rng, clock, port)
+  var q3 = queries()
+  q3.add(b"BEGIN ISOLATION LEVEL banana", params())
+  q3.add(b"INSERT INTO sx VALUES (300000)", params())
+  d3.pipeline(net, clock, q3)
+  var fails3 = 0u64
+  var oks3 = 0u64
+  for (k in 0u64 until 10u64) {
+    if (!d3.nextResult(net, clock)) { break }
+    while (d3.next(net, clock)) {}
+    if (d3.endResult(net, clock)) {
+      oks3 = oks3 + 1u64
+    } else {
+      d3.err()
+      fails3 = fails3 + 1u64
+    }
+  }
+  val st3 = d3.status()
+  t.want(
+    out,
+    "pipeline [BEGIN with an error, INSERT]: the BEGIN fails, the INSERT works and is kept (1 row), no transaction is open",
+    fails3 == 1u64 && oks3 == 1u64 && st3 == Tx.None &&
+      rows(net, rng, clock, port, 300000i64, 300001i64) == 1i64,
+    "$fails3 failed, $oks3 ok"
+  )
+  d3.close(net)
+
+  // H3: batch [ROLLBACK, INSERT] in transaction(): the INSERT runs after the ROLLBACK, outside the block's transaction, and commits at the Sync
+  var d4 = open(net, rng, clock, port)
+  val r4 = d4.transaction(net, clock) { tx, n, c ->
+      var q = queries()
+    q.add(b"ROLLBACK", params())
+    q.add(b"INSERT INTO sx VALUES (400000)", params())
+    tx.batch(n, c, q)
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      tx.endResult(n, c)
+    }
+    tx.finish(n, c)
+    true
+  }
+  val e4 = d4.err()
+  t.want(
+    out,
+    "H3: batch [ROLLBACK, INSERT] in transaction(): the block ended the transaction, transaction() fails with mayHaveRun true, the INSERT is kept (1 row)",
+    !r4 && e4.mayHaveRun && rows(net, rng, clock, port, 400000i64, 400001i64) == 1i64,
+    say(e4)
+  )
+
+  // H4: a script with COMMIT AND CHAIN in transaction(): the status at the end is T, and still the block ended its transaction
+  var d5 = open(net, rng, clock, port)
+  val r5 = d5.transaction(net, clock) { tx, n, c ->
+      tx.script(
+        n,
+        c,
+        b"INSERT INTO sx VALUES (500000); COMMIT AND CHAIN; INSERT INTO sx VALUES (500001)"
+      )
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      tx.endResult(n, c)
+    }
+    tx.finish(n, c)
+    true
+  }
+  val e5 = d5.err()
+  t.want(
+    out,
+    "H4: script [INSERT, COMMIT AND CHAIN, INSERT] in transaction(): transaction() fails with mayHaveRun true, the first INSERT is kept",
+    !r5 && e5.mayHaveRun && rows(net, rng, clock, port, 500000i64, 500002i64) >= 1i64,
+    say(e5)
+  )
+
+  // H5: a failure that only the client sees stops nothing: 120 statements, the 4th a float taken for text (Untyped); the others have their real results and
+  // the batch commits (119 rows)
+  var d6 = open(net, rng, clock, port)
+  var q6 = queries()
+  for (i in 0u64 until 120u64) {
+    if (i == 3u64) {
+      q6.add(b"SELECT $1::text", params().float8(1.5f64))
+    } else {
+      q6.add(b"INSERT INTO sx VALUES ($1)", params().int8(600000i64 + i.checkedI64()))
+    }
+  }
+  d6.batch(net, clock, q6)
+  var res6 = 0u64
+  var ok6 = 0u64
+  var place6 = 999u64
+  var kind6 = Fail.None
+  var ran6 = false
+  for (k in 0u64 until 200u64) {
+    if (!d6.nextResult(net, clock)) { break }
+    res6 = res6 + 1u64
+    while (d6.next(net, clock)) {}
+    if (d6.endResult(net, clock)) {
+      ok6 = ok6 + 1u64
+    } else {
+      val e = d6.err()
+      place6 = e.query
+      kind6 = e.kind
+      ran6 = e.mayHaveRun
+    }
+  }
+  t.want(
+    out,
+    "H5: 120 statements in a batch, the 4th Untyped (client only): 120 results, 119 right, the failure at place 3 with mayHaveRun true, the batch commits (119 rows)",
+    res6 == 120u64 && ok6 == 119u64 && place6 == 3u64 && kind6 == Fail.Untyped && ran6 &&
+      rows(net, rng, clock, port, 600000i64, 601000i64) == 119i64,
+    "$res6 results, $ok6 ok"
+  )
+  d6.close(net)
+  // and when a later statement fails on the server, the whole batch is undone, although the Untyped said mayHaveRun true
+  var d7 = open(net, rng, clock, port)
+  var q7 = queries()
+  for (i in 0u64 until 120u64) {
+    if (i == 3u64) {
+      q7.add(b"SELECT $1::text", params().float8(1.5f64))
+    } else if (i == 110u64) {
+      q7.add(b"SELECT 1/0", params())
+    } else {
+      q7.add(b"INSERT INTO sx VALUES ($1)", params().int8(700000i64 + i.checkedI64()))
+    }
+  }
+  d7.batch(net, clock, q7)
+  var res7 = 0u64
+  var places7 = Buf<U64>()
+  for (k in 0u64 until 200u64) {
+    if (!d7.nextResult(net, clock)) { break }
+    res7 = res7 + 1u64
+    while (d7.next(net, clock)) {}
+    if (!d7.endResult(net, clock)) {
+      val e = d7.err()
+      places7.push(e.query)
+    }
+  }
+  t.want(
+    out,
+    "H5: the same with a division by zero at place 110: the Untyped at 3 and the server's error at 110 are both reported, the batch is undone (0 rows)",
+    res7 == 111u64 && places7.len == 2u64 && places7[0] == 3u64 && places7[1] == 110u64 &&
+      rows(net, rng, clock, port, 700000i64, 701000i64) == 0i64,
+    "$res7 results"
+  )
+  d7.close(net)
+  // M4: after finish() the failure speaks for the whole series (mayHaveRun true when anything of it was kept: the first INSERT of the pipeline), per
+  // result it speaks for its own statement (the failed one rolled itself back)
+  var d8 = open(net, rng, clock, port)
+  var q8 = queries()
+  q8.add(b"INSERT INTO sx VALUES (800000)", params())
+  q8.add(b"SELECT 1/0", params())
+  d8.pipeline(net, clock, q8)
+  val fin8 = d8.finish(net, clock)
+  val e8 = d8.err()
+  var d9 = open(net, rng, clock, port)
+  d9.pipeline(net, clock, q8)
+  d9.nextResult(net, clock)
+  while (d9.next(net, clock)) {}
+  d9.endResult(net, clock)
+  d9.nextResult(net, clock)
+  while (d9.next(net, clock)) {}
+  val end9 = d9.endResult(net, clock)
+  val e9 = d9.err()
+  t.want(
+    out,
+    "M4: pipeline [INSERT, SELECT 1/0]: finish() says mayHaveRun true and not retryable (the INSERT was kept); the failure of the statement itself says false",
+    !fin8 && e8.mayHaveRun && !e8.isRetryable() && !end9 && !e9.mayHaveRun &&
+      rows(net, rng, clock, port, 800000i64, 800001i64) == 1i64,
+    "finish: ${say(e8)}; result: ${say(e9)}"
+  )
+  d8.close(net)
+  d9.close(net)
+  adm.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  if (mode == b"ways") {
+    ways(out, t, net, rng, clock, port)
+  } else if (mode == b"rulings") {
+    rulings(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

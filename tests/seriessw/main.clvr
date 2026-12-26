@@ -1,0 +1,114 @@
+package seriessw
+
+// A statement of a batch or script that has a failure of the client's (a float taken for text) AND one of the server's: what do the reading loop, err() and finish() say, and what was kept?
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+// The session of the case is gone before anything is judged or cleaned (a session that goes on after close() can commit after the oracle has looked, or leave its locks): wait for it, 10 s, else the case is wrong
+fun gone(ck: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE sw (id int8)", params())
+  ck.exec(net, clock, b"CREATE TABLE swc (x text CHECK (length(x) > 1000))", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE TABLE swd (id int8, x text UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+  ck.exec(net, clock, b"INSERT INTO swd VALUES (0, '1.5')", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (kind in 1u64 until 3u64) {
+    for (shape in 0u64 until 4u64) {
+      for (way in 0u64 until 5u64) {
+        var db = pgConnect(net, rng, clock, o.share(), b"")
+        var q = queries()
+        q.add(b"INSERT INTO sw VALUES (1)", params())
+        // 0: only the client's failure; 1: both, last statement; 2: both, a statement behind it; 3: the client's, and the commit fails (a deferred constraint)
+        if (shape == 0u64) { q.add(
+          b"SELECT $1 || 'x'",
+          params().float8(1.5)
+        ) } else if (shape == 3u64) { q.add(
+          b"INSERT INTO swd VALUES (1, $1)",
+          params().float8(1.5)
+        ) } else { q.add(b"INSERT INTO swc VALUES ($1)", params().float8(1.5)) }
+        if (shape == 2u64) { q.add(b"SELECT 1", params()) }
+        var loop = ""
+        var r = false
+        var tr = false
+        if (way == 4u64) {
+          tr = db.transaction(net, clock) { tx, n, c ->
+              if (kind == 1u64) { tx.batch(n, c, q) } else { tx.pipeline(n, c, q) }
+            for (i in 0u64 until 5u64) {
+              if (!tx.nextResult(n, c)) { break }
+              tx.endResult(n, c)
+              tx.err()
+            }
+            tx.err()
+            true
+          }
+          r = tr
+        } else {
+          if (way == 3u64) { db.begin() }
+          if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+          if (way >= 1u64) {
+            for (i in 0u64 until 5u64) {
+              if (!db.nextResult(net, clock)) { break }
+              val g = db.endResult(net, clock)
+              val l = "$loop $g"
+              loop = l
+              if (way != 2u64) { db.err() }
+            }
+          }
+          r = db.finish(net, clock)
+        }
+        val e = db.err()
+        var cm = "-"
+        if (way == 3u64) {
+          val c = db.commit(net, clock)
+          val ce = db.err()
+          val c2 = "$c [${ce.describe()}]"
+          cm = c2
+        }
+        db.close(net)
+        db.err()
+        if (!gone(
+          ck,
+          net,
+          clock
+        )) { out.println("WRONG: the session of the case is still there after 10 s"); return 1u8 }
+        ck.one(net, clock, b"SELECT count(*) FROM sw", params())
+        val n = ck.int8(0u64)
+        ck.exec(net, clock, b"DELETE FROM sw", params())
+        ck.exec(net, clock, b"DELETE FROM swd WHERE id > 0", params())
+        ck.err()
+        val tag =
+          if (r && n == 0i64) { "TRUE BUT NOTHING KEPT" } else if (!r && !e.failed()) { "EMPTY" } else if (!r && n > 0i64 && !e.mayHaveRun) { "HIDDEN" } else { "ok" }
+        out.println("$tag kind $kind shape $shape way $way: results$loop, last $r [${e.describe()} ran ${e.mayHaveRun}], commit $cm, kept $n")
+      }
+    }
+  }
+  0u8
+}

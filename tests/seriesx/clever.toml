@@ -1,0 +1,9 @@
+[package]
+name = "seriesx"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "seriesx"
+entry = "main.clvr"

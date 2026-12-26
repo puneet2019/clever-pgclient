@@ -1,0 +1,121 @@
+package seriesclose
+
+// After a message that was cut no byte may follow, on any path. A series (script, batch, pipeline) or a single flight of P bytes is sent to a scripted server that
+// reads nothing for a while, so that a rest of the last piece waits; then the program ends it in one of the ways below, and tests/seriesclose.sh compares the bytes that the server received with those of the same run
+// to its end. `seriesclose PORT KIND WAY P`: KIND 1 batch, 2 pipeline, 3 script, 4 a single flight (exec); WAY 0 close() after 0.6 s, 1 the time limit (500 ms) strikes in finish() (in exec for KIND 4), 2 begin() and
+// rollback() with the limit, 3 the end of transaction() with the limit, 6 begin() and the time limit (the kinds 5 to 7), 9 the control: the server reads at once and finish() ends at its limit with the whole message out; 8 the same control after begin() (for the ways 2 and 3).
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun start(db: &mut Pg, net: &mut Net, clock: &mut Clock, kind: U64, p: U64): Bool {
+  if (kind == 3u64) {
+    var s = Bytes.zeros(p)
+    for (i in 0u64 until p) { s[i] = 32u8 }
+    val tail = b"SELECT 1"
+    for (i in 0u64 until tail.len) { s[p - tail.len + i] = tail[i] }
+    db.script(net, clock, s)
+  } else if (kind == 8u64) {
+    // a batch [A of P bytes, SELECT 1]: A is a piece of its own and ends in a Flush
+    var q = queries()
+    q.add(b"SELECT length($1::bytea)", params().bytea(Bytes.zeros(p)))
+    q.add(b"SELECT 1", params())
+    db.batch(net, clock, q)
+  } else if (kind >= 5u64) {
+    // the third statement carries the padding: the last piece ends in a large Parse and the Execute and the Sync behind it. 5, 6: [SELECT of 40 KB, INSERT, COMMIT] (batch, pipeline; after begin()); 7: a batch [SELECT of 40 KB, SELECT 1, SELECT 1] outside a transaction
+    var q = queries()
+    q.add(b"SELECT length($1::bytea)", params().bytea(Bytes.zeros(40000u64)))
+    if (kind == 7u64) { q.add(
+      b"SELECT 1",
+      params()
+    ) } else { q.add(b"INSERT INTO sk VALUES (40)", params()) }
+    var sql = Bytes()
+    if (kind == 7u64) { sql.append(b"SELECT 1") } else { sql.append(b"COMMIT") }
+    for (i in 0u64 until p) { sql.append(b" ") }
+    q.add(sql, params())
+    if (kind == 6u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+  } else if (kind == 4u64) {
+    db.exec(net, clock, b"SELECT length($1::bytea)", params().bytea(Bytes.zeros(p)))
+  } else {
+    var q = queries()
+    q.add(b"SELECT length($1::bytea)", params().bytea(Bytes.zeros(p)))
+    if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val kind = num(args.bytes(1u64))
+  val way = num(args.bytes(2u64))
+  val p = num(args.bytes(3u64))
+  val limit =
+    if (way == 0u64) { 20000u64 } else if (way == 7u64) { 10000u64 } else if (way == 9u64 || way == 8u64) { 1500u64 } else { 500u64 }
+  // the login has a limit of its own (10 s: a stalled machine must not turn a case red, a real hang still does); the limit of the series is set after it
+  val t0 = clock.now()
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(10000u64),
+    b""
+  )
+  val loginMs = (clock.now() - t0) / 1000000u64
+  if (!db.ok()) { out.println("no login after $loginMs ms: ${db.err().describe()}"); return 1u8 }
+  db.setTimeout(limit)
+  if (way == 5u64) { out.println("login $loginMs ms"); db.close(net); return 0u8 }
+  var note = ""
+  if (way == 0u64) {
+    val s = start(db, net, clock, kind, p)
+    // the program does something else for 0.6 s: nothing is sent meanwhile
+    val t0 = clock.now()
+    while (clock.now() - t0 < 600000000u64) {}
+    note = "started $s"
+  } else if (way == 8u64) {
+    db.begin()
+    val s = start(db, net, clock, kind, p)
+    val f = db.finish(net, clock)
+    note = "started $s finish $f"
+  } else if (way == 7u64) {
+    // the time is measured: the answers of the first piece have come and its Flush is the rest; the whole series must end as soon as the server reads
+    val t0 = clock.now()
+    val s = start(db, net, clock, kind, p)
+    val f = db.finish(net, clock)
+    note = "started $s finish $f ms ${(clock.now() - t0) / 1000000u64}"
+  } else if (way == 6u64) {
+    db.begin()
+    val s = start(db, net, clock, kind, p)
+    val f = db.finish(net, clock)
+    note = "started $s finish $f"
+  } else if (way == 1u64 || way == 9u64) {
+    val s = start(db, net, clock, kind, p)
+    if (kind != 4u64) {
+      val f = db.finish(net, clock)
+      note = "started $s finish $f"
+    } else {
+      note = "exec $s"
+    }
+  } else if (way == 2u64) {
+    db.begin()
+    val s = start(db, net, clock, kind, p)
+    val r = db.rollback(net, clock)
+    note = "started $s rollback $r"
+  } else {
+    val r = db.transaction(net, clock) { tx, n, c ->
+        start(tx, n, c, kind, p)
+      true
+    }
+    note = "transaction $r"
+  }
+  val e1 = db.err()
+  val c = db.close(net)
+  val e2 = db.err()
+  out.println("seriesclose $note; ${e1.describe()}; ran ${e1.mayHaveRun}; close $c ${e2.describe()}")
+  0u8
+}

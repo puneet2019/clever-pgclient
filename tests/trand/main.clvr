@@ -1,0 +1,257 @@
+package trand
+
+// Random blocks in transaction() on a real server. What the program asked for and saw is
+// written down here, and the table is asked afterwards on another connection: no commit with a failure, misfit or result
+// unseen, or after the block returned false, or twice; no commit of a block that ended its transaction itself and no
+// false 'did not run' for one that did; the connection outside a transaction afterwards; an error where
+// the block returned true. `trand SEED BLOCKS`; tests/tx.sh makes the tables a, u, d and the function raise40001.
+// Exits 1 if any block broke a rule.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun rnd(s: &mut Array<U64, 1>, n: U64): U64 {
+  var x = s[0]
+  x = x ^ (x << 13u64)
+  x = x ^ (x >> 7u64)
+  x = x ^ (x << 17u64)
+  s[0] = x
+  (x >> 11u64) % n
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port % 65536u64).plaintext().trust().timeout(8000u64).statementCache(port / 65536u64), b"")
+
+data M(
+  val ids: Buf<I64>,
+  val marks: Buf<U64>,
+  val unseen: Bool,
+  val open: Bool,
+  val tr: Bytes,
+  val ended: Bool
+)
+fun M.note(&mut this, w: &Bytes, r: Bool) {
+  for (c in w) { this.tr.push(c) }
+  this.tr.push(if (r) { 43u8 } else { 45u8 })
+  this.tr.push(32u8)
+  if (!r) { this.unseen = true }
+}
+fun M.back(&mut this) {
+  if (this.marks.len == 0u64) { return }
+  val k = this.marks[this.marks.len - 1u64]
+  var b = Buf<I64>()
+  for (i in 0u64 until k) { b.push(this.ids[i]) }
+  this.ids = b
+}
+fun M.drop(&mut this) {
+  if (this.marks.len == 0u64) { return }
+  val k = this.marks.len - 1u64
+  var b = Buf<U64>()
+  for (i in 0u64 until k) { b.push(this.marks[i]) }
+  this.marks = b
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432") + 65536u64 * num(args.env(b"CPG_CACHE") ?: b"0")
+  val seed = num(args.bytes(0u64))
+  val blocks = num(args.bytes(1u64))
+  var s: Array<U64, 1> = [seed * 7919u64 + 88172645463325252u64]
+  var db = open(net, rng, clock, port)
+  var ck = open(net, rng, clock, port)
+  var cop = open(net, rng, clock, port)
+  cop.close(net)
+  var refused = 0u64
+  var id = seed.checkedI64() * 10000000i64
+  var bad: Array<U64, 8> = [0; 8]
+  var yes = 0u64
+  var retry = 0u64
+  var notrun = 0u64
+  val ends = [
+    b"COMMIT", b"END", b"ROLLBACK", b"ABORT", b"COMMIT AND CHAIN", b"END TRANSACTION AND CHAIN", b"ROLLBACK AND CHAIN",
+    b"abort work and chain", b"/* a /* b */ c */ commit", b"-- x\nROLLBACK", b"COMMIT AND NO CHAIN", b"; COMMIT WORK AND CHAIN",
+    b"ROLLBACK/**/TRANSACTION", b"PREPARE TRANSACTION 'q'", b"\x0bcommit", b"\x0c;End/*x*/and--\nchain"
+  ]
+  val backs = [
+    b"ROLLBACK TO s", b"ROLLBACK TO SAVEPOINT s", b"rollback work to s", b"/**/ROLLBACK TRANSACTION/* to */TO SAVEPOINT s",
+    b"ROLLBACK\nTO\ts"
+  ]
+  for (b in 0u64 until blocks) {
+    if (!db.alive()) {
+      db.err()
+      db = open(net, rng, clock, port)
+      if (!db.ok()) { refused = refused + 1u64 }
+    }
+    var m = M(Buf<I64>(), Buf<U64>(), false, false, Bytes(), false)
+    val first = id + 1i64
+    var copied = false
+    val calm = rnd(s, 3u64) == 0u64
+    val steps = 1u64 + rnd(s, 9u64)
+    val ret = rnd(s, 7u64) != 0u64
+    val done = db.transaction(net, clock) { tx, n, c ->
+        for (k in 0u64 until steps) {
+          var op = rnd(s, 34u64)
+          if (calm && op > 9u64) { op = op % 10u64 }
+          if (m.unseen && rnd(s, 5u64) < 3u64) { op = 9u64 }
+          if (op <= 5u64) {
+            id = id + 1i64
+            val r = tx.exec(n, c, b"INSERT INTO a VALUES ($1)", params().int8(id))
+            if (r) { m.ids.push(id) }
+            m.note(b"ins", r)
+          } else if (op == 6u64) {
+            id = id + 1i64
+            var r = false
+            if (tx.query(n, c, b"INSERT INTO a VALUES ($1) RETURNING id", params().int8(id))) {
+              for (j in 0u64 until 5u64) { if (!tx.next(n, c)) { break } }
+              r = tx.ok()
+            }
+            if (r) { m.ids.push(id) }
+            m.note(b"qins", r)
+          } else if (op == 7u64) {
+            id = id + 1i64
+            val r = tx.one(n, c, b"INSERT INTO a VALUES ($1) RETURNING id", params().int8(id))
+            if (r) { m.ids.push(id) }
+            m.note(b"oneins", r)
+          } else if (op == 8u64) {
+            m.note(b"dup", tx.exec(n, c, b"INSERT INTO u VALUES (1)", params()))
+          } else if (op <= 11u64) {
+            tx.err()
+            m.unseen = false
+            m.note(b"err", true)
+          } else if (op == 12u64) {
+            if (tx.one(n, c, b"SELECT 'x'::text", params())) { tx.int8(0u64) }
+            m.note(b"misfit", false)
+          } else if (op <= 14u64) {
+            val r = tx.exec(n, c, b"SAVEPOINT s", params())
+            if (r) { m.marks.push(m.ids.len) }
+            m.note(b"save", r)
+          } else if (op <= 17u64) {
+            val r = tx.exec(n, c, backs[rnd(s, backs.len)], params())
+            if (r) { m.back() }
+            m.note(b"back", r)
+          } else if (op == 18u64) {
+            val r = tx.exec(n, c, b"RELEASE s", params())
+            if (r) { m.drop() }
+            m.note(b"release", r)
+          } else if (op <= 22u64) {
+            val w = rnd(s, ends.len)
+            m.ended = true
+            m.note(ends[w], tx.exec(n, c, ends[w], params()))
+          } else if (op == 23u64) {
+            m.ended = true
+            m.note(b"commit()", tx.commit(n, c))
+          } else if (op == 24u64) {
+            m.ended = true
+            m.note(b"rollback()", tx.rollback(n, c))
+          } else if (op == 25u64) {
+            m.note(b"begin()", tx.begin())
+          } else if (op == 26u64) {
+            id = id + 1i64
+            val x = id
+            val r = tx.transaction(n, c) { t2, n2, c2 -> t2.exec(
+              n2,
+              c2,
+              b"INSERT INTO a VALUES ($1)",
+              params().int8(x)
+            ) }
+            if (r) { m.ids.push(id) }
+            m.note(b"nested", r)
+          } else if (op == 27u64) {
+            id = id + 1i64
+            var q = tx.share()
+            copied = true
+            val r = q.exec(n, c, b"INSERT INTO a VALUES ($1)", params().int8(id))
+            if (r) { m.ids.push(id) }
+            cop = q.share()
+            m.note(b"copyins", true)
+          } else if (op == 28u64) {
+            val r = tx.query(n, c, b"SELECT g::int8 FROM generate_series(1, 200) g", params()) &&
+              tx.next(n, c)
+            if (r) { m.open = true }
+            m.note(b"open", r)
+          } else if (op == 29u64) {
+            val r = tx.skip(n, c)
+            m.open = false
+            m.note(b"skip", r)
+          } else if (op == 30u64) {
+            m.note(b"40001", tx.exec(n, c, b"SELECT raise40001()", params()))
+          } else if (op == 31u64) {
+            m.note(b"zero", tx.exec(n, c, b"SELECT 'a\x00'", params()))
+          } else if (op == 32u64) {
+            m.note(b"BEGIN", tx.exec(n, c, b"BEGIN", params()))
+          } else if (rnd(s, 4u64) == 0u64) {
+            tx.timeoutOnce(30u64)
+            m.note(b"slow", tx.exec(n, c, b"SELECT pg_sleep(0.2)", params()))
+          } else {
+            m.note(b"def", tx.exec(n, c, b"INSERT INTO d VALUES ($1, 99)", params().int8(id)))
+          }
+        }
+      ret
+    }
+    val alive = db.alive()
+    if (copied) {
+      cop.rollback(net, clock)
+      cop.err()
+      cop.close(net)
+    }
+    val inside = alive && db.status() != Tx.None
+    val e = db.err()
+    // what is there
+    ck.one(net, clock, b"SELECT count(*), count(DISTINCT tx), coalesce(sum(id), 0)::int8 FROM a WHERE id BETWEEN $1 AND $2",
+      params().int8(first).int8(id))
+    val rows = ck.int8(0u64)
+    val txs = ck.int8(1u64)
+    val sum = ck.int8(2u64)
+    if (!ck.ok()) { out.println("checker: ${ck.err().describe()}") }
+    var want = 0i64
+    val mine = m.ids.share()
+    for (x in mine) { want = want + x }
+    var v = 0u64
+    if (done) {
+      yes = yes + 1u64
+      if (rows != m.ids.len.checkedI64() || sum != want || txs > 1i64) { v = 1u64 }
+      if (!ret || m.unseen || m.open) { v = 2u64 }
+    } else {
+      if (e.isRetryable()) { retry = retry + 1u64 }
+      if (e.failed() && !e.mayHaveRun) { notrun = notrun + 1u64 }
+      if (rows > 0i64 && e.failed() && !e.mayHaveRun) { v = 3u64 }
+      if (rows > 0i64 && e.isRetryable()) { v = 4u64 }
+      if (rows > 0i64 && !e.failed()) { v = 5u64 }
+      if (ret && !e.failed()) { v = 7u64 }
+    }
+    if (inside) { v = 6u64 }
+    if (v != 0u64) {
+      bad[v] = bad[v] + 1u64
+      if (bad[v] <= 4u64) {
+        val t = String.fromUtf8(m.tr.share()) ?: "?"
+        out.println("V$v block $b: transaction=$done ret=$ret rows=$rows of ${m.ids.len} in $txs transactions; ${e.describe()} ran=${e.mayHaveRun} retry=${e.isRetryable()} inside=$inside | $t")
+      }
+    }
+    if (inside) { db.rollback(net, clock) }
+    db.err()
+    // after it: is a statement in autocommit?
+    if (alive && db.alive() && rnd(s, 8u64) == 0u64) {
+      id = id + 1i64
+      if (db.exec(net, clock, b"INSERT INTO a VALUES ($1)", params().int8(id))) {
+        ck.one(net, clock, b"SELECT count(*) FROM a WHERE id = $1", params().int8(id))
+        if (ck.int8(0u64) != 1i64) {
+          bad[0] = bad[0] + 1u64
+          out.println("block $b: the insert after it is not there")
+        }
+      }
+      db.err()
+    }
+  }
+  out.println("seed $seed: $blocks blocks, $yes committed, $retry retryable, $notrun not run; check1 ${bad[1]} check2 ${bad[2]} check3 ${bad[3]} check4 ${bad[4]} check5 ${bad[5]} check6 ${bad[6]} check7 ${bad[7]} check8 ${bad[0]}; $refused connections refused")
+  var total = 0u64
+  for (i in 0u64 until 8u64) { total = total + bad[i] }
+  if (total == 0u64) { 0u8 } else { 1u8 }
+}

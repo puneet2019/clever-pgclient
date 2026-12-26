@@ -1,0 +1,1649 @@
+package cache
+
+// The statement cache: `cache MODE ..`
+// wire NAME PORT   scenarios against the scripted server srv6.pl; tests/cache.sh compares the trace of flights it was sent
+// live             against PostgreSQL 17: the answers, DDL, DEALLOCATE, DISCARD ALL, search_path, rollbacks, keys, limits, prepare
+// mem N            N different statements on a heap of 8 MiB
+// Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 8 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun opts(port: U64, n: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(5000u64).statementCache(n)
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, n: U64): Pg =
+  pgConnect(net, rng, clock, opts(port, n), b"")
+fun say(e: &PgError): String {
+  if (!e.failed()) { return "no failure" }
+  "[${e.describe()}] mayHaveRun=${e.mayHaveRun} retryable=${e.isRetryable()}"
+}
+fun kind(e: &PgError, k: Fail): Bool = e.kind == k
+
+// ---- the scripted server ---------------------------------------------------------------------------
+
+partial fun wire(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  name: &Bytes
+) {
+  val s1 = b"SELECT 1"
+  val s2 = b"SELECT 2"
+  val s3 = b"SELECT 3"
+  if (name == b"off") {
+    var db = open(net, rng, clock, port, 0u64)
+    var ok = true
+    for (i in 0u64 until 2u64) {
+      ok = db.exec(net, clock, s1, params()) && ok
+      ok = db.exec(net, clock, s2, params()) && ok
+    }
+    t.want(out, "off: four statements, every flight is unnamed", ok, "")
+    db.close(net)
+  } else if (name == b"on" || name == b"pool-cap2") {
+    var db = open(net, rng, clock, port, if (name == b"on") { 2u64 } else { 8u64 })
+    var ok = true
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s3, params()) && ok
+    ok = db.exec(net, clock, s3, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    t.want(
+      out,
+      "on: second use enters, third is a hit, the least recently used goes and its Close leads the next flight",
+      ok,
+      ""
+    )
+    db.close(net)
+  } else if (name == b"pool-tx0") {
+    var db = open(net, rng, clock, port, 8u64)
+    var ok = true
+    for (i in 0u64 until 3u64) { ok = db.exec(net, clock, s1, params()) && ok }
+    t.want(
+      out,
+      "pool-tx0: transaction mode with 0 prepared statements: the cache stays off whatever was asked",
+      ok,
+      ""
+    )
+    db.close(net)
+  } else if (name == b"pool-session" || name == b"pool-sess0") {
+    var db = open(net, rng, clock, port, 8u64)
+    var ok = true
+    for (i in 0u64 until 3u64) { ok = db.exec(net, clock, s1, params()) && ok }
+    t.want(out, "pool-session: session mode: the cache works", ok, "")
+    db.close(net)
+  } else if (name == b"stale" || name == b"stale26") {
+    var db = open(net, rng, clock, port, 4u64)
+    var ok = true
+    for (i in 0u64 until 4u64) { ok = db.exec(net, clock, s1, params()) && ok }
+    val e = db.err()
+    t.want(
+      out,
+      "stale: 0A000 or 26000 at Bind of a hit, alone, no transaction: repeated once, the call succeeds",
+      ok && !e.failed(),
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"stale-always") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.err()
+    val r2 = db.exec(net, clock, s1, params())
+    val e2 = db.err()
+    val r = db.exec(net, clock, s1, params())
+    val e = db.err()
+    t.want(
+      out,
+      "stale-always: never a second repeat: the call fails with 0A000, mayHaveRun false",
+      !r && e.sqlstate == "0A000" && !e.mayHaveRun,
+      "second ${say(e2)} $r2; third ${say(e)}"
+    )
+    db.close(net)
+  } else if (name == b"other") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.exec(net, clock, s1, params())
+    db.err()
+    val r = db.exec(net, clock, s1, params())
+    val e = db.err()
+    // the entry is forgotten all the same (any error at Bind of a hit): the next use enters again under a new name
+    val again = db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "other: an error at Bind that is not 0A000 or 26000 is not repeated, and the entry is forgotten",
+      !r && e.sqlstate == "22012" && again && !db.err().failed(),
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"exec0A000") {
+    var db = open(net, rng, clock, port, 4u64)
+    var good = true
+    for (i in 0u64 until 3u64) {
+      val r = db.exec(net, clock, s1, params())
+      val e = db.err()
+      if (i >= 1u64 && (r || e.sqlstate != "0A000")) { good = false }
+    }
+    t.want(
+      out,
+      "exec0A000: an error at Execute is the statement's own and is not repeated",
+      good,
+      ""
+    )
+    db.close(net)
+  } else if (name == b"tx") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.begin()
+    val r = db.exec(net, clock, s1, params())
+    val e = db.err()
+    // the entry is forgotten although the repeat is not allowed here: the next use outside prepares again (a new name, the old one closed)
+    db.rollback(net, clock)
+    val again = db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "tx: a stale hit in a begun transaction is not repeated, and the entry is forgotten all the same",
+      !r && e.sqlstate == "0A000" && again && !db.err().failed(),
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"firstbind") {
+    var db = open(net, rng, clock, port, 4u64)
+    var good = true
+    for (i in 0u64 until 4u64) {
+      val r = db.exec(net, clock, b"SELECT $1::int8", params().int8(5i64))
+      val e = db.err()
+      if (i == 1u64) { good = good && !r && e.sqlstate == "22012" } else { good = good && r && !e.failed() }
+    }
+    t.want(
+      out,
+      "firstbind: an entry whose first Bind failed has no parameter types: the next hit asks for them (Describe of the statement), then it is a plain hit",
+      good,
+      ""
+    )
+    db.close(net)
+  } else if (name == b"timeout-repeat") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.timeoutOnce(600u64)
+    val t0 = clock.now()
+    val r = db.exec(net, clock, s1, params())
+    val ms = (clock.now() - t0) / 1000000u64
+    val e = db.err()
+    t.want(
+      out,
+      "timeout-repeat: the repeat has what is left of the caller's limit (600 ms), not the default (5 s): Timeout after about 600 ms, not 1.5 s",
+      !r && e.kind == Fail.Timeout,
+      "$ms ms (it is the kind that is judged, not the time) ${say(e)}"
+    )
+    db.close(net)
+  } else if (name == b"prep-hit") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.exec(net, clock, s1, params())
+    val ps = db.prepare(net, clock, s1, params())
+    var ok = ps != null
+    if (ps != null) {
+      ok = db.queryPrepared(net, clock, ps, params()) && ok
+      while (db.next(net, clock)) {}
+    }
+    t.want(
+      out,
+      "prep-hit: prepare() of a statement that is an entry pins it and sends nothing (no Execute)",
+      ok,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"prep-full") {
+    var db = open(net, rng, clock, port, 1u64)
+    val a = db.prepare(net, clock, s1, params())
+    val b = db.prepare(net, clock, s2, params())
+    val e = db.err()
+    val c = db.exec(net, clock, s3, params())
+    t.want(
+      out,
+      "prep-full: with the only entry pinned, prepare() fails with Config and sends nothing",
+      a != null && b == null && e.kind == Fail.Config && c,
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"prep-uncached") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.uncached()
+    val a = db.prepare(net, clock, s1, params())
+    val e = db.err()
+    val c1 = db.exec(net, clock, s1, params())
+    val c2 = db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "prep-uncached: uncached() before prepare(): Config, nothing sent, the uncached() is used up (the next two uses are first and second)",
+      a == null && e.kind == Fail.Config && c1 && c2,
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"prep-begun") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.begin()
+    val a = db.prepare(net, clock, s1, params())
+    t.want(
+      out,
+      "prep-begun: prepare() after begin(): BEGIN, Parse and Describe in one flight, no Execute",
+      a != null,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"extreme") {
+    var db = open(net, rng, clock, port, 0u64)
+    var ok = db.query(net, clock, s1, params()) && db.next(net, clock)
+    val a = db.text(0u64)
+    val b = db.text(1u64)
+    val c = db.text(2u64)
+    val d = db.text(3u64)
+    val e = db.text(4u64)
+    val f = db.text(5u64)
+    val st = db.err()
+    ok = ok && a.utf8.len > 3u64 && b.utf8.len > 3u64 && c.utf8.len > 3u64 && f.utf8.len > 3u64
+    ok = ok && d.utf8.len == 131069u64 && e.utf8.len == 16385u64
+    // a scale and a digit that are right, exactly; a scale over 16383 and a digit over 9999 are refused, not shown
+    val g = db.text(6u64)
+    val h = db.text(7u64)
+    ok = ok && g == "12345.678" && h == "-0.0001" && !db.err().failed()
+    val g2 = db.text(8u64)
+    val e8 = db.err()
+    val h2 = db.text(9u64)
+    val e9 = db.err()
+    val k2 = db.text(10u64)
+    val e10 = db.err()
+    // each refusal is a failure of its own: the text is empty, and the failure is new (a second err() would give the first again)
+    ok = ok && e8.kind == Fail.Decode && e9.kind == Fail.Decode && e10.kind == Fail.Decode &&
+      g2 == "" && h2 == "" && k2 == ""
+    while (db.next(net, clock)) {}
+    t.want(
+      out,
+      "extreme: the extremes of timestamp, date and numeric from the server are text, and trap nothing",
+      ok && !st.failed(),
+      "${a.utf8.len} ${b.utf8.len} ${c.utf8.len} ${d.utf8.len} ${e.utf8.len} ${f.utf8.len} ${say(st)}"
+    )
+    db.close(net)
+  } else if (name == b"tx25") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.begin()
+    val r = db.exec(net, clock, s1, params())
+    val e = db.err()
+    db.rollback(net, clock)
+    val again = db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "tx25: 25P02 at Bind of a hit says nothing about the entry: it is not forgotten",
+      !r && e.sqlstate == "25P02" && again && !db.err().failed(),
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"closes5") {
+    var db = open(net, rng, clock, port, 8u64)
+    var ok = true
+    val qs = [b"SELECT 1", b"SELECT 2", b"SELECT 3", b"SELECT 4", b"SELECT 5"]
+    var ps = Buf<Prepared>()
+    for (i in 0u64 until 5u64) {
+      val p = db.prepare(net, clock, qs[i], params())
+      if (p != null) { ps.push(p) } else { ok = false }
+    }
+    for (i in 0u64 until ps.len) { db.closePrepared(ps[i]) }
+    ok = db.exec(net, clock, b"SELECT 6", params()) && ok
+    ok = db.exec(net, clock, b"SELECT 7", params()) && ok
+    ok = db.exec(net, clock, b"SELECT 8", params()) && ok
+    t.want(
+      out,
+      "closes5: five entries go at once: three Closes travel with the next flight, two with the one after, then none",
+      ok,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"begin-bad") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, b"BAD", params())
+    db.err()
+    db.begin()
+    db.exec(net, clock, b"BAD", params())
+    val e = db.err()
+    db.rollback(net, clock)
+    db.exec(net, clock, b"BAD", params())
+    t.want(
+      out,
+      "begin-bad: a Parse that fails as the first statement of a transaction leaves no entry (BEGIN's own ParseComplete is not the statement's)",
+      e.sqlstate == "42601",
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"newrepeat") {
+    var db = open(net, rng, clock, port, 4u64)
+    var ok = db.exec(net, clock, s1, params())
+    ok = db.exec(net, clock, s1, params()) && ok
+    t.want(
+      out,
+      "newrepeat: 0A000 at Bind of a new entry is repeated once, as for a hit: the call succeeds",
+      ok && !db.err().failed(),
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"uncached-repeat") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.exec(net, clock, s1, params())
+    db.query(net, clock, s1, params())
+    db.uncached()
+    while (db.next(net, clock)) {}
+    val r1 = !db.err().failed()
+    val r2 = db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "uncached-repeat: the repeat does not use up the uncached() said after query(): the next statement is unnamed",
+      r1 && r2,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"close-open") {
+    var db = open(net, rng, clock, port, 2u64)
+    val ps = db.prepare(net, clock, s1, params())
+    var good = ps != null
+    if (ps != null) {
+      good = db.queryPrepared(net, clock, ps, params()) && good
+      while (db.next(net, clock)) {}
+      db.queryPrepared(net, clock, ps, params())
+      while (db.next(net, clock)) {}
+      db.err()
+      good = db.queryPrepared(net, clock, ps, params()) && good
+      // the flight of the statement is open: closing it now must not let the entry come back pinned
+      db.closePrepared(ps)
+      while (db.next(net, clock)) {}
+      good = db.exec(net, clock, s2, params()) && good
+      good = db.exec(net, clock, s2, params()) && good
+      good = db.exec(net, clock, s3, params()) && good
+      good = db.exec(net, clock, s3, params()) && good
+    }
+    t.want(
+      out,
+      "close-open: closePrepared() while the statement's flight is open: the entry comes back unpinned (the churn evicts it, not the other)",
+      good,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"full") {
+    var db = open(net, rng, clock, port, 4u64)
+    val f = b"SELECT FULL"
+    db.exec(net, clock, f, params())
+    db.err()
+    val r2 = db.exec(net, clock, f, params())
+    val e2 = db.err()
+    db.exec(net, clock, s1, params())
+    db.exec(net, clock, s1, params())
+    db.err()
+    db.exec(net, clock, f, params())
+    val e3 = db.err()
+    t.want(
+      out,
+      "full: a statement that always meets 0A000: one repeat per call, the server's error is shown, no text number is sent twice, the other statements keep their text",
+      !r2 && e2.sqlstate == "0A000" && e3.sqlstate == "0A000",
+      say(e2)
+    )
+    db.close(net)
+  } else if (name == b"prep-full0a") {
+    var db = open(net, rng, clock, port, 4u64)
+    val f = b"SELECT FULL"
+    val a = db.prepare(net, clock, f, params())
+    val e = db.err()
+    val b = db.prepare(net, clock, s1, params())
+    t.want(
+      out,
+      "prep-full0a: prepare() meets 0A000 at the Describe: one repeat, the server's error, no pin and no mark; the next prepare() works",
+      a == null && e.sqlstate == "0A000" && b != null,
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"heal") {
+    var db = open(net, rng, clock, port, 4u64)
+    var ok = db.exec(net, clock, s1, params())
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, b"DDL", params()) && ok
+    // the statement heals at once: the repeat carries a text the pooler has not seen
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    // a new entry now carries the current number
+    ok = db.exec(net, clock, s2, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    t.want(
+      out,
+      "heal: after a DDL the statement heals with one repeat; later new entries carry the number of the healed text",
+      ok && !db.err().failed(),
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"series-uncached") {
+    var db = open(net, rng, clock, port, 4u64)
+    db.exec(net, clock, s1, params())
+    db.exec(net, clock, s1, params())
+    db.uncached()
+    var q = queries()
+    q.add(s1, params())
+    q.add(s1, params())
+    var ok = db.batch(net, clock, q)
+    for (k in 0u64 until 5u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {}
+      ok = db.endResult(net, clock) && ok
+    }
+    ok = db.finish(net, clock) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    t.want(
+      out,
+      "series-uncached: uncached() before a series holds for the whole series (no hit in it) and is used up by it (the next statement is a hit again)",
+      ok,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"txctl") {
+    var db = open(net, rng, clock, port, 4u64)
+    var ok = true
+    val texts =
+      [b"COMMIT", b"BEGIN", b" /* c */ SAVEPOINT a", b"ROLLBACK TO a", b"RELEASE a", b"START TRANSACTION",
+        b"PREPARE TRANSACTION 'x'", b"ROLLBACK", b"-- c\nEND", b"ABORT"]
+    for (j in 0u64 until texts.len) {
+      for (i in 0u64 until 3u64) { ok = db.exec(net, clock, texts[j], params()) && ok }
+    }
+    val refused = db.prepare(net, clock, b"COMMIT", params())
+    val e = db.err()
+    t.want(
+      out,
+      "txctl: transaction control is never an entry: unnamed every time, prepare() refused with Config",
+      ok && refused == null && e.kind == Fail.Config,
+      say(e)
+    )
+    db.close(net)
+  } else if (name == b"mark-bad" || name == b"mark-tx" || name == b"mark-close" || name == b"mark-full") {
+    var db = open(
+      net,
+      rng,
+      clock,
+      port,
+      if (name == b"mark-full" || name == b"mark-bad") { 2u64 } else { 4u64 }
+    )
+    var good = true
+    val ps = db.prepare(net, clock, s1, params())
+    good = good && ps != null
+    if (name == b"mark-full") {
+      val p2 = db.prepare(net, clock, s2, params())
+      good = good && p2 != null
+    }
+    if (ps != null) {
+      if (name == b"mark-tx") {
+        good = db.queryPrepared(net, clock, ps, params()) && good
+        while (db.next(net, clock)) {}
+        db.begin()
+        db.queryPrepared(net, clock, ps, params())
+        while (db.next(net, clock)) {}
+        val e1 = db.err()
+        good = good && e1.sqlstate == "0A000"
+        good = db.rollback(net, clock) && good
+        good = db.queryPrepared(net, clock, ps, params()) && good
+        while (db.next(net, clock)) {}
+        good = good && !db.err().failed()
+      } else {
+        good = db.queryPrepared(net, clock, ps, params()) && good
+        while (db.next(net, clock)) {}
+        if (name == b"mark-full") {
+          val p2 = db.prepare(net, clock, s2, params())
+          if (p2 != null) {
+            good = db.queryPrepared(net, clock, p2, params()) && good
+            while (db.next(net, clock)) {}
+          } else {
+            good = false
+          }
+        }
+        db.queryPrepared(net, clock, ps, params())
+        while (db.next(net, clock)) {}
+        val e2 = db.err()
+        good = good && e2.sqlstate == "22012"
+        if (name == b"mark-full") {
+          val p2 = db.prepare(net, clock, s2, params())
+          if (p2 != null) {
+            good = db.queryPrepared(net, clock, p2, params()) && good
+            while (db.next(net, clock)) {}
+          } else {
+            good = false
+          }
+        }
+        if (name == b"mark-bad") {
+          good = db.queryPrepared(net, clock, ps, params()) && good
+          while (db.next(net, clock)) {}
+          good = good && !db.err().failed()
+          good = db.exec(net, clock, s2, params()) && good
+          good = db.exec(net, clock, s2, params()) && good
+          good = db.exec(net, clock, s3, params()) && good
+          good = db.exec(net, clock, s3, params()) && good
+          good = db.queryPrepared(net, clock, ps, params()) && good
+          while (db.next(net, clock)) {}
+        } else if (name == b"mark-close") {
+          db.closePrepared(ps)
+          good = db.exec(net, clock, s1, params()) && good
+        } else if (name == b"mark-full") {
+          val p3 = db.prepare(net, clock, s3, params())
+          good = good && p3 == null && db.err().kind == Fail.Config
+        }
+      }
+    }
+    t.want(
+      out,
+      "mark: a prepared key that is forgotten keeps its mark; only closePrepared() ends it; marks count in the limits",
+      good,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"parse-bad") {
+    var db = open(net, rng, clock, port, 4u64)
+    var good = true
+    for (i in 0u64 until 3u64) {
+      val r = db.exec(net, clock, b"BAD", params())
+      val e = db.err()
+      if (r || e.sqlstate != "42601") { good = false }
+    }
+    db.exec(net, clock, s1, params())
+    t.want(
+      out,
+      "parse-bad: an error in Parse makes no entry; nothing is closed afterwards",
+      good,
+      ""
+    )
+    db.close(net)
+  } else if (name == b"uncached") {
+    var db = open(net, rng, clock, port, 4u64)
+    var ok = true
+    for (i in 0u64 until 3u64) { ok = db.exec(net, clock, s1, params()) && ok }
+    db.uncached()
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    t.want(out, "uncached: only the next query is out of the cache", ok, "")
+    db.close(net)
+  } else if (name == b"prepare") {
+    var db = open(net, rng, clock, port, 4u64)
+    val ps = db.prepare(net, clock, s1, params())
+    var ok = ps != null
+    if (ps != null) {
+      ok = db.queryPrepared(net, clock, ps, params()) && ok
+      while (db.next(net, clock)) {}
+      db.closePrepared(ps)
+    }
+    ok = db.exec(net, clock, s2, params()) && ok
+    t.want(
+      out,
+      "prepare: a pinned entry at once, queryPrepared is a hit, closePrepared's Close leads the next flight",
+      ok,
+      say(db.err())
+    )
+    db.close(net)
+  } else if (name == b"collision") {
+    var db = pgConnect(net, rng, clock, opts(port, 4u64).cacheHashMask(0u64), b"")
+    var ok = true
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    ok = db.exec(net, clock, s1, params()) && ok
+    ok = db.exec(net, clock, s2, params()) && ok
+    t.want(
+      out,
+      "collision: every hash is 0, the bytes decide: two entries, each a hit for its own text",
+      ok,
+      ""
+    )
+    db.close(net)
+  }
+}
+
+// ---- the real server ------------------------------------------------------------------------------------
+
+// the entries of the cache that the server holds for this connection (pg_prepared_statements is the session's own); the count itself is
+// asked uncached, so that it is no entry
+// uses a statement of two parameters (an id and a float) n times; true when every call worked
+partial fun svRun(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  id0: I64,
+  n: U64
+): Bool {
+  var ok = true
+  for (i in 0u64 until n) {
+    ok = db.exec(
+      net,
+      clock,
+      sql,
+      params().int8(id0 + i.checkedI64()).float8(3.14159265358979f64)
+    ) && ok
+  }
+  ok
+}
+partial fun svRight(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  lo: I64,
+  hi: I64
+): I64 {
+  var d = open(net, rng, clock, port, 0u64)
+  var n = -1i64
+  if (d.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM sv WHERE id >= $1 AND id < $2 AND f = 3.14159265358979::float8",
+    params().int8(lo).int8(hi)
+  )) {
+    n = d.int8(0u64)
+  }
+  d.close(net)
+  n
+}
+partial fun ddlSetup(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64) {
+  var a = open(net, rng, clock, port, 0u64)
+  a.exec(net, clock, b"DROP TABLE IF EXISTS t6h", params())
+  a.exec(net, clock, b"CREATE TABLE t6h (a int8)", params())
+  a.exec(net, clock, b"INSERT INTO t6h VALUES (1)", params())
+  a.close(net)
+}
+partial fun ddlAlter(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64) {
+  var a = open(net, rng, clock, port, 0u64)
+  a.exec(net, clock, b"ALTER TABLE t6h ADD COLUMN b int8 DEFAULT 5", params())
+  a.close(net)
+}
+partial fun heldOn(d: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  d.err()
+  d.uncached()
+  var n = -1i64
+  if (d.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE name ~ '^c[0-9a-f]{16}_'",
+    params()
+  )) { n = d.int8(0u64) }
+  n
+}
+partial fun rowsOf(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, sql: &Bytes): I64 {
+  var d = open(net, rng, clock, port, 0u64)
+  var n = -1i64
+  if (d.one(net, clock, sql, params())) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+partial fun live(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port, 0u64)
+  adm.exec(net, clock, b"CREATE TABLE t3 (a int8)", params())
+  adm.exec(net, clock, b"INSERT INTO t3 VALUES (7)", params())
+  adm.exec(net, clock, b"CREATE TABLE t4 (a int8)", params())
+  adm.exec(net, clock, b"CREATE TABLE t5 (a int8)", params())
+  adm.exec(net, clock, b"INSERT INTO t5 VALUES (1)", params())
+  adm.exec(net, clock, b"CREATE TABLE tp (a int8)", params())
+  adm.exec(net, clock, b"CREATE TABLE tf (t text)", params())
+  adm.exec(net, clock, b"CREATE SCHEMA sa", params())
+  adm.exec(net, clock, b"CREATE SCHEMA sb", params())
+  adm.exec(net, clock, b"CREATE TABLE sa.sp (v int8)", params())
+  adm.exec(net, clock, b"CREATE TABLE sb.sp (v int8)", params())
+  adm.exec(net, clock, b"INSERT INTO sa.sp VALUES (1)", params())
+  adm.exec(net, clock, b"INSERT INTO sb.sp VALUES (2)", params())
+  adm.close(net)
+
+  // 2: the answer is the same with and without the cache: six statements, four values, three entries at most
+  var c = open(net, rng, clock, port, 3u64)
+  var u = open(net, rng, clock, port, 0u64)
+  var same = true
+  var firstDiff = ""
+  for (round in 0u64 until 4u64) {
+    for (k in 0u64 until 6u64) {
+      val v = (round * 10u64 + k).checkedI64()
+      var a = 0i64
+      var b = 0i64
+      if (k == 0u64) {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 0", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 0", params().int8(v))
+      } else if (k == 1u64) {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 1", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 1", params().int8(v))
+      } else if (k == 2u64) {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 2", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 2", params().int8(v))
+      } else if (k == 3u64) {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 3", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 3", params().int8(v))
+      } else if (k == 4u64) {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 4", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 4", params().int8(v))
+      } else {
+        c.one(net, clock, b"SELECT $1::int8 * 2 + 5", params().int8(v))
+        u.one(net, clock, b"SELECT $1::int8 * 2 + 5", params().int8(v))
+      }
+      a = c.int8(0u64)
+      b = u.int8(0u64)
+      if (a != b || a != v * 2i64 + k.checkedI64() || !c.ok() || !u.ok()) {
+        same = false
+        if (firstDiff == "") { firstDiff = "round $round statement $k: $a and $b, wanted ${v * 2i64 + k.checkedI64()}" }
+      }
+    }
+  }
+  val h2 = heldOn(c, net, clock)
+  t.want(
+    out,
+    "2 the answers are the same with and without the cache (24 runs of 6 statements, 3 entries); the server holds at most 3",
+    same && h2 <= 3i64 && h2 > 0i64,
+    "$firstDiff held $h2"
+  )
+  c.close(net)
+  u.close(net)
+
+  // 8: DDL changes the shape of the result: the old shape is never used
+  var d = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { d.one(net, clock, b"SELECT * FROM t3", params()) }
+  val before = d.int8(0u64) == 7i64
+  var adm2 = open(net, rng, clock, port, 0u64)
+  adm2.exec(net, clock, b"ALTER TABLE t3 ADD COLUMN b text DEFAULT 'x'", params())
+  val got = d.one(net, clock, b"SELECT * FROM t3", params())
+  val shapeOk = got && d.int8(0u64) == 7i64 && d.text(1u64) == "x" && d.ok()
+  t.want(
+    out,
+    "8 DDL changed the shape: 0A000 at Bind, one repeat, the rows have the new shape (two columns)",
+    before && shapeOk,
+    say(d.err())
+  )
+  adm2.exec(net, clock, b"ALTER TABLE t3 DROP COLUMN b", params())
+  adm2.exec(net, clock, b"ALTER TABLE t3 ALTER COLUMN a TYPE text USING a::text", params())
+  val got2 = d.one(net, clock, b"SELECT * FROM t3", params())
+  t.want(
+    out,
+    "8 the type changed (int8 to text): the new rows are read by text()",
+    got2 && d.text(0u64) == "7" && d.ok(),
+    say(d.err())
+  )
+  adm2.close(net)
+
+  // 4: an INSERT is never doubled
+  var di = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { di.exec(
+    net,
+    clock,
+    b"INSERT INTO t4 VALUES ($1) RETURNING *",
+    params().int8(i.checkedI64())
+  ) }
+  var adm3 = open(net, rng, clock, port, 0u64)
+  adm3.exec(net, clock, b"ALTER TABLE t4 ADD COLUMN b int8 DEFAULT 5", params())
+  val ins = di.one(net, clock, b"INSERT INTO t4 VALUES ($1) RETURNING *", params().int8(3i64))
+  val shape = ins && di.int8(0u64) == 3i64 && di.int8(1u64) == 5i64
+  val rows4 = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM t4")
+  t.want(
+    out,
+    "4 an INSERT whose result type changed: 0A000 at Bind, repeated once, the table has 4 rows (never 5), the new shape is read",
+    shape && rows4 == 4i64,
+    "rows $rows4 ${say(di.err())}"
+  )
+  adm3.close(net)
+
+  // 4: DEALLOCATE by name: 26000 at Bind, repeated; DISCARD ALL and DEALLOCATE ALL empty the cache
+  var dd = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { dd.exec(net, clock, b"SELECT 11", params()) }
+  dd.uncached()
+  val onr = dd.one(
+    net,
+    clock,
+    b"SELECT name FROM pg_prepared_statements WHERE statement = 'SELECT 11'",
+    params()
+  )
+  val nm = dd.text(0u64)
+  val enm = dd.err()
+  val dl = dd.exec(net, clock, "DEALLOCATE $nm".utf8, params())
+  val edl = dd.err()
+  val again = dd.exec(net, clock, b"SELECT 11", params())
+  val eag = dd.err()
+  t.want(
+    out,
+    "4 DEALLOCATE by name by hand: 26000 at Bind, one repeat, the call succeeds",
+    dl && again && !eag.failed(),
+    "name $nm (found $onr, ${say(enm)}): deallocate $dl ${say(edl)}; again $again ${say(eag)}"
+  )
+  dd.exec(net, clock, b"DISCARD ALL", params())
+  val h6 = heldOn(dd, net, clock)
+  var after = true
+  for (i in 0u64 until 3u64) { after = dd.exec(net, clock, b"SELECT 11", params()) && after }
+  val h6b = heldOn(dd, net, clock)
+  dd.exec(net, clock, b"DEALLOCATE ALL", params())
+  val h6c = heldOn(dd, net, clock)
+  for (i in 0u64 until 3u64) { after = dd.exec(net, clock, b"SELECT 11", params()) && after }
+  t.want(
+    out,
+    "3 DISCARD ALL and DEALLOCATE ALL empty the cache: the server holds none ($h6, $h6c), the statement enters again ($h6b)",
+    after && h6 == 0i64 && h6b == 1i64 && h6c == 0i64,
+    ""
+  )
+  dd.close(net)
+
+  // search_path: the same types, the cached statement runs against the new table; other types: 0A000 at Bind and one repeat
+  var sp = open(net, rng, clock, port, 4u64)
+  sp.exec(net, clock, b"SET search_path = sa", params())
+  var vals = Buf<I64>()
+  for (i in 0u64 until 3u64) {
+    sp.one(net, clock, b"SELECT v FROM sp", params())
+    vals.push(sp.int8(0u64))
+  }
+  sp.exec(net, clock, b"SET search_path = sb", params())
+  sp.one(net, clock, b"SELECT v FROM sp", params())
+  val vb = sp.int8(0u64)
+  t.want(
+    out,
+    "5 search_path changed, same types: the statement runs against the new table (1, 1, 1, then 2)",
+    vals[0] == 1i64 && vals[2] == 1i64 && vb == 2i64 && sp.ok(),
+    "$vb"
+  )
+  var adm4 = open(net, rng, clock, port, 0u64)
+  adm4.exec(net, clock, b"ALTER TABLE sb.sp ALTER COLUMN v TYPE text USING v::text", params())
+  adm4.close(net)
+  sp.exec(net, clock, b"SET search_path = sa", params())
+  val back = sp.one(net, clock, b"SELECT v FROM sp", params())
+  val va = sp.int8(0u64)
+  sp.exec(net, clock, b"SET search_path = sb", params())
+  val other = sp.one(net, clock, b"SELECT v FROM sp", params())
+  val vt = sp.text(0u64)
+  t.want(
+    out,
+    "5 search_path changed, other types: 0A000 at Bind, one repeat, the rows are read by the new type",
+    back && va == 1i64 && other && vt == "2" && sp.ok(),
+    say(sp.err())
+  )
+  sp.close(net)
+
+  // 3: a transaction that is rolled back, a savepoint: the entry stays, client and server agree
+  var tr = open(net, rng, clock, port, 4u64)
+  tr.begin()
+  tr.exec(net, clock, b"SELECT 21", params())
+  tr.exec(net, clock, b"SELECT 21", params())
+  tr.rollback(net, clock)
+  val hr = heldOn(tr, net, clock)
+  val hit = tr.exec(net, clock, b"SELECT 21", params())
+  tr.begin()
+  tr.exec(net, clock, b"SELECT 22", params())
+  tr.exec(net, clock, b"SAVEPOINT s", params())
+  tr.exec(net, clock, b"SELECT 22", params())
+  tr.exec(net, clock, b"ROLLBACK TO s", params())
+  val hit2 = tr.exec(net, clock, b"SELECT 22", params())
+  tr.commit(net, clock)
+  t.want(
+    out,
+    "3 a statement parsed in a transaction that is rolled back (or in a savepoint rolled back) survives it: a hit works, the server holds the entry ($hr)",
+    hr == 1i64 && hit && hit2 && !tr.err().failed(),
+    ""
+  )
+  tr.close(net)
+
+  // 3: an error in Parse makes no entry
+  var pe = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { pe.exec(net, clock, b"SELEC 1", params()) }
+  pe.err()
+  val hp = heldOn(pe, net, clock)
+  val fine = pe.exec(net, clock, b"SELECT 1", params())
+  t.want(
+    out,
+    "3 an error in Parse (three times) leaves no entry on the server ($hp) and the connection works",
+    hp == 0i64 && fine,
+    ""
+  )
+  pe.close(net)
+
+  // 5: the key
+  var k = open(net, rng, clock, port, 8u64)
+  for (i in 0u64 until 3u64) {
+    k.one(net, clock, b"SELECT $1 + 1", params().int4(5i32))
+    k.one(net, clock, b"SELECT $1 + 1", params().int8(5i64))
+  }
+  val hk = heldOn(k, net, clock)
+  var nulls = true
+  for (i in 0u64 until 4u64) {
+    nulls = k.one(
+      net,
+      clock,
+      b"SELECT $1::int8 IS NULL",
+      params().int8(if (i % 2u64 == 0u64) { null } else { 5i64 })
+    ) && nulls
+  }
+  val hk2 = heldOn(k, net, clock)
+  t.want(
+    out,
+    "5 the same SQL with other types is another entry (2); a NULL has the type of its function: no new entry (still ${hk2})",
+    hk == 2i64 && nulls && hk2 == 3i64,
+    "$hk $hk2"
+  )
+  // a float whose parameter the server took for text: refused beforehand once the entry knows it
+  var fl = 0u64
+  var third = false
+  var thirdRan = true
+  for (i in 0u64 until 3u64) {
+    val r = k.exec(net, clock, b"INSERT INTO tf VALUES ($1)", params().float8(1.5f64))
+    val e = k.err()
+    if (!r && e.kind == Fail.Untyped) { fl = fl + 1u64 }
+    if (i == 2u64) {
+      third = !r && e.kind == Fail.Untyped
+      thirdRan = e.mayHaveRun
+    }
+  }
+  val rowsTf = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tf")
+  t.want(
+    out,
+    "5 a float with its type open: Untyped each time; the third is a hit and is refused before it is sent (mayHaveRun false, 2 rows inserted, not 3)",
+    fl == 3u64 && third && !thirdRan && rowsTf == 2i64,
+    "rows $rowsTf"
+  )
+  k.close(net)
+
+  // 5: a forced hash collision
+  var col = pgConnect(net, rng, clock, opts(port, 4u64).cacheHashMask(0u64), b"")
+  var ok5 = true
+  for (i in 0u64 until 4u64) {
+    ok5 = col.one(net, clock, b"SELECT 100", params()) && col.int8(0u64) == 100i64 && ok5
+    ok5 = col.one(net, clock, b"SELECT 200", params()) && col.int8(0u64) == 200i64 && ok5
+  }
+  val hc = heldOn(col, net, clock)
+  t.want(
+    out,
+    "5 every hash equal (the seam): the bytes decide, each text gets its own answer, two entries ($hc)",
+    ok5 && hc == 2i64,
+    ""
+  )
+  col.close(net)
+
+  // 6: limits
+  var lim = open(net, rng, clock, port, 4096u64)
+  var pad = Bytes()
+  for (i in 0u64 until 16400u64) { pad.push(120u8) }
+  var big = Bytes()
+  big.append(b"SELECT 1 /* ")
+  big.append(pad)
+  big.append(b" */")
+  for (i in 0u64 until 3u64) { lim.exec(net, clock, big, params()) }
+  val hbig = heldOn(lim, net, clock)
+  var many = true
+  for (j in 0u64 until 90u64) {
+    var q = Bytes()
+    q.append(b"SELECT ")
+    q.append(("$j").utf8)
+    q.append(b" /* ")
+    for (i in 0u64 until 15000u64) { q.push(121u8) }
+    q.append(b" */")
+    many = lim.exec(net, clock, q, params()) && many
+    many = lim.exec(net, clock, q, params()) && many
+  }
+  val hm = heldOn(lim, net, clock)
+  t.want(
+    out,
+    "6 a statement over 16 KiB is never kept ($hbig); at most 1 MiB of text in all: 90 statements of 15,000 bytes, twice each, leave at most 69 ($hm)",
+    hbig == 0i64 && many && hm <= 69i64 && hm > 10i64,
+    ""
+  )
+  lim.close(net)
+
+  // uncached on the real server
+  var un = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { un.exec(net, clock, b"SELECT 31", params()) }
+  val hu0 = heldOn(un, net, clock)
+  un.uncached()
+  un.exec(net, clock, b"SELECT 32", params())
+  un.uncached()
+  un.exec(net, clock, b"SELECT 32", params())
+  val hu1 = heldOn(un, net, clock)
+  t.want(
+    out,
+    "11 uncached() keeps the next query out of the cache: its second use did not make an entry ($hu0, $hu1)",
+    hu0 == hu1,
+    ""
+  )
+  un.close(net)
+
+  // 4: a statement used only inside transactions: 0A000 at Bind forgets the entry although no repeat is allowed there; the next transaction prepares again
+  var dt = open(net, rng, clock, port, 4u64)
+  var okt = true
+  for (i in 0u64 until 3u64) {
+    okt =
+      dt.transaction(net, clock) { tx, n, c -> tx.one(n, c, b"SELECT * FROM t5", params()) } && okt
+  }
+  var admt = open(net, rng, clock, port, 0u64)
+  admt.exec(net, clock, b"ALTER TABLE t5 ADD COLUMN b int8 DEFAULT 4", params())
+  admt.close(net)
+  val bad1 = dt.transaction(net, clock) { tx, n, c -> tx.one(n, c, b"SELECT * FROM t5", params()) }
+  val ebad1 = dt.err()
+  var cols = 0i64
+  val good2 = dt.transaction(net, clock) { tx, n, c ->
+      val r = tx.one(n, c, b"SELECT * FROM t5", params())
+    cols = tx.int8(1u64)
+    r
+  }
+  t.want(
+    out,
+    "4 0A000 at Bind inside a transaction: reported (the transaction is aborted), the entry forgotten: the next transaction reads the new shape",
+    okt && !bad1 && ebad1.sqlstate == "0A000" && good2 && cols == 4i64,
+    say(ebad1)
+  )
+  dt.close(net)
+
+  // 12: prepare() never sends an Execute: an INSERT prepared as an entry, with no room, after uncached(): no row
+  var pq = open(net, rng, clock, port, 4u64)
+  pq.exec(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(1i64))
+  pq.exec(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(2i64))
+  val pHit = pq.prepare(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(0i64))
+  val rowsHit = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tp")
+  var pf = open(net, rng, clock, port, 1u64)
+  val pin = pf.prepare(net, clock, b"SELECT $1::int8", params().int8(0i64))
+  val none = pf.prepare(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(0i64))
+  val enone = pf.err()
+  val rowsFull = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tp")
+  var pu = open(net, rng, clock, port, 4u64)
+  pu.uncached()
+  val pUn = pu.prepare(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(0i64))
+  val eun = pu.err()
+  val rowsUn = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tp")
+  var ok12 = pHit != null && pin != null && none == null && pUn == null
+  if (pHit != null) { ok12 = pq.queryPrepared(net, clock, pHit, params().int8(3i64)) && ok12 }
+  while (pq.next(net, clock)) {}
+  val rowsRun = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tp")
+  t.want(
+    out,
+    "12 prepare() never sends an Execute: an INSERT prepared when it is an entry, when no entry can go, after uncached(): the table stays at 2 rows ($rowsHit, $rowsFull, $rowsUn); queryPrepared runs it once (3)",
+    ok12 && rowsHit == 2i64 && rowsFull == 2i64 && rowsUn == 2i64 && rowsRun == 3i64 &&
+      enone.kind == Fail.Config && eun.kind == Fail.Config,
+    "${say(enone)} ${say(eun)}"
+  )
+  pq.close(net)
+  pf.close(net)
+  pu.close(net)
+
+  // 12: prepare() after begin(): the transaction is open at the server, and rolled back, the entry stays
+  var pb = open(net, rng, clock, port, 4u64)
+  pb.begin()
+  val psb = pb.prepare(net, clock, b"SELECT $1::int8 + 70", params().int8(0i64))
+  val stb = pb.status()
+  val rbb = pb.rollback(net, clock)
+  t.want(
+    out,
+    "12 prepare() after begin(): BEGIN goes with it, the transaction is open, rollback() ends it, the entry is still there",
+    psb != null && stb == Tx.Open && rbb && heldOn(pb, net, clock) == 1i64,
+    say(pb.err())
+  )
+  pb.close(net)
+  // 13: the pin belongs to the key: after DISCARD ALL the next use of a prepared statement enters at once, pinned, and churn keeps it
+  var pm = open(net, rng, clock, port, 2u64)
+  val pk = pm.prepare(net, clock, b"SELECT 70 + $1::int8", params().int8(0i64))
+  pm.exec(net, clock, b"DISCARD ALL", params())
+  var okm = pk != null
+  if (pk != null) {
+    okm = pm.queryPrepared(net, clock, pk, params().int8(1i64)) && okm
+    while (pm.next(net, clock)) {}
+  }
+  for (i in 0u64 until 4u64) {
+    okm = pm.exec(net, clock, b"SELECT 1 + $1::int8", params().int8(i.checkedI64())) && okm
+    okm = pm.exec(net, clock, b"SELECT 1 + $1::int8", params().int8(i.checkedI64())) && okm
+    okm = pm.exec(net, clock, b"SELECT 2 + $1::int8", params().int8(i.checkedI64())) && okm
+    okm = pm.exec(net, clock, b"SELECT 2 + $1::int8", params().int8(i.checkedI64())) && okm
+  }
+  pm.err()
+  pm.uncached()
+  var kept13 = -1i64
+  if (pm.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 70 +%'",
+    params()
+  )) {
+    kept13 = pm.int8(0u64)
+  }
+  t.want(
+    out,
+    "13 DISCARD ALL: the prepared key is entered again at its next use and stays through churn (the server still holds it)",
+    okm && kept13 == 1i64,
+    "$kept13"
+  )
+  pm.close(net)
+
+  // 14: transaction control is never an entry: the server loses statements (DEALLOCATE ALL inside a DO) and every transaction still commits
+  var tc = open(net, rng, clock, port, 4u64)
+  var okc = true
+  var failedTx = 0u64
+  for (i in 0u64 until 8u64) {
+    val r = tc.transaction(net, clock) { tx, n, c ->
+        tx.uncached()
+      tx.exec(n, c, b"SELECT 1", params())
+    }
+    if (!r) {
+      failedTx = failedTx + 1u64
+      tc.err()
+    }
+    okc = tc.exec(net, clock, b"DO $$ BEGIN DEALLOCATE ALL; END $$", params()) && okc
+  }
+  t.want(
+    out,
+    "14 the server loses its statements between transactions: 8 of 8 commit, nothing fails",
+    okc && failedTx == 0u64,
+    "$failedTx failed"
+  )
+  tc.close(net)
+
+  // 15: more than three Closes owed: the server ends up holding what the client holds (nothing), none forgotten
+  var cq = open(net, rng, clock, port, 8u64)
+  var okq = true
+  var pq5 = Buf<Prepared>()
+  for (i in 0u64 until 6u64) {
+    val sqlq = "SELECT ${i + 100u64} + \$1::int8".utf8
+    val pr = cq.prepare(net, clock, sqlq, params().int8(0i64))
+    if (pr != null) { pq5.push(pr) } else { okq = false }
+  }
+  val before15 = heldOn(cq, net, clock)
+  for (i in 0u64 until pq5.len) { cq.closePrepared(pq5[i]) }
+  okq = cq.exec(net, clock, b"SELECT 11", params()) && okq
+  okq = cq.exec(net, clock, b"SELECT 12", params()) && okq
+  okq = cq.exec(net, clock, b"SELECT 13", params()) && okq
+  okq = cq.exec(net, clock, b"SELECT 14", params()) && okq
+  val after15 = heldOn(cq, net, clock)
+  t.want(
+    out,
+    "15 six prepared statements closed at once: the server held 6, and after four flights holds 0",
+    okq && before15 == 6i64 && after15 == 0i64,
+    "$before15 $after15"
+  )
+  cq.close(net)
+
+  // 16: a prepare() that fails (a float for a text parameter) leaves no pin and no mark, and fails again the same way; the one place is free
+  var pr16 = open(net, rng, clock, port, 1u64)
+  val u1 = pr16.prepare(net, clock, b"SELECT $1::text", params().float8(1.5f64))
+  val eu1 = pr16.err()
+  val u2 = pr16.prepare(net, clock, b"SELECT $1::text", params().float8(1.5f64))
+  val eu2 = pr16.err()
+  val u3 = pr16.prepare(net, clock, b"SELECT 416", params())
+  t.want(
+    out,
+    "16 a failed prepare() (Untyped): no pin, no mark, the same failure again, and the single place is free for the next",
+    u1 == null && u2 == null && eu1.kind == Fail.Untyped && eu2.kind == Fail.Untyped && u3 != null,
+    "${say(eu1)} / ${say(eu2)}"
+  )
+  pr16.close(net)
+
+  // 17: after a 0A000 the Parses carry a comment: a syntax error at the end of the text is at the place the uncached statement reports (characters, not bytes)
+  ddlSetup(net, rng, clock, port)
+  var ph = open(net, rng, clock, port, 4u64)
+  for (i in 0u64 until 3u64) { ph.exec(net, clock, b"SELECT * FROM t6h", params()) }
+  ddlAlter(net, rng, clock, port)
+  for (i in 0u64 until 2u64) { ph.exec(net, clock, b"SELECT * FROM t6h", params()) }
+  ph.err()
+  val bad17 = "SELECT 'ééé' FROM".utf8
+  ph.exec(net, clock, bad17, params())
+  val ea = ph.err()
+  ph.exec(net, clock, bad17, params())
+  val eb = ph.err()
+  ph.uncached()
+  ph.exec(net, clock, bad17, params())
+  val ec = ph.err()
+  t.want(
+    out,
+    "17 the position of a syntax error at the end of the text, with a comment behind it: the same as without",
+    ea.position == ec.position && eb.position == ec.position && ec.position > 0u64,
+    "${ea.position} ${eb.position} ${ec.position}"
+  )
+  ph.close(net)
+
+  // 18: a parameter of open type is fixed when the statement is parsed: when the column's type changes while the statement is cached, a later INSERT
+  // stores a changed value and no error comes (psql's PREPARE does the same). The remedies: name the type in the SQL; DISCARD ALL or a new connection.
+  var sa = open(net, rng, clock, port, 0u64)
+  sa.exec(net, clock, b"DROP TABLE IF EXISTS sv", params())
+  sa.exec(net, clock, b"CREATE TABLE sv (id int8, f float4)", params())
+  val plain = b"INSERT INTO sv VALUES ($1, $2)"
+  val casted = b"INSERT INTO sv VALUES ($1, $2::float8)"
+  var cp = open(net, rng, clock, port, 4u64)
+  var cc2 = open(net, rng, clock, port, 4u64)
+  var cd = open(net, rng, clock, port, 4u64)
+  var okb = svRun(cp, net, clock, plain, 0i64, 4u64)
+  okb = svRun(cc2, net, clock, casted, 100i64, 4u64) && okb
+  okb = svRun(cd, net, clock, plain, 200i64, 4u64) && okb
+  sa.exec(net, clock, b"ALTER TABLE sv ALTER f TYPE float8", params())
+  val s1ok = svRun(cp, net, clock, plain, 10i64, 3u64)
+  val e18 = cp.err()
+  val wrongN = svRight(net, rng, clock, port, 10i64, 13i64)
+  t.want(
+    out,
+    "18 a column changed type under a cached INSERT with a parameter of open type: the value is stored changed and no error comes (documented; params().float8() does not help: floats go as text with the type the server chose)",
+    okb && s1ok && !e18.failed() && wrongN == 0i64,
+    "right $wrongN of 3"
+  )
+  val casted2 = svRun(cc2, net, clock, casted, 110i64, 3u64)
+  val rc = svRight(net, rng, clock, port, 110i64, 113i64)
+  t.want(
+    out,
+    "18 remedy 1: the type named in the SQL (\$2::float8): the right value across the DDL",
+    casted2 && rc == 3i64,
+    "right $rc of 3"
+  )
+  cd.exec(net, clock, b"DISCARD ALL", params())
+  val d2 = svRun(cd, net, clock, plain, 210i64, 3u64)
+  val rd = svRight(net, rng, clock, port, 210i64, 213i64)
+  t.want(
+    out,
+    "18 remedy 2: DISCARD ALL on the open connection: the right value",
+    d2 && rd == 3i64,
+    "right $rd of 3"
+  )
+  var cn = open(net, rng, clock, port, 4u64)
+  val n2 = svRun(cn, net, clock, plain, 300i64, 6u64)
+  val rn = svRight(net, rng, clock, port, 300i64, 306i64)
+  t.want(out, "18 remedy 2: a new connection: the right value", n2 && rn == 6i64, "right $rn of 6")
+  cp.close(net)
+  cc2.close(net)
+  cd.close(net)
+  cn.close(net)
+  sa.close(net)
+
+  // 19: the same with a timestamp that becomes timestamptz: the zone is read in the old type and the time is stored five hours wrong
+  var ta = open(net, rng, clock, port, 0u64)
+  ta.exec(net, clock, b"SET TIME ZONE 'UTC'", params())
+  ta.exec(net, clock, b"DROP TABLE IF EXISTS tv", params())
+  ta.exec(net, clock, b"CREATE TABLE tv (id int8, t timestamp)", params())
+  val tplain = b"INSERT INTO tv VALUES ($1, $2)"
+  val tcast = b"INSERT INTO tv VALUES ($1, $2::timestamptz)"
+  var tp = open(net, rng, clock, port, 4u64)
+  var tc2 = open(net, rng, clock, port, 4u64)
+  var okt19 = true
+  for (i in 0u64 until 4u64) {
+    okt19 = tp.exec(
+      net,
+      clock,
+      tplain,
+      params().int8(i.checkedI64()).text("2024-06-01 12:00:00+05")
+    ) && okt19
+    okt19 = tc2.exec(
+      net,
+      clock,
+      tcast,
+      params().int8(100i64 + i.checkedI64()).text("2024-06-01 12:00:00+05")
+    ) && okt19
+  }
+  ta.exec(
+    net,
+    clock,
+    b"ALTER TABLE tv ALTER t TYPE timestamptz USING t AT TIME ZONE 'UTC'",
+    params()
+  )
+  okt19 = tp.exec(net, clock, tplain, params().int8(10i64).text("2024-06-01 12:00:00+05")) && okt19
+  okt19 = tc2.exec(net, clock, tcast, params().int8(110i64).text("2024-06-01 12:00:00+05")) && okt19
+  var cnt = Buf<I64>()
+  for (i in 0u64 until 2u64) {
+    var q19 = open(net, rng, clock, port, 0u64)
+    var v19 = -1i64
+    if (q19.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM tv WHERE id = $1 AND t = '2024-06-01 07:00:00+00'::timestamptz",
+      params().int8(if (i == 0u64) { 10i64 } else { 110i64 })
+    )) { v19 = q19.int8(0u64) }
+    cnt.push(v19)
+    q19.close(net)
+  }
+  t.want(
+    out,
+    "19 a timestamp column that becomes timestamptz under a cached INSERT: the plain statement stores the time five hours wrong with no error (documented), the cast one is right",
+    okt19 && cnt[0] == 0i64 && cnt[1] == 1i64,
+    "plain right ${cnt[0]}, cast right ${cnt[1]}"
+  )
+  tp.close(net)
+  tc2.close(net)
+  ta.close(net)
+
+  // 20: a marked key enters a full cache (size 1): prepare, DISCARD ALL, queryPrepared, then other statements twice each: it is still an entry
+  var m20 = open(net, rng, clock, port, 1u64)
+  val a20 = m20.prepare(net, clock, b"SELECT 501", params())
+  m20.exec(net, clock, b"DISCARD ALL", params())
+  var ok20 = a20 != null
+  if (a20 != null) {
+    ok20 = m20.queryPrepared(net, clock, a20, params()) && ok20
+    while (m20.next(net, clock)) {}
+  }
+  for (i in 0u64 until 2u64) {
+    ok20 = m20.exec(net, clock, b"SELECT 502", params()) && ok20
+    ok20 = m20.exec(net, clock, b"SELECT 503", params()) && ok20
+  }
+  m20.err()
+  m20.uncached()
+  var held20 = -1i64
+  if (m20.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 501%'",
+    params()
+  )) { held20 = m20.int8(0u64) }
+  t.want(
+    out,
+    "20 a marked key enters a full cache of size 1 at its next use and stays through churn",
+    ok20 && held20 == 1i64,
+    "$held20"
+  )
+  m20.close(net)
+
+  // 21: the bytes of marks are given back: a 16 KB text, 90 times DISCARD ALL and queryPrepared, then one more prepare() still works
+  var big21 = Bytes()
+  big21.append(b"SELECT 1 /* ")
+  for (i in 0u64 until 16000u64) { big21.push(120u8) }
+  big21.append(b" */")
+  var m21 = open(net, rng, clock, port, 4u64)
+  val b21 = m21.prepare(net, clock, big21, params())
+  var ok21 = b21 != null
+  if (b21 != null) {
+    for (i in 0u64 until 90u64) {
+      m21.exec(net, clock, b"DISCARD ALL", params())
+      ok21 = m21.queryPrepared(net, clock, b21, params()) && ok21
+      while (m21.next(net, clock)) {}
+    }
+  }
+  val more21 = m21.prepare(net, clock, b"SELECT 504", params())
+  t.want(
+    out,
+    "21 90 times DISCARD ALL and queryPrepared of a 16 KB statement: the bytes of its mark are given back, one more prepare() works",
+    ok21 && more21 != null,
+    say(m21.err())
+  )
+  m21.close(net)
+
+  // 22: prepare() of an entry pins it: size 2, A used twice, prepare(A), three others twice each: A is still there
+  var m22 = open(net, rng, clock, port, 2u64)
+  var ok22 = m22.exec(net, clock, b"SELECT 601", params())
+  ok22 = m22.exec(net, clock, b"SELECT 601", params()) && ok22
+  val a22 = m22.prepare(net, clock, b"SELECT 601", params())
+  for (i in 0u64 until 2u64) {
+    ok22 = m22.exec(net, clock, b"SELECT 602", params()) && ok22
+    ok22 = m22.exec(net, clock, b"SELECT 603", params()) && ok22
+    ok22 = m22.exec(net, clock, b"SELECT 604", params()) && ok22
+  }
+  m22.err()
+  m22.uncached()
+  var held22 = -1i64
+  if (m22.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 601%'",
+    params()
+  )) { held22 = m22.int8(0u64) }
+  t.want(
+    out,
+    "22 prepare() of a statement that is an entry pins it: three others twice each do not evict it",
+    ok22 && a22 != null && held22 == 1i64,
+    "$held22"
+  )
+  m22.close(net)
+
+  // 23: an entry without parameter types and a float parameter: the first Bind fails for another parameter (22P02), then the same statement with the float: Untyped, no trap
+  var m23 = open(net, rng, clock, port, 4u64)
+  val s23 = b"SELECT $1::text, $2::int4"
+  m23.exec(net, clock, s23, params().float8(1.5f64).text("abc"))
+  m23.err()
+  m23.exec(net, clock, s23, params().float8(1.5f64).text("abc"))
+  m23.err()
+  val r23 = m23.exec(net, clock, s23, params().float8(1.5f64).text("7"))
+  val e23 = m23.err()
+  t.want(
+    out,
+    "23 an entry whose first Bind failed has no parameter types: the next use with a float for a text parameter is Untyped, not a trap",
+    !r23 && e23.kind == Fail.Untyped,
+    say(e23)
+  )
+  m23.close(net)
+
+  // 24: an open parameter compared with such a column (WHERE t = $1) is read in the old type too: after timestamp becomes timestamptz a row is found with the
+  // cache off and not with it on
+  var wa = open(net, rng, clock, port, 0u64)
+  wa.exec(net, clock, b"SET TIME ZONE 'UTC'", params())
+  wa.exec(net, clock, b"DROP TABLE IF EXISTS tw", params())
+  wa.exec(net, clock, b"CREATE TABLE tw (t timestamp)", params())
+  val wsql = b"SELECT count(*) FROM tw WHERE t = $1"
+  var won = open(net, rng, clock, port, 4u64)
+  var okw = true
+  for (i in 0u64 until 4u64) { okw = won.exec(
+    net,
+    clock,
+    wsql,
+    params().text("2024-06-01 12:00:00+05")
+  ) && okw }
+  wa.exec(
+    net,
+    clock,
+    b"ALTER TABLE tw ALTER t TYPE timestamptz USING t AT TIME ZONE 'UTC'",
+    params()
+  )
+  wa.exec(net, clock, b"INSERT INTO tw VALUES ('2024-06-01 07:00:00+00')", params())
+  var cOn = -1i64
+  if (won.one(net, clock, wsql, params().text("2024-06-01 12:00:00+05"))) { cOn = won.int8(0u64) }
+  var woff = open(net, rng, clock, port, 0u64)
+  var cOff = -1i64
+  if (woff.one(
+    net,
+    clock,
+    wsql,
+    params().text("2024-06-01 12:00:00+05")
+  )) { cOff = woff.int8(0u64) }
+  t.want(
+    out,
+    "24 WHERE t = \$1 after timestamp became timestamptz: the row is found with the cache off and not with it on",
+    okw && cOff == 1i64 && cOn == 0i64,
+    "off $cOff, on $cOn"
+  )
+  won.close(net)
+  woff.close(net)
+  wa.close(net)
+
+  // 25: a prepare() that fails takes away only the pin it made itself: an earlier Prepared of the same key stays pinned (size 1: its mark keeps the room)
+  var m25 = open(net, rng, clock, port, 1u64)
+  val s25 = b"SELECT $1::text"
+  val p25 = m25.prepare(net, clock, s25, params().text("x"))
+  m25.exec(net, clock, b"DISCARD ALL", params())
+  val bad25 = m25.prepare(net, clock, s25, params().float8(1.5f64))
+  val eb25 = m25.err()
+  val other25 = m25.prepare(net, clock, b"SELECT 425", params())
+  val eo25 = m25.err()
+  t.want(
+    out,
+    "25 a failed prepare() (Untyped) of a key that was prepared before: the earlier pin stays, so there is still no room for another prepare()",
+    p25 != null && bad25 == null && eb25.kind == Fail.Untyped && other25 == null &&
+      eo25.kind == Fail.Config,
+    "${say(eb25)} / ${say(eo25)}"
+  )
+  m25.close(net)
+
+  // 12: prepare, queryPrepared, closePrepared
+  var pp = open(net, rng, clock, port, 2u64)
+  val ps = pp.prepare(net, clock, b"SELECT $1::int8 + 40", params().int8(0i64))
+  var okp = ps != null
+  var pinnedThere = false
+  val hp0 = heldOn(pp, net, clock)
+  if (ps != null) {
+    okp = pp.queryPrepared(net, clock, ps, params().int8(2i64)) && okp
+    while (pp.next(net, clock)) { okp = pp.int8(0u64) == 42i64 && okp }
+    // two more statements used twice each: with 2 entries the pinned one is never the one that goes
+    for (i in 0u64 until 2u64) {
+      pp.exec(net, clock, b"SELECT 51", params())
+      pp.exec(net, clock, b"SELECT 51", params())
+      pp.exec(net, clock, b"SELECT 52", params())
+      pp.exec(net, clock, b"SELECT 52", params())
+    }
+    val still = pp.queryPrepared(net, clock, ps, params().int8(3i64))
+    while (pp.next(net, clock)) { okp = pp.int8(0u64) == 43i64 && okp }
+    okp = still && okp
+    pp.uncached()
+    if (pp.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_prepared_statements WHERE statement = 'SELECT $1::int8 + 40'",
+      params()
+    )) {
+      pinnedThere = pp.int8(0u64) == 1i64
+    }
+    pp.closePrepared(ps)
+    pp.exec(net, clock, b"SELECT 53", params())
+  }
+  val hp1 = heldOn(pp, net, clock)
+  t.want(
+    out,
+    "12 prepare() makes an entry at once ($hp0) that eviction does not touch; queryPrepared() runs it; closePrepared() sends its Close with the next flight",
+    okp && pinnedThere && hp0 == 1i64 && hp1 <= 2i64 && !pp.err().failed(),
+    "held $hp1"
+  )
+  pp.close(net)
+}
+
+// 6: memory over 100,000 different statements on a heap of 8 MiB
+partial fun mem(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  n0: U64
+) {
+  var db = open(net, rng, clock, port, 256u64)
+  var wrong = 0u64
+  for (i in 0u64 until n0) {
+    var q = Bytes()
+    q.append(b"SELECT ")
+    q.append(("$i").utf8)
+    q.append(b"::int8")
+    if (i % 5u64 == 0u64) {
+      // a fifth of them twice: entries come and go, evicted by the least recently used
+      db.one(net, clock, q, params())
+    }
+    if (!db.one(
+      net,
+      clock,
+      q,
+      params()
+    ) || db.int8(0u64) != i.checkedI64()) { wrong = wrong + 1u64 }
+  }
+  val e = db.err()
+  t.want(
+    out,
+    "6 $n0 different statements (a fifth of them twice) on a heap of 8 MiB with 256 entries: all right, no failure, memory constant",
+    wrong == 0u64 && !e.failed(),
+    say(e)
+  )
+  db.close(net)
+}
+
+// text() of uuid, date, timestamp, timestamptz and numeric against the server's own text of the same value
+partial fun types(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port, 0u64)
+  db.exec(net, clock, b"SET TimeZone = 'UTC'", params())
+  db.exec(net, clock, b"SET DateStyle = 'ISO, YMD'", params())
+  val vals = [
+    "'00000000-0000-0000-0000-000000000000'::uuid", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", "'FFFFFFFF-ffff-FFFF-ffff-ffffffffffff'::uuid",
+    "'1999-12-31'::date", "'2000-01-01'::date", "'2000-02-29'::date", "'1900-03-01'::date", "'0001-01-01'::date", "'0001-12-31 BC'::date",
+    "'4713-01-01 BC'::date", "'5874897-12-31'::date", "'infinity'::date", "'-infinity'::date", "'2024-02-29'::date", "'1970-01-01'::date",
+    "'2000-01-01 00:00:00'::timestamptz", "'1999-12-31 23:59:59.999999'::timestamptz", "'2024-02-29 12:34:56.5'::timestamptz",
+    "'2024-02-29 12:34:56.120000'::timestamptz", "'2024-02-29 12:34:56.000001'::timestamptz", "'0001-01-01 00:00:00'::timestamptz",
+    "'0001-12-31 23:59:59 BC'::timestamptz", "'4713-01-01 00:00:00 BC'::timestamptz", "'infinity'::timestamptz", "'-infinity'::timestamptz",
+    "'1969-12-31 23:59:59.5'::timestamptz", "'2024-06-01 12:00:00+05:30'::timestamptz", "'2000-01-01 00:00:00.000001'::timestamp",
+    "'1900-01-01 01:02:03.25'::timestamp", "'2038-01-19 03:14:08'::timestamp",
+    "0::numeric", "0.0::numeric", "0.00::numeric", "1::numeric", "-1::numeric", "12345.678::numeric", "0.00012::numeric", "0.5::numeric", "-0.5::numeric",
+    "100000000::numeric", "10000::numeric", "9999.9999::numeric", "0.0000000001::numeric", "123456789012345678901234567890.123456789::numeric",
+    "'NaN'::numeric", "'Infinity'::numeric", "'-Infinity'::numeric", "1e30::numeric", "-123.4500::numeric", "0.1::numeric + 0.2::numeric", "99999999999999999999.99999999999::numeric"
+  ]
+  var bad = 0u64
+  var first = ""
+  for (i in 0u64 until vals.len) {
+    val lit = vals[i].share()
+    val a = "SELECT $lit".utf8
+    val b = "SELECT ($lit)::text".utf8
+    val ra = db.one(net, clock, a, params())
+    val x = if (ra) { db.text(0u64) } else { "?" }
+    val rb = db.one(net, clock, b, params())
+    val y = if (rb) { db.text(0u64) } else { "??" }
+    if (!ra || !rb || x != y || !db.ok()) {
+      bad = bad + 1u64
+      if (first == "") { first = "$lit: ours [$x], the server's [$y] ${say(db.err())}" }
+      db.err()
+    }
+  }
+  t.want(
+    out,
+    "13 text() of uuid, date, timestamp, timestamptz and numeric is the server's own text (${vals.len} values)",
+    bad == 0u64,
+    "$bad wrong $first"
+  )
+  // NULL and a wrong width
+  db.one(net, clock, b"SELECT NULL::uuid, NULL::numeric, NULL::date", params())
+  val n1 = db.textOrNull(0u64) == null && db.textOrNull(1u64) == null && db.textOrNull(2u64) == null
+  t.want(out, "13 textOrNull() of a NULL uuid, numeric, date is null", n1 && db.ok(), "")
+  db.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  if (mode == b"wire") {
+    wire(out, t, net, rng, clock, num(args.bytes(2u64)), args.bytes(1u64))
+  } else if (mode == b"live") {
+    live(out, t, net, rng, clock, num(args.env(b"PGPORT") ?: b"5432"))
+  } else if (mode == b"types") {
+    types(out, t, net, rng, clock, num(args.env(b"PGPORT") ?: b"5432"))
+  } else if (mode == b"mem") {
+    mem(out, t, net, rng, clock, num(args.env(b"PGPORT") ?: b"5432"), num(args.bytes(1u64)))
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

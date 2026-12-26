@@ -1,0 +1,390 @@
+package pgclient
+
+import pgwire.{pgwire_init, pgwire_status}
+
+// The PostgreSQL client for CleverLang (docs/DESIGN.md; README.md has the programs). It opens the
+// socket, keeps the time and decides the policy; clever-pgwire reads and writes the protocol and
+// clever-sasl does SCRAM. This version has no encryption: pgConnect refuses without plaintext(),
+// and encrypted() is false.
+//
+//   val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+//   val e = pgWith(io.net, io.rng, io.clock, options, password) { db, n, c ->
+//     db.each(n, c, b"SELECT id FROM users WHERE id > $1", params().int8(100i64)) { row ->
+//       val id = row.int8(0u64)
+//       if (row.ok()) { io.out.println("$id") }
+//     }
+//   }
+//
+// The rules of a connection:
+//   - A failure stays until err() has been called (ok() is only a question). Until then no call sends anything, and
+//     every one returns false. skip() and close() act all the same and keep it.
+//   - A result is open until next() has returned false. Until then every other call is Busy;
+//     skip() leaves early.
+//   - A call that returns true has ReadyForQuery behind it (query(), which only starts something,
+//     excepted).
+//   - The program holds one connection value. A copy made with share() is noticed: the one used
+//     second is refused and gives up.
+// The password is read in pgConnect and kept nowhere.
+
+data Pg(private val core: Core)
+
+enum Tx { None, Open, Failed }
+
+// ---- connecting ------------------------------------------------------------------------------
+
+// One connection, logged in, or err() says why not. pgConnect holds no secret: the password goes
+// into `login`, which erases what it derived from it.
+fun pgConnect(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions,
+  password: &Bytes): Pg {
+  var core = coreNew(optMaxMessage(options), optQueryMs(options))
+  val why = optProblem(options)
+  if (why != "") {
+    core.failWith(Fail.Config, why, false)
+    core.logging = false
+    return Pg(core)
+  }
+  val host = optHost(options)
+  if (!core.pumpOpen(net, clock, host, optPort(options), optConnectMs(options))) {
+    core.logging = false
+    return Pg(core)
+  }
+  var st = core.st
+  var q = core.q.share()
+  core.q = Buf<U64>()
+  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
+  core.st = st
+  core.q = q
+  if (started != 0u64) {
+    core.failWith(Fail.Config, "the options are refused by pgwire", false)
+    core.dead = true
+    core.settle(net)
+    core.logging = false
+    return Pg(core)
+  }
+  var entropy = Bytes.zeros(24u64)
+  rng.fill(entropy)
+  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
+  core.asked = optCache(options)
+  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
+  core.cache.hmask = optHashMask(options)
+  var hex = Bytes()
+  for (i in 0u64 until 8u64) {
+    val b = entropy[i].toU64()
+    val hi = b / 16u64
+    val lo = b % 16u64
+    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
+    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
+  }
+  core.cache.prefix = hex
+  val user = optUser(options)
+  val database = optDatabase(options)
+  val startup = optStartup(options)
+  login(core, net, clock, user, database, startup, entropy, password, optLeast(options),
+    optMost(options))
+  core.logging = false
+  core.wall = false
+  Pg(core)
+}
+
+// Connects, runs f, and closes on every way out of f. The error: why there was no connection, a
+// failure that f did not look at with err() (ok() is not looking), or a result that f left open.
+fun pgWith(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions, password: &Bytes,
+  f: (&mut Pg, &mut Net, &mut Clock) -> Unit): PgError {
+  var db = pgConnect(net, rng, clock, options, password)
+  if (!db.ok()) { return db.err() }
+  f(db, net, clock)
+  db.close(net)
+  db.unseen()
+}
+// the failure nobody has looked at, or one of kind None
+fun Pg.unseen(&mut this): PgError {
+  if (!this.core.blocked()) { return noError() }
+  this.err()
+}
+
+// Says goodbye and closes the socket, in every state; it may be called again. False when a
+// failure was never looked at with err(), or a result was left open: err() says which.
+fun Pg.close(&mut this, net: &mut Net): Bool {
+  val r = this.core.shut(net)
+  this.core.spoke(r)
+}
+
+// ---- how it stands ---------------------------------------------------------------------------
+
+// nothing has failed since the last call that began. A question: it changes nothing, and only err()
+// counts as looking at a failure
+fun Pg.ok(&this): Bool = this.core.look()
+// the failure, or one of kind None, and the one way to look at it: until err() has been called no
+// call is sent, and pgWith and close() report it
+fun Pg.err(&mut this): PgError = this.core.errNow()
+// the connection can take another query
+fun Pg.alive(&this): Bool = this.core.aliveNow()
+// the transaction the server reports: None, Open or Failed; Open also after begin(), before BEGIN is sent
+fun Pg.status(&this): Tx {
+  if (!this.core.aliveNow()) { return Tx.None }
+  if (this.core.beginFailed) { return Tx.Failed }
+  if (this.core.begun) { return Tx.Open }
+  val s = pgwire_status(this.core.st)
+  if (s == 84u64) { Tx.Open } else if (s == 69u64) { Tx.Failed } else { Tx.None }
+}
+fun Pg.encrypted(&this): Bool = false
+// the rows the last statement reported
+fun Pg.affected(&this): U64 =
+  if (this.core.failure.kind != Fail.None) { 0u64 } else { this.core.affected }
+// the time limit of every query from now on; NO_LIMIT for none, 0 is refused (Fail.Config)
+fun Pg.setTimeout(&mut this, ms: U64) {
+  if (ms == 0u64) {
+    this.core.failWith(Fail.Config, "0 is not a time limit: use NO_LIMIT for none", false)
+  } else {
+    this.core.dflt = limitNs(ms)
+  }
+}
+// the time limit of the next query only
+fun Pg.timeoutOnce(&mut this, ms: U64) {
+  if (ms == 0u64) {
+    this.core.failWith(Fail.Config, "0 is not a time limit: use NO_LIMIT for none", false)
+  } else {
+    this.core.once = limitNs(ms)
+  }
+}
+
+// ---- queries ---------------------------------------------------------------------------------
+
+// A result, row by row: true once it is sent. Then next() until it is false, then ok(): an error
+// can come after rows, even after the last (a deferred constraint).
+fun Pg.query(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool =
+  this.core.runQuery(net, clock, sql, p)
+// false at the end and at a failure, which also ends the result
+fun Pg.next(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.core.i < this.core.n && this.core.clean() && this.core.inside) {
+    rowAt(this.core.row, this.core.i)
+    this.core.i = this.core.i + 1u64
+    return true
+  }
+  this.core.step(net, clock)
+}
+// leaves a result early: reads and drops the rest
+fun Pg.skip(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.skip(net, clock)
+// query() with the loop inside; f gets each row and cannot touch the connection
+fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params,
+  f: (&mut Row) -> Unit): Bool {
+  if (!this.query(net, clock, sql, p)) { return false }
+  for (k in 0u64 until 0xFFFF_FFFF_FFFF_FFFFu64) {
+    if (!this.next(net, clock)) { break }
+    f(this.core.row)
+  }
+  this.core.look()
+}
+// exactly one row, there until the next call; else Fail.Count
+fun Pg.one(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool {
+  val r = this.core.single(net, clock, sql, p)
+  if (r == 0u64) { this.core.failWith(Fail.Count, "the statement gave no row", true) }
+  r == 1u64
+}
+// at most one row: true when there is one; false, and ok() true, when there is none
+fun Pg.maybe(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool =
+  this.core.single(net, clock, sql, p) == 1u64
+// true when the server has finished and kept it; rows, if any, are dropped
+fun Pg.exec(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool =
+  this.core.runExec(net, clock, sql, p)
+
+// the current row's values, as in row.clvr
+fun Pg.int4(&mut this, c: U64): I32 = this.core.row.int4(c)
+fun Pg.int8(&mut this, c: U64): I64 = this.core.row.int8(c)
+fun Pg.bool(&mut this, c: U64): Bool = this.core.row.bool(c)
+fun Pg.float4(&mut this, c: U64): F32 = this.core.row.float4(c)
+fun Pg.float8(&mut this, c: U64): F64 = this.core.row.float8(c)
+fun Pg.text(&mut this, c: U64): String = this.core.row.text(c)
+fun Pg.bytes(&mut this, c: U64): Bytes = this.core.row.bytes(c)
+fun Pg.int4OrNull(&mut this, c: U64): I32? = this.core.row.int4OrNull(c)
+fun Pg.int8OrNull(&mut this, c: U64): I64? = this.core.row.int8OrNull(c)
+fun Pg.boolOrNull(&mut this, c: U64): Bool? = this.core.row.boolOrNull(c)
+fun Pg.float4OrNull(&mut this, c: U64): F32? = this.core.row.float4OrNull(c)
+fun Pg.float8OrNull(&mut this, c: U64): F64? = this.core.row.float8OrNull(c)
+fun Pg.textOrNull(&mut this, c: U64): String? = this.core.row.textOrNull(c)
+fun Pg.bytesOrNull(&mut this, c: U64): Bytes? = this.core.row.bytesOrNull(c)
+fun Pg.lend(&mut this, c: U64, f: (&Bytes) -> Unit) { this.core.row.lend(c, f) }
+fun Pg.column(&mut this, name: &Bytes): U64 = this.core.row.column(name)
+
+// ---- transactions ----------------------------------------------------------------------------
+
+// begin(): no I/O, so no net and no clock. BEGIN goes with the next statement, in the same flight. State
+// when a transaction is open or begun; the other rules of every call that starts something apply.
+fun Pg.begin(&mut this): Bool = this.core.txBegin()
+// true only when the server took the COMMIT: it answered COMMIT, and no transaction is open afterwards.
+// The tag ROLLBACK (a failed transaction) is Aborted. After a COMMIT that was cut or timed out
+// mayHaveRun is true and isRetryable() false: look at the database, never run it again blind.
+fun Pg.commit(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.txCommit(net, clock)
+  this.core.spoke(r)
+}
+// leads out of every state, whatever is unseen (which stays unseen); true when the connection is outside a
+// transaction and alive afterwards
+fun Pg.rollback(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.txRollback(net, clock)
+  this.core.serFree()
+  this.core.spoke(r)
+}
+// begin, f, commit: true only when f returned true, nothing is unseen, no result is open, f did not end the
+// transaction itself and it did not fail; else rollback, and false with err() saying why (or ok(), when f
+// returned false by itself). It always leaves the connection outside a transaction, or closed.
+fun Pg.transaction(&mut this, net: &mut Net, clock: &mut Clock,
+  f: (&mut Pg, &mut Net, &mut Clock) -> Bool): Bool {
+  if (!this.core.txBegin()) { return false }
+  val ended0 = this.core.ended
+  val h0 = this.core.h
+  val kept0 = this.core.kept
+  val r = f(this, net, clock)
+  val res = this.core.txFinish(net, clock, r, ended0, h0, kept0)
+  // the end of transaction() has ended the block, whatever it says: what the series of the block owed is spoken for
+  this.core.spoke(true)
+  res
+}
+
+// ---- the statement cache -----------------------------------------------------------------------
+
+// the next query only does not use the cache (nor enters it): it is sent as in a connection without one; the plan of a statement that has
+// run five times may be one for all values, and this is the way round it for one query (`plan_cache_mode` is the way for all)
+fun Pg.uncached(&mut this) { this.core.cache.noCache = true }
+
+// A statement that the program prepared: its text and the types of its parameters (the values are not kept).
+data Prepared(private val sql: Bytes, private val types: Params)
+
+// Prepares the statement at once, as an entry of the cache that is not evicted (statementCache(n) with n > 0 is needed): Parse and
+// Describe in one flight, nothing is run. null with err() saying why: a syntax error, a missing table, no cache.
+fun Pg.prepare(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Prepared? {
+  if (!this.core.guard()) { return null }
+  // prepare() is a cache call: it uses up an uncached() before it, by refusing it (nothing is sent), and it never sends an Execute
+  val uncached = this.core.callUnc
+  this.core.callUnc = false
+  if (this.core.cache.n == 0u64) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() needs statementCache(n) with n above 0 (a pooler may have turned it off)",
+      false
+    )
+    return null
+  }
+  if (uncached) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() after uncached(): the statement would be an entry and not one; say one of them",
+      false
+    )
+    return null
+  }
+  if (txControl(sql)) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() of transaction control (BEGIN, COMMIT, ROLLBACK, SAVEPOINT ..): it is never a cache entry",
+      false
+    )
+    return null
+  }
+  if (sql.len > CACHE_TEXT_MAX) {
+    this.core.failWith(
+      Fail.Config,
+      "a statement of more than 16 KiB is not kept: prepare() refuses it",
+      false
+    )
+    return null
+  }
+  var q = Bytes()
+  q.append(sql)
+  val key = cacheKey(sql, parTypes(p))
+  val h = cacheHash(key, this.core.cache.hmask)
+  val ix = this.core.cache.find(h, key)
+  if (ix != NONE) {
+    // it is an entry already: it is pinned, and nothing is sent
+    this.core.cache.pins[ix] = true
+    return Prepared(q, p.share())
+  }
+  if (this.core.cache.findMark(key) == NONE && !this.core.cache.room(key.len)) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare(): the cache has no room: every entry is a prepared statement",
+      false
+    )
+    return null
+  }
+  // a pin that was there before (a mark) stays when this prepare() fails: only the pin it made itself is taken away
+  val markedBefore = this.core.cache.findMark(key) != NONE
+  this.core.cache.force = true
+  this.core.cache.prep = true
+  this.core.cache.pin = true
+  val ok = this.core.flight(net, clock, sql, p)
+  if (ok) { this.core.drain(net, clock) }
+  this.core.cache.force = false
+  this.core.cache.prep = false
+  this.core.cache.pin = false
+  if (this.core.blocked()) {
+    // a prepare() that fails leaves no pin and no mark: the entry that was made is forgotten (its Close is owed), and the next call asks again
+    val fix = this.core.cache.find(h, key)
+    if (fix != NONE) { this.core.cache.forget(fix) }
+    if (!markedBefore) { this.core.cache.unmark(key) }
+    return null
+  }
+  Prepared(q, p.share())
+}
+// runs a prepared statement with these values (their types are those of prepare(): another type is another statement)
+fun Pg.queryPrepared(&mut this, net: &mut Net, clock: &mut Clock, st: &Prepared, p: &Params): Bool =
+  this.core.runQuery(net, clock, st.sql, p)
+// the statement is no longer kept: its Close travels with the next flight
+fun Pg.closePrepared(&mut this, st: &Prepared) {
+  val key = cacheKey(st.sql, parTypes(st.types))
+  val h = cacheHash(key, this.core.cache.hmask)
+  val ix = this.core.cache.find(h, key)
+  if (ix != NONE) { this.core.cache.forget(ix) }
+  this.core.cache.unmark(key)
+  // the flight of that statement is open (its entry is made when ParseComplete is read): it must not come in pinned
+  if (this.core.open && this.core.cache.fkey == key) { this.core.cache.fpin = false }
+}
+// how many times this connection repeated a statement because the server said 0A000 or 26000 at Bind (the cache hides such errors: this
+// is the way to see how often they came; a pooler that does not track prepared statements makes many)
+fun Pg.cacheRepeats(&this): U64 = this.core.cache.repeats
+
+// ---- batches, pipelines, scripts -----------------------------------------------------------------
+
+// A list of statements, each with its own parameters, for batch() or pipeline(). Kept compactly (a few bytes for each statement besides its SQL and its
+// values), so that a hundred thousand of them fit a small heap.
+data Queries(private val a: Qa)
+fun queries(): Queries = Queries(qaNew())
+fun Queries.add(&mut this, sql: &Bytes, p: &Params) { this.a.addOne(sql, p) }
+// how many statements are in the list
+fun Queries.len(&this): U64 = this.a.n
+internal fun queriesQa(q: &Queries): Qa = q.a.share()
+
+// batch: the statements go in pieces with one Sync at the end. Outside a transaction they are one implicit transaction: the first failure skips the
+// rest and the server undoes the statements before it (unless one of them ends the transaction itself: COMMIT, CALL that commits ..). Read the
+// results with nextResult(), next() and the getters, endResult() after each, or finish(). A true return says the statements were sent, nothing more.
+fun Pg.batch(&mut this, net: &mut Net, clock: &mut Clock, q: &Queries): Bool =
+  this.core.serStart(net, clock, 1u64, queriesQa(q))
+// pipeline: a Sync for each statement; each fails alone and the others go on. In an open transaction a failure aborts the transaction, and each
+// later statement fails with 25P02, at its own place: it is not hidden.
+fun Pg.pipeline(&mut this, net: &mut Net, clock: &mut Clock, q: &Queries): Bool =
+  this.core.serStart(net, clock, 2u64, queriesQa(q))
+// script: the simple protocol, several statements in one text, no parameters (a migration file). A result for each statement; its rows are text,
+// read with text() or bytes().
+fun Pg.script(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
+  var qa = qaNew()
+  qa.addOne(sql, params())
+  this.core.serStart(net, clock, 3u64, qa)
+}
+// the next result: true when there is one. false at the end (ok() true) or at a failure, a lost connection included.
+fun Pg.nextResult(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.serNext(net, clock)
+  this.core.serFree()
+  r
+}
+// leaves the result: reads and drops what is left of it; true when its statement worked
+fun Pg.endResult(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.serEndResult(net, clock)
+  this.core.serFree()
+  r
+}
+// reads all that is left and drops it: true when every statement worked; else the first failure that was not seen stays for err()
+fun Pg.finish(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.serFinish(net, clock)
+  this.core.serFree()
+  r
+}

@@ -1,0 +1,137 @@
+package seriesct
+
+// The connection is cut after K bytes to the client (tests/kill/cut.pl). kind 0: begin(), pipeline [INSERT a, COMMIT, INSERT b];
+// 1, 2: transaction() with a pipeline / batch [ROLLBACK, INSERT b]; 3: a pipeline of three INSERTs outside a transaction.
+// WRONG: a row is there, its result was not reported as good, and no failure says mayHaveRun. For kind 3 also: is err().query the place?
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+data Rd(val good: U64, val fails: U64, val ran: Bool, val place: U64, val words: String)
+fun readAll(db: &mut Pg, net: &mut Net, clock: &mut Clock): Rd {
+  var r = Rd(0u64, 0u64, false, 999u64, "")
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    for (j in 0u64 until 100000u64) { if (!db.next(net, clock)) { break } }
+    if (db.endResult(net, clock)) {
+      r.good = r.good + 1u64
+    } else {
+      val e = db.err()
+      r.fails = r.fails + 1u64
+      r.place = e.query
+      r.words = e.describe()
+      if (e.mayHaveRun) { r.ran = true }
+    }
+  }
+  db.finish(net, clock)
+  val e = db.err()
+  if (e.failed()) {
+    r.fails = r.fails + 1u64
+    r.place = e.query
+    r.words = e.describe()
+    if (e.mayHaveRun) { r.ran = true }
+  }
+  r
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cut = num(args.bytes(0u64))
+  val to = num(args.bytes(1u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(9000u64),
+    b""
+  )
+  ck.exec(net, clock, b"CREATE TABLE r (id int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var allWrong = 0u64
+  for (kind in 0u64 until 4u64) {
+    var wrong = 0u64
+    var effects = 0u64
+    var misplaced = 0u64
+    var lost = 0u64
+    for (k in 1u64 until to) {
+      val app = "s$k"
+      ck.exec(net, clock, b"TRUNCATE r", params())
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(5000u64).port(cut).set(
+          b"application_name",
+          app.utf8
+        ),
+        b""
+      )
+      if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+      var q = queries()
+      if (kind == 1u64 || kind == 2u64) { q.add(
+        b"ROLLBACK",
+        params()
+      ) } else { q.add(b"INSERT INTO r VALUES (1)", params()) }
+      if (kind == 0u64) { q.add(b"COMMIT", params()) }
+      if (kind == 3u64) { q.add(b"INSERT INTO r VALUES (2)", params()) }
+      q.add(b"INSERT INTO r VALUES (3)", params())
+      var rd = Rd(0u64, 0u64, false, 999u64, "")
+      if (kind == 1u64 || kind == 2u64) {
+        // what the block saw is thrown away: only transaction()'s own answer counts here
+        db.transaction(net, clock) { tx, n, c ->
+            if (kind == 1u64) { tx.pipeline(n, c, q) } else { tx.batch(n, c, q) }
+          readAll(tx, n, c)
+          true
+        }
+        val e = db.err()
+        rd.fails = 1u64
+        rd.ran = e.mayHaveRun
+        rd.words = e.describe()
+      } else {
+        if (kind == 0u64) { db.begin() }
+        db.pipeline(net, clock, q)
+        rd = readAll(db, net, clock)
+      }
+      if (!db.alive()) { lost = lost + 1u64 }
+      db.close(net)
+      for (z in 0u64 until 100u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*), pg_sleep(0.005) FROM pg_stat_activity WHERE application_name = $1",
+          params().text(app)
+        )
+        if (ck.int8(0u64) == 0i64) { break }
+      }
+      ck.one(
+        net,
+        clock,
+        b"SELECT count(*) FILTER (WHERE id = 1), count(*) FILTER (WHERE id = 2), count(*) FILTER (WHERE id = 3) FROM r",
+        params()
+      )
+      val one = ck.int8(0u64)
+      val last = ck.int8(2u64)
+      if (!ck.ok()) { out.println("check ${ck.err().describe()}"); return 1u8 }
+      if (last > 0i64) { effects = effects + 1u64 }
+      val goodLast = kind != 1u64 && kind != 2u64 && rd.good >= 3u64
+      // row 1 counts as told when its own result was good and the COMMIT's too (kind 0)
+      val badOne = one > 0i64 && !rd.ran && rd.good < (if (kind == 0u64) { 2u64 } else { 1u64 })
+      if (((last > 0i64 && !goodLast) || badOne) && rd.fails > 0u64 && !rd.ran) {
+        wrong = wrong + 1u64
+        if (wrong <= 2u64) { out.println("WRONG kind $kind cut $k: rows of 1: $one, of 3: $last; ${rd.good} good, ${rd.fails} failures, mayHaveRun ${rd.ran}; ${rd.words}") }
+      }
+      if (kind == 3u64 && rd.fails > 0u64 && rd.place != rd.good) {
+        misplaced = misplaced + 1u64
+        if (misplaced <= 2u64) { out.println("PLACE kind 3 cut $k: ${rd.good} good, err().query ${rd.place}, mayHaveRun ${rd.ran}; ${rd.words}") }
+      }
+    }
+    out.println("kind $kind: ${to - 1u64} cuts, $lost lost, last row there $effects, wrong $wrong, place wrong $misplaced")
+    allWrong = allWrong + wrong + misplaced
+  }
+  if (allWrong == 0u64) { 0u8 } else { 1u8 }
+}

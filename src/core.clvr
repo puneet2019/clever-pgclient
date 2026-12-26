@@ -1,0 +1,1461 @@
+package pgclient
+
+import pgwire.*
+
+// What a connection holds, and the rules of docs/DESIGN.md "State" that need no I/O: which
+// calls start (an unseen failure, a copy, a closed socket, an open result), how a failure is
+// kept and seen, how a flight is built and its replies read (`parse`), which pgwire error
+// becomes which Fail. Nothing here waits or touches the network: pump.clvr does, and calls
+// these. `private` in 0.4.2 means "this file", so Pg (api.clvr) has one private field of the
+// internal type Core, and the other files work on Core: a program can neither name it nor reach
+// it. Buffers held in a record are taken out, worked on and put back, so nothing is copied per
+// call.
+
+// the receive buffer at first; it grows for a larger message and shrinks back after the result
+internal const RECV_START: U64 = 16384u64
+// above this size a receive buffer that is empty goes back to RECV_START
+internal const RECV_KEEP: U64 = 65536u64
+// the output buffer at first
+internal const OUT_START: U64 = 4096u64
+// the most rows and values a read of the buffer takes (rules.clvr rowsCap)
+internal const ROWS_MAX: U64 = 64u64
+// a loop that ends by `break`, never by its bound
+internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Core, field by field:
+//   h, poll         the socket, 0 once it is closed; its poller
+//   row             the current row and the receive buffer it lies in
+//   affected        the rows the last statement reported
+//   failure, seen   the failure the program has or has not looked at
+//   pend            a failure read from the server, held back until the rows before it are read
+//   inside          a result was started and next() has not returned false
+//   open            the flight's ReadyForQuery has not come
+//   hold            the row stays where it is: no byte of the buffer moves (one, maybe)
+//   dead            the socket must be closed (by settle in pump.clvr)
+//   logging         the login is not over: a lost connection is Connect, not Closed
+//   limit, dflt     the time limit of this query, and the connection's own; in nanoseconds
+//   spent, mark     the nanoseconds the loop has spent on this query, and when it last counted
+//   wall, deadline  while connecting: the limit counts the clock, not only the waiting
+//   once            the limit of the next query only, 0 for none
+//   turns, turn     the calls made through any copy of this connection, and through this one
+//   st, q           pgwire's connection state and reply queue
+//   at, end, need   the buffer's unread bytes, and how many the message at `at` needs
+//   n, i            rows read, and rows given out
+//   out, flight     the bytes of the flight, and its length; pushed: how many have left
+//   done            statements of the flight that completed
+//   plain, block    the statement's first word is a plain one; a transaction was open
+//   floats          which parameters are floats sent as text
+//   maxMsg          the longest message taken
+//   watching        the interest the poller has for the socket
+//   short           the last receive took less than there was room for: the socket was empty then
+//   seenMisses      the getter misfits of this copy's row that err() has reported (V1: a misfit after a seen
+//                   failure is new); seenTotal the same for the misfits of every copy
+//   begun           begin() was called and BEGIN has not been sent: it goes with the next statement
+//   ended           how many times a transaction was ended in a flight (the state said so, or the statement did)
+//   isCommit        the flight is a COMMIT of commit(); committed: the server answered it with the tag COMMIT
+//   endsText        the statement's own words end a transaction (COMMIT, ROLLBACK, also with AND CHAIN)
+//   kept            how many flights may have kept something: a statement outside a transaction that ran or may
+//                   have, a COMMIT that was taken or whose outcome is unknown; transaction() compares it before and after
+//   cache           the statement cache (cache.clvr); asked: the n of the options; poolTx, poolMax, poolKnown: what the pooler announced
+//   ghost, ghostPoll  the socket and poller this copy gave up when another copy was used: transaction() closes them
+//   ser             the batch, pipeline or script that is being read (series.clvr)
+//   keeps           the statement is not a ROLLBACK or ABORT (V3: answered by the tag ROLLBACK, it kept nothing)
+internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
+  val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
+  val hold: Bool, val dead: Bool, val logging: Bool, val limit: U64, val dflt: U64, val spent: U64, val mark: U64,
+  val wall: Bool, val deadline: U64, val once: U64, val turns: Atomic<U64>, val turn: U64,
+  val st: Array<U64, 24>, val q: Buf<U64>, val at: U64, val end: U64, val need: U64,
+  val n: U64, val i: U64, val out: Bytes, val flight: U64, val pushed: U64, val done: U64,
+  val plain: Bool, val block: Bool, val floats: Buf<Bool>, val maxMsg: U64, val watching: U64, val short: Bool, val seenMisses: U64, val keeps: Bool, val seenTotal: U64,
+  val begun: Bool, val ended: U64, val isCommit: Bool, val committed: Bool, val endsText: Bool, val ghost: U64, val ghostPoll: U64, val kept: U64,
+  val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
+  val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool)
+
+// the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
+internal fun queueNew(): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until QUEUE) { b.push(0u64) }
+  b
+}
+
+internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
+  Core(
+    0u64,
+    0u64,
+    rowNew(RECV_START),
+    0u64,
+    noError(),
+    noError(),
+    false,
+    false,
+    false,
+    false,
+    false,
+    true,
+    limitNs(queryMs),
+    limitNs(queryMs),
+    0u64,
+    0u64,
+    false,
+    0u64,
+    0u64,
+    Atomic<U64>(0u64),
+    0u64,
+    [0; 24],
+    queueNew(),
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    Bytes.zeros(OUT_START),
+    0u64,
+    0u64,
+    0u64,
+    false,
+    false,
+    Buf<Bool>(),
+    maxMsg,
+    0u64,
+    false,
+    0u64,
+    false,
+    0u64,
+    false,
+    0u64,
+    false,
+    false,
+    false,
+    0u64,
+    0u64,
+    0u64,
+    cacheNew(),
+    0u64,
+    false,
+    0u64,
+    false,
+    serNew(),
+    0u64,
+    false,
+    false,
+    false,
+    0u64,
+    0u64,
+    0u64,
+    false,
+    false,
+    false
+  )
+
+// ---- failures --------------------------------------------------------------------------------
+
+// The connection was lost with the flight open: did it perhaps keep something? A statement outside a transaction that may
+// have run (the rule of mayRun); a COMMIT of any spelling (not ROLLBACK or ABORT) of which a byte has left, whose outcome is
+// unknown. Nothing is counted when the server has said (pend: an error, Aborted), or for a statement inside a transaction,
+// which the loss of the connection rolls back (count unless it is known that nothing was kept).
+fun Core.noteLost(&mut this) {
+  if (!this.open) { return }
+  if (this.serOpen()) {
+    // a series: what was answered has been folded as it was read; the statements that left without an answer are folded now (one function: serLossFold)
+    this.serLossFold()
+    return
+  }
+  // the server said that nothing was kept (an error whose own mayHaveRun is false, Aborted): nothing to count
+  if (this.pend.kind != Fail.None && !this.pend.mayHaveRun) { return }
+  if (!this.block) {
+    if (this.mayRunNow(false, false)) { this.kept = this.kept + 1u64 }
+  } else if (this.keeps && this.endsText && this.pushed > 0u64) {
+    this.kept = this.kept + 1u64
+  }
+}
+// The failure that a series that did not end well reports: the loss (its kind and reason from lose()), placed at the first statement without an answer
+// (the number of statements when all have one), mayHaveRun by what has been counted as kept now.
+fun Core.serLoss(&this): PgError {
+  var e = if (this.ser.lostErr.kind != Fail.None) {
+    this.ser.lostErr.share()
+  } else {
+    failedQ(Fail.Closed, "the series was not answered to its end", false, 0u64)
+  }
+  if (e.query == PLACE_NONE) { e.query = this.serPlace() }
+  e.mayHaveRun = this.kept != this.ser.kept0
+  e
+}
+// The place of a loss: the first statement without an answer. A batch whose every tag was read and whose ReadyForQuery was not: its last result is not good
+// yet (it is the last statement's), unless that statement has its own failure.
+fun Core.serPlace(&this): U64 =
+  if (this.ser.kind == 1u64 && this.ser.ends >= this.ser.total && this.ser.total > 0u64 && !this.ser.srv) { this.ser.total - 1u64 } else { this.ser.ends }
+// A pipeline statement whose ErrorResponse was read and whose ReadyForQuery was not, when the connection is gone: it is answered, with its own failure.
+fun Core.serErrorAnswered(&mut this) {
+  if (this.ser.kind == 2u64 && this.ser.errAt == this.ser.ends && !this.ser.rend && this.ser.ends < this.ser.total) {
+    this.ser.ends = this.ser.ends + 1u64
+  }
+}
+// The loss of a series that is in phase LOSS is placed and the phase leaves LOSS: the one place, for every way out of LOSS (everything that had come is read, a refused message,
+// a FATAL, a client_encoding that is not UTF8). What left without an answer is counted before the phase changes: for a lost connection and a refused message by the caller while `open` was still true (noteLost, in endForGood); for a FATAL not here: endForGood counts nothing for a series, the fold is made in serSetOver.
+fun Core.serLossPlace(&mut this) {
+  // an ErrorResponse that was read without its ReadyForQuery: the statement is answered with its own failure, the loss is the next place's
+  this.serErrorAnswered()
+  val le = this.serLoss()
+  this.ser.lostErr = le.share()
+  if (this.pend.kind == Fail.None) {
+    this.pend = le
+    this.pendLoss = true
+  }
+  this.open = false
+  this.ser.phase = PH_RUN
+  this.lossEnded = false
+}
+// The one place that ends a flight for good: the count (noteLost for a connection that was lost, noteEnd for what the server reported: a
+// FATAL), then dead and open = false, in this order (the count needs open and pend as they are). Nothing else sets both.
+fun Core.endForGood(&mut this, reported: Bool, ran: Bool) {
+  if (!reported) {
+    if (this.serOpen()) { this.ser.lost = true }
+  }
+  if (reported) { this.noteEnd(ran) } else { this.noteLost() }
+  this.cache.dropRepeat()
+  this.dead = true
+  this.open = false
+  // a series whose loss is not placed yet (phase LOSS) that ends here (a refused message, a FATAL, a client_encoding): serParse places the loss at once and the phase leaves LOSS
+  if (this.ser.phase == PH_LOSS) { this.lossEnded = true }
+}
+// The flight ended by a way that the server reported: did it perhaps keep something? Only the flight's own words count: a
+// statement outside a transaction that ran or may have (ran), a COMMIT of any spelling that was taken or may have been.
+fun Core.noteEnd(&mut this, ran: Bool) {
+  if (!ran) { return }
+  // a series: the error was folded when it was read
+  if (this.serOpen()) { return }
+  if (!this.block) {
+    this.kept = this.kept + 1u64
+  } else if (this.keeps && this.endsText) {
+    this.kept = this.kept + 1u64
+  }
+}
+// A ParameterStatus: the pooler announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements` (PgBouncer 1.26): in transaction
+// mode with 0 the cache stays off whatever was asked, and a positive number caps it.
+fun Core.notePooler(&mut this, name: &Bytes, value: &Bytes) {
+  if (name == b"pgbouncer.pool_mode") {
+    this.poolTx = value == b"transaction"
+    this.poolKnown = true
+  } else if (name == b"pgbouncer.max_prepared_statements") {
+    var x = 0u64
+    for (c in value) {
+      if (c >= 48u8 && c <= 57u8 && x < 1000000000u64) { x = x * 10u64 + (c - 48u8).toU64() }
+    }
+    this.poolMax = x
+    this.poolKnown = true
+  } else {
+    return
+  }
+  this.cache.n = cacheAllowed(this.asked, this.poolTx, this.poolKnown, this.poolMax)
+  if (this.cache.n == 0u64) { this.cache.clear() }
+}
+// the failure of a block that ended its transaction itself: something of it may be in the database
+fun Core.mayHave(&mut this) {
+  if (this.failure.kind != Fail.None) {
+    var e = this.failure.share()
+    e.mayHaveRun = true
+    this.failure = e
+  }
+}
+// next()'s question, once a row: no failure, and no misfit of this copy's getters that err() has
+// not reported. It reads nothing shared, so a row costs no atomic load.
+inline fun Core.clean(&this): Bool =
+  this.failure.kind == Fail.None && rowMisses(this.row) == this.seenMisses
+// nothing has failed, or what failed was seen and the call has not begun again: no unseen failure
+// and no getter misfit, of this copy or of another, that err() has not reported
+fun Core.whole(&this): Bool =
+  this.failure.kind == Fail.None && rowTotal(this.row) == this.seenTotal
+// An unseen failure: one that err() has not returned, or a getter misfit (of any copy) after
+// the last time err() was called, whatever was looked at before. Every call that starts something
+// returns false. The rule is `holds` (rules.clvr), which the V1 laws are about.
+fun Core.blocked(&this): Bool =
+  holds(this.failure.kind != Fail.None && !this.seen, rowTotal(this.row), this.seenTotal)
+// ok(): nothing has failed. A question: it changes nothing, and does not count as looking.
+fun Core.look(&this): Bool = this.whole()
+// the first failure nobody has seen stays; after a seen one, the new one is kept
+fun Core.fail(&mut this, e: PgError) {
+  if (!this.blocked()) {
+    this.failure = e
+    rowForget(this.row)
+    this.seen = false
+  }
+}
+fun Core.failWith(&mut this, kind: Fail, why: &String, ran: Bool) {
+  this.fail(failed(kind, why, ran))
+}
+// err(): the failure, or one of kind None, and the only call that counts as looking at it. An unseen
+// failure comes first and is the one returned; a getter misfit after a failure that was seen is a
+// failure of its own (V1), turned into one here, so that err() again gives the same.
+fun Core.errNow(&mut this): PgError {
+  val m = rowMisses(this.row)
+  val all = rowTotal(this.row)
+  if (this.failure.kind != Fail.None && !this.seen) {
+    this.seen = true
+    this.seenMisses = m
+    this.seenTotal = all
+    rowForget(this.row)
+    return this.failure.share()
+  }
+  if (all > this.seenTotal) {
+    val why = if (m > this.seenMisses) {
+      rowWhy(this.row)
+    } else {
+      "a getter of a copy of this connection or of its row did not fit"
+    }
+    this.failure = failed(Fail.Decode, why, true)
+    this.seen = true
+    this.seenMisses = m
+    this.seenTotal = all
+    rowForget(this.row)
+  }
+  if (this.failure.kind != Fail.None) { return this.failure.share() }
+  noError()
+}
+// A getter misfit that nobody has looked at is only a COUNTER (blocked() is true through it, failure is still empty): a place that copies or keeps `failure` turns it into the failure first,
+// by the same rule err() uses; it stays unseen, so err() still gives it and marks it seen.
+fun Core.misfit(&mut this) {
+  val all = rowTotal(this.row)
+  if ((this.failure.kind == Fail.None || this.seen) && all > this.seenTotal) {
+    val m = rowMisses(this.row)
+    val why = if (m > this.seenMisses) {
+      rowWhy(this.row)
+    } else {
+      "a getter of a copy of this connection or of its row did not fit"
+    }
+    this.failure = failed(Fail.Decode, why, true)
+    this.seen = false
+    rowForget(this.row)
+  }
+}
+// the failure the server reported, now that the rows before it are read
+fun Core.land(&mut this) {
+  if (this.pend.kind != Fail.None) {
+    val e = this.pend.share()
+    this.pend = noError()
+    // a FACT stored with the report, not a reading of it: the place that put the loss of the series into `pend` marked it
+    val loss = this.pendLoss
+    this.pendLoss = false
+    val free = !this.blocked()
+    val kd = e.kind
+    val late = e.share()
+    this.fail(e)
+    // a server's error that comes behind an unseen failure of the client's (not behind another server error, which is the first failure's business) is not dropped: it waits in `lateErr` and is said by the next call that
+    // starts something, nextResult() at the end or finish()
+    if (!free && kd == Fail.Server && this.serOpen() && this.failure.kind != Fail.None && this.failure.kind != Fail.Server && this.ser.lateErr.kind == Fail.None) { this.ser.lateErr = late }
+    // the loss of the series was handed out when it is what became the failure (a server's error that came first, or an unseen failure, keeps the place and the loss is still owed)
+    if (free && loss) { this.ser.said = true }
+  }
+}
+// may the flight's statement have run? Its Execute was sent when all but the Sync (5 bytes) left.
+fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
+  if (!this.open) { return false }
+  if (this.serOpen()) { return this.serLossKept() }
+  val sent = executeSent(this.isCommit, this.flight, this.pushed)
+  mayRun(sent, reported, early, this.done > 0u64, this.block, this.plain)
+}
+
+// ---- which calls start -----------------------------------------------------------------------
+
+// Is this the copy of the connection that was used last? A stale one gives up: the socket is
+// the other's. The counter is an Atomic that all copies of the record share.
+fun Core.current(&mut this): Bool {
+  if (this.h == 0u64) { return true }
+  if (this.turns.load() != this.turn) {
+    // a handle that has a flight or a series open at this moment sent work itself, and a copy took the socket: that work may have run. A handle with nothing open says false: nothing of its own is in doubt.
+    // (also a result of its own that is not read to its end, `inside`: the flight can be over, its ReadyForQuery parsed, while the rows are still the program's; and a series that is over but whose failure or late error was not said, `serInDoubt`.
+    // Not in doubt, so false: a single() whose row is held (the statement's outcome was parsed and a failure of it is set), a BEGIN that has not gone (`begun`: nothing was sent), a COMMIT that failed (its failure is the news).)
+    val sentOwn = this.open || this.serOpen() || this.inside || this.serInDoubt()
+    this.ghost = this.h
+    this.ghostPoll = this.poll
+    this.h = 0u64
+    this.open = false
+    this.inside = false
+    this.n = 0u64
+    this.i = 0u64
+    this.fail(failed(Fail.Closed, "the connection was used through a copy of it (share)", sentOwn))
+    return false
+  }
+  this.turn = this.turn + 1u64
+  this.turns.store(this.turn)
+  true
+}
+
+// What every call that starts something asks first (docs/DESIGN.md "State"): rule 1 an unseen
+// failure, rule 2 a copy, rule 3 a closed socket, rule 4 an open result; then the call begins and
+// a failure that was seen is forgotten.
+fun Core.callStart(&mut this) {
+  // timeoutOnce() and uncached() are for this call, whatever comes of it (started, refused, failed, Busy, an unseen failure): they are taken out of the connection here and never reach a later call
+  this.callOnce = this.once
+  this.once = 0u64
+  this.callUnc = this.cache.noCache
+  this.cache.noCache = false
+}
+fun Core.guard(&mut this): Bool {
+  this.callStart()
+  // a call that starts something, with no series open, ends the claim of the last series (nextResult(), endResult() and finish() are State afterwards)
+  // a series whose loss is not placed yet is ended first (the handle is gone, nothing to send or read): the call then meets a finished series
+  if (this.ser.phase == PH_LOSS) { this.serEndNoIo() }
+  if (!this.serOpen()) {
+    // what the series owes is said before its claim ends, by the first call that comes after it
+    if (this.serOwes()) { return false }
+    this.serOver()
+  }
+  if (this.blocked()) { return false }
+  if (!this.current()) { return false }
+  this.failure = noError()
+  rowForget(this.row)
+  this.seen = false
+  this.affected = 0u64
+  val a = meets(false, this.aliveNow(), this.inside)
+  if (a == 2u64) {
+    this.fail(failed(Fail.Closed, "the connection is closed", false))
+    return false
+  }
+  if (a == 3u64) {
+    this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    return false
+  }
+  if (this.serOpen()) {
+    this.fail(failed(
+      Fail.Busy,
+      "a batch, pipeline or script is open: read it with nextResult() or finish()",
+      false
+    ))
+    return false
+  }
+  // the BEGIN of begin() failed: the block stays failed on our side until rollback() or commit(); nothing is sent, nothing ran
+  if (this.beginFailed) {
+    this.fail(failed(
+      Fail.State,
+      "the BEGIN of begin() failed: the block is failed; rollback() leads out (commit() says so)",
+      false
+    ))
+    return false
+  }
+  rowNone(this.row)
+  this.n = 0u64
+  this.i = 0u64
+  this.hold = false
+  true
+}
+
+// ---- flights ---------------------------------------------------------------------------------
+
+// The messages of one statement as one flight into this.out: Parse, Bind (every result in the
+// binary format), Describe of the statement (for the types of the columns and of the
+// parameters), Execute, Sync; announced to pgwire. Its length, or 0 with the failure set.
+fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
+  if (parCount(p) > 65535u64) {
+    this.failWith(
+      Fail.Config,
+      "more than 65535 parameters: the protocol counts them in 16 bits",
+      false
+    )
+    return 0u64
+  }
+  val need = 700u64 + sql.len + parSize(p) + 8u64 * parCount(p)
+  var out = this.out.share()
+  this.out = Bytes()
+  if (out.len < need) { out.resize(need, 0u8) }
+  val bin: Array<U16, 1> = [1u16]
+  val types = parTypes(p)
+  val formats = parFormats(p)
+  val values = parValues(p)
+  var n = 0u64
+  // ---- the statement cache (cache.clvr): which way this statement goes
+  var mode = 0u64
+  var name = Bytes()
+  var key = Bytes()
+  var h = 0u64
+  var learn = false
+  var markHit = false
+  val uncached = this.callUnc
+  this.callUnc = false
+  if (!this.cache.repeating) { this.cache.repeated = false }
+  if (this.cache.n > 0u64 && !uncached && sql.len <= CACHE_TEXT_MAX && !txControl(sql)) {
+    key = cacheKey(sql, types)
+    h = cacheHash(key, this.cache.hmask)
+    val ix = this.cache.find(h, key)
+    if (ix != NONE) {
+      // a hit: no Parse. A float whose parameter the server took for text is refused before anything is sent
+      val pts = this.cache.ptypes[ix].share()
+      val fl = parFloats(p)
+      for (j in 0u64 until fl.len) {
+        if (fl[j] && (j + 1u64) * 4u64 <= pts.len) {
+          val t = pts.loadBe32(j * 4u64).toU64()
+          if (!floatFits(t)) {
+            val num = j + 1u64
+            this.fail(failed(Fail.Untyped,
+              "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
+              false))
+            return 0u64
+          }
+        }
+      }
+      this.cache.touch(ix)
+      name = this.cache.names[ix].share()
+      mode = 1u64
+      // an entry whose first Bind failed never heard the server's ParameterDescription: this hit asks for it (Describe of the statement)
+      learn = pts.len == 0u64 && parCount(p) > 0u64
+    } else if (this.cache.findMark(key) != NONE || this.cache.force || this.cache.seenBefore(h)) {
+      // a marked key (a prepared statement that was forgotten) enters at once, pinned, in the place its mark keeps
+      if (this.cache.findMark(key) != NONE) { markHit = true }
+      if (markHit || this.cache.room(key.len)) {
+        name = this.cache.fresh()
+        mode = if (this.cache.prep) { 3u64 } else { 2u64 }
+      }
+    }
+  }
+  // prepare() runs nothing: if the flight is not a Parse and a Describe, there is no flight
+  if (this.cache.prep && mode != 3u64) {
+    this.failWith(Fail.Config, "prepare(): the statement cannot be made an entry now", false)
+    return 0u64
+  }
+  this.cache.mode = mode
+  this.cache.learn = learn
+  this.cache.fpin = this.cache.pin || markHit
+  // the number in the text of a named Parse: the repeat of a 0A000 takes a new one (++last), the rest carry the current one
+  var ptext = Bytes()
+  this.cache.ftext = 0u64
+  this.cache.fprom = false
+  if (mode == 2u64 || mode == 3u64) {
+    var num = this.cache.cur
+    if (this.cache.healNew) {
+      this.cache.last = this.cache.last + 1u64
+      num = this.cache.last
+      this.cache.fprom = true
+      this.cache.healNew = false
+    }
+    this.cache.ftext = num
+    if (num > 0u64) {
+      ptext = this.cache.textFor(sql, num)
+      var chars = 0u64
+      for (b in sql) {
+        if ((b & 0xC0u8) != 0x80u8) { chars = chars + 1u64 }
+      }
+      this.cache.fchars = chars
+    }
+  }
+  this.cache.fname = name.share()
+  this.cache.fkey = key.share()
+  this.cache.fhash = h
+  this.cache.parsed = 0u64
+  this.cache.closedN = 0u64
+  this.cache.parseAt =
+    if (mode == 2u64 || mode == 3u64) { if (this.begun) { 2u64 } else { 1u64 } } else { 0u64 }
+  // what the server is owed: the Close of evicted entries goes at the front of this flight
+  val closes =
+    if (this.cache.closing.len > CACHE_CLOSES) { CACHE_CLOSES } else { this.cache.closing.len }
+  this.cache.closeSent = closes
+  for (z in 0u64 until closes) { n = pgwire_put_close(out, n, OF_STATEMENT, this.cache.closing[z]) }
+  if (this.begun) {
+    // BEGIN goes in the same flight, before the statement: one Sync for both
+    val none = params()
+    n = pgwire_put_parse(out, n, b"", b"BEGIN", parTypes(none))
+    n = pgwire_put_bind(out, n, b"", b"", parFormats(none), parValues(none), 0u64, bin)
+    n = pgwire_put_execute(out, n, b"", 0u64)
+  }
+  if (mode == 3u64) {
+    // prepare: the statement and its description, nothing is run
+    if (ptext.len > 0u64) {
+      n = pgwire_put_parse(out, n, name, ptext, types)
+    } else {
+      n = pgwire_put_parse(out, n, name, sql, types)
+    }
+    n = pgwire_put_describe(out, n, OF_STATEMENT, name)
+    n = pgwire_put_sync(out, n)
+  } else if (mode == 1u64) {
+    n = pgwire_put_bind(out, n, b"", name, formats, values, parCount(p), bin)
+    if (learn) {
+      n = pgwire_put_describe(out, n, OF_STATEMENT, name)
+    } else {
+      n = pgwire_put_describe(out, n, OF_PORTAL, b"")
+    }
+  } else if (mode == 2u64) {
+    // The repeat parses the text with a line comment after it ("\n-- r<counter>"): a pooler that keeps its statement by the text of the SQL
+    // (PgBouncer) cannot find the old one, whose plan is stale; our key stays the original text. The comment follows a newline, so a
+    // text that ends in a line comment is closed; nothing before it moves, so the positions of errors are the same.
+    if (ptext.len > 0u64) {
+      n = pgwire_put_parse(out, n, name, ptext, types)
+    } else {
+      n = pgwire_put_parse(out, n, name, sql, types)
+    }
+    n = pgwire_put_bind(out, n, b"", name, formats, values, parCount(p), bin)
+    n = pgwire_put_describe(out, n, OF_STATEMENT, name)
+  } else {
+    n = pgwire_put_parse(out, n, b"", sql, types)
+    n = pgwire_put_bind(out, n, b"", b"", formats, values, parCount(p), bin)
+    n = pgwire_put_describe(out, n, OF_STATEMENT, b"")
+  }
+  if (mode != 3u64) {
+    n = pgwire_put_execute(out, n, b"", 0u64)
+    n = pgwire_put_sync(out, n)
+  }
+  this.out = out
+  if (isErr(n)) {
+    if (n == E_NUL) {
+      this.failWith(Fail.Config, "a zero byte in the statement", false)
+    } else if (n == E_LONG) {
+      this.failWith(Fail.Config, "the statement or a value is longer than the server reads", false)
+    } else {
+      this.failWith(Fail.Config, "the statement cannot be sent: too many parameters (65535)", false)
+    }
+    return 0u64
+  }
+  var st = this.st
+  var q = this.q.share()
+  this.q = Buf<U64>()
+  val t = pgwire_track(st, q, this.out, 0u64, n)
+  this.st = st
+  this.q = q
+  if (isErr(t)) {
+    this.failWith(Fail.Protocol, "pgwire refused to queue the statement", false)
+    return 0u64
+  }
+  val s = pgwire_status(this.st)
+  this.block = s == 84u64 || s == 69u64 || this.begun
+  this.flightBegin = this.begun
+  this.begun = false
+  // a hit that was alone in its flight with no transaction open can be repeated once if the server says 0A000 or 26000 at Bind
+  this.cache.rOk = (mode == 1u64 || mode == 2u64 || mode == 3u64) && !this.block
+  if (this.cache.rOk) {
+    this.cache.rsql = copyOf(sql)
+    this.cache.rpar = p.share()
+  } else {
+    this.cache.rsql = Bytes()
+    this.cache.rpar = params()
+  }
+  this.endsText = endsTx(sql)
+  this.committed = false
+  this.plain = plainWord(sql)
+  this.keeps = !rollbackWord(sql)
+  this.floats = parFloats(p)
+  this.flight = n
+  this.pushed = 0u64
+  this.done = 0u64
+  this.open = true
+  n
+}
+
+// ---- reading replies -------------------------------------------------------------------------
+
+// The pgwire error `m` at buf[at ..]: the connection is over. A length over the limit is
+// TooLarge, anything else Protocol. The failure is held back, behind the rows read before it.
+fun Core.badMessage(&mut this, m: U64, buf: &Bytes, at: U64, end: U64) {
+  var kind = Fail.Protocol
+  var why = "the server broke the protocol"
+  if (m == E_SIZE && at + 5u64 <= end && at + 5u64 <= buf.len) {
+    val len = buf.loadBe32(at + 1u64).toU64()
+    if (len > this.maxMsg) {
+      kind = Fail.TooLarge
+      why = "a message of the server is longer than maxMessage"
+    }
+  } else if (m == E_AUTH) {
+    kind = Fail.Connect
+    why = "the server asks for a way to log in that this client does not accept"
+  } else if (m == E_ENDED) {
+    kind = Fail.Closed
+    why = "the server ended the session"
+  }
+  if (this.logging && kind == Fail.Protocol) { kind = Fail.Connect }
+  val ran = this.mayRunNow(false, false)
+  this.endForGood(false, false)
+  // an ErrorResponse that was read without its ReadyForQuery has answered its statement: the refusal is the next place's
+  if (this.serOpen()) { this.serErrorAnswered() }
+  if (this.pend.kind == Fail.None) {
+    if (this.serOpen()) {
+      this.pend = failedQ(kind, why, ran, this.ser.ends)
+      this.pendLoss = true
+    } else {
+      this.pend = failed(kind, why, ran)
+    }
+  }
+}
+
+// the digits of a SQLSTATE position field as a number
+private fun position(buf: &Bytes, at: U64, n: U64): U64 {
+  var v: Array<U64, 2> = [0; 2]
+  if (pgwire_error_field(buf, at, n, 80u64, v) != 0u64) { return 0u64 }
+  digits(buf, v[0], v[1])
+}
+
+private fun field(buf: &Bytes, at: U64, n: U64, code: U64): String {
+  var v: Array<U64, 2> = [0; 2]
+  if (pgwire_error_field(buf, at, n, code, v) != 0u64) { return "" }
+  tame(buf, v[0], v[1])
+}
+
+// Is buf[at, at + n) the bytes w?
+private fun isBytes(buf: &Bytes, at: U64, n: U64, w: &Bytes): Bool {
+  if (at > buf.len || n > buf.len - at || n != w.len) { return false }
+  for (i in 0u64 until n) {
+    if (buf[at + i] != w[i]) { return false }
+  }
+  true
+}
+
+// The error event ev of an ErrorResponse as a failure of ours; `ran` is its mayHaveRun, which the caller works out (what that costs differs: a series walks every statement that is out).
+private fun errorOf(buf: &Bytes, ev: &Array<U64, 12>, ran: Bool): PgError {
+  val at = ev[EV_AT]
+  val n = ev[EV_LEN]
+  val fatal = ev[EV_C] == 1u64
+  val step = ev[EV_STEP]
+  PgError(
+    if (fatal) { Fail.Closed } else { Fail.Server },
+    field(buf, at, n, 67u64),
+    field(buf, at, n, 77u64),
+    field(buf, at, n, 68u64),
+    field(buf, at, n, 72u64),
+    field(buf, at, n, 110u64),
+    position(buf, at, n),
+    0u64,
+    step,
+    ran
+  )
+}
+
+// Reads whole DataRows of `width` columns at buf[at, end) into spans (the offset from `at` and the
+// length of each column, U32 each, 0xFFFFFFFF for NULL), as many as spans has room for: the bytes
+// read, with the number of rows in ev[EV_B]; 0 for none, and then the next pgwire_next says what
+// stands there (a partial row, another message, an error). This is the only function that reads
+// rows; it is clever-pgwire's pgwire_rows, which before the change-over was a loop on pgwire_next.
+internal fun rowsStep(st: &Array<U64, 24>, q: &Slice<U64>, buf: &Bytes, at: U64, end: U64, width: U64,
+  spans: &mut Slice<U32>, ev: &mut Array<U64, 12>): U64 =
+  pgwire_rows(st, q, buf, at, end, ev, spans, width)
+
+// Reads the messages in the buffer until `most` rows are ready, the flight's ReadyForQuery has
+// come, or the buffer holds no whole message. Rows go to the spans, everything else is acted
+// on: the columns, the count of rows changed, the first failure (held back in `pend`), the end.
+// n counts the rows of the batch; the caller sets it to 0 when it has used them.
+// The wall of every loop that parses or waits. A turn that neither parsed a byte, nor received or sent one, nor waited on the clock makes no progress (`madeProgress`, rules.clvr: a pure function with laws); after
+// PROOF that a healthy connection cannot reach the wall: `idle` counts the turns of `parse()` since the last work, and work is: bytes parsed, bytes received (recvSome r > 0), bytes sent (sendOut r > 0), a wait that took a
+// millisecond or more. A turn that waits either blocks (then it took time and counts, or the deadline ends the call) or returns at once because the socket is ready; a ready socket is followed by a receive that gets bytes (counts) or EOF
+// (a loss, which ends the series), or by a send of bytes (counts) when it was writable we had something to send. The only turn without work on a healthy connection is a spurious wakeup followed by EAGAIN, and 100,000 of them in a row
+// do not happen. Nothing else loops without a wait. NO_PROGRESS_MAX such turns the call ends with Protocol ("internal: no progress") and the connection is closed, whatever the phases say. `ticks` counts the work (bytes parsed, received, sent, a wait); `idle` the turns
+// without any since the last work; every call starts at 0 (begin()).
+internal const NO_PROGRESS_MAX: U64 = 100000u64
+// true when the wall fired: the connection is dead for good, and a loop that waits (pause) must end as lose() does.
+fun Core.wallTurn(&mut this): Bool {
+  if (madeProgress(this.ticks - this.seenTicks, 0u64, 0u64, 0u64)) {
+    this.seenTicks = this.ticks
+    this.idle = 0u64
+    return false
+  }
+  this.idle = this.idle + 1u64
+  if (this.idle < NO_PROGRESS_MAX) { return false }
+  // the wall: the connection is lost for good (nothing is waited for, nothing is read), a loss that was not placed is placed, the call says so
+  this.idle = 0u64
+  // (the state is in the message: a wall is a defect of the loop that reached it, and this says which)
+  val st =
+    "phase ${this.ser.phase} open ${this.open} dead ${this.dead} inside ${this.inside} rest ${this.ser.restN} need ${this.need} n ${this.n} h ${this.h}"
+  this.endForGood(false, false)
+  this.open = false
+  this.inside = false
+  if (this.ser.phase == PH_LOSS) { this.ser.phase = PH_RUN }
+  this.lossEnded = false
+  if (this.pend.kind == Fail.None) { this.pend = failed(
+    Fail.Protocol,
+    "internal: no progress ($st): the loop turned without a byte or a wait; the connection was closed",
+    true
+  ) }
+  true
+}
+fun Core.parse(&mut this, most: U64) {
+  val at0 = this.at
+  val n0 = this.n
+  this.parse0(most)
+  if (this.at != at0 || this.n != n0) { this.ticks = this.ticks + 1u64 }
+  this.wallTurn()
+}
+fun Core.parse0(&mut this, most: U64) {
+  if (this.serOpen()) {
+    this.serParse(most)
+    return
+  }
+  if (!this.open || this.dead) { return }
+  var buf = rowTakeBuf(this.row)
+  var spans = rowTakeSpans(this.row)
+  var ev: Array<U64, 12> = [0; 12]
+  var none: Array<U64, 2> = [0; 2]
+  var f: Array<U64, 8> = [0; 8]
+  var origin = rowOriginOf(this.row)
+  var at = this.at
+  var n = this.n
+  var w = rowWidth(this.row)
+  var cap = rowsHeld(w)
+  var lim = if (most < cap) { most } else { cap }
+  var need = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (n >= lim || !this.open || this.dead) { break }
+    var kind = MSG_NONE
+    val before = at
+    val had = n
+    val m =
+      rowsStep(this.st, this.q, buf, at, this.end, w, spans.sub(n * 2u64 * w, (lim - n) * 2u64 * w),
+        ev)
+    if (m > 0u64) {
+      val got = ev[EV_B]
+      at = at + m
+      n = n + got
+      if (had == 0u64) {
+        origin = before
+      } else if (before != origin) {
+        // rows of another call: their offsets are from where that call began
+        val delta = (before - origin).truncU32()
+        for (j in 0u64 until got * w) {
+          val x = (had * w + j) * 2u64
+          spans[x] = spans[x] +% delta
+        }
+      }
+    }
+    if (n >= lim) { break }
+    var st = this.st
+    var q = this.q.share()
+    this.q = Buf<U64>()
+    val r = pgwire_next(st, q, buf, at, this.end, ev, none)
+    this.st = st
+    this.q = q
+    if (r == 0u64) {
+      need = ev[EV_A]
+      break
+    }
+    if (isErr(r)) {
+      this.badMessage(r, buf, at, this.end)
+      break
+    }
+    at = at + r
+    kind = ev[EV_KIND]
+    // a repeat after a 0A000 that gets past its Bind (for prepare(): its Describe) makes its text the current one
+    if (this.cache.fprom && ((kind == MSG_BOUND && this.cache.mode == 2u64) ||
+        ((kind == MSG_FIELDS || kind == MSG_NO_DATA) && this.cache.mode == 3u64))) {
+      this.cache.cur = this.cache.ftext
+      this.cache.fprom = false
+    }
+    if (kind == MSG_SUSPENDED) {
+      // a portal that stops: nothing asked for it
+      this.badMessage(E_UNEXPECTED, buf, at, this.end)
+      break
+    }
+    if (kind == MSG_ROW) {
+      // pgwire_rows refused a row that pgwire_next takes: no span was kept for it
+      this.badMessage(E_MALFORMED, buf, at, this.end)
+      break
+    }
+    if (kind == MSG_FIELDS) {
+      if (n > 0u64) {
+        this.badMessage(E_UNEXPECTED, buf, at, this.end)
+        break
+      }
+      var types = Buf<U32>()
+      var names = Buf<Bytes>()
+      var p = ev[EV_AT] + 2u64
+      for (c in 0u64 until ev[EV_A]) {
+        p = pgwire_field(buf, p, ev[EV_AT] + ev[EV_LEN], f)
+        types.push(f[FIELD_TYPE].truncU32())
+        names.push(buf.sub(f[FIELD_NAME], f[FIELD_NAME_LEN]).toBuf())
+      }
+      w = ev[EV_A]
+      cap = rowsHeld(w)
+      lim = if (most < cap) { most } else { cap }
+      spans.resize(cap * 2u64 * w, 0u32)
+      rowShape(this.row, types, names)
+    } else if (kind == MSG_NO_DATA) {
+      w = 0u64
+      cap = rowsHeld(w)
+      lim = if (most < cap) { most } else { cap }
+      rowNone(this.row)
+    } else if (kind == MSG_PARAMS) {
+      if (this.cache.mode == 2u64 || this.cache.mode == 3u64 || this.cache.learn) {
+        // the types the server gave the parameters, kept with the entry: a float for a text parameter is refused beforehand
+        val ix = this.cache.findName(this.cache.fname)
+        if (ix != NONE) {
+          var pt = Bytes()
+          for (j in 0u64 until this.floats.len) { pt.pushBe32(pgwire_param_type(
+            buf,
+            ev[EV_AT],
+            ev[EV_LEN],
+            j
+          ).truncU32()) }
+          this.cache.ptypes[ix] = pt
+        }
+      }
+      for (j in 0u64 until this.floats.len) {
+        if (this.floats[j]) {
+          val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
+          if (!floatFits(t)) {
+            val num = j + 1u64
+            // at once, before the first row is given out: the rows would be computed on text
+            this.fail(failed(Fail.Untyped,
+              "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
+              true))
+          }
+        }
+      }
+    } else if (kind == MSG_PARSED) {
+      // ParseComplete: an entry counts only now
+      this.cache.parsed = this.cache.parsed + 1u64
+      if ((this.cache.mode == 2u64 || this.cache.mode == 3u64) && this.cache.parsed == this.cache.parseAt) {
+        val fh = this.cache.fhash
+        val fk = copyOf(this.cache.fkey)
+        val fn = copyOf(this.cache.fname)
+        val fp = this.cache.fpin
+        this.cache.insert(fh, fk, fn, fp)
+      }
+    } else if (kind == MSG_BOUND) {
+      // the Bind went through: the statement cannot be repeated any more, and its values are let go
+      this.cache.dropRepeat()
+    } else if (kind == MSG_CLOSED) {
+      this.cache.closedN = this.cache.closedN + 1u64
+    } else if (kind == MSG_COMPLETE) {
+      if (isBytes(
+        buf,
+        ev[EV_AT],
+        ev[EV_A],
+        b"DISCARD ALL"
+      ) || isBytes(buf, ev[EV_AT], ev[EV_A], b"DEALLOCATE ALL")) {
+        this.cache.clear()
+      }
+      this.affected = tagCount(buf, ev[EV_AT], ev[EV_A])
+      if (this.isCommit && isBytes(buf, ev[EV_AT], ev[EV_A], b"COMMIT")) { this.committed = true }
+      // the tag BEGIN of the BEGIN of begin() was read: it did not fail (an error and the status I are not enough, the tag must NOT have been read)
+      if (this.flightBegin && isBytes(
+        buf,
+        ev[EV_AT],
+        ev[EV_A],
+        b"BEGIN"
+      )) { this.flightBegin = false }
+      this.done = this.done + 1u64
+      if (abortedBy(
+        this.keeps,
+        isBytes(buf, ev[EV_AT], ev[EV_A], b"ROLLBACK")
+      ) && this.pend.kind == Fail.None) {
+        this.pend = failed(
+          Fail.Aborted,
+          "the transaction had failed: the server rolled it back instead of committing",
+          this.mayRunNow(true, false)
+        )
+      }
+    } else if (kind == MSG_ERROR) {
+      // mayHaveRun as the single flight works it out: once the tag COMMIT has been seen, whatever follows says nothing of what the COMMIT did
+      val stepE = ev[EV_STEP]
+      val earlyE = stepE == 80u64 || stepE == 66u64 || stepE == 68u64
+      val ranE = this.mayRunNow(ev[EV_C] != 1u64, earlyE) || this.committed
+      var e = errorOf(buf, ev, ranE)
+      // a Parse with the comment behind the text: "syntax error at end of input" would point behind the caller's own SQL
+      if (this.cache.ftext > 0u64 && ev[EV_STEP] == 80u64 && e.position > this.cache.fchars + 1u64) { e.position = this.cache.fchars + 1u64 }
+      val ranErr = e.mayHaveRun
+      this.srvErr = true
+      // the client's Untyped is already the failure of the call (set when the ParameterDescription came) and nobody has seen it: the server's error is not dropped behind it, it is reported with the hint of the client's
+      if (this.pend.kind == Fail.None && this.failure.kind == Fail.Untyped && !this.seen) {
+        val hinted = "${e.message} (the client had noted before: ${this.failure.message})"
+        e.message = hinted
+        this.failure = e.share()
+        this.seen = false
+      } else if (this.pend.kind == Fail.None) { this.pend = e }
+      if (ev[EV_C] == 1u64) {
+        // FATAL ends the flight with no ReadyForQuery: what it may have kept is counted here
+        this.endForGood(true, ranErr)
+      }
+    } else if (kind == MSG_PARAMETER) {
+      if (ev[EV_A] > 10u64 && ev[EV_AT] + ev[EV_A] <= buf.len && buf[ev[EV_AT]] == 112u8 && buf[ev[EV_AT] + 9u64] == 46u8 &&
+          ev[EV_B] + ev[EV_C] <= buf.len) {
+        this.notePooler(buf.sub(ev[EV_AT], ev[EV_A]).toBuf(), buf.sub(ev[EV_B], ev[EV_C]).toBuf())
+      }
+      if (isBytes(buf, ev[EV_AT], ev[EV_A], b"client_encoding") &&
+          !isBytes(buf, ev[EV_B], ev[EV_C], b"UTF8")) {
+        val ran = this.mayRunNow(false, false)
+        this.endForGood(false, false)
+        if (this.pend.kind == Fail.None) {
+          this.pend = failed(
+            Fail.Protocol,
+            "the server set client_encoding to something other than UTF8",
+            ran
+          )
+        }
+      }
+    } else if (kind == MSG_READY) {
+      this.open = false
+      // a hit that the server refused at Bind with 0A000 or 26000 may still be repeated (tryRepeat): nothing else keeps its values
+      if (!(this.srvErr && (this.pend.step == 66u64 || this.pend.step == 68u64) && this.cache.mode != 0u64)) { this.cache.dropRepeat() }
+      this.cache.closed(this.cache.closedN)
+      this.cache.closedN = 0u64
+      this.cache.closeSent = 0u64
+      // a transaction that was open when the flight began and is not now, or that the statement ended
+      // and another follows (AND CHAIN): ended
+      // and what may have been kept: a failure of the flight that says it did not run keeps nothing, any other end counts
+      this.noteEnd(this.pend.kind == Fail.None || this.pend.mayHaveRun)
+      val s = pgwire_status(this.st)
+      val now = s == 84u64 || s == 69u64
+      if (blockEnded(
+        this.block,
+        now,
+        (this.pend.kind == Fail.None || this.pend.kind == Fail.Aborted) && this.endsText
+      )) {
+        this.ended = this.ended + 1u64
+      }
+      // the BEGIN of begin() was in this flight and the server ended it outside a block with an error: the BEGIN failed (a statement behind a BEGIN that worked would have left the status T or E)
+      if (this.flightBegin) {
+        this.flightBegin = false
+        // (a COMMIT-like statement that failed ended the transaction itself: not the BEGIN)
+        if (this.srvErr && !now && !this.endsText) { this.beginFailed = true }
+      }
+    }
+  }
+  rowPutBuf(this.row, buf)
+  rowPutSpans(this.row, spans)
+  rowOrigin(this.row, origin)
+  this.at = at
+  this.n = n
+  this.need = need
+}
+
+// The ReadyForQuery that ends a series has come: what the server said about a failed batch is known now (everything of it that ran is rolled
+// back when every statement up to the failed one is plain), and what may have been kept and what ended a transaction is counted.
+fun Core.serFinal(&mut this, now: Bool) {
+  // the end of a batch or script: what was done in its implicit transaction is committed when the server says idle (an error undid it already)
+  if (this.ser.kind != 2u64) { this.serKeepEnd(now) }
+  if (blockEnded(this.ser.inTx, now, false)) { this.ended = this.ended + 1u64 }
+  this.ser.inTx = now
+  this.ser.unsure = false
+  this.cache.dropRepeat()
+}
+
+// A statement of the series has completed: the state "inside a transaction" follows it, and `kept` and `ended` count at once. A batch and a pipeline know the
+// statement's SQL; a script only the tag (COMMIT, PREPARE TRANSACTION, ROLLBACK, BEGIN, START TRANSACTION). A pipeline statement outside a transaction commits
+// by itself.
+fun Core.serTxStep(
+  &mut this,
+  si: U64,
+  tagCommit: Bool,
+  tagRollback: Bool,
+  tagBegin: Bool,
+  tagCall: Bool
+) {
+  var cls = 0u64
+  var chain = false
+  if (this.ser.kind == 3u64) {
+    cls =
+      if (tagCommit) { 2u64 } else if (tagRollback) { 3u64 } else if (tagBegin) { 4u64 } else if (tagCall) { 1u64 } else { 0u64 }
+  } else if (si < this.ser.total) {
+    val sq = this.ser.q.sqlOf(si)
+    chain = endsChain(sq)
+    cls = stmtClass(sq)
+    // COMMIT (or PREPARE TRANSACTION) answered with the tag ROLLBACK: the transaction had failed, and the server rolled it back, but only INSIDE a block (17.x, tests/tagtable: outside a block a batch
+    // answers PREPARE TRANSACTION with ROLLBACK and a warning, and the INSERT before it is committed)
+    if (cls == 2u64 && tagRollback && this.ser.inTx) { cls = 3u64 }
+  }
+  // the one function: what the statement may have kept
+  this.serKeep(cls, 0u64, this.ser.inTx)
+  if (cls == 2u64 || cls == 3u64) {
+    if (blockEnded(this.ser.inTx, chain, true)) { this.ended = this.ended + 1u64 }
+    this.ser.inTx = chain
+  } else if (cls == 4u64) {
+    this.ser.inTx = true
+  }
+}
+
+// One fact: a statement of class cls with this outcome (0 worked, 1 an error of the server, 2 left, no answer), `inside` an explicit transaction before it. `Ser.work` and `Ser.keptNow` follow
+// keptAfter() and workAfter() (rules.clvr); `kept` counts the first time that something may have been kept.
+fun Core.serKeep(&mut this, cls: U64, outcome: U64, inside: Bool) {
+  val p = this.ser.kind == 2u64
+  val nk = keptAfter(p, inside, this.ser.keptNow, cls, outcome)
+  this.ser.work = workAfter(this.ser.work, cls, outcome)
+  if (nk && !this.ser.keptNow) {
+    this.ser.keptNow = true
+    this.kept = this.kept + 1u64
+  }
+}
+
+// The end of the implicit transaction of a batch or script: idle (`now` false) commits what was done in it.
+fun Core.serKeepEnd(&mut this, now: Bool) {
+  if (keptEnd(now, this.ser.work, this.ser.keptNow) && !this.ser.keptNow) {
+    this.ser.keptNow = true
+    this.kept = this.kept + 1u64
+  }
+}
+
+// Would something of the series have been kept if the connection were lost now? The statements that left whole (their Execute) and have no answer count as "left, no answer"; the Sync of a batch counts
+// once a byte of it has gone; a script counts when a byte of it has gone and the server has not failed it. A batch that the server failed has its rest skipped. Pure: the same rule for every path.
+fun Core.serLossKept(&this): Bool {
+  var kept = this.ser.keptNow
+  val abs = this.ser.base + this.pushed
+  if (this.ser.kind == 3u64) { return kept || (abs > 0u64 && !this.ser.srv) }
+  val p = this.ser.kind == 2u64
+  if (!p && this.ser.srv) { return kept }
+  var work = this.ser.work
+  var inside = this.ser.inTx && !this.ser.unsure
+  val c = this.serExecuted()
+  var i = this.ser.ends
+  // a pipeline statement whose ErrorResponse was read and whose ReadyForQuery was not is answered (with its error): the error of an earlier statement counts for that statement and no other
+  if (p && this.ser.errAt == i) { i = i + 1u64 }
+  for (k in i until c) {
+    val sq = this.ser.q.sqlOf(k)
+    val cls = stmtClass(sq)
+    kept = keptAfter(p, inside, kept, cls, 2u64)
+    work = workAfter(work, cls, 2u64)
+    // after a COMMIT or ROLLBACK that left without an answer it is not known whether a transaction was chained (it may have failed): outside is the side that says true
+    if (cls == 2u64 || cls == 3u64) {
+      inside = false
+    } else if (cls == 4u64 && !p) {
+      inside = true
+    }
+  }
+  if (!p && this.ser.synced && abs > this.ser.syncAt) { kept = keptEnd(inside, work, kept) }
+  kept
+}
+
+// The connection is lost: the count follows serLossKept().
+fun Core.serLossFold(&mut this) {
+  if (this.serLossKept() && !this.ser.keptNow) {
+    this.ser.keptNow = true
+    this.kept = this.kept + 1u64
+  }
+}
+
+// Reads the messages of a batch, pipeline or script until `most` rows are ready, a result has ended, or the buffer holds no whole message.
+fun Core.serParse(&mut this, most: U64) {
+  // (a loss that is not placed yet is placed here even when `open` was cleared in the meantime: phase LOSS with open false must not stay, nothing else could leave it)
+  if ((!this.open && this.ser.phase != PH_LOSS) || (this.dead && this.ser.phase != PH_LOSS)) { return }
+  if (this.ser.rend) { return }
+  var buf = rowTakeBuf(this.row)
+  var spans = rowTakeSpans(this.row)
+  var ev: Array<U64, 12> = [0; 12]
+  var none: Array<U64, 2> = [0; 2]
+  var f: Array<U64, 8> = [0; 8]
+  var origin = rowOriginOf(this.row)
+  var at = this.at
+  var n = this.n
+  var w = rowWidth(this.row)
+  var cap = rowsHeld(w)
+  var lim = if (most < cap) { most } else { cap }
+  var need = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (n >= lim || this.lossEnded || (!this.open && this.ser.phase != PH_LOSS) || (this.dead && this.ser.phase != PH_LOSS) || this.ser.rend) { break }
+    var kind = MSG_NONE
+    val before = at
+    val had = n
+    val m =
+      rowsStep(this.st, this.q, buf, at, this.end, w, spans.sub(n * 2u64 * w, (lim - n) * 2u64 * w),
+        ev)
+    if (m > 0u64) {
+      val got = ev[EV_B]
+      at = at + m
+      n = n + got
+      if (had == 0u64) {
+        origin = before
+      } else if (before != origin) {
+        // rows of another call: their offsets are from where that call began
+        val delta = (before - origin).truncU32()
+        for (j in 0u64 until got * w) {
+          val x = (had * w + j) * 2u64
+          spans[x] = spans[x] +% delta
+        }
+      }
+    }
+    if (n >= lim) { break }
+    var st = this.st
+    var q = this.q.share()
+    this.q = Buf<U64>()
+    val r = pgwire_next(st, q, buf, at, this.end, ev, none)
+    this.st = st
+    this.q = q
+    if (r == 0u64) {
+      need = ev[EV_A]
+      if (this.ser.phase == PH_LOSS) {
+        // the connection was lost and everything that had come is read: this is the one place where the loss is placed, counted and reported (a
+        // server's error that came first stays, and the loss waits for its place after it)
+        this.noteLost()
+        this.serLossPlace()
+      }
+      break
+    }
+    if (isErr(r)) {
+      this.badMessage(r, buf, at, this.end)
+      break
+    }
+    at = at + r
+    kind = ev[EV_KIND]
+    if (kind == MSG_SUSPENDED) {
+      // a portal that stops: nothing asked for it
+      this.badMessage(E_UNEXPECTED, buf, at, this.end)
+      break
+    }
+    if (kind == MSG_ROW) {
+      // pgwire_rows refused a row that pgwire_next takes: no span was kept for it
+      this.badMessage(E_MALFORMED, buf, at, this.end)
+      break
+    }
+    if (kind == MSG_FIELDS) {
+      if (n > 0u64) {
+        this.badMessage(E_UNEXPECTED, buf, at, this.end)
+        break
+      }
+      var types = Buf<U32>()
+      var names = Buf<Bytes>()
+      var p = ev[EV_AT] + 2u64
+      for (c in 0u64 until ev[EV_A]) {
+        p = pgwire_field(buf, p, ev[EV_AT] + ev[EV_LEN], f)
+        // a script's rows are text: every column is read as text
+        types.push(if (this.ser.kind == 3u64) { 25u32 } else { f[FIELD_TYPE].truncU32() })
+        names.push(buf.sub(f[FIELD_NAME], f[FIELD_NAME_LEN]).toBuf())
+      }
+      w = ev[EV_A]
+      cap = rowsHeld(w)
+      lim = if (most < cap) { most } else { cap }
+      spans.resize(cap * 2u64 * w, 0u32)
+      rowShape(this.row, types, names)
+    } else if (kind == MSG_NO_DATA) {
+      w = 0u64
+      cap = rowsHeld(w)
+      lim = if (most < cap) { most } else { cap }
+      rowNone(this.row)
+    } else if (kind == MSG_PARAMS) {
+      // a float parameter that the server took for a type that is not a number: the statement is wrong already, and is reported at its place
+      val si = this.ser.ends
+      if (this.ser.kind != 3u64 && this.ser.pre == 0u64 && si < this.ser.total) {
+        val fl = parFloats(this.ser.q.paramsOf(si))
+        for (j in 0u64 until fl.len) {
+          if (fl[j]) {
+            val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
+            if (!floatFits(t) && this.pend.kind == Fail.None) {
+              val num = j + 1u64
+              this.pend = failedQ(Fail.Untyped,
+                "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
+                true, si)
+            }
+          }
+        }
+      }
+    } else if (kind == MSG_COMPLETE || kind == MSG_EMPTY) {
+      if (kind == MSG_COMPLETE) {
+        if (isBytes(
+          buf,
+          ev[EV_AT],
+          ev[EV_A],
+          b"DISCARD ALL"
+        ) || isBytes(buf, ev[EV_AT], ev[EV_A], b"DEALLOCATE ALL")) { this.cache.clear() }
+        this.affected = tagCount(buf, ev[EV_AT], ev[EV_A])
+      } else {
+        this.affected = 0u64
+      }
+      if (this.ser.pre > 0u64) {
+        // BEGIN's own CommandComplete: it belongs to no statement
+        this.ser.pre = this.ser.pre - 1u64
+      } else {
+        this.done = this.done + 1u64
+        val si = this.ser.ends
+        if (this.ser.kind != 3u64 && si < this.ser.total) {
+          val sq = this.ser.q.sqlOf(si)
+          if (kind == MSG_COMPLETE && abortedBy(
+            !rollbackWord(sq),
+            isBytes(buf, ev[EV_AT], ev[EV_A], b"ROLLBACK")
+          ) && this.pend.kind == Fail.None) {
+            this.pend = failedQ(
+              Fail.Aborted,
+              "the transaction had failed: the server rolled it back instead of committing",
+              // inside a block: rolled back, this statement kept nothing, a batch or script speaks for the whole of what it kept. Outside a block (a batch answers PREPARE TRANSACTION with ROLLBACK and commits what came before it,
+              // tests/tagtable): nothing was prepared, and what came before may have been kept
+              if (this.ser.inTx) { this.ser.kind != 2u64 && this.ser.keptNow } else { true },
+              si
+            )
+          }
+        }
+        this.serTxStep(
+          si,
+          kind == MSG_COMPLETE && (isBytes(
+            buf,
+            ev[EV_AT],
+            ev[EV_A],
+            b"COMMIT"
+          ) || isBytes(buf, ev[EV_AT], ev[EV_A], b"PREPARE TRANSACTION")),
+          kind == MSG_COMPLETE && isBytes(buf, ev[EV_AT], ev[EV_A], b"ROLLBACK"),
+          kind == MSG_COMPLETE && (isBytes(
+            buf,
+            ev[EV_AT],
+            ev[EV_A],
+            b"BEGIN"
+          ) || isBytes(buf, ev[EV_AT], ev[EV_A], b"START TRANSACTION")),
+          kind == MSG_COMPLETE &&
+            (isBytes(buf, ev[EV_AT], ev[EV_A], b"CALL") || isBytes(buf, ev[EV_AT], ev[EV_A], b"DO"))
+        )
+        if (this.ser.kind != 2u64) {
+          // batch and script: a result ends with its CommandComplete; a pipeline's with its ReadyForQuery
+          this.ser.ends = this.ser.ends + 1u64
+          this.ser.rend = true
+          break
+        }
+      }
+    } else if (kind == MSG_ERROR) {
+      // a FATAL after an ErrorResponse whose ReadyForQuery was not read: that statement is answered, the FATAL is the next place's
+      if (ev[EV_C] == 1u64) { this.serErrorAnswered() }
+      val si = this.ser.ends
+      // mayHaveRun is worked out here, not by errorOf: a FATAL keeps what is computed now (the fold of the statements that left is serSetOver's), and every other error has it set by one of the two
+      // branches below (a pipeline statement by its own class, anything else by `keptNow`), nothing reads it before. mayRunNow() of a series walks every statement that is out, and it would be done
+      // for each failed statement of a pipeline of thousands.
+      val earlyS = ev[EV_STEP] == 80u64 || ev[EV_STEP] == 66u64 || ev[EV_STEP] == 68u64
+      val ranS =
+        if (ev[EV_C] == 1u64) { this.mayRunNow(false, earlyS) || this.committed } else { false }
+      var e = errorOf(buf, ev, ranS)
+      // an error at the Sync of a batch (a deferred constraint) comes after every statement: its place is the last statement's, and it says so
+      if (si >= this.ser.total && this.ser.kind != 3u64 && !(ev[EV_C] == 1u64 && this.ser.kind == 2u64)) {
+        e.query = this.ser.total - 1u64
+        val m0 = "at the end of the batch (its Sync): ${e.message}"
+        e.message = m0
+      } else {
+        e.query = si
+      }
+      // the error is a fact of statement si (a script: of a statement that it cannot name, taken as one that may commit by itself); BEGIN of begin() that failed is no statement of the series
+      if (ev[EV_C] == 1u64) {
+        // a FATAL is no answer of a statement: the connection ends, and every statement that left without an answer may have run (the same fold as for a lost connection)
+        // (e.mayHaveRun stays as the parser made it: a series never counts it here (noteEnd returns for a series), the fold is serSetOver's, and serFixKept makes this failure say true when anything was kept: a line that does it changes no suite and no run; read and proved, so it is not there)
+        // the statements that left without an answer are folded where the series is over (serSetOver): a FATAL is one of the events that place a loss, like a read or a send that finds the connection gone
+      } else if (this.ser.pre == 0u64) {
+        val ecls =
+          if (this.ser.kind == 3u64) { 1u64 } else if (si < this.ser.total) { stmtClass(this.ser.q.sqlOf(si)) } else { 0u64 }
+        val ins = this.ser.inTx
+        this.serKeep(ecls, 1u64, ins)
+        // an error of a COMMIT-like statement does not say that the block ended (COMMIT foo, ROLLBACK foo, COMMIT PREPARED leave it open, status E)
+        if (ecls == 2u64) {
+          // the block ended (a deferred constraint at the COMMIT) or is still open and failed (COMMIT foo, ROLLBACK foo, COMMIT PREPARED, a name too long for PREPARE TRANSACTION): only the status of the ReadyForQuery that is
+          // still to come says which. Until then nothing is taken as inside for what follows (a loss in between counts it as outside: kept), and `ended` is counted at that ReadyForQuery
+          this.ser.unsure = true
+        }
+        // a pipeline statement speaks for itself, a batch or script for the whole of what it kept
+        e.mayHaveRun = if (this.ser.kind == 2u64) { keptAfter(
+          true,
+          ins,
+          false,
+          ecls,
+          1u64
+        ) } else { this.ser.keptNow }
+      } else {
+        e.mayHaveRun = false
+        // the BEGIN of begin() under the Sync of this batch failed: the block stays failed, and nothing of the batch ran (one Sync covers both)
+        this.beginFailed = true
+      }
+      // BEGIN of begin() failed: its replies are over (the next CommandComplete is not its)
+      this.ser.pre = 0u64
+      val ranErr = e.mayHaveRun
+      // the facts, where the ErrorResponse is parsed (not read back from the report, which an earlier failure of ours can occupy): the server has failed this batch or script, and this statement was answered with an error
+      // (a FATAL ends the session: the server has not skipped the rest, the statements that left without an answer may have run: that is a loss, folded where the series is over)
+      if (ev[EV_C] != 1u64) {
+        this.ser.srv = true
+        if (si < this.ser.total) { this.ser.errAt = si }
+      }
+      val is25 = e.sqlstate == "25P02"
+      val is26 = e.sqlstate == "26000"
+      this.srvErr = true
+      // an ErrorResponse is never dropped without a word. A failure of the client's (a float taken for text ..) holds the place: when it belongs to the same statement and nobody has seen it, the server's is
+      // reported, with the hint of the client's added (the float is probably the cause); else the server's waits (`lateErr`) and comes at the next failure, at the latest at finish()
+      if (this.pend.kind != Fail.None && this.pend.kind != Fail.Server) {
+        if (this.pend.query == si) {
+          val hinted = "${e.message} (the client had noted before: ${this.pend.message})"
+          e.message = hinted
+          this.pend = e.share()
+        } else if (this.ser.lateErr.kind == Fail.None) {
+          this.ser.lateErr = e.share()
+        }
+      }
+      if (this.pend.kind == Fail.None) { this.pend = e }
+      // an error at Bind of a hit says the entry is wrong (25P02 says nothing of it): it is forgotten; unless it is 26000 the next text is a new one
+      if (ev[EV_STEP] == 66u64 && this.ser.kind != 3u64 && si < this.ser.total && !is25) {
+        val nm = this.ser.names[si % this.ser.ring].share()
+        if (nm.len > 0u64) {
+          val ix = this.cache.findName(nm)
+          if (ix != NONE) { this.cache.forget(ix) }
+          if (!is26) {
+            this.cache.last = this.cache.last + 1u64
+            this.cache.cur = this.cache.last
+          }
+        }
+      }
+      if (ev[EV_C] == 1u64) {
+        this.endForGood(true, ranErr)
+      } else if (this.ser.kind != 2u64 && si < this.ser.total) {
+        this.ser.ends = this.ser.ends + 1u64
+        this.ser.rend = true
+        break
+      }
+    } else if (kind == MSG_PARAMETER) {
+      if (ev[EV_A] > 10u64 && ev[EV_AT] + ev[EV_A] <= buf.len && buf[ev[EV_AT]] == 112u8 && buf[ev[EV_AT] + 9u64] == 46u8 &&
+          ev[EV_B] + ev[EV_C] <= buf.len) {
+        this.notePooler(buf.sub(ev[EV_AT], ev[EV_A]).toBuf(), buf.sub(ev[EV_B], ev[EV_C]).toBuf())
+      }
+      if (isBytes(buf, ev[EV_AT], ev[EV_A], b"client_encoding") &&
+          !isBytes(buf, ev[EV_B], ev[EV_C], b"UTF8")) {
+        val ran = this.mayRunNow(false, false)
+        this.endForGood(false, false)
+        if (this.pend.kind == Fail.None) {
+          this.pend = failed(
+            Fail.Protocol,
+            "the server set client_encoding to something other than UTF8",
+            ran
+          )
+        }
+      }
+    } else if (kind == MSG_READY) {
+      val s = pgwire_status(this.st)
+      val now = s == 84u64 || s == 69u64
+      if (this.ser.kind == 2u64) {
+        // a pipeline's statement is over; the last one ends the series; inside or outside comes from the status byte
+        if (blockEnded(this.ser.inTx, now, false)) { this.ended = this.ended + 1u64 }
+        this.ser.inTx = now
+        this.ser.unsure = false
+        this.ser.ends = this.ser.ends + 1u64
+        if (this.ser.errAt < this.ser.ends) { this.ser.errAt = ERR_NONE }
+        this.ser.rend = true
+        if (this.ser.ends < this.ser.total) { break }
+      }
+      this.open = false
+      this.ser.ready = true
+      this.serFinal(now)
+      if (this.ser.kind == 2u64) { break }
+    }
+  }
+  rowPutBuf(this.row, buf)
+  rowPutSpans(this.row, spans)
+  rowOrigin(this.row, origin)
+  this.at = at
+  this.n = n
+  this.need = need
+  // every exit that refused a message or ended the session while the loss was not placed (phase LOSS) comes through here: the loss is placed now and the phase leaves LOSS (it stayed, and the callers' loops turned on it until the wall)
+  if (this.lossEnded && this.ser.phase == PH_LOSS) { this.serLossPlace() }
+  this.lossEnded = false
+}
+
+// One message for the login: its length (the event in ev, its columns in cols), 0 when the
+// buffer holds no whole one (this.need says how many bytes it has in all), or a pgwire error.
+fun Core.peek(&mut this, ev: &mut Array<U64, 12>, cols: &mut Slice<U64>): U64 {
+  var st = this.st
+  var q = this.q.share()
+  this.q = Buf<U64>()
+  val buf = rowTakeBuf(this.row)
+  val m = pgwire_next(st, q, buf, this.at, this.end, ev, cols)
+  rowPutBuf(this.row, buf)
+  this.st = st
+  this.q = q
+  if (m == 0u64) {
+    this.need = ev[EV_A]
+  } else if (!isErr(m)) {
+    this.at = this.at + m
+  }
+  m
+}
+
+// Does the list of mechanism names of AuthenticationSASL (strings with a zero byte each, ending
+// in an empty one) at buf[at, end) have `name`?
+fun Core.offers(&mut this, at: U64, end: U64, name: &Bytes): Bool {
+  val buf = rowTakeBuf(this.row)
+  var p = at
+  var found = false
+  var v: Array<U64, 2> = [0; 2]
+  for (k in 0u64 until 32u64) {
+    if (p >= end) { break }
+    val nx = pgwire_string(buf, p, end, v)
+    if (isErr(nx)) { break }
+    if (isBytes(buf, v[0], v[1], name)) { found = true }
+    p = nx
+  }
+  rowPutBuf(this.row, buf)
+  found
+}

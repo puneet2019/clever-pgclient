@@ -1,0 +1,442 @@
+# Design
+
+This file says how the library is built, what is proven, tested and assumed, and the rules that the
+source and the tests follow. The README says how to use it; the function and field names here are those
+of `src/`. A line about a piece of state names the message that sets it, the one that clears it and what
+is assumed while no message shows it.
+
+## Shape
+
+A PostgreSQL client in pure CleverLang 0.4: it opens the socket, keeps the time and decides the
+policy. The protocol is clever-pgwire's (`pgwire`, a sans-I/O engine that gives offsets into the
+receive buffer and matches every reply to its request); SCRAM-SHA-256 is clever-sasl's (`sasl`, with
+HMAC and PBKDF2 from clever-kdf). The library has no C ABI, no `export` and no `@noabort`: its API is
+CleverLang functions and methods.
+
+| File | What |
+|---|---|
+| `src/api.clvr` | `Pg` (one private field, a `Core`), `pgConnect`, `pgWith`, the calls: `query next skip each one maybe exec`, the getters, `ok err alive status affected encrypted setTimeout timeoutOnce close` |
+| `src/core.clvr` | `Core`, what a connection holds; the five rules of "State"; the flight of one statement; `parse`, which reads the replies; `rowsStep`, the one place that reads rows |
+| `src/rules.clvr`, `src/laws.clvr` | the functions without I/O (`mayRun`, `meets`, the time limits, `iterOk`, buffer sizes, digits and tags) and the laws about them |
+| `src/options.clvr`, `src/error.clvr`, `src/params.clvr`, `src/row.clvr` | the options, the failure value, the parameters, the current row and its getters |
+| `src/login.clvr` | startup and SCRAM; the only file that sees the password |
+| `src/pump.clvr` | the loop; the only file that waits |
+| `tests/` | `run.sh` and the suites it names; `parts`, `unit`, `fake`, `faults`, `live`, `wrong`, `table`, `many`, `bench`, `refused` |
+
+`private` in 0.4.2 means "this file", there is no `internal val`, and an extension function takes no
+visibility modifier. So `Pg`, `Row`, `Params` and `PgOptions` keep every field private and the
+other files work through free `internal` functions defined beside the type (`rowTakeBuf`, `optHost`,
+`parTypes` ..), and `Pg` has one private field of the internal type `Core`, which the other files
+work on directly: a program can neither name `Core` nor reach it (the refused programs of
+`tests/refused` show it). The methods on `Core` are public extension functions of a type nobody
+outside can hold.
+
+Buffers held in a record are taken out (`share()`, the record gets an empty one), worked on and put
+back, so nothing is copied per call: the receive buffer and the spans in `parse`, the output buffer
+in `build`.
+
+## Failures and state
+
+Three facts make up the state: is a failure still unseen (`failure` and `seen`, or a getter that did not
+fit since the last `err()`: the row counts its misfits and the connection the ones `err()` has seen, so a
+misfit after a seen failure is a new failure; `ok()` is a question and looks at nothing), is a result open (`inside`), and the transaction status the server last reported. The
+rules, in the order in which a call that starts something asks them (`Core.guard`; the numbers are
+`meets` in rules.clvr):
+
+1. An unseen failure: the call returns false and sends nothing. The first failure is kept.
+2. A copy: if the connection was used through a copy (`share()`) since, this one is refused and gives
+   up (its `h` is 0; the socket is the other's). An `Atomic<U64>` that all copies share counts the calls.
+3. Closed: `Closed`, no I/O.
+4. An open result: `Busy`, nothing sent.
+5. Then the call begins, and a failure that was seen is forgotten.
+
+`next()` asks the same in `Core.step`: a failure that is unseen keeps itself and drops the rest of the
+result (reads it to ReadyForQuery); no open result is `State` (`Closed` when the socket is gone).
+`skip()` reads and drops the rest of a result and acts in every state; `close()` says goodbye and
+closes in every state and returns false when a failure was never looked at with `err()` or a result was still
+open (its outcome was not read). `tests/table` runs every
+call in every state (six states, four calls) against PostgreSQL and checks, after each,
+that `skip()` then `err()` lead out: a query works or the connection is closed.
+
+A failure that the server reports in the middle of a result is held back (`pend`) until the rows
+before it have been given out: `next()` returns them, then false, then `ok()` is false. A fatal
+error, a reset or a timeout while rows are still waiting in the buffer works the same way. A lost
+connection with no rows waiting fails at once. `pgwire` errors are `TooLarge` (a length over
+`maxMessage`), `Protocol`, or `Connect` while logging in; `Core.lose` closes the socket.
+
+`mayHaveRun` is one function (`mayRun`, laws in laws.clvr): false only when the Execute never left,
+or the server reported the error inside a transaction block (or for a plain statement), or the
+server reported it, no other statement of the flight had completed, and the failed step was Parse,
+Bind or Describe or the first word is SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES or TABLE. A
+`Decode` failure of a getter has `mayHaveRun` true: the statement had finished. Error text of ours
+never has a parameter value or the password; the server's message may quote a value (class 22), and
+`describe()` leaves it out.
+
+## Time
+
+Waiting happens in `Core.pause` only, with the poller and a deadline. The one wait that has no limit is the look-up of a host name: `net.connectTimeout` asks the system (`getaddrinfo`), which nothing here can interrupt: a slow look-up uses up the time limit of connecting but is not ended by it. A host that is given as an address avoids it. The limit of a query
+(`timeout(ms)`, 30 s; `setTimeout`; `timeoutOnce`; `NO_LIMIT` is the one way to wait for ever, and
+the program's choice) counts the time the loop spends on the query while it reads or sends, for the query in all (`charge`: the
+time since the last count, so a server that never lets the client wait is noticed too; a call that waits
+starts a new count, so the program's own time between two calls is not counted): a program that works for a
+minute between two rows does not lose its connection, and a healthy result that is slower than the limit is cut. While connecting and logging in
+(`connectTimeout`, 10 s) the limit counts the clock, so a slow SCRAM calculation and a silent server
+both use it. A timeout closes the connection with `Fail.Timeout`: `mayHaveRun` by the rules above.
+
+The socket is non-blocking from the start (`watch` makes it so). `Core.sendOut` sends what the kernel
+takes; when it would block and a flight is open it reads and parses what the server sends, then waits
+for readable or writable. A server with 8 MiB of notices to write before it reads our 8 MiB parameter
+therefore finishes (tests/faults `notices`); a server that never reads times out (`deaf`). Before
+a flight is sent the idle socket is read once (`idleLook`): the end of the stream or a FATAL that
+came while the program did nothing is found without sending anything (`mayHaveRun` false).
+
+## Rows
+
+`query()` sends one flight (Parse, Bind with every result in binary, Describe of the statement,
+Execute, Sync, announced to pgwire with `pgwire_track`) and returns. `next()` only moves an index
+while rows are ready; when they are used up `parse` reads the buffer once for at most 64 rows or
+4,096 values (`rowsCap`), at least one: `rowsStep` takes whole DataRows of the width of the last
+RowDescription into the spans, and `pgwire_next` reads everything else.
+
+**The change-over to `pgwire_rows`.** `rowsStep` (src/core.clvr) is the only function that reads rows, and
+`pgwire_rows` is called from that one place (a second call site in a program slows the whole). It takes
+whole DataRows of the width of the last RowDescription at `buf[at, end)` into `spans`, two `U32` for each
+column: the offset from `at` (the place where that call began) and the length, `0xFFFFFFFF` for NULL
+(`colLen` turns it into `NULL_LEN` before any accessor reads it). When the message after the rows is
+not a row of the right width, `rowsStep` returns what it took and `pgwire_next` reads what stands there,
+as the message it is. `parse` can call `rowsStep` several times for one batch (notices between rows end
+a call), so the rows of the second call have their offsets from another `at`: the row keeps one `origin`
+for the batch (where its first call began), and the spans of a later call are shifted by the distance
+`before - origin` when they are taken in (`parse`), so that a getter finds a value at `origin + span`.
+tests/rows (the scripted server `srv2.pl`) compares every value of random results with notices between
+the rows (the shift and the origin of `parse` are seen by nothing else); tests/parts has the origin as a row reads it; a wrong origin or shift gives wrong values and
+no failure, which only a comparison of values sees. The CPU figure is measured
+with it (`tests/bench`, `tests/run.sh --suite bench`, "Speed").
+
+The bytes are not moved while a row can still be read: the receive buffer moves its tail to the
+front only when `n` is 0 and `hold` is false (`makeRoom`); `one` and `maybe` read to ReadyForQuery with
+`hold` set, and their row stays in place until the next call. The buffer is 16 KiB, grows for a larger
+message up to `maxMessage` and what comes after it, and goes back to 16 KiB at the next flight when it
+is over 64 KiB and empty. The output buffer is one buffer, reused, and goes back the same way.
+
+A getter that does not fit marks the row (`bad`, the first column, and a message with the column and
+the type's OID, never a value) and the connection fails: `ok()` is false, no later call is sent.
+
+## Speed
+
+The figure "client CPU for 5 million rows" is measured by `tests/bench` (a hand-written loop on
+`pgwire_next` and one on `pgwire_rows`, the same loop with a poller, the clock and a deadline, the cursor, and the cursor
+with a text copied) and `tests/bench.sh`: five programs, run once each in every round in an order that changes from
+round to round, 13 rounds at least, and the ratios formed round by round: the figure is the **median of the paired
+ratios** (a busy machine disturbs a ratio of medians more). Two yardsticks, and both are quoted:
+
+- **1.15 against the hand-written loop with a deadline.** The plain loop can wait for ever; a client has to be able
+  to leave, which takes a poller and the clock, and that costs the loop about 1.1 times by itself. The cursor is held to
+  1.15 of the loop that has what it has. The cursor measured 1.05 of this loop.
+- **2.1 for the cursor that copies a text, against the old loop (no deadline).**
+- **Information, printed every time:** the old ratio, the cursor against the old loop without a deadline (1.16 to 1.31 before the
+  getters were made cheaper; 1.12 to 1.23 after, 1.12 in the last gate), because that is the figure that says how fast the client is; the loop
+  with a deadline against the old loop; the cursor against the loop on `pgwire_rows`.
+
+The getters of whole numbers and of `float8` read a value with one check of the column, one of the span, one of the
+buffer and one load: `rowShape` sorts the types into kinds once for each result (src/row.clvr). Measured in the
+same rounds against the getters before (12 paired rounds, 5 million rows): the cursor 0.620 s against 0.664 s (median), the
+text variant did not change (1.01 s against 1.02 s: the copy of the text dominates it). A getter of
+another type is still a misfit and takes the slow way, which gives the message.
+
+## Login
+
+`pgConnect` checks the options, opens the socket, starts pgwire with the accepted ways
+(`ACCEPT_SASL` for `scram()`, `ACCEPT_NONE` for `trust()`: there is no default and no other way),
+and calls `login` (src/login.clvr), which holds the password as a `Secret` slice, the SCRAM state
+and `ks`, a `Secret` array, and wipes all of them on every way out (`sasl_scram_wipe`). `pgConnect`
+holds no secret, so the compiler erases the stack below `login` when it returns. The password and
+the keys appear in no other file (tests/run.sh greps for `Secret<` and `declassify` outside login);
+the only declassify sites are in clever-sasl and clever-kdf (`tests/declassify.expect`).
+
+- `client_encoding=UTF8` and `DateStyle=ISO` go in the startup message, before the program's own
+  settings; a server that does not report `client_encoding` UTF8 before ReadyForQuery, or reports
+  another value later, is refused (`Protocol`, and the connection closed).
+- SCRAM-SHA-256 only, without channel binding; the server must offer it. The server's signature is
+  verified (`sasl_scram_server_final`) before its AuthenticationOk is taken: pgwire refuses an Ok
+  after SASL that came without the final message, and `login` refuses one when `sasl_scram_verified`
+  is false.
+- The iteration count is read from the server-first message (`iterationsOf`) and judged by `iterOk`
+  before clever-sasl starts the calculation: between the options' least and most (4,096 and
+  1,000,000), and not more than 250 for each millisecond left of `connectTimeout` (this machine does
+  about 1,180). The same limits go to `sasl_scram_init`, which refuses again.
+- `SCRAM_RAW_PASSWORD` is set, as PostgreSQL does: a password that SASLprep refuses is hashed as it
+  is. The user name sent to SCRAM is empty; PostgreSQL reads it from the startup message.
+- A refused method, an `ErrorResponse`, a lost connection: `Connect` (a time limit: `Timeout`), with
+  the server's SQLSTATE and text where it gave them. The text is tamed (`tame`): control characters
+  become `?`.
+
+## What is proven
+
+Laws about the functions of rules.clvr, by the kernel (`proof by bv`): `mayRun` (never false for an
+unknown word at Execute, a lost connection outside a transaction or a flight that had completed a
+statement; always false when the Execute was not sent or a transaction block was open and the server
+reported it), the order of the checks of a call (`meets`: an unseen failure first, Closed before
+Busy, a call starts only with no unseen failure, an open socket and no open result), the time limits
+(what is left never exceeds the limit, nothing is left when it is spent, NO_LIMIT stays), `iterOk`
+(below the least, above the most and too slow for the time are refused; the rest is taken), the
+buffer arithmetic (the tail keeps its bytes, a buffer never outgrows its cap and holds the message
+it grows for) and `rowsCap` (1 to 64 rows, at most 4,096 values). One law is tested, not proven
+(`tests/tested_laws.txt`): that a wait of a time that is left is never 0 ms; the solver times out on
+64-bit division by a million.
+
+## What is only tested
+
+Everything that touches a socket, the clock or the server: the loop, the parse of the replies, the
+rows, the login, the failure rules, the rule that a getter's misfit stops the next call. Against
+PostgreSQL 17.12 (`tests/live`, `tests/wrong`, `tests/table`, `tests/many`), and against the
+scripted server of `tests/fake` for what a real one will not do (`tests/faults`). The expected
+values are the SQL's and the design's: no check takes its expected value from the code under test.
+Each rule has a test, and each test was made to fail with a defect planted against it.
+
+## Transactions
+
+src/tx.clvr has the work on `Core`; src/api.clvr has `begin`, `commit`, `rollback` and `transaction` on `Pg`.
+
+- **State.** `Core.begun` (begin() called, BEGIN not sent), the status of the server's last ReadyForQuery (`txLive`: T or E),
+  and `ended`, a count of the times a flight ended a transaction (the status went from T/E to I, or the statement's own words
+  end one, `endsTx`, with AND CHAIN, where the status does not say it). `ROLLBACK TO` is not an end: `endsTx` reads the words
+  `ROLLBACK [WORK | TRANSACTION] TO` and says no. `status()` is `Open` while `begun`.
+- **begin()** asks rules 1 to 4 (`guard`) and then sets `begun`; a transaction open or begun is `State`. `Core.build` puts
+  `Parse(BEGIN) Bind Execute` in front of the next statement's messages, under the one Sync, and clears `begun` after the flight is
+  built (a flight that could not be built leaves it). A dead connection clears it (`settle`).
+- **commit()** begun: clears it, sends nothing. Open or failed: a flight `COMMIT` with `isCommit` set; true only when the
+  tag COMMIT was seen (`committed`), no failure is held, and the status afterwards is I. The tag ROLLBACK is `Aborted` (for any
+  statement but ROLLBACK and ABORT). For `mayHaveRun`, `executeSent` counts a COMMIT as sent as soon as one byte of its
+  flight has left; the other statements keep the ordinary rule. `isRetryable()` needs `mayHaveRun` false.
+- **rollback()** does not ask rule 1: it drops an open result (`drain`), forgets a seen failure and keeps an unseen one (the flight's
+  own failures are refused by `fail`, which does not replace an unseen failure), sends `ROLLBACK` when the status is T or E, and
+  when that does not lead out it closes the connection. In a stale copy or a closed connection it is false and changes nothing.
+- **transaction()** `begin()`, the block, then `txFinish`: commit only when `r` and not (a result open, an unseen failure or misfit,
+  `ended` changed, status E); the cases that refuse set `State` (result open, ended by hand) or `Aborted` (failed inside) unless an
+  unseen failure is there already (the first stays); then `txRollback`. A transaction that the block ended itself with AND CHAIN is
+  open again at the end and is rolled back.
+- **Counting the end of a block.** `ended` also counts a statement whose answer was `Aborted` (COMMIT AND CHAIN of a failed transaction, tag
+  ROLLBACK, status T). When `ended` changed, `txFinish` always fails (`State` unless a failure is unseen) and `mayHave` sets
+  `mayHaveRun` on it, also when the connection is closed; a COMMIT that failed with the transaction still open is followed by
+  `txRollback`; a closed connection or another connection in the block's place is `State`. The socket a copy took over is kept
+  as `ghost` when `current()` gives it up, and `transaction()` closes it (the copy finds it closed). The tag COMMIT seen
+  (`committed`) makes every later failure of the flight `mayHaveRun`. `int8()` reads the oid (unsigned, in the slow path).
+- **`kept`.** `kept` counts the flights that may have kept something: a statement outside a transaction that ran or whose
+  error says it may have (`MSG_READY`), a COMMIT that was taken, and a lost connection with the flight open (`noteLost`: a statement outside
+  a transaction that `mayRun` allows, or a COMMIT of any spelling of which a byte has left). `transaction()` compares it before and after the
+  block: a block that ended its transaction itself has `mayHaveRun` true only when it changed (an honest 40001 followed by the block's own
+  `rollback()` is run again); a connection given up for a copy is `mayHave` always. `committed` is cleared at the end of `txCommit`; `txFinish0` calls
+  `current()` first, so that a copy that took over is found before anything is read.
+- **close()** in a transaction is `State` (the server rolls it back at the Terminate).
+
+**The test run.** `tests/run.sh` runs five lanes side by side (suites without tight time bounds, each with its own server, port, build
+directory and log, and an exit code that turns the run red), then `live`, `tx`, `rows`, `faults` and the other suites that run alone, one at a time; `--full` adds `gate` to the
+first lane and the benchmark, which repeats only when a limit lies between the quartiles of its ratio.
+
+## The statement cache
+
+src/cache.clvr holds the table and the rules without I/O (`Cache`: parallel lists of hash, key, name, last use, parameter types and pin; a ring of 128 hashes of statements
+used once; the list of names owed a Close; the flight's state). `Core.build` decides the way of each statement: **hit** (key found: Close*, Bind(name), Describe P, Execute, Sync), **new**
+(second use, or forced: Close*, Parse(name), Bind, Describe S(name), Execute, Sync, after evicting for room by number and by bytes), **prepare** (Parse, Describe S, Sync), or **as before**
+(unnamed). `parse` reads the events: ParseComplete number `parseAt` of the flight inserts the entry (so BEGIN's own Parse is not it); ParameterDescription gives the entry its parameter types;
+CloseComplete counts, and at ReadyForQuery that many names leave the list; the tags `DISCARD ALL` and `DEALLOCATE ALL` clear the table. `tryRepeat` (pump.clvr) runs when a flight is over and the error is Server at Bind (66) of a hit or of a new entry, or at the Describe (68) of a new entry or a prepare(), with no row given out. **Any** such error
+forgets the entry (its Close is owed; a pinned entry leaves its *mark*, see below); 25P02 (the transaction had failed already) says nothing of the entry and leaves it. The repeat is for 0A000 and 26000 only, when
+the flight was alone and no transaction was open or begun (`rOk`), once for the call (`repeated`): the statement is sent again as a new entry (a pinned one comes back pinned through its mark). It does not use up an
+`uncached()` that the program said after `query()`. The loops that read a flight (`drain`, `step`, `singleRead`) call `tryRepeat` for it. `prepare()` never sends an Execute (`build` refuses a prepare flight that is not Parse
+and Describe); a hit is pinned and nothing is sent; with no room, or after `uncached()`, or for transaction control, it fails with Config; a prepare() that fails leaves no pin and no mark. **Marks**: the pin belongs to the key; forgetting
+a pinned entry for any reason (an error at Bind, the repeat, DISCARD ALL) keeps the key as a mark; the next use enters at once, pinned, in the place its mark kept (marks count in the limits); only `closePrepared()` ends it, and it
+clears the pin of an open flight of that key. **Transaction control is never an entry** (`txControl`: COMMIT, ROLLBACK, BEGIN, START, SAVEPOINT, RELEASE, PREPARE TRANSACTION ..): a server or pooler that lost them would fail every later transaction.
+**The text behind PgBouncer**: a pooler that keeps its statements by the text of the SQL finds the old, stale one after a DDL. Two numbers on the connection: `last` only rises and numbers each new text, `cur` is the number
+the ordinary named Parses carry (0: the original text). A text with a number is the SQL, then `\n-- r<16 hex digits of the connection>_<number>`. A 0A000 at Bind (Describe of a prepare) sends the repeat with `++last`; when its Bind
+(Describe) goes through, `cur = last`; when it meets 0A000 again (a planner that always refuses, such as a FULL JOIN with a condition that can be neither merged nor hashed) or the connection is lost, `cur` stays. Where no repeat is allowed
+(inside a transaction) `cur = ++last` at once. 26000 changes neither. A syntax error's position is capped at the number of characters of the caller's SQL plus one, so the comment never shows in it. Names: `c` + 16 hex digits drawn at connect +
+`_` + a counter. The pooler's `pgbouncer.*` parameters (login and later) go to `notePooler`; `cacheAllowed` is the rule (proved in laws.clvr).
+`cacheHashMask(m)` is a seam for the tests (a forced hash collision). Values: src/values.clvr (`text()` of uuid, date, timestamp, timestamptz, numeric from binary).
+Behind PgBouncer 1.24.1 (tests/pooler.sh) the cache works with tracking on and in session mode; with `max_prepared_statements = 0` it meets 26000 (hidden by the repeat outside a transaction; inside one about a third of short transactions fail, no connection is lost); and a DDL that changes a result type heals with the text numbers above, also for a statement used only in transactions and for a client that logs in after it (the pooler suite's `ddltx`). 1.24.1 sends no `pgbouncer.*` parameter.
+Gain (tests/cachebench.sh, median of paired rounds): it depends on the machine: about 20% on a quiet ARM64 laptop (33.8 to 27.0 microseconds for a lookup by key), 41 to 49% on a loaded x86-64 machine.
+
+## Batches, pipelines and scripts
+
+src/series.clvr (the calls, the sending in pieces, the walk that says whether something may have run) and `Core.serParse`, `serFinal`, `serTxStep` in core.clvr (the events). A series is built and sent in
+pieces: `Ser.q` holds the statements compactly (`Qa` in params.clvr: one buffer for the SQL, one for the values, one for the types, and 32-bit offsets); at most WINDOW statements are without an answer at one time
+(WINDOW is QUEUE less 8: pgwire's queue is a `Buf<U64>` of QUEUE words, one per request, taken out of `Core` for each call so that it is not copied) and a piece is about 32 KB (PIECE, which bounds `out` for ordinary statements; a larger statement is a piece of its own). A batch ends with its Sync, a Flush follows
+each piece before it (the server keeps its answers until a Flush or a Sync); a pipeline has a Sync in each request; a script is one Query message. **A new piece is built only when it is worth a send** (`serWorth`): when half of the window is free, or all that is left fits in the free places, or the statements that fit make about PIECE bytes. With the window full, every answer would otherwise free one place and send one statement with a Flush of its own. It cannot stall: what is outstanding is answered without anything more being sent (each piece ends in a Flush or a Sync, a pipeline's statements each carry their Sync, the Sync of a failed batch is sent before this is asked), and with nothing outstanding a piece is always built. The facts of the statements that are out (the end of their Execute, their names) are kept in a ring of `Ser.ring` places: the number of statements of the series, at most WINDOW.
+
+**The send never waits and never reads.** `serKick` sends what the kernel takes now of the piece in `out[0, restN)` from `pushed`; what is left is the rest. `ser.base + pushed` is what has left, which is what
+`serLossKept` uses: a statement whose Execute has not left whole did not run. While a rest waits `serTop` builds nothing (no piece, no Sync, no Flush) and only tries the rest once. `fill()`, the one
+place where a series waits, waits for readable or writable while a rest waits, kicks the rest each time, and gives up on the deadline of the call. Reading has natural back-pressure: `fill()` runs only when the
+parser stopped for want of bytes (`Core.need`), so the receive buffer holds one message in the making plus one receive. The old bounds are gone with the blocking send: a check on unread answers and a
+bound on unanswered requests existed so that a send did not block; the rule that a statement larger than a piece goes only when nothing is outstanding too. `serToReady` needs no special
+path: the rest goes out whole (the loops call `serTop` and `fill`) before the Sync or the ROLLBACK, or the connection is closed inside the time limit. Single flights (`sendOut`) are as they were.
+
+Three invariants of the sending, each with a test. (1) **`fill()` never waits for readable alone while the series still has something to build**: when its kick has sent the rest whole it returns true at once, because
+only `serTop` builds the Sync of a failed batch and the next piece (`serieshg`, and `seriesclose` kind 8 for a rest that ends in a Flush whose answers have all come, with no failure at all). The bound of
+`serTop` is 64 pieces: every turn builds at least one statement, so a return at the bound always leaves 64 outstanding statements whose answers wake `fill()`. (2) **After a cut message no byte may
+follow, on any path** (`seriesclose`): `Core.shut` writes no Terminate while a rest waits (the bytes would complete the message and the server would run it), `lose()` writes nothing, and ROLLBACK, the repeat and a
+Close owed are single flights that run only when no series is open. (3) **A connection does not keep what a large statement needed**: `out` goes back to its first size when a piece is out (`serKick`), and the statements of a series that is over (`Ser.q`) are dropped when they are
+larger than RECV_KEEP (`serFree`), as the receive buffer goes back (`seriesmem held`).
+
+`serParse` stops at the end of each result (`rend`): a batch's and a script's at CommandComplete or the server's error, a pipeline's at ReadyForQuery. Which statement an event belongs to is `ends` (statements
+whose end was read): all events of one statement come after the end of the one before. The state "inside a transaction" (`Ser.inTx`) follows each CommandComplete by the statement's SQL (a
+script: by its tag), `kept` and `ended` count when the statement is read; a pipeline takes the state from the status byte of each ReadyForQuery. mayHaveRun of a series has ONE rule, `keptAfter`/`workAfter`/`keptEnd` in rules.clvr (laws in laws.clvr), over the facts of each statement: its class (`stmtClass`: plain, may commit by itself, COMMIT, ROLLBACK, BEGIN), whether an
+explicit transaction was open before it, and its outcome (worked, error of the server, left without an answer). `Core.serKeep` folds a statement when it is read (`serTxStep`, the error branch of `serParse`); `serKeepEnd` folds the
+end of the implicit transaction of a batch or script; `serLossKept` is the same fold over the statements that left without an answer (and the Sync that has left), and is the only place that a loss asks (`noteLost`, `mayRunNow`, `shut`, and the parser through `serLossPlace`, which places a loss that is in phase LOSS). The error in `pend` counts for statement `pend.query` and for no other. False means evidence that nothing was kept; everything else is true (README lists what is true although nothing was kept). A lost connection is
+`broken` first: what had come is parsed to its last whole message, in the parser and nowhere else, and where it finds no further whole message the loss is placed (`ends` at that moment, the
+last statement for a batch whose tags were all read), counted (`kept`, mayHaveRun) and reported (`serLoss`); a statement whose ErrorResponse was read and whose ReadyForQuery was not is
+answered with its own failure and the loss is the next place's. `fill()` is called only when the last parse stopped for want of bytes (`Core.need` is not 0), never because it stopped at its own
+limit of 64 rows. The rule by positive evidence, one table:
+
+| | a result ends well | the series ends well |
+|---|---|---|
+| pipeline | the statement's own ReadyForQuery (a deferred trigger can still fail after the tag) | the last statement's ReadyForQuery (`Ser.ready`) |
+| batch | its CommandComplete: "worked, not yet committed"; the last result only with the ReadyForQuery | the ReadyForQuery of the Sync (`Ser.ready`) |
+| script | its CommandComplete, the same meaning; only the end of nextResult() and finish() speak for the whole | the ReadyForQuery (`Ser.ready`) |
+
+`serEndOfResult` without the end of the result read and without a failure is itself a loss. `nextResult()` is false with ok() true, and `finish()` true, only with `Ser.ready`; otherwise they say
+the loss (or the first failure) every time. `rollback()` and the end of `transaction()` end an open series (phase ENDED): nextResult(), endResult() and finish() are false with State until a new series
+starts, mayHaveRun true when anything of it was kept or may have been. A series becomes over in one place, `serSetOver` (after the loss is placed: the phase is never OVER while it is LOSS), which also calls `serOverKept`, from finish(), rollback(), the end of transaction(), close(), a loss and the read to the end.
+Which series the calls speak for is decided in one place, `Core.guard()` (`serOver`) and `serStart`: while no series is open any call that starts something ends the claim of the last one (phase GONE, with
+mayHaveRun as it stood), a start that fails before a series is made leaves phase REFUSED with the start's failure, and a start refused with Busy leaves the open series alone; `serGone` answers the three calls from
+these phases (ENDED keeps its own message). The statements of a series use entries that exist and make none. The rules are tested in tests/series*.
+
+## What the library does not have
+
+No cancel (a time limit closes the connection), no notices as values, no LISTEN, no dates, times or
+arrays as values, no TLS or channel binding, no asynchronous API and no pool, no COPY (pgwire has none
+either). `Row.text` refuses a type made in the database and proposes `::text`.
+No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
+(Net has none): the default time limit of 30 s is what notices a peer that vanished.
+
+
+## State and its evidence
+
+A state taken for granted where no message showed it was the kind of defect that the tests found again and again. This table says, for each piece of state that the client keeps, which message or event sets it, which clears it, what is
+assumed while the evidence is missing, and to which side that errs. There is one function for each piece; a single flight and a series that mean the same use the same one. A row without evidence is a defect.
+
+| state | set by (evidence) | cleared by (evidence) | assumed without evidence | errs toward | function |
+|---|---|---|---|---|---|
+| **inside a block** (`inTx`, `block`, `txLive`) | the status byte T or E of a ReadyForQuery; the tag BEGIN / START TRANSACTION of a statement that was answered | the status byte I; the tag COMMIT / ROLLBACK (ABORT, END, PREPARE TRANSACTION) answered. **An ErrorResponse of a COMMIT-like statement says nothing**: a deferred constraint at the COMMIT ends the block, but `COMMIT foo`, `ROLLBACK foo`, `COMMIT PREPARED` in a block and a name too long for PREPARE TRANSACTION fail and leave the block OPEN (status E); only the status of the ReadyForQuery that follows says which (`ser.unsure`: inside is unknown until then, and what is assumed meanwhile is outside: kept) | **outside**. A BEGIN that was not answered does not open a block (a pipeline that carries it as a statement is not protected by it). The BEGIN of begin() is sent alone in front of a pipeline and a script, and its answer is waited for; in front of a batch and a single flight it goes under the same Sync, so a failed BEGIN skips all of it | true (kept is counted for what ran outside) | `Core.txLive`, `serTxStep`, the READY branches of `parse` and `serParse`, `serFinal` |
+| **block ended** (`ended`, for transaction()) | the tag of an ending statement (COMMIT, ROLLBACK, ABORT, END, PREPARE TRANSACTION; with AND CHAIN too), or a ReadyForQuery that says I while a block was open: either, counted once (an ErrorResponse is no evidence) | a new transaction() | not ended | the block is committed only when nothing is wrong, so the error is "false with a failure" | `blockEnded(was, now, tagEnds)` (rules.clvr), used by the single flight and by the series |
+| **the tag ROLLBACK for a COMMIT-like word** | evidence of a rollback only when a block was open (`inTx`): a COMMIT of a failed block is answered ROLLBACK. Outside a block a batch answers PREPARE TRANSACTION with ROLLBACK and a warning and **commits the statements before it** (tests/tagtable: the table) | - | for a script, which sees only tags: ROLLBACK and ABORT outside a block undo the implicit transaction (17.x: yes); PREPARE TRANSACTION is its own tag | kept | `serTxStep` |
+| **kept** (`kept`, `ser.keptNow`) | what may have taken effect: a statement outside a block that worked or left (pipeline, CALL, DO ..), any COMMIT that worked or left, the end of an implicit transaction that did work | nothing clears it | a statement that left without an answer may have kept; only positive evidence says false (an answer of the server that is an error of a plain statement; a statement that never left whole; inside a block that is undone) | true | `keptAfter`, `keptEnd`, `serKeep`, `serLossKept` |
+| **work not committed** (`ser.work`) | a statement that did something in the implicit transaction of a batch or script | a COMMIT, ROLLBACK, an error (the server undid it) | none done | kept | `workAfter` |
+| **BEGIN owed** (`begun`) | begin() | the BEGIN flight (alone, or under the Sync of a batch or single flight); commit()/rollback() before it | not owed | - | `txBegin` |
+| **BEGIN answered / failed** (`beginFailed`) | an ErrorResponse for the BEGIN: the BEGIN alone in front of a pipeline or script, or a flight that carried it and ends with the status I and a server error | rollback() (true, nothing to send), commit() (false) | the block is open | **the block stays failed on our side**: status() is Failed, every call that starts something is State with mayHaveRun false and sends nothing | `guard`, `txRollback`, `txCommit` |
+| **the course of a series** (`ser.phase`, one value: NONE, RUN, LOSS, OVER, ENDED, GONE, REFUSED) | RUN: a start that worked; LOSS: the connection was lost and the bytes that came are not parsed yet (lose()); OVER: the last ReadyForQuery was read, or the loss is placed; ENDED: serEnd (an exit); GONE: another call came after OVER; REFUSED: the start was refused | a new series | RUN | true | **one function ends a series, `serEnd`** (`serEndShut` for close(): no I/O); every exit calls it FIRST: finish() with any unseen failure, rollback(), the end of transaction(), close(), and a call that meets a series whose loss is not placed (guard). After it, always: all that was received is parsed, a loss is placed (`fin` never while LOSS), kept and ended are final, every failure of the series of whatever kind says mayHaveRun true when kept != kept0 (`serOverKept`, a pass over `pend`, `failure`, the first failure and the late one; taken out it changes none of seriesexits, seriesdc, seriesen, seriesmc, seriesx, series, serieswk and k2, and seriesnu is red: its pipeline that fails with 40001 after a kept INSERT says mayHaveRun false), the statements are freed, a connection that is dead is settled and `open` cleared |
+| **failure landed / seen** (`pend`, `failure`, `seen`) | an ErrorResponse parsed; a loss | err() (seen); the next call that starts something forgets a seen one | not seen: an unseen failure blocks every call that starts something; finish() with an unseen failure of the series leads the rest out first, then answers false | the failure stays | `land`, `fail`, `blocked`, `serFinish` |
+| **inside is unknown** (`ser.unsure`) | an ErrorResponse of a COMMIT-like statement | the next ReadyForQuery (it sets `inTx` from its status and counts `ended` if the block was open and the status is I) | outside, for a loss in between | true (kept) | `serLossKept`, the READY branches |
+| **the BEGIN of begin() is in this flight** (`flightBegin`) | build() with `begun` set | the tag BEGIN of that flight (it worked), or the ReadyForQuery (it did not: an ErrorResponse was parsed (`srvErr`), the status is not T or E, and the tag BEGIN was NOT read; a COMMIT-like statement that failed is not the BEGIN) | not in the flight | the block stays failed on our side | `parse` |
+| **the server has failed this batch or script** (`ser.srv`) | an ErrorResponse that is not a FATAL, parsed, whatever failure holds the place | a new series | not failed | `finish()` is true only without it (`seriesWell`) | `serParse` |
+| **the statement answered with an error** (`ser.errAt`) | the ErrorResponse of statement i (not a FATAL) | the ReadyForQuery of statement i | none | the statement is "answered", not "left without an answer" | `serLossKept`, `serErrorAnswered` |
+| **what the series owes** (`ser.said`, `ser.lateGiven`; `serOwes()`, `serLate()`) | `said`: the loss of the series became the failure of a call (`land` when the loss itself landed, `lose()` when nothing held the place); `lateGiven`: the server's error that waited in `lateErr` was handed out; both are set to true by an exit that the program chose (finish() false, rollback(), close(), the end of transaction()): that exit has spoken for the whole series | a series that is over (OVER, ENDED, GONE) with a loss that was not said (a statement's own failure, or an unseen failure of the program's, held the place), or with a `lateErr` that nobody got | the first STARTING call that comes after the series, before its claim ends and before a new series wipes the record (`serStart` asks first, `guard()` for everything else), and the exits; `nextResult()` at the end of the series gives `lateErr`. Not questions (ok, alive, status, err). It fails with the failure of the SERIES (mayHaveRun by kept != kept0), not with "the connection is closed" about the call alone; an unseen failure keeps the place and the debt waits behind it. A failure that was SEEN is never put back over what the end of a series has landed (`serEndTail`: only an unseen one is). A getter misfit that is only a counter is turned into the failure (`misfit()`) before a place copies `failure`. A handle whose copy took over says mayHaveRun true only when it had a flight or a series open at that moment (`current()`), else false |
+| **a flight is open** (`open`) | a flight started | the ReadyForQuery, `endForGood`, the wall (`wallTurn`), `serEndTail` for a connection that is gone: **`open` is cleared by whatever ends the connection or the series that was on it** | closed | no loop waits for a flight that is not there | `endForGood` |
+| **the connection is dead** (`dead`, with `h`) | `endForGood`, a FATAL, a client_encoding that is not UTF8, the wall | `settle` closes the handle (`h` = 0): **settle is called by every exit** (`serEnd`) | alive | alive is `aliveNow`: a handle, not dead, not lost | `aliveNow`, `settle` |
+| **a piece waits** (`ser.restN`, with `pushed`) | `serQueue`: what the kernel took is out, the rest waits in `out` | the rest sent whole, or the connection closed (a Terminate is not written over a rest: no byte after a cut message) | nothing waits | nothing new is built while it waits | `serKick`, `shut` |
+
+A failure of a call that comes after a series (the ROLLBACK that leads it out cannot be sent, the connection was already gone; close() in a transaction) says `mayHaveRun` true when that series kept anything
+(`txRollback`, `shut`): the call's own statement kept nothing, but the failure is what the caller sees next to rows that are there.
+
+Rules that follow: (1) `inside` is true only by evidence. (2) After an error of a statement that may end a block it is not known whether the block is still open until the ReadyForQuery says (`unsure`): nothing is taken as inside meanwhile. (3) A series that is over says the same thing at finish(), rollback(), the end of transaction(),
+close() and a later call. (4) What a COMMIT, ROLLBACK, ABORT and PREPARE TRANSACTION answer in and outside a block, in the simple and the extended protocol, is `tests/tagtable/tags.pl`, run by hand against PostgreSQL 17.
+
+Two more rows. **The loss placed** (phase LOSS): the connection was lost and the loss is not placed yet (bytes that had come must be parsed first, then the loss is placed, counted and reported). Set by `lose()` when
+unread bytes are there; left by `serLossPlace`, which the parser calls where it finds no further whole message and where a message ends the connection (a refused message, a FATAL, a client_encoding that is not UTF8: `lossEnded`); no loop may turn on LOSS without consuming a message or leaving it. **A series becomes over only when its loss is placed**: the phase is never OVER while it is LOSS, and `serSetOver` reads
+what is in the buffer first. **No empty failure**: no public call returns false with an empty `err()`, except nextResult()/next() at the end of the results and transaction() whose block returned false by itself; the
+tests assert it after every call (serieskept: the ways out; the random tests).
+
+
+**Structure.** (1) `Ser.phase` is one value (not five Bools); a combination that means nothing cannot be written. (2) The facts that decisions read are fields set where the message is parsed,
+not read back from the report: `ser.srv` (the server has failed this batch or script), `ser.errAt` (the statement whose ErrorResponse was read and whose ReadyForQuery was not), `Core.srvErr` (an ErrorResponse was parsed in
+this flight: the cache repeat, the BEGIN that failed), `inTx`; nothing that sends, skips, folds or ends a series reads `pend` or `failure`. What still reads the reports, and why: the storage of the first failure (`if pend is
+empty then pend = e`, in every branch that parses an ErrorResponse or a failure of ours), landing (`land`, `fail`, `blocked`, `errNow`, `serNote`, `serFixKept`: they ARE the reports), the choice in `lose()` between landing a
+report that is there and reporting the loss, and `noteLost`/`noteEnd` of the single flight, which fold by the `mayHaveRun` that the parser put into the report (a fact computed at the parse; the series folds by its own facts).
+(3) **Alive is one function over the facts**, `aliveNow`: a handle, not dead, not lost (a loss that is not placed is a loss); `alive()`, `status()`, `rollback()`, `transaction()` and `guard()` use it; nobody asks `h` alone.
+(4) **The wall of the loops**: every loop that parses goes through `Core.parse`, and every turn that waits goes through `pause`; `ticks` counts the work (bytes parsed, received or sent, a wait) and `idle` the turns without any (`madeProgress`, rules.clvr, with laws); NO_PROGRESS_MAX (100,000) such turns in a row end the call with Protocol "internal: no progress", close the connection and place a loss that was not placed. The loops and their
+walls: parse0, serParse, drain, step, singleRead, serPeek, serStep, serDropRows, serToReady, serSetOver, serEndNoIo (all through parse, so the wall of parse; serSetOver and serEndNoIo also stop when a turn parses nothing);
+fill, event, sendOut, pause (the clock and the limit of the call, and `ticks`); serKick and serPiece (each turn sends a byte or builds a statement: bounded by the statements); serTop (64 turns); lose (64 reads); the login
+(`event`: the limit of the login).
+   A wait counts as work only when the clock moved by a millisecond or more across `net.wait`: a wait that returns at once and brings no byte is no progress (bytes are counted by the receive and the send). If every return of `net.wait` counted, a loop that spun through immediate returns (a level-triggered readiness with nothing to read) would never reach the wall; only the time limit would end it, and with `NO_LIMIT` nothing would.
+(5) Also in their rows and tests: fill() waits in both directions while something is to be built (serieshg, seriesclose kind 8); no byte after a cut message (seriesclose); `inside` and `ended` only from answers (seriespb, seriesmc, serieskept); the tag ROLLBACK outside a block (seriesmc, tests/tagtable).
+
+
+## Batches, pipelines and scripts: the rules
+
+
+`queries()` and `q.add(sql, params)` make a list; `db.batch(net, clock, q)`, `db.pipeline(net, clock, q)` and `db.script(net, clock, sql)` send it. A `true` return says the first
+piece went out, nothing more. Then `nextResult()` (true while there is a result), `next()` and the getters, `skip()` or `endResult()` (reads and drops the rest of the result;
+true when its statement worked), and `finish()` (reads all that is left; true when every statement worked). `err().query` is the place of the statement, from 0. Until all is read no
+other call that starts something runs: it is `Busy`; `close()` before that says so (`State`) and closes.
+
+- **batch**: one Sync at the end. Outside a transaction it is one implicit transaction: the **first failure of the server skips all the rest** and the server undoes what came before it
+  (unless a statement of the batch ended the transaction itself: COMMIT, a CALL that commits, CREATE INDEX CONCURRENTLY, which the server refuses in a batch). Inside `transaction()`
+  or after `begin()` the batch runs in that transaction. A Flush follows each piece, so that the answers come while the rest goes out; it does not change the transaction.
+- **pipeline**: a Sync for each statement; each fails alone and the others go on. **In an open transaction a failure aborts the transaction and every later statement fails
+  with 25P02**, each at its own place: it is not hidden. A pipeline outside a transaction commits each statement by itself.
+- **script**: the simple protocol, several statements in one text, **no parameters**, one result for each statement. **Its rows are text**: read them with `text()` or `bytes()`
+  (the numeric getters say `Decode`). It is one implicit transaction, unless the text ends it. A script that does not parse says `mayHaveRun` true (a CALL that commits and then fails
+  looks the same). A COPY in a script ends the connection with `Protocol`. Savepoints belong in a batch or in single statements inside `transaction()`: a script's tag ROLLBACK is the
+  same for ROLLBACK and ROLLBACK TO, so any ROLLBACK in a script ends the block's transaction as far as the tag tells (transaction() does not commit); what was kept is then decided by the status of the last ReadyForQuery (T: the block was still open, nothing of the script was committed).
+- **A failure that only the client sees** (a float that the server took for text, a COMMIT answered with the tag ROLLBACK) stops nothing: all of the batch is sent, the failure is reported at
+  its place (`mayHaveRun` true when it may have run; a COMMIT answered ROLLBACK inside a block that had failed kept nothing: false), and the other statements have their real results. When a later statement fails on the server the whole batch is undone, although the earlier failure said
+  `mayHaveRun` true (the safe side).
+- **One function ends a series.** finish() with any unseen failure (the server's, a refused call, a getter), rollback(), the end of transaction(), close() and a call that meets a series whose loss is not placed all end it first:
+  all that was received is parsed, a loss is placed, `kept` is final, every failure of the series says `mayHaveRun` true when anything of it was kept, the statements are freed, a connection that is gone is closed (`alive()` is
+  false, `rollback()` is false with a reason, never with an empty `err()`). close() neither reads nor sends. **A batch or script is "well" (finish() true) only with every CommandComplete, the last ReadyForQuery AND no
+  ErrorResponse for the series**: an ErrorResponse is never dropped, when a failure of the client's (a float taken for text) holds the place for the same statement the server's error is reported with the client's hint, else it comes
+  at the next failure, at the latest at finish(). No loop turns for ever: a turn without a byte, a wait or a send ends the call with `Protocol` ("internal: no progress") and closes the connection.
+- **A series that is over speaks for the whole series.** It is over when it was read to its end, led out (finish(), rollback(), the end of transaction(), a later call that meets its failure), closed (close()) or lost; at that
+  moment a failure of the server that nobody had passed on has `mayHaveRun` true when anything of the series was kept, so `isRetryable()` is false and finish(), rollback(), close() and the end of transaction() agree.
+  While it goes on, the failure of a pipeline statement speaks for that statement. finish() with an unseen failure of the series leads the rest out first and then answers false; it never returns with statements unanswered.
+  No call returns false with an empty `err()`, except nextResult()/next() at the end of the results and transaction() whose block returned false itself.
+- **A failure of rollback() or close() after a series** (the connection was already gone, it was lost while the ROLLBACK went out) has `mayHaveRun` true when the series before it kept anything; false only when nothing of it was kept.
+- **begin() in front of a pipeline costs one round trip more; in front of a batch it does not.** BEGIN goes out alone before a pipeline or a script and is answered first; if it fails nothing of the series is sent
+  (mayHaveRun false). A batch carries the BEGIN in its flight under its one Sync, so a failed BEGIN skips all of it; so do a single exec(), query() and the others. A `BEGIN` written as a statement of a
+  pipeline does not protect the statements behind it when it fails. **When the BEGIN of begin() or transaction() failed, the block stays failed on our side**: `status()` is Failed, every call that starts something
+  is refused with State and mayHaveRun false, nothing is sent, until rollback() (true) or commit() (false, as for a failed transaction).
+- **What the server really answers** (PostgreSQL 17, `tests/tagtable/tags.pl`; `INSERT; X`): in the simple protocol and in a batch outside a block COMMIT keeps the INSERT, ROLLBACK and ABORT undo it (the tag is
+  ROLLBACK, with the warning "no transaction in progress"), PREPARE TRANSACTION holds it in a prepared transaction in the simple protocol, **but a batch answers PREPARE TRANSACTION with the tag ROLLBACK and
+  commits the INSERT**; in a pipeline each statement has its own Sync, so everything outside a block is committed one by one. So the tag ROLLBACK for a COMMIT or PREPARE is the evidence of a rollback only when a block was
+  open. A block has ended when its end was seen in either way (the tag, or a ReadyForQuery that says outside while a block was open), counted once; an error of a COMMIT-like statement is no evidence (`COMMIT foo`, `ROLLBACK foo` and `COMMIT PREPARED` fail and leave the block open, failed).
+- **mayHaveRun is false only with positive evidence that nothing was kept**, by one rule (`keptAfter` in rules.clvr, proven where it is pure) over the facts of each statement (its class, whether a
+  transaction was open, and whether it worked, failed, or left without an answer): nothing of an Execute (or of the script) has left; or the server answered every statement that left and each is an error,
+  or ran inside a transaction that was undone or is still open (a lost connection undoes it); or a batch or script whose implicit transaction the server failed, with no COMMIT-like end before. Everything
+  else is true. **True although nothing was kept** (the library cannot tell, and says so): a statement of a pipeline outside a transaction that worked or left (it commits by itself, a SELECT included);
+  a batch or script that ended idle having done anything in its implicit transaction; any COMMIT, END or PREPARE TRANSACTION that worked or left; a statement that is not plain (CALL, DO ..) outside a
+  transaction, also when it failed; a script that failed, or was lost after a byte of it had left. **Once the series is over (read to its end, finish(), rollback(), the end of transaction(), close(), a loss) the failure speaks for the whole series**: `mayHaveRun` is true when anything of it was kept,
+  so `isRetryable()` is false and nobody runs a half-done pipeline again; per result (`nextResult`, `endResult`) a pipeline's statement speaks for itself, a batch's or script's for the whole.
+  What a function does outside the transaction (dblink, a sequence) the library cannot know.
+- **Transactions**: a batch, pipeline or script inside `transaction()` or after `begin()` follows the state statement by statement (BEGIN, COMMIT, ROLLBACK, AND CHAIN, SAVEPOINT in
+  its SQL); a COMMIT or ROLLBACK in it ends the block's transaction, so `transaction()` does not commit and says `mayHaveRun` true when something was kept. `rollback()` and
+  `transaction()` first lead an open series out: nothing more is sent, a batch gets its Sync only when every statement has left or the state says "inside a transaction"; else the
+  connection is closed without it (`rollback()` is then false with `Closed` and says why in `err()`: no call returns false with an empty `err()`, except nextResult()/next() at the end of the results and transaction() whose block returned false itself).
+- **Memory and size**: the statements are kept compactly (a few bytes each besides their SQL and values) and sent in pieces of about 32 KB, at most 1,016 statements without an answer (the window; `tests/seriessmall.sh` runs the cutting and walking suites with a window of 56); a statement larger than a
+  piece is a piece of its own. **A send of a series never waits and never reads**: what the kernel takes goes, the rest of the piece waits with its offset, and the calls that read send more when the socket is
+  writable (and give up on the same time limit). So a hundred thousand statements fit a small heap, and the receive buffer holds one message in the making and one receive however the answers add up:
+  `maxMessage` is a limit on one message, never on what several statements answer together, and no connection is lost through the size of answers that the program has not read yet. `batch()`, `pipeline()` and
+  `script()` may return `true` with a rest waiting; its loss shows at the result it concerns. A statement of 20 MB in the middle of a pipeline is one piece that goes out as the socket takes it.
+- **The time limit** counts for the whole series, as for a query (`setTimeout`, `timeoutOnce`): set it for the longest batch you send, not for one statement.
+- **`timeoutOnce()` and `uncached()` are for the next call that starts something, and are used up by it, whatever comes of it** (it started, it was refused, it failed, `Busy`, an unseen failure): a setting never
+  reaches a later, unrelated call. **`affected()` is 0 after any call that returned false**, `finish()` included; after `finish()` true it stays the count of the last result.
+- **The cache** (`statementCache`): a series uses entries that exist (a hit) and makes none; `uncached()` before a series holds for all of it and is used up by it. After a 0A000 or 26000 every
+  statement of the window on the same entry fails too, each at its place.
+- **A connection lost**: what had come is read first (results are given, a FATAL's own reason is reported); the failure is at the place of the first statement without an answer. **Good means
+  evidence that the end was read**:
+
+  | | a result is good when | the whole is good when |
+  |---|---|---|
+  | pipeline | the statement's own ReadyForQuery was read (a deferred trigger can still fail after the tag) | the last ReadyForQuery was read |
+  | batch | its CommandComplete was read: "worked, not yet committed"; the last result only with the ReadyForQuery | the ReadyForQuery of the Sync was read |
+  | script | its CommandComplete was read, the same meaning | the ReadyForQuery was read |
+
+  A result that was cut in the middle of its rows is a failure at its `endResult()` or `skip()`, never `true`. `nextResult()` is false with `ok()` true, and `finish()` is true, only when the
+  last ReadyForQuery was read; otherwise they say the loss, every time. `finish()` of a batch or a script that the server failed says false, also when the failure was seen. `rollback()` and the end of
+  `transaction()` **end** an open series, for all three kinds alike: after that `nextResult()`, `endResult()` and `finish()` are false with `State` every time, until a new series starts, and
+  `mayHaveRun` is true when anything of it was kept or may have been.
+
+  **Which series the calls speak for**: `nextResult()`, `endResult()` and `finish()` never speak for a series that is not the last thing the program started. A start that is refused while a series is open
+  is `Busy` and the open one stays (`finish()` leads it out). A start that is refused or fails for any other reason (an unseen older failure, a closed connection, no statements, a zero byte, too many
+  parameters, a session that is gone) leaves a series that did not start: the three are false every time with the start's own failure. Any other call that starts something (`query`, `exec`, `prepare`,
+  `begin`, `commit`, `transaction`, ..), and the end of `transaction()`, ends the claim of the last series: the three are false with `State` afterwards, `mayHaveRun` as it stood for that series.
+  `finish()` twice in a row with nothing between stays true.
+

@@ -1,0 +1,48 @@
+package cachebench
+
+// The gain of the statement cache: `cachebench PORT N LOOKUPS`: LOOKUPS lookups of one row by its key,
+// `SELECT v FROM kv WHERE k = $1`, with N entries of cache (0: none), every value checked; prints the nanoseconds of one lookup.
+// tests/cachebench.sh runs the two in paired rounds and judges the median of the ratios.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val n = num(args.bytes(1u64))
+  val lookups = num(args.bytes(2u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).statementCache(n)
+  var db = pgConnect(net, rng, clock, o, b"")
+  // two lookups first: with a cache the statement is an entry from the second on
+  for (i in 0u64 until 3u64) { db.one(
+    net,
+    clock,
+    b"SELECT v FROM kv WHERE k = $1",
+    params().int8(1i64)
+  ) }
+  val t0 = clock.now()
+  var wrong = 0u64
+  for (i in 0u64 until lookups) {
+    val k = (i % 1000u64).checkedI64()
+    if (!db.one(
+      net,
+      clock,
+      b"SELECT v FROM kv WHERE k = $1",
+      params().int8(k)
+    ) || db.int8(0u64) != k * 3i64) { wrong = wrong + 1u64 }
+  }
+  val ns = (clock.now() - t0) / lookups
+  out.println("$ns ns a lookup, $wrong wrong")
+  db.close(net)
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

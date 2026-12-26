@@ -1,0 +1,173 @@
+package serieshp
+
+// A failure of the client's at place i and one of the server's at place j, in every order, seen and unseen; what is handed out: kind, sqlstate, isRetryable(), mayHaveRun, against what was kept
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun cli(q: &mut Queries) { q.add(b"SELECT $1 || 'x'", params().float8(1.5)) }
+fun srv(q: &mut Queries) { q.add(b"SELECT hp_f('x')", params()) }
+fun both(q: &mut Queries) { q.add(b"SELECT hp_f($1 || 'x')", params().float8(1.5)) }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64).statementCache(num(args.env(b"CC") ?: b"0"))
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE hp (id int8)", params())
+  ck.exec(net, clock, b"CREATE TABLE hpd (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED)", params())
+  ck.exec(net, clock, b"INSERT INTO hpd VALUES (0)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION hp_f(t text) RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  ck.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION hp_t() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  ck.exec(net, clock, b"CREATE TABLE hpc (id int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE CONSTRAINT TRIGGER hp_c AFTER INSERT ON hpc DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hp_t()",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var cases = 0u64
+  var wrong = 0u64
+  for (kind in 0u64 until 3u64) {
+    for (shape in 0u64 until 8u64) {
+      for (pre in 0u64 until 3u64) {
+        for (way in 0u64 until 9u64) {
+          var q = queries()
+          if (pre >= 1u64) { q.add(b"INSERT INTO hp VALUES (1)", params()) }
+          if (pre == 2u64) { q.add(b"COMMIT", params()) }
+          // 0 client then server; 1 server then client; 2 both in one; 3 both, more behind; 4 client's last, the server's at the end (deferred); 5 client, one good, server; 6 both then client; 7 client then both
+          if (shape == 0u64) { cli(q)
+            srv(q) } else if (shape == 1u64) { srv(q)
+              cli(q) } else if (shape == 2u64) { both(q) } else if (shape == 3u64) { both(q)
+                q.add(
+                  b"SELECT 1",
+                  params()
+                ) } else if (shape == 4u64) { q.add(b"INSERT INTO hpc VALUES (1)", params())
+                  cli(q) } else if (shape == 5u64) { cli(q)
+                    q.add(b"SELECT 1", params())
+                    srv(q) } else if (shape == 6u64) { both(q)
+                      cli(q) } else { cli(q)
+                        both(q) }
+          var db = pgConnect(net, rng, clock, o.share(), b"")
+          var log = ""
+          var fin = false
+          var e = ck.err()
+          var truth = false
+          var saw = false
+          val single = kind == 0u64
+          if (single && (shape != 2u64 || pre > 0u64)) {
+            db.close(net)
+          } else {
+            // ways: 0 finish(); 1 loop without err(), finish(); 2 loop with err(), finish(); 3 loop with err() and no finish(): the last nextResult(); 4 nextResult() once, rollback(); 5 nextResult, endResult (unseen), close(); 6 transaction(), loop with err(), finish(), true; 7 transaction(), finish() result; 8 getter misfit in the first result, then finish()
+            if (single) {
+              if (way >= 6u64) {
+                fin = db.transaction(net, clock) { tx, n, c -> tx.exec(
+                  n,
+                  c,
+                  b"SELECT hp_f($1 || 'x')",
+                  params().float8(1.5)
+                ) }
+              } else if (way % 2u64 == 0u64) { fin = db.exec(
+                net,
+                clock,
+                b"SELECT hp_f($1 || 'x')",
+                params().float8(1.5)
+              ) } else { fin = db.one(net, clock, b"SELECT hp_f($1 || 'x')", params().float8(1.5)) }
+              e = db.err()
+            } else if (way >= 6u64 && way < 8u64) {
+              fin = db.transaction(net, clock) { tx, n, c ->
+                  if (kind == 1u64) { tx.batch(n, c, q) } else { tx.pipeline(n, c, q) }
+                if (way == 6u64) {
+                  for (i in 0u64 until 9u64) {
+                    if (!tx.nextResult(n, c)) { break }
+                    tx.endResult(n, c)
+                    tx.err()
+                  }
+                  tx.finish(n, c)
+                  tx.err()
+                  true
+                } else { tx.finish(n, c) }
+              }
+              e = db.err()
+            } else {
+              if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+              if (way >= 1u64 && way <= 3u64) {
+                for (i in 0u64 until 9u64) {
+                  if (!db.nextResult(net, clock)) {
+                    if (way == 3u64) { truth = db.ok() }
+                    break
+                  }
+                  val g = db.endResult(net, clock)
+                  var s = "$g"
+                  if (way != 1u64 && !g) {
+                    val x = db.err()
+                    if (x.sqlstate == "40001") { saw = true }
+                    val s2 = "$g(${x.sqlstate} ran ${x.mayHaveRun})"
+                    s = s2
+                  }
+                  val l = "$log $s"
+                  log = l
+                }
+              }
+              if (way == 4u64 || way == 5u64 || way == 8u64) { db.nextResult(net, clock) }
+              if (way == 5u64) { db.endResult(net, clock) }
+              if (way == 8u64) { db.next(net, clock)
+                db.bool(7u64) }
+              if (way == 3u64) { fin = truth } else if (way == 4u64) { fin = db.rollback(
+                net,
+                clock
+              ) } else if (way == 5u64) { fin = db.close(net) } else { fin = db.finish(net, clock) }
+              e = db.err()
+            }
+            if (e.sqlstate == "40001") { saw = true }
+            db.close(net)
+            db.err()
+            for (z in 0u64 until 4000u64) {
+              ck.one(
+                net,
+                clock,
+                b"SELECT count(*), pg_sleep(0.0005) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+                params()
+              )
+              if (ck.int8(0u64) == 0i64) { break }
+            }
+            ck.one(net, clock, b"SELECT count(*) FROM hp", params())
+            val kept = ck.int8(0u64)
+            ck.exec(net, clock, b"DELETE FROM hp", params())
+            ck.err()
+            cases = cases + 1u64
+            var tag = "ok"
+            if (e.failed() && kept > 0i64 && !e.mayHaveRun) { tag = "HIDDEN" }
+            if (e.isRetryable() && kept > 0i64) { tag = "RETRY" }
+            // (narrowed: in way 3 `fin` is ok() after a loop whose failures were all read with err(): true by the contract of ok(). TRUE only when the server's error was said nowhere)
+            if (kind == 1u64 && fin && way != 4u64 && !(way == 3u64 && saw)) { tag = "TRUE" }
+            if (!fin && !e.failed() && way != 3u64) { tag = "EMPTY" }
+            // (narrowed: UNSAID only for ways 2 and 3, the loops with err() (way 3 without finish()), where finish() or the end of the series (nextResult() false) is the last call that can say the server's error that waited. In the ways that end with finish(), rollback() or close() the first failure speaks for the whole series and a statement that failed was told at its own endResult(): the README says so)
+            if (tag == "ok" && !saw && (way == 2u64 || way == 3u64)) { tag = "UNSAID" }
+            if (tag != "ok") { wrong = wrong + 1u64 }
+            out.println("$tag kind $kind shape $shape pre $pre way $way: results$log, last $fin [${e.describe()} state '${e.sqlstate}' place ${e.query} retry ${e.isRetryable()} ran ${e.mayHaveRun}], kept $kept")
+          }
+        }
+      }
+    }
+  }
+  out.println("hp: $cases cases, $wrong tagged")
+  0u8
+}

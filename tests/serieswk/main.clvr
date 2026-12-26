@@ -1,0 +1,665 @@
+package serieswk
+
+// Random walks over the whole API (not a series with one way out, as k2). `wk SEED ROUNDS PORT MODE`: MODE 0 direct, x (px.pl: the K-th BEGIN fails), w (px.pl: the connection ends while a rest waits and answers have come), c/s/n (cut.pl).
+// Every INSERT, CALL, DO and CREATE has an id of its own in the round. What is asked:
+//   SILENT   a row was kept, and no call said that its series, statement or transaction worked, and no failure since had mayHaveRun true
+//   HIDDEN   the call that ended a series (finish, rollback, close, the end of transaction) gave a failure of the server, Aborted, Closed, Timeout or State with mayHaveRun false, and a row of that series is there
+//   RETRY    isRetryable() was true at such a call and a row of the group since the last clean point is there
+//   EMPTY    a call was false with an empty err() (not next(), nextResult(), and transaction() whose block said false)
+//   STUCK    rollback() true, or transaction() over, connection alive, and SELECT 1 does not work; or Busy after finish()
+//   SLOW     a call took more than 2 s without a sleep, a cut or a statement that sleeps
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun rnd(s: &mut U64, n: U64): U64 {
+  s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (s >> 33u64) % n
+}
+fun word(r: U64, id: U64): String {
+  if (r < 9u64) { return "INSERT INTO kr_r VALUES ($id)" }
+  if (r == 9u64) { return "INSERT INTO kr_u VALUES (0)" }
+  if (r == 10u64) { return "INSERT INTO kr_d VALUES (0)" }
+  if (r == 11u64) { return "INSERT INTO kr_s VALUES ($id)" }
+  if (r == 12u64) { return "SELECT 1/0" }
+  if (r == 13u64) { return "SELECT f40001()" }
+  if (r == 14u64) { return "SELEC 1" }
+  if (r == 15u64 || r == 16u64) { return "BEGIN" }
+  if (r == 17u64) { return "START TRANSACTION" }
+  if (r == 18u64) { return "BEGIN nonsense" }
+  if (r == 19u64 || r == 20u64) { return "COMMIT" }
+  if (r == 21u64) { return "/* a */ END" }
+  if (r == 22u64) { return "COMMIT AND CHAIN" }
+  if (r == 23u64) { return "ROLLBACK" }
+  if (r == 24u64) { return "abort" }
+  if (r == 25u64) { return "ROLLBACK AND CHAIN" }
+  if (r == 26u64) { return "SAVEPOINT a" }
+  if (r == 27u64) { return "ROLLBACK TO a" }
+  if (r == 28u64) { return "RELEASE a" }
+  if (r == 29u64) { return "PREPARE TRANSACTION 'kr$id'" }
+  if (r == 30u64) { return "COMMIT PREPARED 'kr${id - 1u64}'" }
+  if (r == 31u64) { return "ROLLBACK PREPARED 'kr${id - 1u64}'" }
+  if (r == 32u64) { return "CALL kr_c($id)" }
+  if (r == 33u64) { return "CALL kr_cf($id)" }
+  if (r == 34u64) { return "DO 'BEGIN INSERT INTO kr_r VALUES ($id); COMMIT; END'" }
+  if (r == 35u64) { return "DO 'BEGIN INSERT INTO kr_r VALUES ($id); COMMIT; PERFORM f40001(); END'" }
+  if (r == 36u64) { return "CREATE TABLE kr_t$id (a int)" }
+  if (r == 37u64) { return "SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(1)" }
+  if (r == 38u64) { return "SELECT pg_cancel_backend(pg_backend_pid()), pg_sleep(1)" }
+  if (r == 39u64) { return "WITH x AS (INSERT INTO kr_r VALUES ($id) RETURNING id) SELECT * FROM x" }
+  if (r == 40u64) { return "SET LOCAL work_mem = '1MB'" }
+  if (r == 41u64) { return "SELECT pg_sleep(0.5)" }
+  if (r == 42u64) { return "SELECT repeat('x', 3000000)" }
+  if (r == 43u64) { return "SET client_encoding = 'LATIN1'" }
+  if (r == 44u64) { return "COPY kr_u TO STDOUT" }
+  if (r == 45u64) { return "" }
+  if (r == 46u64) { return "COMMIT foo" }
+  if (r == 47u64) { return "ROLLBACK foo" }
+  if (r == 48u64) { return "PREPARE TRANSACTION 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'" }
+  if (r == 49u64) { return "PREPARE TRANSACTION 'dup'" }
+  if (r == 50u64) { return "COMMIT PREPARED 'none'" }
+  if (r == 51u64) { return "INSERT INTO kr_r VALUES ($id) RETURNING id" }
+  if (r == 52u64) { return "SELECT 'x'::text, NULL::int8" }
+  "SELECT $id"
+}
+
+data Seen(
+  val txt: String,
+  val u: U64,
+  val su: U64,
+  val first: U64,
+  val bad: U64,
+  val over: Bool,
+  val note: String,
+  val claims: Buf<U64>,
+  val retries: Buf<U64>,
+  val ok: Array<Bool, 400>,
+  val cov: Array<Bool, 400>,
+  val unit: Array<U64, 400>,
+  val ids: U64,
+  val open: Bool,
+  val trace: Bool,
+  // the outcome of the series was reported by a failure that says mayHaveRun true; later exits no longer speak about its units
+  val rep: Bool
+)
+fun addT(w: &mut Seen, t: &String) {
+  val x = "${w.txt}$t"
+  w.txt = x
+}
+fun bump(w: &mut Seen) {
+  val x = w.bad + 1u64
+  w.bad = x
+}
+fun addN(w: &mut Seen, t: &String) {
+  val x = "${w.note}$t"
+  w.note = x
+}
+fun mark(w: &mut Seen, from: U64, good: Bool) {
+  val m = w.ids + 1u64
+  for (i in 1u64 until m) { if (w.unit[i] >= from) { if (good) { w.ok[i] = true } else { w.cov[i] = true } } }
+}
+fun markU(w: &mut Seen) {
+  val x = w.u
+  mark(w, x, true)
+}
+fun markS(w: &mut Seen) {
+  val x = w.su
+  mark(w, x, true)
+}
+fun markT(w: &mut Seen) {
+  val x = w.first
+  mark(w, x, true)
+}
+fun markF(w: &mut Seen) {
+  val x = w.first
+  mark(w, x, false)
+}
+// the failure after a call that was false; exit: the call ended the series
+fun fault(w: &mut Seen, db: &mut Pg, name: &String, may: Bool, exit: Bool) {
+  val e = db.err()
+  val say = if (e.failed()) { "{${e.describe()} ran ${e.mayHaveRun}}" } else { "{-}" }
+  addT(w, " $say")
+  // the wall ("internal: no progress") is never a normal way out of a call: it counts as STUCK
+  if (e.message.contains("no progress")) {
+    bump(w)
+    addN(w, " STUCK the wall ended $name;")
+  }
+  if (!e.failed()) {
+    if (!may) {
+      bump(w)
+      addN(w, " EMPTY after $name;")
+    }
+    return
+  }
+  val f0 = w.first
+  val hi = w.u
+  val whole = name == "transaction"
+  val lo = if (whole) { f0 } else { w.su }
+  if (e.mayHaveRun) { mark(w, f0, false) }
+  val reported = w.rep
+  // an unseen failure of another kind stands in front of the series' own on an exit: counted as OTHER, not as SILENT
+  if ((exit || name == "close") && w.open && (e.kind == Fail.Busy || e.kind == Fail.Config) && !e.mayHaveRun) {
+    w.over = true
+    markF(w)
+  }
+  val series = e.kind == Fail.Server || e.kind == Fail.Aborted || e.kind == Fail.Closed ||
+    e.kind == Fail.Timeout || e.kind == Fail.State
+  // (not the failure of one statement that the series' own endResult() reads while the series goes on: a statement's own failure (the server's, or an aborted block) says nothing of the loss that may come later. Any other failure with mayHaveRun true that is read says the series' outcome: the loss at endResult(), the failure of a later call, an exit)
+  if (e.mayHaveRun && !(name == "endResult" && (e.kind == Fail.Server || e.kind == Fail.Aborted))) { w.rep = true }
+  if (exit && !e.mayHaveRun && series && !reported) { w.claims.push(lo * 1000u64 + (if (whole) { hi } else { lo })) }
+  if (exit && e.isRetryable()) { w.retries.push(lo * 1000u64 + (if (whole) { hi } else { lo })) }
+}
+fun make(
+  w: &mut Seen,
+  s: &mut U64,
+  q: &mut Queries,
+  sc: &mut Buf<U8>,
+  len: U64,
+  large: Bool,
+  slowS: &mut Bool
+) {
+  w.u = w.u + 1u64
+  for (i in 0u64 until len) {
+    w.ids = w.ids + 1u64
+    val id = w.ids
+    w.unit[id] = w.u
+    val r = if (len > 20u64 && rnd(s, 8u64) != 0u64) { 60u64 } else { rnd(s, 62u64) }
+    if (r == 37u64 || r == 38u64 || r == 41u64) { slowS = true }
+    if (large && i + 1u64 == len) {
+      val pad = Bytes.zeros(9000000u64)
+      q.add(
+        "WITH y AS (SELECT length(\$1)) INSERT INTO kr_r SELECT $id FROM y".utf8,
+        params().bytea(pad)
+      )
+      addT(w, "LARGE $id; ")
+    } else if (r == 53u64) {
+      q.add("INSERT INTO kr_f VALUES ($id, \$1)".utf8, params().float8(1.5))
+      addT(w, "FLOAT $id; ")
+    } else if (r == 54u64) {
+      q.add("INSERT INTO kr_g VALUES ($id, \$1)".utf8, params().float8(1.5))
+      addT(w, "FLOATCHECK $id; ")
+    } else {
+      val t = word(r, id)
+      q.add(t.utf8, params())
+      val brief = if (t.len > 200u64) { "PREPARE TRANSACTION too long" } else { t.share() }
+      if (r != 60u64 || len < 20u64) { addT(w, "$brief; ") }
+      sc.append(t.utf8)
+      sc.append(b"; ")
+    }
+  }
+}
+// the yardstick: the time in ms of one statement of the LARGE kind (9 MB) over a fresh healthy connection through the same proxy; the application name `wk` makes every proxy forward it as it is.
+// 0 when the yardstick itself failed (no connection, a failed statement): the caller then counts the slow call as SLOW, never as excused.
+fun yard(n: &mut Net, rng: &mut Rng, c: &mut Clock, port: U64): U64 {
+  var d = pgConnect(
+    n,
+    rng,
+    c,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).plaintext().trust().timeout(120000u64).maxMessage(1048576u64).port(port).set(
+      b"application_name",
+      b"wk"
+    ),
+    b""
+  )
+  val t0 = c.now()
+  val ok = d.exec(n, c, b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  val ms = (c.now() - t0) / 1000000u64
+  d.close(n)
+  d.err()
+  if (!ok) { 0u64 } else if (ms == 0u64) { 1u64 } else { ms }
+}
+// random calls on p; inTx: inside transaction()
+fun walk(
+  w: &mut Seen,
+  s: &mut U64,
+  p: &mut Pg,
+  n: &mut Net,
+  c: &mut Clock,
+  steps: U64,
+  inTx: Bool,
+  w9: Bool,
+  slowS: &mut Bool,
+  ck: &mut Pg,
+  out: &mut Out,
+  rng: &mut Rng,
+  via: U64
+) {
+  for (z in 0u64 until steps) {
+    val op = rnd(s, 26u64)
+    val t0 = c.now()
+    val quiet = rnd(s, 3u64) == 0u64
+    if (w.trace) {
+      out.println("op $op after:${w.txt}")
+    }
+    var name = ""
+    if (op <= 6u64) {
+      val kind = 1u64 + rnd(s, 3u64)
+      if (w.open && rnd(s, 5u64) != 0u64) { break }
+      var q = queries()
+      var sc = Buf<U8>()
+      val len = if (w9) { 3u64 + rnd(
+        s,
+        5u64
+      ) } else if (rnd(s, 12u64) == 0u64) { 57u64 + rnd(s, 50u64) } else { 1u64 + rnd(s, 6u64) }
+      if (w.ids + len < 390u64) {
+        // when the call is refused with the failure that an earlier call left unseen, that failure covers the units before it: first moves back
+        val keepFirst = w.first
+        if (!w.open && p.status() == Tx.None && !inTx) { w.first = w.u + 1u64 }
+        val kn =
+          if (kind == 1u64) { "BATCH[" } else if (kind == 2u64) { "PIPE[" } else { "SCRIPT[" }
+        addT(w, " $kn")
+        make(w, s, q, sc, len, w9 && kind != 3u64, slowS)
+        addT(w, "]")
+        val was = w.open
+        val r = if (kind == 1u64) { p.batch(
+          n,
+          c,
+          q
+        ) } else if (kind == 2u64) { p.pipeline(n, c, q) } else { p.script(n, c, sc) }
+        if (r) {
+          w.open = true
+          val nu = w.u
+          w.su = nu
+          w.rep = false
+        }
+        addT(w, "=$r")
+        if (!r) {
+          w.first = keepFirst
+          fault(w, p, "start", false, false)
+        }
+        if (w9) { ck.one(n, c, b"SELECT 1, pg_sleep(0.08)", params()) }
+      }
+    } else if (op <= 8u64) {
+      val keepFirst = w.first
+      if (!w.open && p.status() == Tx.None && !inTx) { w.first = w.u + 1u64 }
+      w.u = w.u + 1u64
+      w.ids = w.ids + 1u64
+      w.unit[w.ids] = w.u
+      val wrd = rnd(s, 53u64)
+      if (wrd == 37u64 || wrd == 38u64 || wrd == 41u64) { slowS = true }
+      val t = word(wrd, w.ids)
+      val r = p.exec(n, c, t.utf8, params())
+      val brief = if (t.len > 200u64) { "PREPARE TRANSACTION too long" } else { t.share() }
+      addT(w, " exec($brief)=$r")
+      if (r) { markU(w) } else {
+        w.first = keepFirst
+        if (!quiet) { fault(w, p, "exec", false, false) }
+      }
+    } else if (op <= 13u64) {
+      val r = p.nextResult(n, c)
+      addT(w, " nextResult=$r")
+      if (r) {
+        val m = rnd(s, 5u64)
+        if (m >= 1u64) {
+          val x = p.next(n, c)
+          addT(w, " next=$x")
+          // The result was read to its end and nothing is unseen (ok() is a question, it looks at nothing): the program could know that the statement worked
+          if (!x && p.ok()) { markS(w) }
+          if (x && m == 4u64) {
+            p.bool(0u64)
+            addT(w, " misfit")
+          }
+        }
+        if (m != 3u64) {
+          val x = p.endResult(n, c)
+          addT(w, " endResult=$x")
+          if (x) { markS(w) } else if (!quiet) { fault(w, p, "endResult", false, false) }
+        }
+      } else if (!quiet) { fault(w, p, "nextResult", true, false) }
+    } else if (op == 14u64) {
+      val r = p.endResult(n, c)
+      addT(w, " endResult=$r")
+      if (r) { markS(w) } else { fault(w, p, "endResult", false, false) }
+    } else if (op <= 18u64) {
+      val r = p.finish(n, c)
+      if (w.trace) { out.println("  finish is back: $r") }
+      addT(w, " finish=$r")
+      if (r) {
+        markS(w)
+        w.open = false
+      } else {
+        val wo = w.open
+        fault(w, p, "finish", false, wo)
+        if (w.trace) { out.println("  fault done: ${w.txt}") }
+        // finish() never returns with statements unanswered
+        if (w.open) {
+          val b = p.exec(n, c, b"SELECT 1", params())
+          val e = p.err()
+          if (w.trace) { out.println("  exec is back: $b ${e.describe()}") }
+          if (!b && e.kind == Fail.Busy) {
+            addT(w, " (Busy after finish)")
+            w.over = true
+          } else { w.open = false }
+        }
+      }
+    } else if (op == 19u64 && !inTx) {
+      val r = p.begin()
+      if (r) { w.first = w.u + 1u64 }
+      addT(w, " begin=$r")
+      if (!r && !quiet) { fault(w, p, "begin", false, false) }
+    } else if (op == 20u64) {
+      val r = p.commit(n, c)
+      addT(w, " commit=$r")
+      if (r) { markT(w) } else { fault(w, p, "commit", false, false) }
+    } else if (op <= 22u64) {
+      val r = p.rollback(n, c)
+      addT(w, " rollback=$r")
+      if (!r) { fault(w, p, "rollback", false, w.open) } else {
+        val claimed = w.su
+        val e0 = p.err()
+        if (e0.failed()) {
+          addT(w, " {${e0.describe()} ran ${e0.mayHaveRun}}")
+          if (e0.mayHaveRun) { markF(w) } else if (w.open && (e0.kind == Fail.Server || e0.kind == Fail.Aborted)) { w.claims.push(claimed * 1000u64 + claimed) }
+        }
+        if (w.open) {
+          val fr = p.finish(n, c)
+          addT(w, " finish=$fr")
+          if (fr) { markS(w) }
+          fault(w, p, "finish after rollback", fr, true)
+        }
+        val a = p.alive()
+        val none = p.status() == Tx.None
+        val x = p.exec(n, c, b"SELECT 1", params())
+        val e = p.err()
+        if (!a || !none || (!x && e.kind != Fail.Closed && e.kind != Fail.Server && e.kind != Fail.Timeout)) {
+          bump(w)
+          addN(
+            w,
+            " STUCK after rollback() true: alive $a, status None $none, SELECT 1 $x ${e.describe()};"
+          )
+        }
+      }
+      w.open = false
+    } else if (op == 23u64) {
+      p.setTimeout(0u64)
+      addT(w, " setTimeout(0)")
+      if (!quiet) { fault(w, p, "setTimeout", true, false) }
+    } else if (op == 24u64) {
+      val r = p.skip(n, c)
+      addT(w, " skip=$r")
+      if (!r && !quiet) { fault(w, p, "skip", false, false) }
+    } else {
+      val e = p.err()
+      addT(w, " err{${e.describe()} ran ${e.mayHaveRun}}")
+      if (e.mayHaveRun) { markF(w) }
+      // The failure that err() reads is the series' outcome when it is not a statement's own server failure (here: the server broke the protocol, ran true); the later "closed, ran false" of other calls speaks of those calls only
+      if (e.mayHaveRun && e.kind != Fail.Server && e.kind != Fail.Aborted) { w.rep = true }
+    }
+    val ms = (c.now() - t0) / 1000000u64
+    if (ms > 2000u64 && !slowS) {
+      // Not a higher limit but a yardstick: at once one statement of the LARGE kind goes over a fresh healthy connection through the SAME proxy and its time is taken. SLOW counts when the call took more than 2 s AND more
+      // than 8 times the yardstick (or the yardstick failed: 0); a call that only shared a slow or loaded machine is MACHINE, counted apart. A wait for a time limit or for a server that never answers stays SLOW.
+      val ym = yard(n, rng, c, via)
+      if (ym == 0u64 || ms > 8u64 * ym) {
+        bump(w)
+        addN(w, " SLOW $ms ms (yardstick $ym ms);")
+      } else {
+        addN(w, " MACHINE $ms ms / yardstick $ym ms;")
+      }
+      addT(w, " <$ms ms>")
+    }
+  }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var s = num(args.bytes(0u64)) *% 104729u64 +% 5u64
+  val rounds = num(args.bytes(1u64))
+  val via = num(args.bytes(2u64))
+  val mode = args.bytes(3u64)
+  val only = num(args.env(b"ONLY") ?: b"99999999")
+  val tr = num(args.env(b"TR") ?: b"99999999")
+  val w9 = mode == b"w"
+  val ms =
+    if (mode == b"x") { "x" } else if (w9) { "w" } else if (mode == b"c") { "c" } else if (mode == b"s") { "s" } else if (mode == b"n") { "n" } else { "0" }
+  val most = num(args.env(b"MOST") ?: b"2")
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(30000u64),
+    b""
+  )
+  val setup = [
+    b"CREATE TABLE IF NOT EXISTS kr_r (id int8)",
+    b"CREATE TABLE IF NOT EXISTS kr_u (id int8 PRIMARY KEY)",
+    b"INSERT INTO kr_u VALUES (0) ON CONFLICT DO NOTHING",
+    b"CREATE TABLE IF NOT EXISTS kr_d (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    b"INSERT INTO kr_d SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM kr_d)",
+    b"CREATE TABLE IF NOT EXISTS kr_s (id int8)",
+    b"CREATE OR REPLACE FUNCTION f40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    b"CREATE OR REPLACE FUNCTION kr_trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM f40001(); RETURN NULL; END'",
+    b"DROP TRIGGER IF EXISTS kr_tr ON kr_s",
+    b"CREATE CONSTRAINT TRIGGER kr_tr AFTER INSERT ON kr_s DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kr_trg()",
+    b"CREATE OR REPLACE PROCEDURE kr_c(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO kr_r VALUES (i); COMMIT; END'",
+    b"CREATE OR REPLACE PROCEDURE kr_cf(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO kr_r VALUES (i); COMMIT; PERFORM 1/0; END'",
+    b"CREATE OR REPLACE PROCEDURE kr_clean() LANGUAGE plpgsql AS 'DECLARE t text; BEGIN FOR t IN SELECT tablename FROM pg_tables WHERE tablename ~ ''^kr_t[0-9]'' LOOP EXECUTE ''DROP TABLE '' || t; END LOOP; TRUNCATE kr_r, kr_s, kr_f; END'",
+    b"CREATE TABLE IF NOT EXISTS kr_f (id int8, x text)",
+    b"CREATE TABLE IF NOT EXISTS kr_g (id int8, x text CHECK (length(x) > 1000))",
+    b"SELECT 1"
+  ]
+  for (i in 0u64 until 16u64) {
+    ck.exec(net, clock, setup[i], params())
+    if (!ck.ok()) { out.println("setup $i ${ck.err().describe()}"); return 1u8 }
+  }
+
+  // what a run that was killed has left
+  ck.exec(net, clock, b"CALL kr_clean()", params())
+  ck.err()
+  val d1 = [b"BEGIN", b"SELECT 1", b"PREPARE TRANSACTION 'dup'"]
+  for (i in 0u64 until 3u64) { ck.exec(net, clock, d1[i], params())
+    ck.err() }
+  var counts: Array<U64, 9> = [0; 9]
+  var shown: Array<U64, 9> = [0; 9]
+  val names = ["SILENT", "HIDDEN", "RETRY", "EMPTY", "STUCK", "SLOW", "OTHER", "LOST", "MACHINE"]
+  var keptN = 0u64
+  for (round in 0u64 until rounds) {
+    // where the run is, for a stop by the time limit: the driver prints the last one (a stop is told from a hang by it)
+    if (round % 25u64 == 0u64) { out.println("progress round $round") }
+    val k = if (mode == b"x") { 1u64 + rnd(
+      s,
+      3u64
+    ) } else if (mode == b"w") { 60u64 + rnd(
+      s,
+      3000000u64
+    ) } else if (mode == b"n") { 1u64 + rnd(s, 80u64) } else { 20u64 + rnd(s, 700u64) }
+    val app = if (mode == b"0") { "wk" } else if (mode == b"n") { "m$k" } else { "$ms$k" }
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).plaintext().trust().timeout(4000u64).maxMessage(1048576u64).statementCache(num(args.env(b"WK_CACHE") ?: b"0")).port(if (mode == b"0") { port } else { via }).set(
+        b"application_name",
+        app.utf8
+      ),
+      b""
+    )
+    if (!db.one(
+      net,
+      clock,
+      b"SELECT pg_backend_pid()::int8 /*skip*/",
+      params()
+    )) { out.println("no login ${db.err().describe()}"); return 1u8 }
+    val pid = db.int8(0u64)
+    // WK_COPY=1: the whole round runs on a copy (share()) of the connection that was logged in; the first call through it takes the socket over, the original is never used again
+    if (args.env(b"WK_COPY") != null) { db = db.share() }
+    var w = Seen(
+      "",
+      0u64,
+      0u64,
+      1u64,
+      0u64,
+      false,
+      "",
+      Buf<U64>(),
+      Buf<U64>(),
+      [false; 400],
+      [false; 400],
+      [0; 400],
+      0u64,
+      false,
+      round == tr,
+      false
+    )
+    var slowS = false
+    if (tr == 88888888u64) {
+      out.println("round $round $app")
+    }
+    for (part in 0u64 until 1u64 + rnd(s, 3u64)) {
+      if (rnd(s, 2u64) == 0u64) {
+        if (w.open) {
+          // transaction() over an open series is Busy: lead it out first (an unseen failure of another kind needs a second finish())
+          for (z in 0u64 until 3u64) {
+            val fr = db.finish(net, clock)
+            addT(w, " finish=$fr")
+            if (fr) { markS(w) } else { fault(w, db, "finish before transaction", false, true) }
+          }
+          w.open = false
+        }
+        w.first = w.u + 1u64
+        addT(w, " T{")
+        val ret = rnd(s, 3u64) != 0u64
+        val st = 1u64 + rnd(s, 5u64)
+        val st0 = db.status() == Tx.None
+        val r = db.transaction(net, clock) { tx, n, c ->
+            walk(
+              w,
+              s,
+              tx,
+              n,
+              c,
+              st,
+              true,
+              w9,
+              slowS,
+              ck,
+              out,
+              rng,
+              if (mode == b"0") { port } else { via }
+            )
+          ret
+        }
+        addT(w, " }$ret=$r")
+        if (r) { markT(w) } else { fault(w, db, "transaction", !ret, true) }
+        w.open = false
+        if (db.alive()) {
+          val none = db.status() == Tx.None
+          val x = db.exec(net, clock, b"SELECT 1", params())
+          val e = db.err()
+          if (st0 && (!none || (!x && e.kind != Fail.Closed && e.kind != Fail.Server && e.kind != Fail.Timeout))) {
+            bump(w)
+            addN(w, " STUCK after transaction(): status None $none, SELECT 1 $x ${e.describe()};")
+          }
+        }
+      } else {
+        val st = 2u64 + rnd(s, 7u64)
+        walk(
+          w,
+          s,
+          db,
+          net,
+          clock,
+          st,
+          false,
+          w9,
+          slowS,
+          ck,
+          out,
+          rng,
+          if (mode == b"0") { port } else { via }
+        )
+      }
+    }
+    val lost = !db.alive()
+    val rc = db.close(net)
+    addT(w, " close=$rc")
+    // close() true says that no failure was left and nothing was open: what the series kept worked
+    if (!rc) { fault(w, db, "close", false, w.open) } else if (!w.over) { markS(w) }
+    var gone = false
+    for (z in 0u64 until 8000u64) {
+      ck.one(
+        net,
+        clock,
+        b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE pid = $1",
+        params().int8(pid)
+      )
+      if (ck.int8(0u64) == 0i64) { gone = true; break }
+      if (z == 400u64) { ck.one(
+        net,
+        clock,
+        b"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid = $1",
+        params().int8(pid)
+      ) }
+    }
+    if (!gone) { out.println("the session is still there"); return 1u8 }
+    var kept = Buf<U64>()
+    ck.query(
+      net,
+      clock,
+      b"SELECT id FROM kr_r UNION SELECT id FROM kr_f UNION SELECT substr(tablename, 5)::int8 FROM pg_tables WHERE tablename ~ '^kr_t[0-9]'",
+      params()
+    )
+    while (ck.next(net, clock)) { kept.push(ck.int8(0u64).checkedU64()) }
+    if (!ck.ok()) { out.println("oracle ${ck.err().describe()}"); return 1u8 }
+    for (z in 0u64 until 20u64) {
+      ck.one(
+        net,
+        clock,
+        b"SELECT coalesce(min(gid), '') FROM pg_prepared_xacts WHERE gid <> 'dup'",
+        params()
+      )
+      val g = ck.text(0u64)
+      if (g.len == 0u64) { break }
+      ck.exec(net, clock, "ROLLBACK PREPARED '$g'".utf8, params())
+      ck.err()
+    }
+    ck.exec(net, clock, b"CALL kr_clean()", params())
+    ck.err()
+    var found: Array<Bool, 9> = [false; 9]
+    for (id in kept) {
+      keptN = keptN + 1u64
+      if (!w.ok[id] && !w.cov[id]) {
+        found[0] = true
+        addN(w, " SILENT id $id;")
+      }
+      val cls = w.claims.share()
+      for (cl in cls) { if (w.unit[id] >= cl / 1000u64 && w.unit[id] <= cl % 1000u64) {
+        found[1] = true
+        addN(w, " HIDDEN id $id;")
+      } }
+      val rts = w.retries.share()
+      for (cl in rts) { if (w.unit[id] >= cl / 1000u64 && w.unit[id] <= cl % 1000u64) {
+        found[2] = true
+        addN(w, " RETRY id $id;")
+      } }
+    }
+    if (w.note.contains("EMPTY")) { found[3] = true }
+    if (w.note.contains("STUCK")) { found[4] = true }
+    if (w.note.contains("SLOW")) { found[5] = true }
+    if (w.note.contains("MACHINE")) { found[8] = true }
+    if (w.over) { found[6] = true }
+    if (lost) { found[7] = true }
+    // ONLY=N: the trace of round N whatever was found in it (the told lines of a round before and after a repair)
+    if (round == only) { out.println("TRACE round $round $app :: ${w.txt}") }
+    for (j in 0u64 until 9u64) {
+      if (found[j]) {
+        counts[j] = counts[j] + 1u64
+        shown[j] = shown[j] + 1u64
+        if (j == 5u64 || ((j < 6u64 || j == 8u64) && shown[j] <= most) || (j == 6u64 && shown[j] <= 1u64) || round == only) { out.println("${names[j]} round $round $app:${w.note} ::${w.txt}") }
+      }
+    }
+  }
+  out.println("seed ${num(args.bytes(0u64))} mode $ms: $rounds rounds, $keptN rows kept, lost ${counts[7]}; SILENT ${counts[0]} HIDDEN ${counts[1]} RETRY ${counts[2]} EMPTY ${counts[3]} STUCK ${counts[4]} SLOW ${counts[5]} OTHER ${counts[6]} MACHINE ${counts[8]}")
+  0u8
+}

@@ -1,0 +1,10 @@
+package zero_for_null
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val total = db.int8(0u64) ?: 0i64
+  0u8
+}

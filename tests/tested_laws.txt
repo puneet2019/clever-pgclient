@@ -1,0 +1,2 @@
+# Laws that `clever prove` does not prove, and the reason; tests/run.sh runs each with `clever test`.
+src/laws.clvr wait_is_never_zero_while_time_is_left  64-bit division by 1,000,000: the solver times out after 60 s

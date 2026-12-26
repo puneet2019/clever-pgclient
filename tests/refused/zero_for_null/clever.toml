@@ -1,0 +1,9 @@
+[package]
+name = "zero_for_null"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "zero_for_null"
+entry = "main.clvr"

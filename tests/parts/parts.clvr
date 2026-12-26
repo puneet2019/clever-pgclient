@@ -1,0 +1,903 @@
+package pgclient
+
+// The parts of clever-pgclient that need no server: options, errors, parameters, rows read from
+// bytes written out here, and the rules of rules.clvr, with the values written by hand from the
+// documentation (docs/DESIGN.md). It is copied into a throwaway copy of the package by
+// tests/run.sh (a program of another package cannot call the internal functions), built with
+// `[[bin]] entry = "src/parts.clvr"` and run. Exits 1 if any check fails.
+
+data Tally(val pass: U64, val fail: U64)
+fun Tally.check(&mut this, out: &mut Out, name: String, cond: Bool) {
+  if (cond) {
+    this.pass = this.pass + 1u64
+  } else {
+    this.fail = this.fail + 1u64
+    out.println("FAIL  $name")
+  }
+}
+
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+
+fun tyOf(p: &Params, i: U64): U32 {
+  val t = parTypes(p)
+  t[i]
+}
+fun fmtOf(p: &Params, i: U64): U16 {
+  val t = parFormats(p)
+  t[i]
+}
+fun flOf(p: &Params, i: U64): Bool {
+  val t = parFloats(p)
+  t[i]
+}
+
+fun base(): PgOptions = pgOptions(b"db.example", b"app")
+fun ok0(): PgOptions = pgOptions(b"db.example", b"app").plaintext().trust()
+
+fun partsOptions(out: &mut Out, t: &mut Tally) {
+  t.check(out, "options: encryption has no default", has(optProblem(base()), b"plaintext()"))
+  t.check(
+    out,
+    "options: a way to log in has no default",
+    has(optProblem(base().plaintext()), b"scram() or trust()")
+  )
+  t.check(
+    out,
+    "options: plaintext and trust are enough",
+    optProblem(base().plaintext().trust()) == ""
+  )
+  t.check(
+    out,
+    "options: plaintext and scram are enough",
+    optProblem(base().plaintext().scram()) == ""
+  )
+  t.check(out, "options: both ways", optAccept(base().scram().trust()) == 33u64)
+  t.check(
+    out,
+    "options: 0 is no connect time limit",
+    has(optProblem(ok0().connectTimeout(0u64)), b"NO_LIMIT")
+  )
+  t.check(
+    out,
+    "options: 0 is no query time limit",
+    has(optProblem(ok0().timeout(0u64)), b"NO_LIMIT")
+  )
+  t.check(
+    out,
+    "options: NO_LIMIT is a time limit",
+    optProblem(ok0().timeout(NO_LIMIT).connectTimeout(NO_LIMIT)) == ""
+  )
+  t.check(out, "options: port 0", optProblem(ok0().port(0u64)) != "")
+  t.check(out, "options: port 65536", optProblem(ok0().port(65536u64)) != "")
+  t.check(out, "options: port 65535", optProblem(ok0().port(65535u64)) == "")
+  t.check(out, "options: maxMessage below 1024", optProblem(ok0().maxMessage(1023u64)) != "")
+  t.check(out, "options: maxMessage 1024", optProblem(ok0().maxMessage(1024u64)) == "")
+  t.check(
+    out,
+    "options: iterations 4096 to 1000000 by default",
+    optLeast(ok0()) == 4096u64 && optMost(ok0()) == 1000000u64
+  )
+  t.check(out, "options: floor above cap", optProblem(ok0().scramIterations(10u64, 9u64)) != "")
+  t.check(out, "options: floor 0", optProblem(ok0().scramIterations(0u64, 9u64)) != "")
+  t.check(
+    out,
+    "options: cap above 2^31 - 1",
+    optProblem(ok0().scramIterations(1u64, 2147483648u64)) != ""
+  )
+  t.check(
+    out,
+    "options: client_encoding cannot be set",
+    has(optProblem(ok0().set(b"client_encoding", b"LATIN1")), b"UTF8")
+  )
+  t.check(out, "options: in any case", optProblem(ok0().set(b"Client_Encoding", b"UTF8")) != "")
+  t.check(out, "options: another setting", optProblem(ok0().set(b"application_name", b"x")) == "")
+  t.check(
+    out,
+    "options: a name that has client_encoding inside",
+    optProblem(ok0().set(b"my_client_encoding", b"x")) == ""
+  )
+  val st = optStartup(ok0().set(b"search_path", b"app"))
+  t.check(
+    out,
+    "options: the startup settings",
+    same(st, b"client_encoding\x00UTF8\x00DateStyle\x00ISO\x00search_path\x00app\x00")
+  )
+  t.check(
+    out,
+    "options: host and user are copied",
+    same(optHost(base()), b"db.example") && same(optUser(base()), b"app")
+  )
+}
+
+fun partsParams(out: &mut Out, t: &mut Tally) {
+  val a = params().int8(7i64)
+  t.check(
+    out,
+    "params: int8 is binary with its type",
+    parCount(a) == 1u64 && tyOf(a, 0u64) == 20u32 && fmtOf(a, 0u64) == 1u16 &&
+      same(parValues(a), x"000000080000000000000007")
+  )
+  val b = params().int4(-2i32)
+  t.check(out, "params: int4", same(parValues(b), x"00000004fffffffe") && tyOf(b, 0u64) == 23u32)
+  val n = params().int8(null)
+  t.check(
+    out,
+    "params: a NULL has the type of its function",
+    same(parValues(n), x"ffffffff") && tyOf(n, 0u64) == 20u32 && fmtOf(n, 0u64) == 0u16
+  )
+  val c = params().bool(true).bool(false).bool(null)
+  t.check(
+    out,
+    "params: bool",
+    same(parValues(c), x"00000001010000000100ffffffff") && tyOf(c, 2u64) == 16u32
+  )
+  val s = params().text("héllo")
+  t.check(
+    out,
+    "params: text keeps its type open",
+    tyOf(s, 0u64) == 0u32 && fmtOf(s, 0u64) == 0u16 && same(parValues(s), x"0000000668c3a96c6c6f")
+  )
+  val sn = params().textOrNull(null).textOrNull("x")
+  t.check(
+    out,
+    "params: textOrNull",
+    same(parValues(sn), x"ffffffff0000000178") && tyOf(sn, 0u64) == 0u32
+  )
+  val f = params().float8(1.5f64)
+  t.check(
+    out,
+    "params: a float is text with its type open",
+    tyOf(f, 0u64) == 0u32 && fmtOf(f, 0u64) == 0u16 && same(parValues(f), x"00000003312e35") &&
+      flOf(f, 0u64)
+  )
+  val g = params().float8(0.1f64).float4(0.1f32)
+  t.check(out, "params: the shortest digits", same(parValues(g), x"00000003302e3100000003302e31"))
+  val h =
+    params().float8(F64.fromBits(0x7FF0000000000000u64)).float8(F64.fromBits(0xFFF0000000000000u64)).float4(F32.fromBits(0x7FC00000u32))
+  t.check(
+    out,
+    "params: infinity and NaN go as the server's words",
+    same(parValues(h), x"00000008496e66696e697479000000092d496e66696e697479000000034e614e")
+  )
+  val fn = params().float8(null).float4(null)
+  t.check(
+    out,
+    "params: a NULL float is typed",
+    tyOf(fn, 0u64) == 701u32 && tyOf(fn, 1u64) == 700u32 && !flOf(fn, 0u64)
+  )
+  val y = params().bytea(x"00ff").byteaOrNull(null)
+  t.check(
+    out,
+    "params: bytea is binary",
+    tyOf(y, 0u64) == 17u32 && fmtOf(y, 0u64) == 1u16 && same(parValues(y), x"0000000200ffffffffff")
+  )
+  val m = params().numeric("12.50").numericOrNull(null)
+  t.check(
+    out,
+    "params: numeric is digits with its type",
+    tyOf(m, 0u64) == 1700u32 && fmtOf(m, 0u64) == 0u16 &&
+      same(parValues(m), x"0000000531322e3530ffffffff")
+  )
+  val d = params().int8(1i64).clear()
+  t.check(out, "params: clear", parCount(d) == 0u64 && parSize(d) == 0u64)
+}
+
+fun partsRules(out: &mut Out, t: &mut Tally) {
+  // may it have run: the six cases of the design's list
+  t.check(out, "mayRun: not sent", !mayRun(false, true, true, false, false, true))
+  t.check(
+    out,
+    "mayRun: a lost connection outside a transaction",
+    mayRun(true, false, false, false, false, true)
+  )
+  t.check(
+    out,
+    "mayRun: CALL that commits and fails",
+    mayRun(true, true, false, false, false, false)
+  )
+  t.check(out, "mayRun: a failed INSERT", !mayRun(true, true, false, false, false, true))
+  t.check(out, "mayRun: a failed Parse of anything", !mayRun(true, true, true, false, false, false))
+  t.check(
+    out,
+    "mayRun: a failure after another statement had completed",
+    mayRun(true, true, true, true, false, true)
+  )
+  t.check(
+    out,
+    "mayRun: an error inside a transaction",
+    !mayRun(true, true, false, false, true, false)
+  )
+  t.check(
+    out,
+    "mayRun: a plain statement lost inside a transaction",
+    !mayRun(true, false, false, false, true, true)
+  )
+  t.check(
+    out,
+    "mayRun: a CALL lost inside a transaction",
+    mayRun(true, false, false, false, true, false)
+  )
+  t.check(
+    out,
+    "plainWord: SELECT",
+    plainWord(b"SELECT 1") && plainWord(b"  \n select 1") && plainWord(b"Select")
+  )
+  t.check(
+    out,
+    "plainWord: the eight words",
+    plainWord(b"INSERT INTO t") &&
+      plainWord(b"UPDATE t") &&
+      plainWord(b"DELETE FROM t") &&
+      plainWord(b"MERGE INTO t") && plainWord(b"WITH x AS (SELECT 1) SELECT 1") &&
+      plainWord(b"VALUES (1)") && plainWord(b"TABLE t")
+  )
+  t.check(
+    out,
+    "plainWord: others are not plain",
+    !plainWord(b"CALL p()") &&
+      !plainWord(b"COMMIT") && !plainWord(b"CREATE INDEX CONCURRENTLY i ON t(a)") &&
+      !plainWord(b"DO $$ BEGIN END $$") && !plainWord(b"VACUUM")
+  )
+  t.check(
+    out,
+    "plainWord: a comment first is skipped",
+    plainWord(b"/* x */ INSERT INTO t") && !plainWord(b"/* INSERT */ CALL p()")
+  )
+  t.check(
+    out,
+    "plainWord: a longer word is another word",
+    !plainWord(b"SELECTED") && !plainWord(b"UPDATE_ALL()") && !plainWord(b"SELECT1")
+  )
+  t.check(out, "plainWord: nothing", !plainWord(b"") && !plainWord(b"   "))
+  // which calls start
+  t.check(out, "meets: go on", meets(false, true, false) == 0u64)
+  t.check(out, "meets: an unseen failure first", meets(true, false, true) == 1u64)
+  t.check(out, "meets: closed before busy", meets(false, false, true) == 2u64)
+  t.check(out, "meets: busy", meets(false, true, true) == 3u64)
+  // time
+  t.check(
+    out,
+    "limitNs",
+    limitNs(30000u64) == 30000000000u64 && limitNs(NO_LIMIT) == NO_LIMIT &&
+      limitNs(MS_CAP * 5u64) == MS_CAP * NS_PER_MS
+  )
+  t.check(
+    out,
+    "leftNs",
+    leftNs(10u64, 4u64) == 6u64 && leftNs(10u64, 10u64) == 0u64 && leftNs(10u64, 11u64) == 0u64 &&
+      leftNs(NO_LIMIT, 5u64) == NO_LIMIT
+  )
+  t.check(
+    out,
+    "waitMs rounds up",
+    waitMs(1u64) == 1u64 && waitMs(1000000u64) == 1u64 && waitMs(1000001u64) == 2u64 &&
+      waitMs(0u64) == 0u64 && waitMs(NO_LIMIT) == NO_LIMIT
+  )
+  // SCRAM iterations
+  t.check(out, "iterOk: 4096", iterOk(4096u64, 4096u64, 1000000u64, 10000u64))
+  t.check(out, "iterOk: 4095", !iterOk(4095u64, 4096u64, 1000000u64, 10000u64))
+  t.check(out, "iterOk: 1000000", iterOk(1000000u64, 4096u64, 1000000u64, 10000u64))
+  t.check(out, "iterOk: 1000001", !iterOk(1000001u64, 4096u64, 1000000u64, 10000u64))
+  t.check(out, "iterOk: 1000000 with 1 s left", !iterOk(1000000u64, 4096u64, 1000000u64, 1000u64))
+  t.check(out, "iterOk: 250000 with 1 s left", iterOk(250000u64, 4096u64, 1000000u64, 1000u64))
+  t.check(out, "iterOk: 250001 with 1 s left", !iterOk(250001u64, 4096u64, 1000000u64, 1000u64))
+  t.check(out, "iterOk: no time limit", iterOk(1000000u64, 4096u64, 1000000u64, NO_LIMIT))
+  t.check(
+    out,
+    "iterationsOf",
+    iterationsOf(b"r=abcdef,s=c2FsdA==,i=4096") == 4096u64 && iterationsOf(b"r=a,s=b,i=1") == 1u64
+  )
+  t.check(
+    out,
+    "iterationsOf: none",
+    iterationsOf(b"r=a,s=b") == 0u64 &&
+      iterationsOf(b"") == 0u64 && iterationsOf(b"i=5") == 5u64 && iterationsOf(b"r=a,i=") ==
+      0u64 && iterationsOf(b"r=a,i=x1") == 0u64 && iterationsOf(b"r=a,s=b,i") == 0u64
+  )
+  t.check(
+    out,
+    "iterationsOf: a huge count is no count",
+    iterationsOf(b"r=a,s=b,i=99999999999999999999999") == 0u64
+  )
+  // buffers and rows
+  t.check(
+    out,
+    "rowsCap",
+    rowsCap(0u64) == 64u64 &&
+      rowsCap(1u64) == 64u64 &&
+      rowsCap(5u64) == 64u64 && rowsCap(64u64) == 64u64 && rowsCap(65u64) == 63u64 &&
+      rowsCap(2048u64) == 2u64 && rowsCap(4096u64) == 1u64 && rowsCap(65535u64) == 1u64
+  )
+  t.check(
+    out,
+    "tailEnd",
+    tailEnd(0u64, 10u64) == 10u64 && tailEnd(4u64, 10u64) == 6u64 && tailEnd(10u64, 10u64) == 0u64
+  )
+  t.check(
+    out,
+    "grown",
+    grown(
+      16u64,
+      0u64,
+      1000u64
+    ) == 32u64 && grown(
+      16u64,
+      100u64,
+      1000u64
+    ) == 100u64 && grown(600u64, 0u64, 1000u64) == 1000u64 &&
+      grown(1000u64, 5000u64, 1000u64) == 1000u64 && grown(16u64, 5000u64, 1000u64) == 1000u64
+  )
+  t.check(
+    out,
+    "digits",
+    digits(b"1234", 0u64, 4u64) == 1234u64 && digits(b"x12", 1u64, 2u64) == 12u64 &&
+      digits(b"12x", 0u64, 3u64) == 0u64 && digits(b"12", 1u64, 5u64) == 0u64
+  )
+  t.check(
+    out,
+    "tagCount",
+    tagCount(
+      b"INSERT 0 5",
+      0u64,
+      10u64
+    ) == 5u64 && tagCount(b"SELECT 3", 0u64, 8u64) == 3u64 && tagCount(b"UPDATE 0", 0u64, 8u64) ==
+      0u64 && tagCount(b"CREATE TABLE", 0u64, 12u64) == 0u64 && tagCount(b"", 0u64, 0u64) == 0u64
+  )
+  t.check(
+    out,
+    "tame",
+    tame(b"a\x1b[31mb\x07\x7f", 0u64, 9u64) == "a?[31mb??" &&
+      tame(b"caf\xc3\xa9", 0u64, 5u64) == "café" && tame(b"\xff\xfe", 0u64, 2u64) == "?"
+  )
+}
+
+fun partsErrors(out: &mut Out, t: &mut Tally) {
+  val e = PgError(
+    Fail.Server,
+    "23505",
+    "duplicate key value violates unique constraint",
+    "Key (email)=(a@b) already exists.",
+    "",
+    "users_email_key",
+    3u64,
+    0u64,
+    69u64,
+    false
+  )
+  t.check(
+    out,
+    "error: describe has the SQLSTATE, the message and the place",
+    has(e.describe(), b"23505 duplicate key") && has(e.describe(), b"position 3")
+  )
+  t.check(out, "error: describe has no detail", !has(e.describe(), b"a@b"))
+  val q = PgError(
+    Fail.Server,
+    "22P02",
+    "invalid input syntax for type uuid: \"hunter2-secret\"",
+    "",
+    "",
+    "",
+    0u64,
+    0u64,
+    66u64,
+    false
+  )
+  t.check(
+    out,
+    "error: describe leaves out the message of class 22",
+    !has(q.describe(), b"hunter2") && has(q.describe(), b"22P02") && has(q.message, b"hunter2")
+  )
+  t.check(
+    out,
+    "error: unique violation, retryable",
+    e.isUniqueViolation() && !e.isRetryable() && PgError(
+      Fail.Server,
+      "40001",
+      "",
+      "",
+      "",
+      "",
+      0u64,
+      0u64,
+      0u64,
+      false
+    ).isRetryable() &&
+      PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false).isRetryable()
+  )
+  val f = failed(Fail.Timeout, "the server did not answer in time", true)
+  t.check(
+    out,
+    "error: ours has no SQLSTATE",
+    f.failed() && f.sqlstate == "" && f.mayHaveRun && has(f.describe(), b"timeout:")
+  )
+  t.check(out, "error: none", !noError().failed() && noError().kind == Fail.None)
+}
+
+fun partsRows(out: &mut Out, t: &mut Tally) {
+  // columns: 0 int4 7, 1 int8 -5, 2 NULL text, 3 text "ab", 4 numeric (1 byte), 5 jsonb, 6 bad UTF-8 text,
+  // 7 float8 2.5, 8 bool true, 9 int2 -3, 10 float4 0.5
+  var r = rowNew(256u64)
+  var buf = rowTakeBuf(r)
+  buf.storeBe32(5u64, 7u32)
+  buf.storeBe64(9u64, (-5i64).truncU64())
+  buf[17] = 97u8
+  buf[18] = 98u8
+  buf[19] = 1u8
+  buf[20] = 123u8
+  buf[21] = 125u8
+  buf[22] = 255u8
+  buf.storeBe64(23u64, 0x4004000000000000u64)
+  buf[31] = 1u8
+  buf.storeBe16(32u64, 0xFFFDu16)
+  buf.storeBe32(34u64, 0x3F000000u32)
+  rowPutBuf(r, buf)
+  var types = Buf<U32>()
+  val oids = [23u32, 20u32, 25u32, 25u32, 1700u32, 3802u32, 25u32, 701u32, 16u32, 21u32, 700u32]
+  for (i in 0u64 until oids.len) { types.push(oids[i]) }
+  var names = Buf<Bytes>()
+  val nm = [b"a", b"b", b"c", b"d", b"d", b"f", b"g", b"h", b"i", b"j", b"k"]
+  for (i in 0u64 until nm.len) { names.push(nm[i].toBuf()) }
+  rowShape(r, types, names)
+  rowOrigin(r, 5u64)
+  var spans = Buf<U32>()
+  val sp = [
+    0u32,
+    4u32,
+    4u32,
+    8u32,
+    0u32,
+    0xFFFFFFFFu32,
+    12u32,
+    2u32,
+    12u32,
+    1u32,
+    14u32,
+    3u32,
+    17u32,
+    1u32,
+    18u32,
+    8u32,
+    26u32,
+    1u32,
+    27u32,
+    2u32,
+    29u32,
+    4u32
+  ]
+  for (i in 0u64 until sp.len) { spans.push(sp[i]) }
+  rowPutSpans(r, spans)
+  t.check(out, "row: int4", r.int4(0u64) == 7i32 && r.ok())
+  t.check(out, "row: int8 takes int4", r.int8(0u64) == 7i64 && r.ok())
+  t.check(out, "row: int8", r.int8(1u64) == -5i64 && r.ok())
+  t.check(out, "row: int2 widens", r.int8(9u64) == -3i64 && r.int4(9u64) == -3i32 && r.ok())
+  t.check(out, "row: text", r.text(3u64) == "ab" && r.ok())
+  t.check(out, "row: jsonb without its version byte", r.text(5u64) == "{}" && r.ok())
+  t.check(out, "row: float8", r.float8(7u64) == 2.5f64 && r.ok())
+  t.check(
+    out,
+    "row: float4 widens",
+    r.float8(10u64) == 0.5f64 && r.float4(10u64) == 0.5f32 && r.ok()
+  )
+  t.check(out, "row: bool", r.bool(8u64) && r.ok())
+  t.check(
+    out,
+    "row: NULL by OrNull",
+    r.textOrNull(2u64) == null && r.bytesOrNull(2u64) == null && r.ok()
+  )
+  t.check(
+    out,
+    "row: a value by OrNull",
+    r.int8OrNull(1u64) == -5i64 && r.int4OrNull(0u64) == 7i32 &&
+      (r.textOrNull(3u64) ?: "") == "ab" && r.ok()
+  )
+  t.check(
+    out,
+    "row: bytes of any type",
+    same(r.bytes(4u64), b"a") && same(r.bytes(1u64), x"fffffffffffffffb") && r.ok()
+  )
+  var lent = 0u64
+  r.lend(3u64) { b -> lent = lent + b.len }
+  r.lend(2u64) { b -> lent = lent + 100u64 }
+  r.lend(99u64) { b -> lent = lent + 1000u64 }
+  t.check(
+    out,
+    "row: lend gives the bytes, not for NULL or a column that is not there",
+    lent == 2u64
+  )
+  rowForget(r)
+  t.check(out, "row: column by name", r.column(b"h") == 7u64 && r.ok())
+  // each misfit marks the row, with a message that has no value
+  r.int8(2u64)
+  t.check(out, "row: NULL by int8", !r.ok() && has(rowWhy(r), b"NULL") && rowBadAt(r) == 1u64)
+  rowForget(r)
+  t.check(out, "row: forgotten", r.ok() && rowWhy(r) == "")
+  r.int8(4u64)
+  t.check(out, "row: numeric by int8", !r.ok() && has(rowWhy(r), b"oid 1700"))
+  rowForget(r)
+  r.text(7u64)
+  t.check(out, "row: float8 by text proposes ::text", !r.ok() && has(rowWhy(r), b"::text"))
+  rowForget(r)
+  r.text(4u64)
+  t.check(
+    out,
+    "row: numeric by text, with bytes that are not a numeric: a misfit that says so",
+    !r.ok() && has(rowWhy(r), b"valid binary value") && has(rowWhy(r), b"1700")
+  )
+  rowForget(r)
+  r.text(6u64)
+  t.check(out, "row: bad UTF-8", !r.ok() && has(rowWhy(r), b"UTF-8"))
+  rowForget(r)
+  r.int8(11u64)
+  t.check(out, "row: a column that is not there", !r.ok() && has(rowWhy(r), b"not there"))
+  rowForget(r)
+  r.float8OrNull(1u64)
+  t.check(out, "row: int8 by float8OrNull", !r.ok())
+  rowForget(r)
+  r.column(b"d")
+  t.check(out, "row: two columns of one name", !r.ok())
+  rowForget(r)
+  r.column(b"zz")
+  t.check(out, "row: no column of that name", !r.ok())
+  rowForget(r)
+  r.int4(1u64)
+  t.check(out, "row: int4 does not narrow", !r.ok())
+  rowForget(r)
+  r.int8(0u64)
+  r.int8(2u64)
+  t.check(out, "row: the first misfit stays", rowBadAt(r) == 1u64 || rowBadAt(r) == 0u64)
+  rowNone(r)
+  rowForget(r)
+  r.int8(0u64)
+  t.check(out, "row: no row, no value", !r.ok() && has(rowWhy(r), b"no row"))
+}
+
+fun partsFixes(out: &mut Out, t: &mut Tally) {
+  // A2 clear() forgets the marks of floats
+  val cl = params().float8(1.5f64).int8(2i64).clear()
+  t.check(
+    out,
+    "params: clear() forgets the marks of floats",
+    parCount(cl) == 0u64 && parFloats(cl).len == 0u64 && parSize(cl) == 0u64
+  )
+  // the text of the server: C1 controls, direction marks, a whole sequence only
+  t.check(out, "tame: a C1 control", tame(b"a\xc2\x9bb", 0u64, 4u64) == "a?b")
+  t.check(
+    out,
+    "tame: U+202E and U+200F",
+    tame(b"a\xe2\x80\xaeb\xe2\x80\x8fc", 0u64, 9u64) == "a?b?c"
+  )
+  t.check(out, "tame: U+2066", tame(b"\xe2\x81\xa6x", 0u64, 4u64) == "?x")
+  t.check(out, "tame: other text stays", tame(b"caf\xc3\xa9 \xe2\x80\x94", 0u64, 9u64) == "café —")
+  t.check(out, "tame: a sequence cut at the end", tame(b"a\xc2", 0u64, 2u64) == "?")
+  // two iteration counts are none
+  t.check(out, "iterationsOf: two counts", iterationsOf(b"r=a,s=b,i=1000000,i=4096") == 0u64)
+  t.check(out, "iterationsOf: one, not last", iterationsOf(b"r=a,i=4096,s=b") == 4096u64)
+  t.check(out, "iterationsOf: an e= message", iterationsOf(b"e=other-error") == 0u64)
+  t.check(out, "iterationsOf: an empty count", iterationsOf(b"r=a,s=b,i=") == 0u64)
+  // types a float may be given
+  t.check(
+    out,
+    "floatFits: numbers",
+    floatFits(700u64) && floatFits(701u64) && floatFits(1700u64) && floatFits(23u64) &&
+      floatFits(20u64) && floatFits(21u64)
+  )
+  t.check(
+    out,
+    "floatFits: text, bytea, name, unknown, uuid, date",
+    !floatFits(25u64) && !floatFits(17u64) && !floatFits(19u64) && !floatFits(705u64) &&
+      !floatFits(2950u64) && !floatFits(1082u64) && !floatFits(0u64)
+  )
+  // COMMIT answered by ROLLBACK
+  t.check(
+    out,
+    "rollbackWord: ROLLBACK and ABORT, any case, after what the server skips",
+    rollbackWord(b"ROLLBACK") && rollbackWord(b" abort;") && rollbackWord(b"/* x */ ROLLBACK") &&
+      rollbackWord(b"-- x\nrollback and chain") && rollbackWord(b"Rollback\x0c") &&
+      !rollbackWord(b"COMMIT") && !rollbackWord(b"END") && !rollbackWord(b"ROLLBACKS") &&
+      !rollbackWord(b"ABORTED") && !rollbackWord(b"PREPARE TRANSACTION 'x'") && !rollbackWord(b"")
+  )
+  t.check(
+    out,
+    "statementAt skips white space of six kinds, ; and both kinds of comment",
+    statementAt(b"COMMIT") == 0u64 && statementAt(b" \t\n\r\x0b\x0cX") == 6u64 &&
+      statementAt(b";; ;X") == 4u64 && statementAt(b"-- a\nX") == 5u64 &&
+      statementAt(b"-- a\rX") == 5u64 && statementAt(b"/* a */X") == 7u64 &&
+      statementAt(b"/* a /* b */ c */X") == 17u64 && statementAt(b"/**/X") == 4u64 &&
+      statementAt(b"/* a */ -- b\n ; /* c */ X") == 24u64
+  )
+  t.check(
+    out,
+    "an unterminated comment, a lone slash or dash and the empty text end at the end",
+    statementAt(b"/* a") == 4u64 && statementAt(b"/* /* */") == 8u64 &&
+      statementAt(b"-- a") == 4u64 &&
+      statementAt(b"/") == 0u64 && statementAt(b"-") == 0u64 && statementAt(b"/*") == 2u64 &&
+      statementAt(b"") == 0u64 && !firstWord(b"/* COMMIT", b"COMMIT") &&
+      !firstWord(b"-- COMMIT", b"COMMIT")
+  )
+  t.check(
+    out,
+    "firstWord finds the word behind a comment, not one inside it",
+    firstWord(b"/* save */ COMMIT", b"COMMIT") && firstWord(b";COMMIT", b"COMMIT") &&
+      firstWord(b"COMMIT/**/WORK", b"COMMIT") && firstWord(b"COMMIT--x", b"COMMIT") &&
+      !firstWord(b"/* COMMIT */ SELECT 1", b"COMMIT") && !firstWord(b"/* a */ COMMITTED", b"COMMIT")
+  )
+  t.check(
+    out,
+    "abortedBy",
+    abortedBy(true, true) && !abortedBy(true, false) && !abortedBy(false, true)
+  )
+  // rows
+  t.check(
+    out,
+    "rowsHeld: two at least",
+    rowsHeld(0u64) == 64u64 && rowsHeld(5u64) == 64u64 && rowsHeld(2049u64) == 2u64 &&
+      rowsHeld(65535u64) == 2u64 && rowsHeld(1000u64) == 4u64
+  )
+  // the counter of misfits, and lend
+  var r = rowNew(64u64)
+  var types = Buf<U32>()
+  types.push(25u32)
+  var names = Buf<Bytes>()
+  val nm = b"a"
+  names.push(nm.toBuf())
+  rowShape(r, types, names)
+  var spans = Buf<U32>()
+  spans.push(0u32)
+  spans.push(0xFFFFFFFFu32)
+  rowPutSpans(r, spans)
+  t.check(out, "row: no misfit yet", rowMisses(r) == 0u64 && r.ok())
+  r.int8(0u64)
+  rowForget(r)
+  r.int8(0u64)
+  t.check(out, "row: a misfit after forgetting is counted", rowMisses(r) == 2u64 && !r.ok())
+  var called = 0u64
+  r.lend(0u64) { b -> called = called + 1u64 }
+  t.check(out, "row: lend of NULL is no call and no misfit", called == 0u64 && rowMisses(r) == 2u64)
+  r.lend(3u64) { b -> called = called + 1u64 }
+  t.check(
+    out,
+    "row: lend of a column that is not there is a misfit",
+    called == 0u64 && rowMisses(r) == 3u64
+  )
+  val z = r.int8OrNull(0u64)
+  t.check(
+    out,
+    "row: int8OrNull of a NULL text column is a misfit",
+    z == null && rowMisses(r) == 4u64
+  )
+  // The last column number: no trap in any getter, lend or column
+  val big = 0xFFFF_FFFF_FFFF_FFFFu64
+  rowForget(r)
+  val before = rowMisses(r)
+  r.int4(big)
+  r.int8(big)
+  r.bool(big)
+  r.float4(big)
+  r.float8(big)
+  r.text(big)
+  r.bytes(big)
+  r.int4OrNull(big)
+  r.int8OrNull(big)
+  r.boolOrNull(big)
+  r.float4OrNull(big)
+  r.float8OrNull(big)
+  r.textOrNull(big)
+  r.bytesOrNull(big)
+  r.lend(big) { b -> called = called + 1u64 }
+  t.check(
+    out,
+    "column 2^64-1: every getter is a misfit, none traps",
+    rowMisses(r) == before + 15u64 && !r.ok() && rowBadAt(r) == 1u64 && called == 0u64
+  )
+  rowForget(r)
+  r.int8(big - 1u64)
+  t.check(out, "column 2^64-2 is a misfit too", !r.ok())
+  // A copy of the row counts into the same total, and a plain count of its own
+  rowForget(r)
+  val total0 = rowTotal(r)
+  val own0 = rowMisses(r)
+  var c = r.share()
+  c.int8(0u64)
+  t.check(
+    out,
+    "a misfit of a copy of the row is in the total of the original, not in its own count",
+    rowTotal(r) == total0 + 1u64 && rowMisses(r) == own0 && rowMisses(c) == own0 + 1u64
+  )
+  r.int8(0u64)
+  t.check(
+    out,
+    "and the other way",
+    rowTotal(c) == total0 + 2u64 && rowMisses(c) == own0 + 1u64
+  )
+  // The words that end a transaction, and when a COMMIT counts as sent
+  t.check(
+    out,
+    "endsTx: the statements that end a transaction, in any spelling",
+    endsTx(b"COMMIT") && endsTx(b" commit;") && endsTx(b"END") && endsTx(b"ABORT") &&
+      endsTx(b"ROLLBACK") &&
+      endsTx(b"ROLLBACK AND CHAIN") && endsTx(b"COMMIT AND CHAIN") &&
+      endsTx(b"/* c */ rollback work") &&
+      endsTx(b"-- x\nROLLBACK TRANSACTION AND NO CHAIN") && endsTx(b"PREPARE TRANSACTION 'x'") &&
+      endsTx(b"COMMIT/**/WORK")
+  )
+  t.check(
+    out,
+    "endsTx: ROLLBACK TO and everything else is not an end",
+    !endsTx(b"ROLLBACK TO s") && !endsTx(b"rollback to savepoint s") &&
+      !endsTx(b"ROLLBACK WORK TO SAVEPOINT s") &&
+      !endsTx(b"ROLLBACK TRANSACTION TO s") && !endsTx(b"/* c */ ROLLBACK TO s") &&
+      !endsTx(b"ROLLBACK -- c\n TO s") && !endsTx(b"SELECT 1") && !endsTx(b"ENDED") &&
+      !endsTx(b"COMMITTED") &&
+      !endsTx(b"PREPARE x AS SELECT 1") && !endsTx(b"") && !endsTx(b"SAVEPOINT s") &&
+      !endsTx(b"RELEASE s") &&
+      !endsTx(b"ROLLBACKS") && !endsTx(b"ROLLBACK_TO")
+  )
+  t.check(
+    out,
+    "wordAt: a word, where it ends, not the start of a longer one",
+    wordAt(b"  TO x", 2u64, b"TO") == 4u64 && wordAt(b"TOO", 0u64, b"TO") == NO_WORD &&
+      wordAt(b"to", 0u64, b"TO") == 2u64 &&
+      wordAt(b"T", 0u64, b"TO") == NO_WORD && wordAt(b"TO", 5u64, b"TO") == NO_WORD &&
+      wordAt(b"", 0u64, b"TO") == NO_WORD
+  )
+  t.check(
+    out,
+    "executeSent: a COMMIT with one byte out has been sent; another statement needs its Execute whole",
+    executeSent(true, 100u64, 1u64) && !executeSent(true, 100u64, 0u64) &&
+      executeSent(false, 100u64, 95u64) &&
+      !executeSent(false, 100u64, 94u64) && !executeSent(false, 3u64, 3u64) &&
+      executeSent(true, 0u64, 1u64)
+  )
+  // The codes that are retryable: 40001 and 40P01, a statement the server reported, and nothing else
+  val serial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val dead = PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val lockout = PgError(Fail.Server, "55P03", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val dup = PgError(Fail.Server, "23505", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val cancelled = PgError(Fail.Server, "57014", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val ranSerial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, true)
+  val noCode = PgError(Fail.Closed, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+  t.check(
+    out,
+    "isRetryable: 40001 and 40P01 that cannot have run, and nothing else (not a lock timeout, not a cancel)",
+    serial.isRetryable() && dead.isRetryable() && !lockout.isRetryable() && !dup.isRetryable() &&
+      !cancelled.isRetryable() && !ranSerial.isRetryable() && !noCode.isRetryable()
+  )
+  // The cache table, without I/O
+  var ca = cacheNew()
+  ca.n = 3u64
+  val t20 = [20u32]
+  val t23 = [23u32]
+  val k1 = cacheKey(b"SELECT 1", t20)
+  val k2 = cacheKey(b"SELECT 1", t23)
+  val k3 = cacheKey(b"SELECT 2", t20)
+  val k4 = cacheKey(b"SELECT 4", t20)
+  t.check(
+    out,
+    "cacheKey: the text and the types make the key; another type is another key",
+    k1 != k2 && k1 != k3 && k1 == cacheKey(b"SELECT 1", t20)
+  )
+  t.check(out, "cacheHash: the same bytes the same hash, other bytes another, the mask is applied", cacheHash(
+    k1,
+    0xFFFF_FFFF_FFFF_FFFFu64
+  ) == cacheHash(k1, 0xFFFF_FFFF_FFFF_FFFFu64) &&
+      cacheHash(k1, 0xFFFF_FFFF_FFFF_FFFFu64) != cacheHash(k2, 0xFFFF_FFFF_FFFF_FFFFu64) &&
+      cacheHash(k1, 0u64) == 0u64)
+  t.check(
+    out,
+    "seenBefore: the first use is not, the second is",
+    !ca.seenBefore(5u64) && ca.seenBefore(5u64) && !ca.seenBefore(6u64)
+  )
+  ca.insert(1u64, k1, b"ca_1", false)
+  ca.insert(1u64, k2, b"ca_2", false)
+  t.check(
+    out,
+    "find: the bytes decide, not the hash (two keys with the hash 1)",
+    ca.find(1u64, k1) == 0u64 && ca.find(1u64, k2) == 1u64 && ca.find(1u64, k3) == NONE &&
+      ca.find(2u64, k1) == NONE
+  )
+  ca.touch(0u64)
+  ca.insert(3u64, k3, b"ca_3", false)
+  t.check(
+    out,
+    "room: at the limit the least recently used goes (not the one touched), and its Close is owed",
+    ca.room(k1.len) && ca.hashes.len == 2u64 && ca.closing.len == 1u64 && ca.closing[0] == b"ca_2"
+  )
+  ca.insert(4u64, k4, b"ca_4", true)
+  t.check(
+    out,
+    "a pinned entry is never evicted",
+    ca.hashes.len == 3u64 && ca.room(5u64) && ca.find(4u64, k4) != NONE
+  )
+  ca.closed(1u64)
+  t.check(
+    out,
+    "closed: the Closes the server answered leave the list",
+    ca.closing.len == 1u64 && ca.closing[0] == b"ca_1"
+  )
+  var d = cacheNew()
+  d.n = 1u64
+  d.prefix = b"0123456789abcdef"
+  t.check(
+    out,
+    "fresh: c, the prefix, _, a counter",
+    d.fresh() == b"c0123456789abcdef_1" && d.fresh() == b"c0123456789abcdef_2"
+  )
+  d.insert(9u64, k1, b"x", false)
+  d.clear()
+  t.check(
+    out,
+    "clear: DISCARD ALL leaves nothing, not even a Close",
+    d.hashes.len == 0u64 && d.closing.len == 0u64 && d.bytes == 0u64
+  )
+  t.check(out, "cacheAllowed: asked, capped by the pooler, off in transaction mode with 0, never above 4,096",
+    cacheAllowed(8u64, false, false, 0u64) == 8u64 && cacheAllowed(8u64, true, true, 0u64) ==
+      0u64 && cacheAllowed(8u64, true, true, 2u64) == 2u64 &&
+      cacheAllowed(
+        8u64,
+        false,
+        true,
+        100u64
+      ) == 8u64 && cacheAllowed(100000u64, false, false, 0u64) == 4096u64 &&
+      cacheAllowed(0u64, false, false, 0u64) == 0u64)
+  var cr = coreNew(1048576u64, 30000u64)
+  cr.asked = 8u64
+  cr.cache.n = 8u64
+  cr.notePooler(b"pgbouncer.pool_mode", b"transaction")
+  cr.notePooler(b"pgbouncer.max_prepared_statements", b"0")
+  t.check(out, "notePooler: transaction mode with 0 turns the cache off", cr.cache.n == 0u64)
+  cr.notePooler(b"pgbouncer.max_prepared_statements", b"3")
+  t.check(out, "notePooler: and a later announcement of 3 allows 3", cr.cache.n == 3u64)
+  cr.notePooler(b"server_version", b"17")
+  t.check(out, "notePooler: another parameter changes nothing", cr.cache.n == 3u64)
+  // the ring of the facts of the statements that are out: a series of more statements than the window has a ring of WINDOW places, and serExecuted() counts the statements whose Execute has left
+  // among the last `ring` ones (older ones are taken as executed: they are answered). WINDOW statements are built, the Execute of a quarter of them has left whole.
+  var qa = qaNew()
+  for (i in 0u64 until WINDOW + 84u64) { qa.addOne(b"SELECT 1", params()) }
+  var cs = coreNew(1048576u64, 30000u64)
+  cs.ser = serMake(2u64, qa, false, false, 0u64, 0u64)
+  t.check(
+    out,
+    "serMake: the ring of a series of more statements than the window is the window",
+    cs.ser.ring == WINDOW
+  )
+  cs.ser.sent = WINDOW
+  for (i in 0u64 until WINDOW) { cs.ser.execEnd[i % cs.ser.ring] = 100u64 * (i + 1u64) }
+  cs.ser.base = 0u64
+  cs.pushed = 100u64 * (WINDOW / 4u64)
+  t.check(
+    out,
+    "serExecuted: a quarter of the statements of the window whose Execute has left are counted as that many",
+    cs.serExecuted() == WINDOW / 4u64
+  )
+  var cq = coreNew(1048576u64, 30000u64)
+  var qb = qaNew()
+  for (i in 0u64 until 5u64) { qb.addOne(b"SELECT 1", params()) }
+  cq.ser = serMake(1u64, qb, false, false, 0u64, 0u64)
+  t.check(out, "serMake: a series of 5 statements has a ring of 5", cq.ser.ring == 5u64)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var t = Tally(0u64, 0u64)
+  partsOptions(out, t)
+  partsParams(out, t)
+  partsRules(out, t)
+  partsErrors(out, t)
+  partsRows(out, t)
+  partsFixes(out, t)
+  out.println("${t.pass} passed, ${t.fail} failed")
+  if (t.fail > 0u64) { 1u8 } else { 0u8 }
+}

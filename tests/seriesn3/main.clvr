@@ -1,0 +1,281 @@
+package seriesn3
+
+// single cases against the real server (max_prepared_transactions is on)
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, ms: U64, max: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(ms).maxMessage(max),
+    b""
+  )
+partial fun rows(ck: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  var n = -1i64
+  if (ck.one(net, clock, b"SELECT count(*) FROM su", params())) { n = ck.int8(0u64) }
+  n
+}
+data Rd(val n: U64, val fails: U64, val ran: Bool, val place: U64, val words: String, val fin: Bool)
+fun readAll(db: &mut Pg, net: &mut Net, clock: &mut Clock): Rd {
+  var r = Rd(0u64, 0u64, false, 999u64, "", false)
+  for (k in 0u64 until 1000u64) {
+    if (!db.nextResult(net, clock)) { break }
+    r.n = r.n + 1u64
+    for (j in 0u64 until 100000u64) { if (!db.next(net, clock)) { break } }
+    if (!db.endResult(net, clock)) {
+      val e = db.err()
+      r.fails = r.fails + 1u64
+      r.place = e.query
+      r.words = e.describe()
+      if (e.mayHaveRun) { r.ran = true }
+    }
+  }
+  r.fin = db.finish(net, clock)
+  if (!r.fin) {
+    val e = db.err()
+    r.fails = r.fails + 1u64
+    r.words = e.describe()
+    if (e.mayHaveRun) { r.ran = true }
+  }
+  r
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val big = 0x1000_0000u64
+  var ck = open(net, rng, clock, port, 9000u64, big)
+  ck.exec(net, clock, b"CREATE TABLE su (a int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE PROCEDURE pcommit(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO su VALUES (i); COMMIT; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+
+  // A: scripts in transaction() whose statements run behind a ROLLBACK; 3: the batch as a control
+  for (how in 0u64 until 5u64) {
+    ck.exec(net, clock, b"TRUNCATE su", params())
+    var db = open(net, rng, clock, port, 9000u64, big)
+    val r = db.transaction(net, clock) { tx, n, c ->
+        if (how == 0u64) {
+          tx.script(n, c, b"ROLLBACK; INSERT INTO su VALUES (5)")
+        } else if (how == 1u64) {
+          tx.script(n, c, b"ROLLBACK; INSERT INTO su VALUES (5); COMMIT; SELECT 1/0")
+        } else if (how == 2u64) {
+          tx.script(
+            n,
+            c,
+            b"ROLLBACK; CREATE TABLE made_by_script (a int8); INSERT INTO su VALUES (5)"
+          )
+        } else {
+          var q = queries()
+          q.add(if (how == 3u64) { b"ROLLBACK" } else { b"ROLLBACK -- AND CHAIN" }, params())
+          q.add(b"INSERT INTO su VALUES (5)", params())
+          tx.batch(n, c, q)
+        }
+      readAll(tx, n, c)
+      true
+    }
+    val e = db.err()
+    val left = rows(ck, net, clock)
+    t.want(
+      out,
+      "A/$how statements behind a ROLLBACK in transaction() (0 to 2 scripts, 3 batch, 4 batch with a comment)",
+      !r && (left == 0i64 || e.mayHaveRun),
+      "returned $r, ${left} rows, mayHaveRun ${e.mayHaveRun}; ${e.describe()}"
+    )
+    db.close(net)
+  }
+  // B: the block returns false and leaves a pipeline [INSERT, COMMIT] unread: rows are kept, transaction() must say so
+  for (how in 0u64 until 3u64) {
+    ck.exec(net, clock, b"TRUNCATE su", params())
+    var db = open(net, rng, clock, port, 9000u64, big)
+    val r = db.transaction(net, clock) { tx, n, c ->
+        var q = queries()
+      q.add(b"INSERT INTO su VALUES (1)", params())
+      q.add(b"COMMIT", params())
+      if (how == 0u64) { tx.pipeline(
+        n,
+        c,
+        q
+      ) } else if (how == 1u64) { tx.batch(
+        n,
+        c,
+        q
+      ) } else { tx.script(n, c, b"INSERT INTO su VALUES (1); COMMIT") }
+      false
+    }
+    val e = db.err()
+    val left = rows(ck, net, clock)
+    t.want(
+      out,
+      "B/$how block returns false with [INSERT, COMMIT] unread",
+      !r && left == 1i64 && e.mayHaveRun,
+      "returned $r, ${left} rows, mayHaveRun ${e.mayHaveRun}; ${e.describe()}"
+    )
+    db.close(net)
+  }
+  // C: ROLLBACK PREPARED has an effect; finish() speaks for the whole series
+  for (how in 0u64 until 2u64) {
+    ck.exec(net, clock, b"BEGIN", params())
+    ck.exec(net, clock, b"INSERT INTO su VALUES (77)", params())
+    ck.exec(net, clock, b"PREPARE TRANSACTION 'p1'", params())
+    var db = open(net, rng, clock, port, 9000u64, big)
+    var q = queries()
+    // how 0: the failure comes behind the ROLLBACK PREPARED; how 1: before it (nothing but the statement itself says that something was kept)
+    if (how == 0u64) {
+      q.add(b"ROLLBACK PREPARED 'p1'", params())
+      q.add(b"SELECT 1/0", params())
+    } else {
+      q.add(b"SELECT 1/0", params())
+      q.add(b"ROLLBACK PREPARED 'p1'", params())
+    }
+    db.pipeline(net, clock, q)
+    val f = db.finish(net, clock)
+    val e = db.err()
+    ck.one(net, clock, b"SELECT count(*) FROM pg_prepared_xacts", params())
+    val left = ck.int8(0u64)
+    t.want(
+      out,
+      "C/$how pipeline [ROLLBACK PREPARED, SELECT 1/0] (how 0) or [SELECT 1/0, ROLLBACK PREPARED] (how 1), finish()",
+      !f && (left == 1i64 || e.mayHaveRun),
+      "prepared left $left, mayHaveRun ${e.mayHaveRun}; ${e.describe()}; setup ${ck.ok()}"
+    )
+    db.close(net)
+    ck.exec(net, clock, b"ROLLBACK PREPARED 'p1'", params())
+    ck.err()
+  }
+  // D: timeoutOnce() for a script after begin()
+  for (how in 0u64 until 2u64) {
+    var db = open(net, rng, clock, port, 9000u64, big)
+    if (how == 1u64) { db.begin() }
+    db.timeoutOnce(400u64)
+    db.script(net, clock, b"SELECT pg_sleep(2)")
+    val r = db.finish(net, clock)
+    val e = db.err()
+    t.want(
+      out,
+      "D/$how timeoutOnce(400) and a script of 2 s (1: after begin())",
+      !r && e.kind == Fail.Timeout,
+      "finish $r; ${e.describe()}"
+    )
+    db.close(net)
+  }
+  // E: a float taken as text whose result has many rows, at the head of a batch of 100
+  ck.exec(net, clock, b"TRUNCATE su", params())
+  var de = open(net, rng, clock, port, 9000u64, big)
+  var qe = queries()
+  qe.add(b"SELECT upper($1), repeat('x', 1000) FROM generate_series(1, 3000)", params().float8(1.5))
+  for (i in 1u64 until 100u64) { qe.add(
+    b"INSERT INTO su VALUES ($1)",
+    params().int8(i.checkedI64())
+  ) }
+  de.batch(net, clock, qe)
+  val re = readAll(de, net, clock)
+  val le = rows(ck, net, clock)
+  t.want(
+    out,
+    "E a refused float with 3000 rows at place 0 of a batch of 100",
+    le == 99i64 && re.n == 100u64 && re.fails == 1u64,
+    "${le} rows, ${re.n} results, ${re.fails} failures; ${re.words}"
+  )
+  de.close(net)
+  // F: 60 statements with a parameter of 30 KB and an answer of 900 KB, maxMessage 1 MB; pipeline and batch
+  var pad = Bytes.zeros(30000u64)
+  for (how in 0u64 until 2u64) {
+    var df = open(net, rng, clock, port, 60000u64, 1048576u64)
+    var qf = queries()
+    for (i in 0u64 until 60u64) { qf.add(
+      b"SELECT repeat('x', 900) FROM generate_series(1, 1000) WHERE length($1) > 0",
+      params().bytea(pad)
+    ) }
+    if (how == 0u64) { df.pipeline(net, clock, qf) } else { df.batch(net, clock, qf) }
+    val rf = readAll(df, net, clock)
+    t.want(
+      out,
+      "F/$how 60 statements of 30 KB with answers of 900 KB, maxMessage 1 MB",
+      rf.n == 60u64 && rf.fails == 0u64 && rf.fin,
+      "${rf.n} results, ${rf.fails} failures; ${rf.words}"
+    )
+    df.close(net)
+  }
+  // G: finish() after a way out that dropped the series
+  for (how in 0u64 until 3u64) {
+    var db = open(net, rng, clock, port, 9000u64, big)
+    db.begin()
+    if (how == 2u64) {
+      db.script(net, clock, b"SELECT 1/0")
+    } else {
+      var q = queries()
+      q.add(b"SELECT 1/0", params())
+      q.add(b"SELECT 1", params())
+      if (how == 0u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+    }
+    val rb = db.rollback(net, clock)
+    val e0 = db.err()
+    val f = db.finish(net, clock)
+    val e = db.err()
+    t.want(
+      out,
+      "G/$how rollback() with a failing series unread, then finish()",
+      rb && !f,
+      "rollback $rb (${e0.describe()}), finish $f (${e.describe()}), alive ${db.alive()}"
+    )
+    db.close(net)
+  }
+  // H: the session is killed in a batch after all statements but before the Sync is through (a deferred trigger that kills it); seen, then finish()
+  ck.exec(net, clock, b"CREATE TABLE kd (a int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION kf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NULL; END'",
+    params()
+  )
+  ck.exec(
+    net,
+    clock,
+    b"CREATE CONSTRAINT TRIGGER kt AFTER INSERT ON kd DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kf()",
+    params()
+  )
+  for (how in 0u64 until 2u64) {
+    ck.exec(net, clock, b"TRUNCATE su", params())
+    var db = open(net, rng, clock, port, 9000u64, big)
+    var q = queries()
+    q.add(b"INSERT INTO su VALUES (1)", params())
+    q.add(b"INSERT INTO kd VALUES (1)", params())
+    if (how == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val rd = readAll(db, net, clock)
+    val f2 = db.finish(net, clock)
+    val e2 = db.err()
+    val left = rows(ck, net, clock)
+    t.want(
+      out,
+      "H/$how the session dies at the Sync, the failure is seen, then finish()",
+      !rd.fin && !f2,
+      "results ${rd.n}, failures ${rd.fails} at ${rd.place} (${rd.words}), finish ${rd.fin}, again $f2 (${e2.describe()}), ${left} rows"
+    )
+    db.close(net)
+    db.err()
+  }
+  ck.close(net)
+  out.println("seriesn3: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

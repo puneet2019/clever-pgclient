@@ -1,0 +1,116 @@
+package seriesnu
+
+// Natural reading loops over a pipeline [a statement that fails with 40001, INSERT], outside a transaction. The row is kept; what does the last failure say?
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+// The session of the case is gone before anything is judged or cleaned (a session that goes on after close() can commit after the oracle has looked, or leave its locks): wait for it, 10 s, else the case is wrong
+fun gone(ck: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(5000u64)
+  var ck = pgConnect(net, rng, clock, o, b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS nu (a int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE FUNCTION f40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var bad = 0u64
+  for (kind in 1u64 until 4u64) {
+    for (order in 0u64 until 2u64) {
+      for (way in 0u64 until 7u64) {
+        ck.exec(net, clock, b"TRUNCATE nu", params())
+        var db = pgConnect(net, rng, clock, o, b"")
+        var q = queries()
+        if (order == 1u64) { q.add(b"INSERT INTO nu VALUES (1)", params()) }
+        q.add(b"SELECT f40001()", params())
+        if (order == 0u64) { q.add(b"INSERT INTO nu VALUES (1)", params()) }
+        if (kind == 1u64) { db.batch(
+          net,
+          clock,
+          q
+        ) } else if (kind == 2u64) { db.pipeline(net, clock, q) } else {
+          db.script(
+            net,
+            clock,
+            if (order == 1u64) { b"INSERT INTO nu VALUES (1); SELECT f40001()" } else { b"SELECT f40001(); INSERT INTO nu VALUES (1)" }
+          )
+        }
+        var name = "finish()"
+        var last = false
+        if (way == 0u64) { last = db.finish(net, clock) } else {
+          if (way < 4u64) {
+            // the loop that one writes: every result, rows read with next()
+            while (db.nextResult(net, clock)) {
+              while (db.next(net, clock)) {}
+              db.endResult(net, clock)
+            }
+          }
+          if (way == 1u64) {
+            name = "loop of nextResult/next/endResult, then finish()"
+            last = db.finish(net, clock)
+          } else if (way == 2u64) {
+            name = "the loop, then rollback()"
+            last = db.rollback(net, clock)
+          } else if (way == 3u64) {
+            name = "the loop alone, then err()"
+          } else if (way == 4u64) {
+            name = "rollback() at once"
+            last = db.rollback(net, clock)
+          } else if (way == 5u64) {
+            name = "one result, endResult(), rollback()"
+            db.nextResult(net, clock)
+            db.endResult(net, clock)
+            last = db.rollback(net, clock)
+          } else {
+            name = "one result, next() false, then exec()"
+            db.nextResult(net, clock)
+            db.next(net, clock)
+            last = db.exec(net, clock, b"SELECT 1", params())
+          }
+        }
+        val e = db.err()
+        val fin2 = db.finish(net, clock)
+        val e2 = db.err()
+        db.close(net)
+        db.err()
+        if (!gone(
+          ck,
+          net,
+          clock
+        )) { out.println("WRONG: the session of the case is still there after 10 s"); return 1u8 }
+        ck.one(net, clock, b"SELECT count(*) FROM nu", params())
+        val rows = ck.int8(0u64)
+        val hid = rows > 0i64 && e.failed() && !e.mayHaveRun
+        if (hid) { bad = bad + 1u64 }
+        val w = if (hid) { "HIDDEN" } else { "ok" }
+        out.println("$w kind $kind order $order $name: $last, ${e.sqlstate.share()} mayHaveRun ${e.mayHaveRun} isRetryable ${e.isRetryable()}, rows $rows; a finish() after err(): $fin2 mayHaveRun ${e2.mayHaveRun}")
+      }
+    }
+  }
+  out.println("42 cases, HIDDEN $bad")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

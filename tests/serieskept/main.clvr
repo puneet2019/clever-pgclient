@@ -1,0 +1,353 @@
+package serieskept
+
+// mayHaveRun by enumeration. The alphabet: SELECT 1, SELECT 1/0, INSERT, INSERT duplicate, BEGIN, COMMIT, ROLLBACK, COMMIT AND CHAIN, ROLLBACK AND CHAIN, SAVEPOINT a,
+// ROLLBACK TO a; every series of length 1 to 3 (length 3: every 11th, or all with SK_ALL=1); batch, pipeline and script; the contexts: none, begin(), transaction{} without and with an exec() before; the ways
+// out: finish(), nextResult() to the end, rollback(), the end of the block with true after finish(), with true without reading, with false. The oracle is a second connection that reads the table.
+//   `serieskept run`   no cut
+//   `serieskept cut PORT`   the connection goes through tests/kill/cut.pl and is cut behind the K-th whole message to the server (a) or to the client (b), K = 1 to 16 and 1 to 12, context none, finish()
+// WRONG: a row is there and the last word says failure with mayHaveRun false (HIDDEN); a series that worked is missing its rows (MISSING). NEEDLESS: mayHaveRun true with nothing kept: counted and printed for
+// each kind; in the exact region (inside begin() or transaction(), a batch or pipeline of statements that do not end or begin a transaction; and a batch of plain statements that the server failed, outside a transaction or after begin()) there must be none; the others are the ones that the README names
+// (a pipeline statement outside a transaction commits by itself, the implicit transaction of a batch or script commits, any COMMIT, a failed script).
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun text(sym: U64, pos: U64, tbl: &String): String =
+  if (sym == 0u64) { "SELECT 1" } else if (sym == 1u64) { "SELECT 1/0" } else if (sym == 2u64) { "INSERT INTO $tbl VALUES (${pos + 1u64})" } else if (sym == 3u64) { "INSERT INTO $tbl VALUES (0)" } else if (sym == 4u64) {
+    "BEGIN"
+  } else if (sym == 5u64) { "COMMIT" } else if (sym == 6u64) { "ROLLBACK" } else if (sym == 7u64) { "COMMIT AND CHAIN" } else if (sym == 8u64) { "ROLLBACK AND CHAIN" } else if (sym == 9u64) {
+    "SAVEPOINT a"
+  } else { "ROLLBACK TO a" }
+// a symbol that changes nothing outside the work: no BEGIN, COMMIT, ROLLBACK in it
+fun neutral(sym: U64): Bool = sym <= 3u64 || sym >= 9u64
+// good: the INSERTs of a pipeline whose results were read and worked (each committed by itself: the program knows of those rows)
+data Acc(val ran: Bool, val failed: Bool, val good: U64)
+fun start(
+  p: &mut Pg,
+  n: &mut Net,
+  c: &mut Clock,
+  kind: U64,
+  s0: U64,
+  s1: U64,
+  s2: U64,
+  len: U64,
+  tbl: &String
+) {
+  if (kind == 3u64) {
+    var sql = Bytes()
+    for (i in 0u64 until len) {
+      val sym = if (i == 0u64) { s0 } else if (i == 1u64) { s1 } else { s2 }
+      if (i > 0u64) { sql.append(b"; ") }
+      sql.append(text(sym, i, tbl).utf8)
+    }
+    p.script(n, c, sql)
+  } else {
+    var q = queries()
+    for (i in 0u64 until len) {
+      val sym = if (i == 0u64) { s0 } else if (i == 1u64) { s1 } else { s2 }
+      q.add(text(sym, i, tbl).utf8, params())
+    }
+    if (kind == 1u64) { p.batch(n, c, q) } else { p.pipeline(n, c, q) }
+  }
+}
+// the loop that one writes, WITHOUT err() between the results: every result, rows read with next(), endResult()
+// reads k results (rows and all), then stops: the series is still open
+fun readSome(p: &mut Pg, n: &mut Net, c: &mut Clock, k: U64) {
+  for (i in 0u64 until k) {
+    if (!p.nextResult(n, c)) { break }
+    for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+    p.endResult(n, c)
+  }
+}
+fun loopNoErr(p: &mut Pg, n: &mut Net, c: &mut Clock) {
+  for (k in 0u64 until 20u64) {
+    if (!p.nextResult(n, c)) { break }
+    for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+    p.endResult(n, c)
+  }
+}
+// the contexts and ways out of one combination (cb) without a cut: 0 to 11: contexts none and begin() with the ways 0 (finish), 1 (the loop with err()), 2 (rollback), 6 (the loop without err(), finish), 7 (the loop, rollback),
+// 8 (the loop, exec), 10 (close() with the series open); 14 to 21: the contexts transaction{} without and with an exec() before, with the ways 3 (the end with true after finish), 4 (true without reading), 5 (false), 9 (the loop without err(), true)
+// the contexts and ways out of the cuts: (none, begin()) x (finish, the loop without err() and rollback(), close()), transaction{} x (the end true after finish(), the loop without err() and true)
+fun cutCtx(w: U64): U64 = if (w < 3u64) { 0u64 } else if (w < 6u64) { 1u64 } else { 2u64 }
+fun cutWay(w: U64): U64 =
+  if (w == 0u64 || w == 3u64) { 0u64 } else if (w == 1u64 || w == 4u64) { 7u64 } else if (w == 2u64 || w == 5u64) { 10u64 } else if (w == 6u64) { 3u64 } else { 9u64 }
+fun comboCtx(cb: U64): U64 = if (cb < 14u64) { cb / 7u64 } else { 2u64 + (cb - 14u64) / 4u64 }
+fun comboWay(cb: U64): U64 {
+  if (cb < 14u64) {
+    val w = cb % 7u64
+    return if (w < 3u64) { w } else if (w < 6u64) { 3u64 + w } else { 10u64 }
+  }
+  val j = (cb - 14u64) % 4u64
+  if (j == 3u64) { 9u64 } else { 3u64 + j }
+}
+fun readAll(
+  p: &mut Pg,
+  n: &mut Net,
+  c: &mut Clock,
+  acc: &mut Acc,
+  kind: U64,
+  s0: U64,
+  s1: U64,
+  s2: U64
+): Bool {
+  var ok = true
+  for (k in 0u64 until 20u64) {
+    if (!p.nextResult(n, c)) { break }
+    for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+    if (!p.endResult(n, c)) {
+      val e = p.err()
+      ok = false
+      if (e.mayHaveRun) { acc.ran = true }
+    } else {
+      val sym = if (k == 0u64) { s0 } else if (k == 1u64) { s1 } else { s2 }
+      if (kind == 2u64 && sym == 2u64) { acc.good = acc.good + 1u64 }
+    }
+  }
+  p.ok() && ok
+}
+data Stat(
+  val cases: U64,
+  val hidden: U64,
+  val missing: U64,
+  val needless: U64,
+  val exact: U64,
+  val falses: U64
+)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val mode = args.bytes(0u64)
+  val cutPort = num(args.bytes(1u64))
+  val all = num(args.env(b"SK_ALL") ?: b"0") == 1u64
+  val cutting = mode == b"cut"
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(9000u64),
+    b""
+  )
+  // SK_KIND=1, 2 or 3: only that kind, in a table and under an application_name of its own (the kinds run in processes of their own, tests/serieskept.sh); 4: only the directed cases; 0: all, one after the other
+  val kindArg = num(args.env(b"SK_KIND") ?: b"0")
+  val tbl = if (kindArg >= 1u64 && kindArg <= 3u64) { "sk$kindArg" } else { "sk" }
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS sk (id int8 PRIMARY KEY)", params())
+  ck.exec(net, clock, b"INSERT INTO sk VALUES (0) ON CONFLICT DO NOTHING", params())
+  // the processes of the kinds run at once: each has a role of its own, so that the session of a case is found by its role and application_name
+  val user = if (kindArg >= 1u64 && kindArg <= 3u64) { "sk$kindArg" } else { "postgres" }
+  val ctSql = "CREATE TABLE IF NOT EXISTS $tbl (id int8 PRIMARY KEY)"
+  ck.exec(net, clock, ctSql.utf8, params())
+  val ins0 = "INSERT INTO $tbl VALUES (0) ON CONFLICT DO NOTHING"
+  ck.exec(net, clock, ins0.utf8, params())
+  val cntSql = "SELECT count(*) FROM $tbl WHERE id > 0"
+  val delSql = "DELETE FROM $tbl WHERE id > 0"
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var bad = 0u64
+  var printed = 0u64
+  // SK_DIRECTED=1: only the directed cases (a quick run while they are written)
+  val first =
+    if (kindArg >= 1u64 && kindArg <= 3u64) { kindArg } else if (kindArg == 4u64 || num(args.env(b"SK_DIRECTED") ?: b"0") == 1u64) { 4u64 } else { 1u64 }
+  val last = if (kindArg >= 1u64 && kindArg <= 3u64) { kindArg + 1u64 } else { 4u64 }
+  for (kind in first until last) {
+    var st = Stat(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    val kt0 = clock.now()
+    printed = 0u64
+    for (len in 1u64 until 4u64) {
+      var total = 11u64
+      if (len == 2u64) { total = 121u64 }
+      if (len == 3u64) { total = 1331u64 }
+      for (ix in 0u64 until total) {
+        if (len < 3u64 || (all && !cutting) || (!cutting && ix % 11u64 == 5u64) || (cutting && ix % 33u64 == 5u64)) {
+          val s0 = ix % 11u64
+          val s1 = (ix / 11u64) % 11u64
+          val s2 = (ix / 121u64) % 11u64
+          var onlyWork = true
+          var inserts = 0u64
+          var neutralAll = true
+          var plainOnly = true
+          // [.., SELECT 1/0, .., COMMIT] and nothing else: the COMMIT of a failed transaction is answered with the tag ROLLBACK, and nothing was kept
+          var abortedCommit = len >= 2u64 && (if (len == 2u64) { s1 } else { s2 }) == 5u64
+          var sawError = false
+          for (i in 0u64 until len) {
+            val sym = if (i == 0u64) { s0 } else if (i == 1u64) { s1 } else { s2 }
+            if (sym != 0u64 && sym != 2u64) { onlyWork = false }
+            if (sym == 2u64) { inserts = inserts + 1u64 }
+            if (!neutral(sym)) { neutralAll = false }
+            if (sym > 3u64) { plainOnly = false }
+            if (sym == 1u64) { sawError = true }
+            if (i + 1u64 < len && sym != 0u64 && sym != 1u64) { abortedCommit = false }
+          }
+          // the combinations: without a cut 4 contexts x 3 ways; with a cut K = 1 to 16 (a) and 1 to 12 (b), context none, finish()
+          // with a cut: the cut behind each whole message (28) x contexts and ways out: none and begin() with finish(), the loop and rollback(), close(); transaction{} with the end true after finish() and the loop and true
+          val combos = if (cutting) { 224u64 } else { 22u64 }
+          for (cb in 0u64 until combos) {
+            val wi = cb / 28u64
+            val ctx = if (cutting) { cutCtx(wi) } else { comboCtx(cb) }
+            val way = if (cutting) { cutWay(wi) } else { comboWay(cb) }
+            val k = (if (cutting) { cb % 28u64 } else { cb }) + 1u64
+            var app = "sk$kindArg"
+            var port2 = port
+            if (cutting) {
+              app = if (k <= 16u64) { "a$k" } else { "b${k - 16u64}" }
+              port2 = cutPort
+            }
+            var db = pgConnect(
+              net,
+              rng,
+              clock,
+              pgOptions(
+                b"127.0.0.1",
+                user.utf8
+              ).database(b"postgres").port(port2).plaintext().trust().timeout(8000u64).set(
+                b"application_name",
+                app.utf8
+              ),
+              b""
+            )
+            if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+            var acc = Acc(false, false, 0u64)
+            var last = true
+            if (ctx >= 2u64) {
+              last = db.transaction(net, clock) { tx, n, c ->
+                  if (ctx == 3u64) { tx.exec(n, c, b"SELECT 1", params()) }
+                start(tx, n, c, kind, s0, s1, s2, len, tbl)
+                if (way == 4u64) {
+                  true
+                } else if (way == 9u64) {
+                  loopNoErr(tx, n, c)
+                  true
+                } else {
+                  val f = tx.finish(n, c)
+                  if (!f) {
+                    val e = tx.err()
+                    if (e.mayHaveRun) { acc.ran = true }
+                  }
+                  way == 3u64
+                }
+              }
+            } else {
+              if (ctx == 1u64) { db.begin() }
+              start(db, net, clock, kind, s0, s1, s2, len, tbl)
+              if (way == 0u64) {
+                last = db.finish(net, clock)
+              } else if (way == 1u64) {
+                last = readAll(db, net, clock, acc, kind, s0, s1, s2)
+              } else if (way == 6u64) {
+                loopNoErr(db, net, clock)
+                last = db.finish(net, clock)
+              } else if (way == 7u64) {
+                loopNoErr(db, net, clock)
+                last = db.rollback(net, clock)
+              } else if (way == 8u64) {
+                // the call that meets the unseen failure while the series is open is refused (the series goes on: err() has the failure of the statement); the series is led out by the finish() after it, and that speaks for the whole
+                loopNoErr(db, net, clock)
+                last = db.exec(net, clock, b"SELECT 1", params())
+                if (!last) {
+                  db.err()
+                  last = db.finish(net, clock)
+                }
+              } else if (way == 10u64) {
+                // Close() with the series open; without a cut after the loop that stops at an unseen failure (the series is still open then), with a cut at once
+                if (!cutting) { loopNoErr(db, net, clock) }
+                last = db.close(net)
+              } else {
+                last = db.rollback(net, clock)
+              }
+            }
+            val e = db.err()
+            val failed = !last || e.failed()
+            val ran = e.mayHaveRun || acc.ran
+            ck.one(
+              net,
+              clock,
+              b"SELECT coalesce(max(pid), 0)::int8 FROM pg_stat_activity WHERE application_name = $1 AND usename = $2 AND pid <> pg_backend_pid()",
+              params().text(app).text(user)
+            )
+            val pid = ck.int8(0u64)
+            db.close(net)
+            db.err()
+            // the second connection looks only when the first session is gone from pg_stat_activity (by its backend pid)
+            var gone = pid == 0i64
+            for (z in 0u64 until 5000u64) {
+              if (gone) { break }
+              ck.one(
+                net,
+                clock,
+                b"SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
+                params().int8(pid)
+              )
+              if (ck.int8(0u64) == 0i64) { gone = true } else if (z > 2u64) { ck.one(
+                net,
+                clock,
+                b"SELECT pg_sleep(0.0005)",
+                params()
+              ) }
+            }
+            if (!gone) { out.println("WRONG: the session $pid was still in pg_stat_activity after 10 s"); return 1u8 }
+            ck.one(net, clock, cntSql.utf8, params())
+            val rows = ck.int8(0u64)
+            ck.exec(net, clock, delSql.utf8, params())
+            var note = ""
+            st.cases = st.cases + 1u64
+            // the oracle also asks isRetryable(): never true when anything was kept
+            // no call returns false with an EMPTY err(), except nextResult()/next() at the end and transaction() whose block returned false itself (way 5)
+            if (!last && !e.failed() && !(ctx >= 2u64 && way == 5u64) && way != 1u64) {
+              st.hidden = st.hidden + 1u64
+              note = "EMPTY err()"
+            }
+            if (rows > acc.good.checkedI64() && failed && e.isRetryable()) {
+              st.hidden = st.hidden + 1u64
+              note = "RETRYABLE"
+            }
+            if (rows > acc.good.checkedI64() && failed && !ran) {
+              st.hidden = st.hidden + 1u64
+              note = "HIDDEN query ${e.query} step ${e.step}"
+            }
+            if (onlyWork && !failed && !cutting && ((ctx == 0u64 && way <= 1u64) || (ctx >= 2u64 && way == 3u64)) && rows != inserts.checkedI64()) {
+              st.missing = st.missing + 1u64
+              note = "MISSING"
+            }
+            if (failed && ran && rows == 0i64) {
+              st.needless = st.needless + 1u64
+              // the exact region: inside an explicit transaction nothing is kept without a COMMIT; a batch of plain statements that the server failed was undone as a whole
+              if (((ctx == 1u64 || ctx >= 2u64) && kind <= 2u64 && neutralAll && !(cutting && ((ctx >= 2u64 && (way == 3u64 || way == 9u64)) || way == 7u64))) || (kind == 1u64 && !cutting && ctx <= 1u64 && plainOnly && way != 10u64) || (kind == 2u64 && !cutting && ctx >= 1u64 && abortedCommit && sawError && way != 10u64)) {
+                st.exact = st.exact + 1u64
+                note = "NEEDLESS in the exact region"
+              }
+            }
+            if (failed && !ran) { st.falses = st.falses + 1u64 }
+            if (note.len > 0u64 && printed < (if (note.len > 25u64) { 3u64 } else { 10u64 })) {
+              printed = printed + 1u64
+              out.println("$note: kind $kind series ($s0 $s1 $s2) length $len context $ctx way $way cut $cb: last $last, ${e.describe()}, ran $ran, rows $rows")
+            }
+          }
+        }
+      }
+    }
+    val bm = if (cutting) { "cut" } else { "run" }
+    out.println("serieskept $bm kind $kind: ${st.cases} cases, HIDDEN ${st.hidden}, MISSING ${st.missing}, needless ${st.needless} (exact region ${st.exact}), mayHaveRun false ${st.falses} times, ${(clock.now() - kt0) / 1000000000u64} s")
+    bad = bad + st.hidden + st.missing + st.exact
+    if (st.falses < 20u64) {
+      out.println("WRONG kind $kind: mayHaveRun was false only ${st.falses} times: a suite that passes by always saying true")
+      bad = bad + 1u64
+    }
+  }
+  if (kindArg == 0u64 || kindArg == 4u64) { bad = bad + directedAll(
+    out,
+    ck,
+    net,
+    clock,
+    rng,
+    port,
+    cutPort,
+    cutting
+  ) }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

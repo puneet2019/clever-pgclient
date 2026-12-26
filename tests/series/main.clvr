@@ -1,0 +1,590 @@
+package series
+
+// Batches, pipelines and scripts: `series MODE`
+// live    against PostgreSQL 17: results in order, failures at their place, implicit transactions, transactions, big sizes, the limit
+// Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, n: U64, ms: U64): Pg {
+  // the login has a limit of its own (10 s): a stalled machine must not turn a case red; the limit of the case is set after it
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(10000u64).statementCache(n),
+    b""
+  )
+  db.setTimeout(ms)
+  db
+}
+fun say(e: &PgError): String = e.describe()
+
+partial fun count(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, table: &Bytes): I64 {
+  var d = open(net, rng, clock, port, 0u64, 5000u64)
+  var sql = Bytes()
+  sql.append(b"SELECT count(*) FROM ")
+  sql.append(table)
+  var n = -1i64
+  if (d.one(net, clock, sql, params())) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+partial fun live(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  cache: U64
+) {
+  var adm = open(net, rng, clock, port, 0u64, 5000u64)
+  adm.exec(net, clock, b"DROP TABLE IF EXISTS sr1, sr2, sr3", params())
+  adm.exec(net, clock, b"CREATE TABLE sr1 (a int8 PRIMARY KEY)", params())
+  adm.exec(net, clock, b"CREATE TABLE sr2 (a int8 PRIMARY KEY)", params())
+  adm.exec(net, clock, b"CREATE TABLE sr3 (a int8)", params())
+  adm.close(net)
+
+  // 1: a batch gives each statement's own result, in order
+  var db = open(net, rng, clock, port, cache, 5000u64)
+  var q = queries()
+  q.add(b"INSERT INTO sr1 VALUES ($1)", params().int8(1i64))
+  q.add(b"SELECT $1::int8 + 10, $2::int8", params().int8(5i64).int8(7i64))
+  q.add(b"INSERT INTO sr1 VALUES ($1), ($2)", params().int8(2i64).int8(3i64))
+  var good = db.batch(net, clock, q)
+  var aff = Buf<U64>()
+  var sums = 0i64
+  var results = 0u64
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    results = results + 1u64
+    while (db.next(net, clock)) { sums = sums + db.int8(0u64) + db.int8(1u64) }
+    aff.push(db.affected())
+    good = db.endResult(net, clock) && good
+  }
+  good = good && db.finish(net, clock)
+  t.want(
+    out,
+    "1 batch: three results in order, rows and counts of each",
+    good && results == 3u64 && sums == 22i64 && aff[0] == 1u64 && aff[2] == 2u64 &&
+      count(net, rng, clock, port, b"sr1") == 3i64,
+    say(db.err())
+  )
+
+  // 2: a batch that fails in the middle: err().query is the place, the rest is skipped, the implicit transaction is undone (all statements plain)
+  var q2 = queries()
+  q2.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(1i64))
+  q2.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(1i64))
+  q2.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(2i64))
+  var ok2 = db.batch(net, clock, q2)
+  var r2 = 0u64
+  var failedAt = 99u64
+  var ran = true
+  var sqlstate = ""
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    r2 = r2 + 1u64
+    while (db.next(net, clock)) {}
+    if (!db.endResult(net, clock)) {
+      val e = db.err()
+      failedAt = e.query
+      ran = e.mayHaveRun
+      sqlstate = "${e.sqlstate}"
+    }
+  }
+  val e2 = db.err()
+  t.want(
+    out,
+    "2 batch failure: the second statement fails, the third is skipped, the first is undone, mayHaveRun false",
+    ok2 && r2 == 2u64 && failedAt == 1u64 && sqlstate == "23505" && !ran &&
+      count(net, rng, clock, port, b"sr2") == 0i64 && !e2.failed(),
+    say(e2)
+  )
+
+  // 3: a pipeline: each fails alone
+  db.exec(net, clock, b"DELETE FROM sr2", params())
+  var ok3 = db.pipeline(net, clock, q2)
+  var r3 = 0u64
+  var fails = 0u64
+  var place = 99u64
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    r3 = r3 + 1u64
+    while (db.next(net, clock)) {}
+    if (!db.endResult(net, clock)) {
+      val e = db.err()
+      fails = fails + 1u64
+      place = e.query
+    }
+  }
+  t.want(
+    out,
+    "3 pipeline: the second fails alone at place 1; the first and the third are kept",
+    ok3 && r3 == 3u64 && fails == 1u64 && place == 1u64 &&
+      count(net, rng, clock, port, b"sr2") == 2i64,
+    say(db.err())
+  )
+
+  // 4: a pipeline inside a transaction: after a failure every later statement fails (25P02), each at its place
+  db.exec(net, clock, b"DELETE FROM sr2", params())
+  var codes = Buf<String>()
+  var inTx = db.transaction(net, clock) { tx, n, c ->
+      var q4 = queries()
+    q4.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(1i64))
+    q4.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(1i64))
+    q4.add(b"INSERT INTO sr2 VALUES ($1)", params().int8(2i64))
+    tx.pipeline(n, c, q4)
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      if (!tx.endResult(n, c)) {
+        val ee = tx.err()
+        codes.push("${ee.sqlstate}")
+      }
+    }
+    true
+  }
+  val e4 = db.err()
+  t.want(
+    out,
+    "4 pipeline in a transaction: 23505 then 25P02; transaction() does not commit, nothing is kept",
+    !inTx && codes.len == 2u64 && codes[0] == "23505" && codes[1] == "25P02" &&
+      count(net, rng, clock, port, b"sr2") == 0i64,
+    say(e4)
+  )
+
+  // 5: a script: results in order, text rows; COPY ends the connection with Protocol
+  var good5 = db.script(
+    net,
+    clock,
+    b"INSERT INTO sr3 VALUES (1); SELECT 7, 'x'; INSERT INTO sr3 VALUES (2), (3)"
+  )
+  var texts = ""
+  var n5 = 0u64
+  for (k in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    n5 = n5 + 1u64
+    while (db.next(net, clock)) { texts = "${db.text(0u64)}${db.text(1u64)}" }
+    good5 = db.endResult(net, clock) && good5
+  }
+  t.want(
+    out,
+    "5 script: three results, the rows as text",
+    good5 && n5 == 3u64 && texts == "7x" && count(net, rng, clock, port, b"sr3") == 3i64,
+    say(db.err())
+  )
+  db.err()
+  var cp = open(net, rng, clock, port, cache, 5000u64)
+  cp.script(net, clock, b"COPY sr3 FROM STDIN")
+  cp.nextResult(net, clock)
+  while (cp.next(net, clock)) {}
+  cp.endResult(net, clock)
+  cp.finish(net, clock)
+  val ecp = cp.err()
+  t.want(
+    out,
+    "5 script with COPY: Protocol, the connection is closed",
+    ecp.kind == Fail.Protocol && !cp.alive(),
+    say(ecp)
+  )
+  cp.close(net)
+
+  // 6: the same SQL twice and an entry in a batch (cache on: the second use is a hit)
+  var d6 = open(net, rng, clock, port, cache, 5000u64)
+  d6.exec(net, clock, b"SELECT $1::int8 + 1000", params().int8(0i64))
+  d6.exec(net, clock, b"SELECT $1::int8 + 1000", params().int8(0i64))
+  var q6 = queries()
+  for (i in 0u64 until 5u64) { q6.add(b"SELECT $1::int8 + 1000", params().int8(i.checkedI64())) }
+  var s6 = 0i64
+  var ok6 = d6.batch(net, clock, q6)
+  for (k in 0u64 until 10u64) {
+    if (!d6.nextResult(net, clock)) { break }
+    while (d6.next(net, clock)) { s6 = s6 + d6.int8(0u64) }
+    ok6 = d6.endResult(net, clock) && ok6
+  }
+  // the five statements of the batch were hits when the cache is on (the server counts the runs of its prepared statements), and none when it is off
+  d6.uncached()
+  var runs6 = -1i64
+  if (d6.one(
+    net,
+    clock,
+    b"SELECT coalesce(sum(generic_plans + custom_plans), 0)::int8 FROM pg_prepared_statements",
+    params()
+  )) { runs6 = d6.int8(0u64) }
+  val hitsOk = if (cache > 0u64) { runs6 >= 5i64 } else { runs6 == 0i64 }
+  t.want(
+    out,
+    "6 the same SQL five times in a batch (an entry when the cache is on): the right answer to each, and five hits when the cache is on, none when it is off",
+    ok6 && s6 == 5010i64 && hitsOk,
+    "runs of entries $runs6; ${say(d6.err())}"
+  )
+  d6.close(net)
+
+  // 7: the time limit counts for the whole batch
+  var d7 = open(net, rng, clock, port, cache, 700u64)
+  var q7 = queries()
+  for (i in 0u64 until 5u64) { q7.add(b"SELECT pg_sleep(0.3)", params()) }
+  d7.batch(net, clock, q7)
+  d7.finish(net, clock)
+  val e7 = d7.err()
+  t.want(
+    out,
+    "7 five statements of 0.3 s in a batch under a limit of 0.7 s: Timeout (one limit for the whole batch)",
+    e7.kind == Fail.Timeout,
+    say(e7)
+  )
+  d7.close(net)
+
+  // 8: big: 300 statements with 100 KB parameters and 100 KB answers, pipeline and batch; the answers are the right ones
+  var big = Bytes()
+  for (i in 0u64 until 100000u64) { big.push(((i % 26u64) + 97u64).truncU8()) }
+  var d8 = open(net, rng, clock, port, cache, 20000u64)
+  var q8 = queries()
+  for (i in 0u64 until 300u64) { q8.add(b"SELECT $1::bytea", params().bytea(big)) }
+  var good8 = true
+  for (round in 0u64 until 2u64) {
+    var okb = if (round == 0u64) { d8.pipeline(net, clock, q8) } else { d8.batch(net, clock, q8) }
+    var seen8 = 0u64
+    for (k in 0u64 until 400u64) {
+      if (!d8.nextResult(net, clock)) { break }
+      while (d8.next(net, clock)) {
+        val b = d8.bytes(0u64)
+        if (b.len == 100000u64 && b[0u64] == 97u8 && b[99999u64] == (((99999u64 % 26u64) + 97u64).truncU8())) { seen8 = seen8 + 1u64 }
+      }
+      okb = d8.endResult(net, clock) && okb
+    }
+    good8 = good8 && okb && seen8 == 300u64
+  }
+  t.want(
+    out,
+    "8 300 statements of 100 KB each way, in a pipeline and in a batch: no deadlock, every answer whole",
+    good8,
+    say(d8.err())
+  )
+  d8.close(net)
+
+  // 9: a batch holding COMMIT in the middle keeps what is before it; transaction() counts it as an end of the transaction
+  var d9 = open(net, rng, clock, port, cache, 5000u64)
+  d9.exec(net, clock, b"DELETE FROM sr3", params())
+  var q9 = queries()
+  q9.add(b"INSERT INTO sr3 VALUES (1)", params())
+  q9.add(b"COMMIT", params())
+  q9.add(b"INSERT INTO sr1 VALUES (1)", params())
+  d9.batch(net, clock, q9)
+  d9.finish(net, clock)
+  val e9 = d9.err()
+  t.want(
+    out,
+    "9 a batch with COMMIT in the middle: the first insert is kept although the third fails (23505)",
+    e9.sqlstate == "23505" && e9.mayHaveRun && count(net, rng, clock, port, b"sr3") == 1i64,
+    say(e9)
+  )
+  d9.close(net)
+}
+
+// the results of a series, read to the end: how many, and the place, the SQLSTATE and mayHaveRun of each failure (one err() for each failure)
+data Rs(
+  val results: U64,
+  val places: Buf<U64>,
+  val codes: Buf<String>,
+  val ran: Buf<Bool>,
+  val finished: Bool
+)
+partial fun readAll(db: &mut Pg, net: &mut Net, clock: &mut Clock): Rs {
+  var r = Rs(0u64, Buf<U64>(), Buf<String>(), Buf<Bool>(), false)
+  for (k in 0u64 until 100000u64) {
+    if (!db.nextResult(net, clock)) { break }
+    r.results = r.results + 1u64
+    while (db.next(net, clock)) {}
+    if (!db.endResult(net, clock)) {
+      val e = db.err()
+      r.places.push(e.query)
+      r.codes.push("${e.sqlstate}")
+      r.ran.push(e.mayHaveRun)
+    }
+  }
+  r.finished = db.finish(net, clock)
+  // finish() of a batch that the server failed is false whether the failure was seen or not, and says it again: look at it
+  if (!r.finished) { db.err() }
+  r
+}
+
+// 10 to 19: nothing goes unseen, mayHaveRun, transactions
+partial fun live2(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  cache: U64
+) {
+  var adm = open(net, rng, clock, port, 0u64, 5000u64)
+  adm.exec(net, clock, b"DROP TABLE IF EXISTS su1, su2", params())
+  adm.exec(net, clock, b"CREATE TABLE su1 (a int8 PRIMARY KEY)", params())
+  adm.exec(net, clock, b"CREATE TABLE su2 (a int8)", params())
+
+  // 10: a pipeline with several failures reports each at its own place, one err() for each
+  var db = open(net, rng, clock, port, cache, 5000u64)
+  var q = queries()
+  q.add(b"SELECT 1/0", params())
+  q.add(b"SELECT 2", params())
+  q.add(b"SELECT 1/0", params())
+  q.add(b"SELECT 4", params())
+  var ok = db.pipeline(net, clock, q)
+  val r10 = readAll(db, net, clock)
+  t.want(
+    out,
+    "10 pipeline with two failures: each at its own place (0 and 2), the others worked, finish() has nothing left",
+    ok && r10.results == 4u64 && r10.places.len == 2u64 && r10.places[0] == 0u64 &&
+      r10.places[1] == 2u64 && r10.codes[0] == "22012",
+    "${r10.places.len} failures"
+  )
+
+  // 11: an unseen failure stops the next call that starts something (nextResult and query), err() then gives it, and the connection goes on
+  var q11 = queries()
+  q11.add(b"SELECT 1/0", params())
+  q11.add(b"SELECT 2", params())
+  db.pipeline(net, clock, q11)
+  db.nextResult(net, clock)
+  while (db.next(net, clock)) {}
+  val ended = db.endResult(net, clock)
+  val again = db.nextResult(net, clock)
+  val qq = db.query(net, clock, b"SELECT 3", params())
+  val e11 = db.err()
+  val after = db.nextResult(net, clock)
+  while (db.next(net, clock)) {}
+  val fin = db.finish(net, clock)
+  t.want(
+    out,
+    "11 an unseen failure of a result: nextResult() and query() refuse, err() has it (place 0), then the next result is there",
+    !ended && !again && !qq && e11.query == 0u64 && after && fin,
+    say(e11)
+  )
+
+  // 12: finish() before all are read never says all well: the first failure stays for err()
+  var q12 = queries()
+  q12.add(b"SELECT 1", params())
+  q12.add(b"SELECT 1/0", params())
+  q12.add(b"SELECT 3", params())
+  db.pipeline(net, clock, q12)
+  db.nextResult(net, clock)
+  while (db.next(net, clock)) {}
+  db.endResult(net, clock)
+  val f12 = db.finish(net, clock)
+  val e12 = db.err()
+  t.want(
+    out,
+    "12 finish() with a failure still to read: false, and err() names place 1",
+    !f12 && e12.query == 1u64 && e12.sqlstate == "22012",
+    say(e12)
+  )
+
+  // 13: close() before all are read says so: a failure of its own (State), the connection is closed
+  var d13 = open(net, rng, clock, port, cache, 5000u64)
+  var q13 = queries()
+  q13.add(b"SELECT 1", params())
+  q13.add(b"SELECT 2", params())
+  d13.batch(net, clock, q13)
+  d13.nextResult(net, clock)
+  val c13 = d13.close(net)
+  val e13 = d13.err()
+  t.want(
+    out,
+    "13 close() with a batch not read to its end: not all well (State), the connection is closed",
+    !c13 && e13.kind == Fail.State && !d13.alive(),
+    say(e13)
+  )
+
+  // 14: a getter that does not fit in result 2 is not lost when the program goes on to result 3
+  var q14 = queries()
+  for (i in 0u64 until 3u64) { q14.add(b"SELECT 7::int8", params()) }
+  db.batch(net, clock, q14)
+  db.nextResult(net, clock)
+  while (db.next(net, clock)) {}
+  db.endResult(net, clock)
+  db.nextResult(net, clock)
+  var misfit = false
+  while (db.next(net, clock)) {
+    val b = db.bool(0u64)
+    misfit = !b
+  }
+  db.endResult(net, clock)
+  val more = db.nextResult(net, clock)
+  val e14 = db.err()
+  val rest = db.finish(net, clock)
+  t.want(
+    out,
+    "14 a getter misfit in result 2: the call for result 3 refuses, err() says Decode, and the series can be finished",
+    !more && e14.kind == Fail.Decode && rest,
+    say(e14)
+  )
+
+  // 15: mayHaveRun of a batch outside a transaction: false when everything up to the failure is plain (the server undid it), true when a statement is
+  // not plain (the safe side), true after a COMMIT in the middle
+  db.exec(net, clock, b"DELETE FROM su1", params())
+  var q15 = queries()
+  q15.add(b"INSERT INTO su1 VALUES (1)", params())
+  q15.add(b"INSERT INTO su1 VALUES (1)", params())
+  db.batch(net, clock, q15)
+  val r15 = readAll(db, net, clock)
+  var q16 = queries()
+  q16.add(b"INSERT INTO su1 VALUES (2)", params())
+  q16.add(b"CREATE INDEX CONCURRENTLY su1x ON su1 (a)", params())
+  db.batch(net, clock, q16)
+  val r16 = readAll(db, net, clock)
+  val rows16 = count(net, rng, clock, port, b"su1")
+  t.want(
+    out,
+    "15 batch outside a transaction: a plain failure says mayHaveRun false (nothing kept: 0 rows); CREATE INDEX CONCURRENTLY in it says true, the safe side (the INSERT was undone: 0 rows)",
+    r15.places.len == 1u64 && !r15.ran[0] && r16.places.len == 1u64 && r16.ran[0] && rows16 == 0i64,
+    "${rows16} rows"
+  )
+
+  // 17: a pipeline outside a transaction keeps each statement that worked
+  db.exec(net, clock, b"DELETE FROM su1", params())
+  var q17 = queries()
+  q17.add(b"INSERT INTO su1 VALUES (1)", params())
+  q17.add(b"INSERT INTO su1 VALUES (1)", params())
+  q17.add(b"INSERT INTO su1 VALUES (3)", params())
+  db.pipeline(net, clock, q17)
+  val r17 = readAll(db, net, clock)
+  t.want(
+    out,
+    "17 pipeline outside a transaction: the failure at place 1 (mayHaveRun false), the rows 1 and 3 are kept",
+    r17.places.len == 1u64 && r17.places[0] == 1u64 && !r17.ran[0] &&
+      count(net, rng, clock, port, b"su1") == 2i64,
+    say(db.err())
+  )
+
+  // 18: batch, pipeline and script in transaction(): the block commits, nothing of it is lost, kept and ended are counted by the block's own statements
+  db.exec(net, clock, b"DELETE FROM su2", params())
+  val ok18 = db.transaction(net, clock) { tx, n, c ->
+      var qb = queries()
+    qb.add(b"INSERT INTO su2 VALUES (1)", params())
+    qb.add(b"INSERT INTO su2 VALUES (2)", params())
+    var allOk = true
+    var nres = 0u64
+    for (round in 0u64 until 3u64) {
+      if (round == 0u64) {
+        tx.batch(n, c, qb)
+      } else if (round == 1u64) {
+        tx.pipeline(n, c, qb)
+      } else {
+        tx.script(n, c, b"INSERT INTO su2 VALUES (3); INSERT INTO su2 VALUES (4)")
+      }
+      for (k in 0u64 until 10u64) {
+        if (!tx.nextResult(n, c)) { break }
+        nres = nres + 1u64
+        while (tx.next(n, c)) {}
+        allOk = tx.endResult(n, c) && allOk
+      }
+      allOk = tx.finish(n, c) && allOk
+    }
+    allOk && nres == 6u64
+  }
+  t.want(
+    out,
+    "18 batch, pipeline and script inside transaction(): it commits, 6 rows",
+    ok18 && count(net, rng, clock, port, b"su2") == 6i64,
+    say(db.err())
+  )
+
+  // 19: a batch inside transaction() that holds COMMIT: the block ended the transaction itself, so transaction() does not commit, and what the COMMIT
+  // took is kept (mayHaveRun true on the failure)
+  db.exec(net, clock, b"DELETE FROM su2", params())
+  val ok19 = db.transaction(net, clock) { tx, n, c ->
+      var qc = queries()
+    qc.add(b"INSERT INTO su2 VALUES (1)", params())
+    qc.add(b"COMMIT", params())
+    qc.add(b"INSERT INTO su2 VALUES (2)", params())
+    tx.batch(n, c, qc)
+    for (k in 0u64 until 10u64) {
+      if (!tx.nextResult(n, c)) { break }
+      while (tx.next(n, c)) {}
+      tx.endResult(n, c)
+    }
+    tx.finish(n, c)
+    true
+  }
+  val e19 = db.err()
+  t.want(
+    out,
+    "19 a batch that holds COMMIT inside transaction(): transaction() does not commit and says mayHaveRun true; the rows before the COMMIT are kept",
+    !ok19 && e19.mayHaveRun && count(net, rng, clock, port, b"su2") >= 1i64,
+    say(e19)
+  )
+
+  // 20: after begin(): BEGIN goes with the first statement of the batch; the state is open; rollback() undoes it
+  db.exec(net, clock, b"DELETE FROM su2", params())
+  db.begin()
+  var q20 = queries()
+  q20.add(b"INSERT INTO su2 VALUES (9)", params())
+  q20.add(b"INSERT INTO su2 VALUES (10)", params())
+  val b20 = db.batch(net, clock, q20)
+  val r20 = readAll(db, net, clock)
+  val open20 = db.status() == Tx.Open
+  val rb20 = db.rollback(net, clock)
+  t.want(
+    out,
+    "20 batch after begin(): both statements ran, the transaction is open, rollback() leaves nothing (0 rows)",
+    b20 && r20.results == 2u64 && open20 && rb20 && count(net, rng, clock, port, b"su2") == 0i64,
+    say(db.err())
+  )
+
+  // 21: a pipeline in a transaction after a failure: every later statement fails (25P02), each at its place
+  db.begin()
+  var q21 = queries()
+  q21.add(b"SELECT 1", params())
+  q21.add(b"SELECT 1/0", params())
+  q21.add(b"SELECT 3", params())
+  db.pipeline(net, clock, q21)
+  val r21 = readAll(db, net, clock)
+  val st21 = db.status()
+  db.rollback(net, clock)
+  t.want(
+    out,
+    "21 pipeline in an open transaction: the failure at place 1, then 25P02 at place 2, the transaction is Failed",
+    r21.places.len == 2u64 && r21.places[0] == 1u64 && r21.places[1] == 2u64 &&
+      r21.codes[1] == "25P02" && st21 == Tx.Failed,
+    "${r21.places.len}"
+  )
+  db.close(net)
+  adm.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  if (mode == b"live") {
+    live(out, t, net, rng, clock, port, num(args.env(b"CPG_CACHE") ?: b"0"))
+    live2(out, t, net, rng, clock, port, num(args.env(b"CPG_CACHE") ?: b"0"))
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

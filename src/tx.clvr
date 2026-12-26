@@ -1,0 +1,267 @@
+package pgclient
+
+import pgwire.*
+
+// Transactions (docs/DESIGN.md "Transactions"): the work of begin, commit, rollback and
+// transaction on Core, with no file of its own that waits (the loop is pump.clvr). The rules:
+//
+//   begin()      sends nothing: `begun` is set, and BEGIN goes in the flight of the next statement, before it,
+//                under one Sync (Core.build). commit() or rollback() before that send nothing.
+//   commit()     true only when the server answered the COMMIT with the tag COMMIT and the connection is
+//                outside a transaction afterwards. The tag ROLLBACK is Aborted. A COMMIT that lost its
+//                connection, or timed out, after a byte of it left may have been taken: mayHaveRun is true
+//                (`executeSent`), and isRetryable() is false for it.
+//   rollback()   leads out of every state: it is not stopped by an unseen failure, which stays; it drops an
+//                open result; when the ROLLBACK itself does not lead out, the connection is closed and the
+//                first failure stays.
+//   transaction  begin, the block, then commit only when nothing is wrong (txFinish); else rollback.
+
+// Is a transaction open at the server (open or failed)?
+fun Core.txLive(&this): Bool {
+  if (this.h == 0u64) { return false }
+  val s = pgwire_status(this.st)
+  s == 84u64 || s == 69u64
+}
+
+// begin(): no I/O. Rules 1 to 4 as for every call that starts something, then State when a
+// transaction is open or begun.
+fun Core.txBegin(&mut this): Bool {
+  if (!this.guard()) { return false }
+  if (this.begun || this.txLive()) {
+    this.fail(failed(Fail.State, "begin(): a transaction is already open", false))
+    return false
+  }
+  this.begun = true
+  true
+}
+
+// commit(): true only for a COMMIT that the server took.
+fun Core.txCommit(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  // the BEGIN of begin() failed: commit() is false, as for a failed transaction, and leads out
+  val bf = this.beginFailed
+  this.beginFailed = false
+  if (!this.guard()) {
+    this.beginFailed = bf
+    return false
+  }
+  if (bf) {
+    this.fail(failed(
+      Fail.Aborted,
+      "the BEGIN of begin() had failed: the block was not opened, nothing was committed",
+      false
+    ))
+    return false
+  }
+  if (this.begun) {
+    this.begun = false
+    this.ended = this.ended + 1u64
+    return true
+  }
+  if (!this.txLive()) {
+    this.fail(failed(Fail.State, "commit(): no transaction is open", false))
+    return false
+  }
+  this.isCommit = true
+  val sent = this.flight(net, clock, b"COMMIT", params())
+  if (sent) { this.drain(net, clock) }
+  this.isCommit = false
+  // the tag COMMIT belongs to this COMMIT only
+  val seenTag = this.committed
+  this.committed = false
+  val took = sent && !this.blocked() && seenTag && this.h != 0u64 && !this.txLive()
+  if (sent && !this.blocked() && !took) {
+    this.fail(failed(Fail.Protocol, "the server did not answer COMMIT with COMMIT", true))
+  }
+  took
+}
+
+// rollback(): outside a transaction and alive, or false. Whatever is unseen stays unseen. The series is ended FIRST (serEnd: all that was received is parsed, a loss is placed, every failure of the series speaks for the
+// whole series, a connection that is dead is settled), and only then does it look at the connection, at the BEGIN that failed (`beginFailed` is cleared after that, not before: serEnd reads the error) and at the transaction.
+fun Core.txRollback(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val had = this.blocked()
+  val r = this.txRollback1(net, clock)
+  // a failure of the ROLLBACK itself (the flight was lost) next to a series whose claim holds and that kept something: it must not say that nothing ran. The claim of a series ends with the next call that starts something
+  // (an old series that worked says nothing about a later ROLLBACK).
+  if (!had && this.failure.kind != Fail.None && !this.failure.mayHaveRun && this.ser.claim && this.kept != this.ser.kept0) {
+    var f = this.failure.share()
+    f.mayHaveRun = true
+    this.failure = f
+  }
+  r
+}
+fun Core.txRollback1(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.serEnd(net, clock)
+  this.beginFailed = false
+  if (!this.aliveNow()) {
+    // lost or closed: false, and never with an empty err(); what the series still owes comes first
+    this.serOwes()
+    if (!this.blocked()) {
+      this.fail(failed(
+        Fail.Closed,
+        "the connection is closed",
+        this.ser.claim && this.kept != this.ser.kept0
+      ))
+    }
+    return false
+  }
+  this.begin(clock)
+  if (this.inside) { this.drain(net, clock) }
+  val unseen = this.blocked()
+  if (this.begun || !this.txLive()) {
+    if (this.begun) {
+      this.begun = false
+      this.ended = this.ended + 1u64
+    }
+    if (!unseen) {
+      this.failure = noError()
+      this.seen = false
+    }
+    return this.aliveNow()
+  }
+  if (!unseen) {
+    this.failure = noError()
+    this.seen = false
+  }
+  val sent = this.flight(net, clock, b"ROLLBACK", params())
+  if (sent) { this.drain(net, clock) }
+  if (this.aliveNow() && !this.txLive()) { return true }
+  // the ROLLBACK did not lead out: the connection goes, and the first failure stays
+  if (this.h != 0u64) {
+    this.endForGood(false, false)
+    this.inside = false
+    this.settle(net)
+  }
+  this.fail(failed(
+    Fail.Closed,
+    "the connection was closed: ROLLBACK did not end the transaction",
+    false
+  ))
+  false
+}
+
+// The end of transaction(): commit when and only when the block returned true, nothing is unseen, no
+// result is open, the block did not end the transaction itself (also with AND CHAIN) and it has not
+// failed; else rollback. false when it did not commit. It leaves the connection outside a transaction,
+// or closed, and when the block ended a transaction itself it always fails, whatever the block
+// returned, with mayHaveRun true on whatever failure is there. h0: the socket the block was given.
+fun Core.txFinish(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  r: Bool,
+  ended0: U64,
+  h0: U64,
+  kept0: U64
+): Bool {
+  val res = this.txFinish0(net, clock, r, ended0, h0, kept0)
+  // a copy was used in the block: the socket is the copy's, and the session would stay open with its
+  // locks. It is closed, and the copy finds it so.
+  if (this.h == 0u64 && this.ghost != 0u64) {
+    // what the copy did, a COMMIT too, is not known here
+    this.mayHave()
+    net.close(this.ghostPoll)
+    net.close(this.ghost)
+    this.ghost = 0u64
+    this.ghostPoll = 0u64
+  }
+  res
+}
+
+fun Core.txFinish0(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  r: Bool,
+  ended0: U64,
+  h0: U64,
+  kept0: U64
+): Bool {
+  // a copy that took over is found out first, so that nothing of the copy's result is read
+  if (this.h != 0u64) { this.current() }
+  // a series that the block left open is led out first, on every way out (the ROLLBACK or COMMIT below needs a clean protocol)
+  val openSeries = this.serOpen()
+  this.serEnd(net, clock)
+  // the block is over, and with it the claim of the series that it ran (finish() and nextResult() are State afterwards, as after any other call)
+  if (!this.aliveNow()) { this.serOwes() }
+  this.serOver()
+  if (!this.aliveNow()) {
+    // the block closed the connection, or it was given up: a failure, always
+    if (!this.blocked()) {
+      this.fail(failed(
+        Fail.State,
+        "the connection was closed in the block: transaction() did not commit",
+        this.kept != kept0
+      ))
+    }
+    if (this.kept != kept0) { this.mayHave() }
+    return false
+  }
+  var ok = r
+  if (this.h != h0) {
+    // another connection in the place of ours
+    this.fail(failed(
+      Fail.State,
+      "the block put another connection in the place of its own: transaction() did not commit",
+      true
+    ))
+    ok = false
+  }
+  if (ok && openSeries) {
+    this.fail(failed(
+      Fail.State,
+      "the block returned with a batch, pipeline or script open: the outcome of its statements was not read",
+      this.kept != kept0
+    ))
+    ok = false
+  }
+  if (ok && this.inside) {
+    this.drain(net, clock)
+    this.fail(failed(
+      Fail.State,
+      "the block returned with a result open: its outcome was not read",
+      true
+    ))
+    ok = false
+  }
+  if (ok && this.blocked()) { ok = false }
+  if (this.ended != ended0) {
+    if (!this.blocked()) {
+      this.fail(failed(
+        Fail.State,
+        "the block ended the transaction itself (commit, rollback, COMMIT, ROLLBACK): transaction() did not commit",
+        this.kept != kept0
+      ))
+    }
+    // mayHaveRun only when something of the block may have been kept: an honest 40001 followed by the block's own
+    // rollback() is run again
+    if (this.kept != kept0) { this.mayHave() }
+    ok = false
+  }
+  if (ok && this.aliveNow() && pgwire_status(this.st) == 69u64) {
+    this.fail(failed(
+      Fail.Aborted,
+      "the transaction had failed inside the block: it was rolled back",
+      false
+    ))
+    ok = false
+  }
+  if (ok && this.aliveNow() && !this.begun && !this.txLive()) {
+    // the block's transaction ended inside the block (a COMMIT that failed in a series, say) and the statements after it ran outside
+    this.fail(failed(
+      Fail.State,
+      "the transaction ended inside the block: transaction() did not commit",
+      this.kept != kept0
+    ))
+    if (this.kept != kept0) { this.mayHave() }
+    ok = false
+  }
+  if (ok) {
+    if (this.txCommit(net, clock)) { return true }
+    // a COMMIT that failed and left the transaction open (a cancel between Parse and Execute, 40001 with
+    // the state E, odd answers): the way out is the same
+    if (!this.txLive()) { return false }
+  }
+  this.txRollback(net, clock)
+  false
+}

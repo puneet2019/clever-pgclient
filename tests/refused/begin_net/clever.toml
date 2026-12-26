@@ -1,0 +1,9 @@
+[package]
+name = "begin_net"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "begin_net"
+entry = "main.clvr"

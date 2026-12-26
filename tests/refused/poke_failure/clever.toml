@@ -1,0 +1,9 @@
+[package]
+name = "poke_failure"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "poke_failure"
+entry = "main.clvr"

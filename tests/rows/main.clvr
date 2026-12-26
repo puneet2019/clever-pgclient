@@ -1,0 +1,173 @@
+package rows
+
+// The rows of the scripted server tests/rows/srv2.pl, compared value
+// by value with what the server's seed says it sent: results of 1 to 6 and 100 columns, NULL and
+// empty values and values over the buffer, notices between the rows (so that the rows of one batch
+// are read by several calls of pgwire_rows: the origin and the shift of the second call), the
+// stream cut into pieces; one() between notices; one row of 2049 to 65535 columns; and time:
+// the limit of 500 ms counts the waiting only, with rows slow, notices or rows without end.
+// rows PORT MODE FROM TO. Exits 1 if anything is wrong.
+
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun hash(s: U64, r: U64, c: U64): U64 =
+  (s * 7919u64 + r * 104729u64 + c * 1299709u64 + r * c * 31u64) % 1000u64
+fun right(h: U64, b: &Bytes): Bool {
+  val n = if (h >= 995u64) { 17000u64 + h * 13u64 } else if (h < 230u64) { 0u64 } else { h % 90u64 }
+  if (b.len != n) { return false }
+  for (p in 0u64 until n) { if (b[p].toU64() != 97u64 + (h + p) % 26u64) { return false } }
+  true
+}
+fun nap(net: &mut Net, clock: &mut Clock, ms: U64): U64 {
+  var evs: Array<U8, 16> = [0; 16]
+  val t0 = clock.now()
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+  (clock.now() - t0) / 1000000u64
+}
+fun opt(port: U64, u: String, ms: U64): PgOptions =
+  pgOptions(b"127.0.0.1", u.utf8).port(port).plaintext().trust().timeout(ms)
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val mode = args.bytes(1u64)
+  val from = num(args.bytes(2u64))
+  val to = num(args.bytes(3u64))
+  var wrong = 0u64
+  var rows = 0u64
+  var vals = 0u64
+  var slow = 0u64
+  var cases = 0u64
+  if (mode == b"rows") {
+    var db = pgConnect(net, rng, clock, opt(port, "R:$from", 20000u64), b"")
+    for (sd in from until to) {
+      val t0 = clock.now()
+      val w = if (sd % 7u64 == 6u64) { 100u64 } else { 1u64 + sd % 6u64 }
+      val n = (sd * 37u64) % 400u64
+      db.query(net, clock, b"SELECT x", params())
+      var r = 0u64
+      var bad = 0u64
+      while (db.next(net, clock)) {
+        for (c in 0u64 until w) {
+          val h = hash(sd, r, c)
+          vals = vals + 1u64
+          if (h < 150u64) {
+            if (db.textOrNull(c) != null) { bad = bad + 1u64 }
+          } else if (h % 2u64 == 0u64) {
+            var good = false
+            db.lend(c) { x -> good = right(h, x) }
+            if (!good) { bad = bad + 1u64 }
+          } else {
+            val s = db.text(c)
+            if (!right(h, s.utf8)) { bad = bad + 1u64 }
+          }
+        }
+        r = r + 1u64
+      }
+      rows = rows + r
+      val e = db.err()
+      val ms = (clock.now() - t0) / 1000000u64
+      if (ms > slow) { slow = ms }
+      if (bad > 0u64 || r != n || e.failed()) {
+        wrong = wrong + 1u64
+        if (wrong < 9u64) { out.println("WRONG seed $sd: $r of $n rows, $bad bad values, ${e.describe()} $ms ms") }
+        if (!db.alive()) { db = pgConnect(
+          net,
+          rng,
+          clock,
+          opt(port, "R:${sd + 1u64}", 20000u64),
+          b""
+        ) }
+      }
+    }
+  } else if (mode == b"one") {
+    var db = pgConnect(net, rng, clock, opt(port, "O:$from", 20000u64), b"")
+    for (sd in from until to) {
+      val t0 = clock.now()
+      val w = 1u64 + sd % 6u64
+      val r = db.one(net, clock, b"SELECT x", params())
+      var bad = 0u64
+      for (c in 0u64 until w) {
+        val h = hash(sd, 0u64, c)
+        vals = vals + 1u64
+        if (h < 150u64) {
+          if (db.textOrNull(c) != null) { bad = bad + 1u64 }
+        } else {
+          val s = db.text(c)
+          if (!right(h, s.utf8)) { bad = bad + 1u64 }
+        }
+      }
+      rows = rows + 1u64
+      val e = db.err()
+      val ms = (clock.now() - t0) / 1000000u64
+      if (ms > slow) { slow = ms }
+      if (!r || bad > 0u64 || e.failed()) {
+        wrong = wrong + 1u64
+        if (wrong < 9u64) { out.println("WRONG seed $sd: r=$r $bad bad values, ${e.describe()} $ms ms") }
+        if (!db.alive()) { db = pgConnect(
+          net,
+          rng,
+          clock,
+          opt(port, "O:${sd + 1u64}", 20000u64),
+          b""
+        ) }
+      }
+    }
+  } else if (mode == b"wide") {
+    // One row of `from` columns, one() twice (the second reads on the same connection)
+    var db = pgConnect(net, rng, clock, opt(port, "X:$from", 20000u64), b"")
+    for (k in 0u64 until 2u64) {
+      val r = db.one(net, clock, b"SELECT x", params())
+      val last = db.text(from - 1u64)
+      val first = db.text(0u64)
+      val e = db.err()
+      vals = vals + 2u64
+      rows = rows + 1u64
+      if (!r || last != "a" || first != "a" || e.failed()) {
+        wrong = wrong + 1u64
+        out.println("WRONG $from columns: r=$r ${e.describe()}")
+      }
+    }
+  } else {
+    // time: the limit counts the waiting only, never the program's own time. T: rows 20 ms apart, then silence; F: notices, W: rows
+    // without end; the program sleeps between its calls and counts how long it slept
+    for (k in 0u64 until 9u64) {
+      val n = if (k % 2u64 == 0u64) { 0u64 } else { 3u64 }
+      val user =
+        if (k < 6u64) { "T:$n:20" } else if (k == 6u64) { "F:1" } else if (k == 7u64) { "F:20000" } else { "W:" }
+      var db = pgConnect(net, rng, clock, opt(port, user, 500u64), b"")
+      if (k == 2u64 || k == 3u64) { nap(net, clock, 900u64) }
+      val t0 = clock.now()
+      var own = 0u64
+      var r = 0u64
+      if (k == 4u64 || k == 5u64 || k == 6u64 || k == 7u64 || k == 8u64) {
+        db.exec(net, clock, b"SELECT x", params())
+      } else {
+        db.query(net, clock, b"SELECT x", params())
+        own = nap(net, clock, 700u64)
+        while (db.next(net, clock)) {
+          r = r + 1u64
+          own = own + nap(net, clock, 300u64)
+        }
+      }
+      val ms = (clock.now() - t0) / 1000000u64 - own
+      val e = db.err()
+      // 500 ms of waiting is wanted: not early, and not later than a busy machine explains
+      val good = e.kind == Fail.Timeout && ms >= 380u64 && ms < 1500u64 && (k > 3u64 || r == n)
+      cases = cases + 1u64
+      if (!good) { wrong = wrong + 1u64 }
+      out.println("time case $k: $r rows, $ms ms of waiting for a limit of 500, good $good ${e.describe()}")
+    }
+  }
+  out.println("$rows rows, $vals values, $cases time cases, $wrong wrong, slowest $slow ms")
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

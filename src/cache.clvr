@@ -1,0 +1,218 @@
+package pgclient
+
+// The statement cache (docs/DESIGN.md "The statement cache"): off unless the options say
+// statementCache(n). A statement that is used a second time is parsed under a name of the connection (`c`, 16 random hex digits,
+// `_`, a counter) and then run without a Parse: Bind of the name, Describe of the portal (so that the shape of the rows is the
+// server's own, every time), Execute, Sync. An entry counts only after the server's ParseComplete. An evicted entry's Close travels
+// at the front of the next flights until the server has said CloseComplete. This file holds the table and the rules without I/O; the
+// flights are built in core.clvr, the events read in `parse`, the repeat is in `tryRepeat` (pump.clvr).
+
+internal const CACHE_TEXT_MAX: U64 = 16384u64         // a statement over this is never kept
+internal const CACHE_BYTES_MAX: U64 = 1048576u64      // the keys of all entries together
+internal const CACHE_ONCE: U64 = 128u64               // hashes of statements used once
+internal const CACHE_CLOSES: U64 = 3u64               // Closes in one flight (pgwire takes 12 messages)
+
+internal data Cache(val n: U64, val hmask: U64, val hashes: Buf<U64>, val keys: Buf<Bytes>, val names: Buf<Bytes>,
+  val uses: Buf<U64>, val ptypes: Buf<Bytes>, val pins: Buf<Bool>, val bytes: U64, val clock: U64, val once: Buf<U64>,
+  val onceAt: U64, val closing: Buf<Bytes>, val prefix: Bytes, val counter: U64,
+  // the flight: 0 as before, 1 a hit (no Parse), 2 a new entry (Parse under a name), 3 prepare
+  val mode: U64, val fname: Bytes, val fkey: Bytes, val fhash: U64, val parseAt: U64, val parsed: U64, val closedN: U64,
+  val closeSent: U64, val noCache: Bool, val force: Bool, val pin: Bool, val rOk: Bool, val rsql: Bytes, val rpar: Params,
+  val repeating: Bool, val repeated: Bool, val prep: Bool, val repeats: U64, val learn: Bool, val fpin: Bool, val marks: Buf<Bytes>, val markBytes: U64,
+  // the text of the named Parses: `last` only rises and numbers each new text, `cur` is what ordinary named Parses carry (0: the original
+  // text); ftext is the number in this flight's Parse, fprom: a repeat whose Bind (Describe for prepare) makes it `cur`, healNew: the next flight is
+  // such a repeat, fchars: the characters of the SQL, to cap an error's position
+  val last: U64, val cur: U64, val ftext: U64, val fprom: Bool, val healNew: Bool, val fchars: U64)
+
+// What the repeat of a hit needs is dropped as soon as it cannot be asked for any more (BindComplete, ReadyForQuery, a lost connection)
+fun Cache.dropRepeat(&mut this) {
+  this.rOk = false
+  this.rsql = Bytes()
+  this.rpar = params()
+}
+internal fun copyOf(b: &Bytes): Bytes {
+  var c = Bytes()
+  c.append(b)
+  c
+}
+
+internal fun cacheNew(): Cache =
+  Cache(0u64, 0xFFFF_FFFF_FFFF_FFFFu64, Buf<U64>(), Buf<Bytes>(), Buf<Bytes>(), Buf<U64>(), Buf<Bytes>(), Buf<Bool>(),
+    0u64, 0u64, Buf<U64>(), 0u64, Buf<Bytes>(), Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, 0u64, 0u64, 0u64, 0u64,
+    false, false, false, false, Bytes(), params(), false, false, false, 0u64, false, false, Buf<Bytes>(), 0u64, 0u64, 0u64, 0u64, false, false, 0u64)
+
+// FNV-1a over the key: 64 bits, and the mask of the test seam (a forced collision)
+internal fun cacheHash(key: &Bytes, mask: U64): U64 {
+  var h = 0xCBF2_9CE4_8422_2325u64
+  for (b in key) { h = (h ^ b.toU64()) *% 0x0000_0100_0000_01B3u64 }
+  h & mask
+}
+
+// the key: the length of the text, the text, the types of the parameters (a NULL has the type of its function)
+internal fun cacheKey(sql: &Bytes, types: &Slice<U32>): Bytes {
+  var k = Bytes()
+  k.pushBe32(sql.len.truncU32())
+  k.append(sql)
+  for (i in 0u64 until types.len) { k.pushBe32(types[i]) }
+  k
+}
+
+// the entry with this hash and these bytes, or NONE; the hash is only the first look, the bytes decide
+fun Cache.find(&this, h: U64, key: &Bytes): U64 {
+  for (i in 0u64 until this.hashes.len) {
+    if (this.hashes[i] == h && this.keys[i] == key) { return i }
+  }
+  NONE
+}
+fun Cache.findName(&this, name: &Bytes): U64 {
+  for (i in 0u64 until this.names.len) {
+    if (this.names[i] == name) { return i }
+  }
+  NONE
+}
+
+// Is this the second use of the statement? The first puts its hash in a ring of CACHE_ONCE; the second finds it there.
+fun Cache.seenBefore(&mut this, h: U64): Bool {
+  for (i in 0u64 until this.once.len) {
+    if (this.once[i] == h) { return true }
+  }
+  if (this.once.len < CACHE_ONCE) {
+    this.once.push(h)
+  } else {
+    this.once[this.onceAt] = h
+    this.onceAt = (this.onceAt + 1u64) % CACHE_ONCE
+  }
+  false
+}
+
+// remove entry i: the last one takes its place
+fun Cache.dropAt(&mut this, i: U64) {
+  val last = this.hashes.len - 1u64
+  this.bytes = this.bytes - this.keys[i].len
+  this.hashes.swap(i, last)
+  this.keys.swap(i, last)
+  this.names.swap(i, last)
+  this.uses.swap(i, last)
+  this.ptypes.swap(i, last)
+  this.pins.swap(i, last)
+  this.hashes.pop()
+  this.keys.pop()
+  this.names.pop()
+  this.uses.pop()
+  this.ptypes.pop()
+  this.pins.pop()
+}
+
+// the entry goes: its Close is owed to the server
+// A pinned entry that goes (an error at Bind, the repeat, DISCARD ALL) leaves its key as a mark: the pin belongs to the key, and the
+// next use of it enters at once, pinned again. Only closePrepared() ends a mark.
+fun Cache.findMark(&this, key: &Bytes): U64 {
+  for (i in 0u64 until this.marks.len) {
+    if (this.marks[i] == key) { return i }
+  }
+  NONE
+}
+fun Cache.unmark(&mut this, key: &Bytes) {
+  val i = this.findMark(key)
+  if (i == NONE) { return }
+  this.markBytes = this.markBytes - this.marks[i].len
+  this.marks.swap(i, this.marks.len - 1u64)
+  this.marks.pop()
+}
+fun Cache.forget(&mut this, i: U64) {
+  val nm = copyOf(this.names[i])
+  this.closing.push(nm)
+  if (this.pins[i] && this.findMark(this.keys[i]) == NONE) {
+    this.markBytes = this.markBytes + this.keys[i].len
+    this.marks.push(copyOf(this.keys[i]))
+  }
+  this.dropAt(i)
+}
+
+// the least recently used entry that is not pinned goes; false when there is none
+fun Cache.evict(&mut this): Bool {
+  var best = NONE
+  for (i in 0u64 until this.uses.len) {
+    if (!this.pins[i] && (best == NONE || this.uses[i] < this.uses[best])) { best = i }
+  }
+  if (best == NONE) { return false }
+  this.forget(best)
+  true
+}
+
+// room for one more entry of this key: by the number and by the bytes. False when only pinned entries are left.
+fun Cache.room(&mut this, keyLen: U64): Bool {
+  for (k in 0u64 until CACHE_N_MAX + 8u64) {
+    if (this.hashes.len + this.marks.len < this.n && this.bytes + this.markBytes + keyLen <= CACHE_BYTES_MAX) { return true }
+    if (!this.evict()) { return false }
+  }
+  false
+}
+
+fun Cache.insert(&mut this, h: U64, key: &Bytes, name: &Bytes, pin: Bool) {
+  this.unmark(key)
+  this.clock = this.clock + 1u64
+  this.hashes.push(h)
+  this.keys.push(copyOf(key))
+  this.names.push(copyOf(name))
+  this.uses.push(this.clock)
+  this.ptypes.push(Bytes())
+  this.pins.push(pin)
+  this.bytes = this.bytes + key.len
+}
+
+fun Cache.touch(&mut this, i: U64) {
+  this.clock = this.clock + 1u64
+  this.uses[i] = this.clock
+}
+
+// the server has answered the first `n` Closes of the list: they are done
+fun Cache.closed(&mut this, n: U64) {
+  var rest = Buf<Bytes>()
+  for (i in n until this.closing.len) { rest.push(this.closing[i].share()) }
+  this.closing = rest
+}
+
+// DISCARD ALL, DEALLOCATE ALL: the server has nothing of ours
+fun Cache.clear(&mut this) {
+  for (i in 0u64 until this.keys.len) {
+    if (this.pins[i] && this.findMark(this.keys[i]) == NONE) {
+      this.markBytes = this.markBytes + this.keys[i].len
+      this.marks.push(copyOf(this.keys[i]))
+    }
+  }
+  this.hashes = Buf<U64>()
+  this.keys = Buf<Bytes>()
+  this.names = Buf<Bytes>()
+  this.uses = Buf<U64>()
+  this.ptypes = Buf<Bytes>()
+  this.pins = Buf<Bool>()
+  this.bytes = 0u64
+  this.once = Buf<U64>()
+  this.closing = Buf<Bytes>()
+}
+
+// the text of a named Parse that carries a number: the SQL, a line comment after a newline with the connection's own 16 hex digits and the number.
+// A pooler that keeps its statement by the text of the SQL (PgBouncer) cannot find the old one, whose plan is stale; the comment follows a newline,
+// so a text that ends in a line comment is closed, and nothing before it moves.
+fun Cache.textFor(&this, sql: &Bytes, num: U64): Bytes {
+  var b = Bytes()
+  b.append(sql)
+  b.append(b"\n-- r")
+  b.append(this.prefix)
+  b.push(95u8)
+  val d = "$num"
+  b.append(d.utf8)
+  b
+}
+// a new name: c, the connection's 16 hex digits, _, the counter
+fun Cache.fresh(&mut this): Bytes {
+  this.counter = this.counter + 1u64
+  var b = Bytes()
+  b.push(99u8)
+  b.append(this.prefix)
+  b.push(95u8)
+  val d = "${this.counter}"
+  b.append(d.utf8)
+  b
+}

@@ -1,0 +1,61 @@
+package seriesrq
+
+// A first statement with many rows, then 59 statements with a parameter of PAD bytes, against rq.pl; maxMessage 1 MB
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val batch = num(args.bytes(1u64)) == 1u64
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(if (args.bytes(4u64).len > 0u64) { num(args.bytes(4u64)) } else { 20000u64 }).maxMessage(if (args.bytes(5u64).len > 0u64) { num(args.bytes(5u64)) } else { 1048576u64 }),
+    b""
+  )
+  var pad = Bytes.zeros(num(args.bytes(2u64)))
+  // optional: the number of statements (60 when absent)
+  val count = if (args.bytes(3u64).len > 0u64) { num(args.bytes(3u64)) } else { 60u64 }
+  // optional: the milliseconds that the program takes for each row it reads, and the place of a statement with a parameter of 20 MB (0: none)
+  val delayNs =
+    (if (args.bytes(6u64).len > 0u64) { num(args.bytes(6u64)) } else { 0u64 }) * 1000000u64
+  val bigAt = if (args.bytes(7u64).len > 0u64) { num(args.bytes(7u64)) } else { 0u64 }
+  var q = queries()
+  q.add(b"SELECT many", params())
+  for (i in 1u64 until count) {
+    if (i == bigAt) {
+      q.add(b"SELECT none WHERE length($1) > 0", params().bytea(Bytes.zeros(20000000u64)))
+    } else {
+      q.add(b"SELECT none WHERE length($1) > 0", params().bytea(pad))
+    }
+  }
+  if (batch) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  var results = 0u64
+  var n = 0u64
+  while (db.nextResult(net, clock)) {
+    while (db.next(net, clock)) {
+      n = n + 1u64
+      if (delayNs > 0u64) {
+        val t0 = clock.now()
+        while (clock.now() - t0 < delayNs) {}
+      }
+    }
+    if (!db.endResult(net, clock)) { break }
+    results = results + 1u64
+  }
+  val good = db.ok()
+  out.println("batch $batch: $results results, $n rows, ok $good; ${db.err().describe()}")
+  db.close(net)
+  if (good && results == count) { 0u8 } else { 1u8 }
+}

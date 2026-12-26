@@ -1,0 +1,315 @@
+package seriesdc
+
+// single cases, each with what a user would expect. `dc PORT_OF_px`
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun list(k: U64): Queries {
+  var q = queries()
+  if (k == 0u64) {
+    q.add(b"INSERT INTO dc VALUES (1) RETURNING a", params())
+  } else if (k == 1u64) {
+    q.add(b"SELECT 1", params())
+    q.add(b"INSERT INTO dc VALUES (1) RETURNING a", params())
+  } else if (k == 2u64) {
+    q.add(b"INSERT INTO dc VALUES (1) RETURNING a", params())
+    q.add(b"INSERT INTO dc VALUES (2) RETURNING a", params())
+  } else if (k == 3u64) {
+    q.add(b"COMMIT", params())
+    q.add(b"INSERT INTO dc VALUES (1) RETURNING a", params())
+  } else {
+    q.add(b"SELECT 1", params())
+    q.add(b"SELECT 2", params())
+  }
+  q
+}
+fun text(k: U64): String =
+  if (k == 0u64) { "INSERT INTO dc VALUES (1) RETURNING a" } else if (k == 1u64) { "SELECT 1; INSERT INTO dc VALUES (1) RETURNING a" } else if (k == 2u64) { "INSERT INTO dc VALUES (1) RETURNING a; INSERT INTO dc VALUES (2) RETURNING a" } else if (k == 3u64) { "COMMIT; INSERT INTO dc VALUES (1) RETURNING a" } else { "SELECT 1; SELECT 2" }
+fun go(p: &mut Pg, n: &mut Net, c: &mut Clock, kind: U64, k: U64): Bool =
+  if (kind == 1u64) { p.batch(
+    n,
+    c,
+    list(k)
+  ) } else if (kind == 2u64) { p.pipeline(n, c, list(k)) } else { p.script(
+    n,
+    c,
+    text(k).utf8
+  ) }
+fun kn(k: U64): String =
+  if (k == 1u64) { "batch" } else if (k == 2u64) { "pipeline" } else { "script" }
+fun st(p: &Pg): String { val s = p.status()
+  if (s == Tx.None) { "None" } else if (s == Tx.Open) { "Open" } else { "Failed" } }
+partial fun rows(ck: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  for (z in 0u64 until 3000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { break }
+  }
+  ck.one(net, clock, b"SELECT count(*) FROM dc", params())
+  val r = ck.int8(0u64)
+  ck.exec(net, clock, b"DELETE FROM dc", params())
+  ck.err()
+  r
+}
+fun show(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()}; mayHaveRun ${e.mayHaveRun}]" } else { "[no error]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(4000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(4000u64)
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE dc (a int8)", params())
+  ck.exec(net, clock, b"CREATE TABLE dcc (a text CHECK (length(a) > 1000))", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+
+  out.println("== 1: the BEGIN of begin() fails, the series is not read, rollback(): is the connection usable?")
+  for (kind in 1u64 until 4u64) {
+    for (way in 0u64 until 4u64) {
+      var db = pgConnect(net, rng, clock, px.share().set(b"application_name", b"x1"), b"")
+      db.begin()
+      val s = go(db, net, clock, kind, 0u64)
+      if (way == 1u64) { db.nextResult(net, clock) }
+      if (way == 2u64) { db.err() }
+      if (way == 3u64) { db.finish(net, clock) }
+      val r = db.rollback(net, clock)
+      val e = db.err()
+      val s2 = st(db)
+      val x = db.exec(net, clock, b"SELECT 1", params())
+      val e2 = db.err()
+      val tag = if (r && !x) { "BAD" } else { "ok" }
+      out.println("$tag ${kn(kind)} way $way: start $s, rollback() $r ${show(e)}, status $s2, then exec(SELECT 1) $x ${show(e2)}")
+      db.close(net)
+      db.err()
+    }
+  }
+  rows(ck, net, clock)
+
+  out.println("== 2: close() while the last result is open")
+  for (ctx in 0u64 until 2u64) {
+    for (kind in 1u64 until 4u64) {
+      for (k in 0u64 until 4u64) {
+        for (rd in 0u64 until 4u64) {
+          var db = pgConnect(net, rng, clock, o.share(), b"")
+          if (ctx == 1u64) { db.begin() }
+          go(db, net, clock, kind, k)
+          // rd: how many results are finished before the last nextResult(); 3: one next() too
+          if (rd == 2u64 || (rd == 3u64 && k > 0u64)) {
+            db.nextResult(net, clock)
+            db.endResult(net, clock)
+          }
+          if (rd >= 1u64) { db.nextResult(net, clock) }
+          if (rd == 3u64) { db.next(net, clock) }
+          db.err()
+          val r = db.close(net)
+          val e = db.err()
+          val n = rows(ck, net, clock)
+          if (n > 0i64 && !r && !e.mayHaveRun) { out.println("HIDDEN ctx $ctx ${kn(kind)} [${text(k)}] read $rd: close() $r ${show(e)}, kept $n") }
+        }
+      }
+    }
+  }
+
+  out.println("== 3: a float parameter taken for text, and the same statement fails at the server (CHECK), with more than a window behind it")
+  for (kind in 1u64 until 3u64) {
+    for (len in 0u64 until 3u64) {
+      var db = pgConnect(net, rng, clock, o.share(), b"")
+      var q = queries()
+      q.add(b"INSERT INTO dcc VALUES ($1)", params().float8(1.5))
+      for (z in 0u64 until (if (len == 0u64) { 3u64 } else if (len == 1u64) { 1015u64 } else { 1100u64 })) { q.add(
+        b"SELECT 1",
+        params()
+      ) }
+      val t0 = clock.now()
+      if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      val r = db.finish(net, clock)
+      val e = db.err()
+      val ms = (clock.now() - t0) / 1000000u64
+      val x = db.exec(net, clock, b"SELECT 1", params())
+      val tag = if (ms > 1000u64 || !x) { "BAD" } else { "ok" }
+      out.println("$tag ${kn(kind)} length ${q.len()}: finish() $r in $ms ms ${show(e)}, alive ${db.alive()}, then exec $x")
+      db.err()
+      db.close(net)
+      db.err()
+    }
+  }
+  rows(ck, net, clock)
+
+  out.println("== 4: finish() with an unseen failure of another kind while the series is open")
+  for (kind in 1u64 until 4u64) {
+    for (f in 0u64 until 5u64) {
+      var db = pgConnect(net, rng, clock, o.share(), b"")
+      go(db, net, clock, kind, 2u64)
+      db.nextResult(net, clock)
+      db.next(net, clock)
+      var name = "getter"
+      if (f == 0u64) { db.bool(0u64) } else if (f == 1u64) {
+        name = "Busy (exec)"
+        db.exec(net, clock, b"SELECT 1", params())
+      } else if (f == 2u64) {
+        name = "setTimeout(0)"
+        db.setTimeout(0u64)
+      } else if (f == 3u64) {
+        name = "Busy (second start)"
+        db.endResult(net, clock)
+        go(db, net, clock, kind, 4u64)
+      } else {
+        name = "begin()"
+        db.begin()
+      }
+      val r = db.finish(net, clock)
+      val e = db.err()
+      val x = db.exec(net, clock, b"SELECT 1", params())
+      val e2 = db.err()
+      val r2 = db.finish(net, clock)
+      db.err()
+      db.close(net)
+      db.err()
+      val n = rows(ck, net, clock)
+      val hid = if (n > 0i64 && !e.mayHaveRun) { " HIDDEN" } else { "" }
+      out.println("${kn(kind)} $name: finish() $r ${show(e)}, then exec $x ${show(e2)}, finish() again $r2, kept $n$hid")
+    }
+  }
+
+  out.println("== 5: begin(), PREPARE TRANSACTION with a name that exists as the first statement")
+  ck.exec(net, clock, b"DROP TABLE IF EXISTS dc5", params())
+  for (how in 0u64 until 2u64) {
+    var a = pgConnect(net, rng, clock, o.share(), b"")
+    a.begin()
+    a.exec(net, clock, b"SELECT 1", params())
+    a.exec(net, clock, b"PREPARE TRANSACTION 'dup${how}x'", params())
+    a.err()
+    a.close(net)
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    db.begin()
+    val r = db.exec(net, clock, b"PREPARE TRANSACTION 'dup${how}x'", params())
+    val e = db.err()
+    val s1 = st(db)
+    val x = db.exec(net, clock, b"SELECT 1", params())
+    val e2 = db.err()
+    val c = if (how == 0u64) { db.commit(net, clock) } else { db.rollback(net, clock) }
+    val e3 = db.err()
+    val cn = if (how == 0u64) { "commit" } else { "rollback" }
+    out.println("exec $r ${show(e)}, status $s1, exec $x ${show(e2)}, $cn() $c ${show(e3)}, status ${st(db)}")
+    db.close(net)
+    ck.exec(net, clock, b"ROLLBACK PREPARED 'dup${how}x'", params())
+    ck.err()
+  }
+
+  out.println("== 6: an old series that worked, then other work, then close() in a transaction, rollback() after a loss")
+  for (way in 0u64 until 2u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    db.pipeline(net, clock, list(0u64))
+    val f = db.finish(net, clock)
+    for (z in 0u64 until 5u64) { db.exec(net, clock, b"SELECT 1", params()) }
+    db.begin()
+    db.exec(net, clock, b"INSERT INTO dc VALUES (7)", params())
+    if (way == 0u64) {
+      val r = db.close(net)
+      out.println("close() in a new transaction: $r ${show(db.err())}")
+    } else {
+      ck.exec(
+        net,
+        clock,
+        b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+        params()
+      )
+      ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params())
+      val r = db.rollback(net, clock)
+      out.println("rollback() after the session was killed: $r ${show(db.err())}")
+    }
+    rows(ck, net, clock)
+  }
+
+  out.println("== 7: the connection ends while a large piece waits and answers are in the buffer, then the way out")
+  for (kind in 1u64 until 3u64) {
+    for (ctx in 0u64 until 3u64) {
+      for (rd in 0u64 until 4u64) {
+        for (way in 0u64 until 5u64) {
+          var db = pgConnect(net, rng, clock, px.share().set(b"application_name", b"w100000"), b"")
+          var q = queries()
+          if (kind == 1u64 || ctx > 0u64) { q.add(b"INSERT INTO dc VALUES (1)", params()) }
+          if (kind == 1u64 || ctx > 0u64) { q.add(b"COMMIT", params()) }
+          q.add(b"INSERT INTO dc VALUES (2)", params())
+          q.add(b"SELECT 1", params())
+          q.add(b"SELECT 2", params())
+          q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+          var a = false
+          var b = true
+          var name = ""
+          var eb = ck.err()
+          if (ctx == 2u64) {
+            name = "transaction()"
+            a = db.transaction(net, clock) { tx, n, c ->
+                if (kind == 1u64) { tx.batch(n, c, q) } else { tx.pipeline(n, c, q) }
+              ck.exec(n, c, b"SELECT pg_sleep(0.1)", params())
+              for (z in 0u64 until rd) {
+                tx.nextResult(n, c)
+                tx.endResult(n, c)
+              }
+              if (way == 1u64) { tx.rollback(n, c) }
+              if (way == 2u64) { tx.finish(n, c) }
+              way != 3u64
+            }
+            eb = db.err()
+          } else {
+            if (ctx == 1u64) { db.begin() }
+            if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+            ck.exec(net, clock, b"SELECT pg_sleep(0.1)", params())
+            for (z in 0u64 until rd) {
+              db.nextResult(net, clock)
+              db.endResult(net, clock)
+            }
+            if (way == 0u64) {
+              name = "rollback()"
+              a = db.rollback(net, clock)
+              eb = db.err()
+            } else if (way == 1u64) {
+              name = "finish()"
+              a = db.finish(net, clock)
+              eb = db.err()
+            } else if (way == 2u64) {
+              name = "close()"
+              a = db.close(net)
+              eb = db.err()
+            } else if (way == 3u64) {
+              name = "commit()"
+              a = db.commit(net, clock)
+              eb = db.err()
+            } else {
+              name = "rollback(), finish()"
+              db.rollback(net, clock)
+              db.err()
+              a = db.finish(net, clock)
+              eb = db.err()
+            }
+          }
+          b = db.alive()
+          db.close(net)
+          db.err()
+          val n = rows(ck, net, clock)
+          val what =
+            if (!a && !eb.failed() && !(ctx == 2u64 && way == 3u64)) { "EMPTY" } else if (n > 0i64 && !a && !eb.mayHaveRun) { "HIDDEN" } else { "" }
+          if (what.len > 0u64) { out.println("$what ${kn(kind)} ctx $ctx results read $rd way $way $name: $a ${show(eb)}, alive $b, kept $n") }
+        }
+      }
+    }
+  }
+  out.println("== end")
+  0u8
+}

@@ -1,0 +1,10 @@
+[package]
+name = "bench"
+
+[deps]
+pgclient = { path = "../.." }
+pgwire = { path = "../../../deps/pgwire", caps = [] }
+
+[[bin]]
+name = "bench"
+entry = "main.clvr"

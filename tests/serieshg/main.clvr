@@ -1,0 +1,146 @@
+package serieshg
+
+// A batch or a pipeline in which one statement fails while the rest of a piece waits (a large parameter), against the real server. Which statement fails:
+// 0 the first, 1 one before the large one, 2 the large one itself, 3 one after it; the size of the parameter 40 KB, 400 KB, 4 MB, 20 MB; batch and pipeline; the way out: 0 nextResult() to the end with the rows read,
+// 1 nextResult() and endResult(), 2 nextResult() and skip(), 3 finish(), 4 begin(), finish(), rollback(), 5 begin(), rollback() with the series unread, 6 transaction() whose block starts it and returns true. After each
+// case the connection must answer a query, and no case may hang for the time limit (10 s): the time of each is checked. `serieshg [CUTPORT] SIZES` (SIZES: a mask of the four sizes, 15 all); with a cutter port the
+// connections go through tests/kill/cut.pl (mode p, it only forwards; CUT_SMALL=1 makes it a socket that looks like a real network).
+import pgclient.*
+
+@limits(heap = 768 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun build(pos: U64, big: &Bytes): Queries {
+  var q = queries()
+  if (pos == 0u64) {
+    q.add(b"INSERT INTO hg VALUES (1)", params())
+    q.add(b"SELECT length($1::bytea)", params().bytea(big))
+  } else if (pos == 1u64) {
+    q.add(b"SELECT 1", params())
+    q.add(b"INSERT INTO hg VALUES (1)", params())
+    q.add(b"SELECT length($1::bytea)", params().bytea(big))
+  } else if (pos == 2u64) {
+    q.add(b"SELECT 1", params())
+    q.add(b"INSERT INTO hg SELECT 1 FROM (SELECT length($1::bytea)) x", params().bytea(big))
+  } else {
+    q.add(b"SELECT 1", params())
+    q.add(b"SELECT length($1::bytea)", params().bytea(big))
+    q.add(b"INSERT INTO hg VALUES (1)", params())
+  }
+  q.add(b"SELECT 1", params())
+  q.add(b"SELECT 1", params())
+  if (pos < 2u64) { q.add(b"SELECT 1", params()) }
+  q
+}
+fun starts(db: &mut Pg, net: &mut Net, clock: &mut Clock, kind: U64, pos: U64, big: &Bytes) {
+  if (kind == 1u64) { db.batch(
+    net,
+    clock,
+    build(pos, big)
+  ) } else { db.pipeline(net, clock, build(pos, big)) }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val via = num(args.bytes(0u64))
+  val mask = if (args.bytes(1u64).len > 0u64) { num(args.bytes(1u64)) } else { 15u64 }
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(9000u64),
+    b""
+  )
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS hg (k int8 PRIMARY KEY)", params())
+  ck.exec(net, clock, b"INSERT INTO hg VALUES (1) ON CONFLICT DO NOTHING", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  val sizes = [40000u64, 400000u64, 4000000u64, 20000000u64]
+  var bad = 0u64
+  var allCases = 0u64
+  for (si in 0u64 until 4u64) {
+    if ((mask >> si) & 1u64 == 1u64) {
+      val big = Bytes.zeros(sizes[si])
+      for (kind in 1u64 until 3u64) {
+        var cases = 0u64
+        var wrong = 0u64
+        var slowest = 0u64
+        for (pos in 0u64 until 4u64) {
+          for (way in 0u64 until 7u64) {
+            cases = cases + 1u64
+            val o = pgOptions(
+              b"127.0.0.1",
+              b"postgres"
+            ).port(if (via > 0u64) { via } else { port }).plaintext().trust().timeout(10000u64).set(
+              b"application_name",
+              if (via > 0u64) { b"p0" } else { b"hg" }
+            )
+            var db = pgConnect(net, rng, clock, o, b"")
+            if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+            val t0 = clock.now()
+            var note = ""
+            if (way == 6u64) {
+              val r = db.transaction(net, clock) { tx, n, c ->
+                  starts(tx, n, c, kind, pos, big)
+                true
+              }
+              note = "transaction $r"
+            } else {
+              if (way >= 4u64) { db.begin() }
+              starts(db, net, clock, kind, pos, big)
+              if (way == 0u64) {
+                for (k in 0u64 until 9u64) {
+                  if (!db.nextResult(net, clock)) { break }
+                  for (j in 0u64 until 5u64) { if (!db.next(net, clock)) { break } }
+                  db.endResult(net, clock)
+                  db.err()
+                }
+              } else if (way == 1u64) {
+                for (k in 0u64 until 9u64) {
+                  if (!db.nextResult(net, clock)) { break }
+                  db.endResult(net, clock)
+                  db.err()
+                }
+              } else if (way == 2u64) {
+                for (k in 0u64 until 9u64) {
+                  if (!db.nextResult(net, clock)) { break }
+                  db.skip(net, clock)
+                  db.err()
+                }
+              } else if (way == 3u64 || way == 4u64) {
+                note = "finish ${db.finish(net, clock)}"
+              }
+              if (way >= 4u64) { note = "$note rollback ${db.rollback(net, clock)}" }
+            }
+            val e = db.err()
+            val good = db.one(net, clock, b"SELECT 42", params())
+            val ms = (clock.now() - t0) / 1000000u64
+            if (ms > slowest) { slowest = ms }
+            if (!good || ms > 2000u64) {
+              wrong = wrong + 1u64
+              if (bad + wrong <= 12u64) { out.println("WRONG size ${sizes[si]} kind $kind position $pos way $way: $ms ms, $note, ${e.describe()}; next call $good, alive ${db.alive()}") }
+              // a hang turns the suite red by its own bound, soon: a case over 2 s is wrong (the limit of the connection is 10 s), and the third wrong case ends the run
+              if (bad + wrong >= 3u64) {
+                out.println("serieshg: STOPPED after $wrong wrong cases of size ${sizes[si]} kind $kind: a case over 2 s is a hang (its own bound), not a limit of the suite")
+                return 1u8
+              }
+            }
+            db.err()
+            db.close(net)
+            db.err()
+          }
+        }
+        out.println("serieshg size ${sizes[si]} kind $kind: $cases cases, $wrong wrong, slowest $slowest ms")
+        bad = bad + wrong
+        allCases = allCases + cases
+      }
+    }
+  }
+  out.println("serieshg: $allCases cases, $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

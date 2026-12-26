@@ -1,0 +1,6 @@
+[registry]
+name = "pgclient"
+version = "0.1.0"
+description = "A PostgreSQL client in pure CleverLang on clever-pgwire and clever-sasl: one flight per query, rows read where they were received, failures that stay until seen, deadlines on every wait for the server (not the look-up of a host name), SCRAM-SHA-256 with the server's signature verified; no encryption yet"
+license = "Apache-2.0 WITH LLVM-exception"
+keywords = ["postgresql", "client", "database", "scram", "pgwire"]

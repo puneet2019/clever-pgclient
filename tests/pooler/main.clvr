@@ -1,0 +1,645 @@
+package pooler
+
+// The statement cache and transactions behind a real PgBouncer: `pooler MODE POOLERPORT CACHE ..` (tests/pooler.sh starts PostgreSQL and
+// PgBouncer, and the checking connection goes to PostgreSQL itself, port PGPORT)
+// login USER PASSWORD         a login through the pooler (SCRAM with the password, or trust with none)
+// mix ID ROUNDS               a client of several: its own SQL, inserts and transactions, every answer checked; prints what it saw
+// killed ROUNDS               transactions and inserts while the server sessions behind the pooler are killed (and the pooler is restarted):
+// true only when the row is there; a row that is there with a failure that says mayHaveRun false is wrong
+// ddl                         DDL, DISCARD ALL and DEALLOCATE ALL through the pooler
+// final EXPECTED..            the table after the clients: ID:INSERTS:TXS for each client
+// Exits 1 if anything is wrong.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun opts(port: U64, cache: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).database(b"postgres").port(port).plaintext().trust().timeout(5000u64).statementCache(cache)
+fun say(e: &PgError): String {
+  if (!e.failed()) { return "no failure" }
+  "[${e.describe()}] step=${e.step} mayHaveRun=${e.mayHaveRun} retryable=${e.isRetryable()}"
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+// the checking connection: PostgreSQL itself
+partial fun direct(net: &mut Net, rng: &mut Rng, clock: &mut Clock, args: &Args): Pg {
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(5000u64).set(b"application_name", b"chk"),
+    b""
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  val pport = num(args.bytes(1u64))
+  val cache = num(args.bytes(2u64))
+  if (mode == b"login") {
+    val user = args.bytes(3u64)
+    val pw = args.bytes(4u64)
+    var o = pgOptions(
+      b"127.0.0.1",
+      user
+    ).database(b"postgres").port(pport).plaintext().timeout(5000u64).statementCache(cache)
+    o = if (pw.len == 0u64) { o.trust() } else { o.scram() }
+    var db = pgConnect(net, rng, clock, o, pw)
+    val ok = db.one(net, clock, b"SELECT 41 + 1", params()) && db.int8(0u64) == 42i64
+    val again = db.one(net, clock, b"SELECT 41 + 1", params()) && db.int8(0u64) == 42i64 &&
+      db.one(net, clock, b"SELECT 41 + 1", params())
+    out.println("login as ${user.len} bytes of user, ${pw.len} of password: $ok $again ${say(db.err())}")
+    db.close(net)
+    return if (ok && again) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"mix") {
+    val id = num(args.bytes(3u64))
+    val rounds = num(args.bytes(4u64))
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var calls = 0u64
+    var wrong = 0u64
+    var failed = 0u64
+    var f26000 = 0u64
+    var ins = 0u64
+    var txs = 0u64
+    for (i in 0u64 until rounds) {
+      if (!db.alive()) {
+        db.err()
+        db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+      }
+      for (j in 0u64 until 4u64) {
+        // the SQL belongs to this client: another client's statement would give another number
+        val sql = "SELECT \$1::int8 * 3 + ${id * 10u64 + j}".utf8
+        val v = (i * 7u64 + j).checkedI64()
+        calls = calls + 1u64
+        if (db.one(net, clock, sql, params().int8(v))) {
+          if (db.int8(0u64) != v * 3i64 + (id * 10u64 + j).checkedI64()) { wrong = wrong + 1u64 }
+        } else {
+          failed = failed + 1u64
+          val ef = db.err()
+          if (ef.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        }
+      }
+      calls = calls + 1u64
+      if (db.exec(
+        net,
+        clock,
+        b"INSERT INTO pins VALUES ($1, $2)",
+        params().int8(id.checkedI64()).int8(i.checkedI64())
+      )) {
+        ins = ins + 1u64
+      } else {
+        failed = failed + 1u64
+        val e = db.err()
+        if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        // a failure that says nothing ran: the row must not be there (checked in `final` by the counts)
+      }
+      if (i % 5u64 == 0u64) {
+        calls = calls + 1u64
+        val x = i
+        val r = db.transaction(net, clock) { tx, n, c ->
+            tx.exec(
+              n,
+              c,
+              b"INSERT INTO pins2 VALUES ($1, $2)",
+              params().int8(id.checkedI64()).int8(x.checkedI64())
+            ) &&
+            tx.exec(
+              n,
+              c,
+              b"UPDATE pcount SET n = n + 1 WHERE c = $1",
+              params().int8(id.checkedI64())
+            )
+        }
+        if (r) {
+          txs = txs + 1u64
+        } else {
+          failed = failed + 1u64
+          val e = db.err()
+          if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        }
+      }
+    }
+    out.println("client $id: $calls calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, $txs transactions, ${db.cacheRepeats()} repeats")
+    db.close(net)
+    return if (wrong == 0u64) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"series") {
+    // batches and pipelines through the pooler: each round a batch of 5 INSERTs and a pipeline of 3 SELECTs (one with a division by zero) of this client's own
+    // numbers: the answers are those without the pooler, no INSERT is doubled or lost (the table is compared in `final`), no answer belongs to another client
+    val id = num(args.bytes(3u64))
+    val rounds = num(args.bytes(4u64))
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var wrong = 0u64
+    var failed = 0u64
+    var f26000 = 0u64
+    var ins = 0u64
+    for (i in 0u64 until rounds) {
+      if (!db.alive()) {
+        db.err()
+        db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+      }
+      var q = queries()
+      for (j in 0u64 until 5u64) { q.add(
+        b"INSERT INTO pins VALUES ($1, $2)",
+        params().int8(id.checkedI64()).int8((i * 10u64 + j).checkedI64())
+      ) }
+      db.batch(net, clock, q)
+      var okAll = true
+      for (k in 0u64 until 10u64) {
+        if (!db.nextResult(net, clock)) { break }
+        while (db.next(net, clock)) {}
+        okAll = db.endResult(net, clock) && okAll
+      }
+      if (db.finish(net, clock) && okAll) {
+        ins = ins + 5u64
+      } else {
+        failed = failed + 1u64
+        val e = db.err()
+        if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+      }
+      // the same statement on its own first: with the cache on it is an entry, and the pipeline below uses it as a hit
+      db.exec(
+        net,
+        clock,
+        b"SELECT $1::int8 * 3 + $2::int8",
+        params().int8(i.checkedI64()).int8(id.checkedI64())
+      )
+      if (!db.ok()) { db.err() }
+      var p = queries()
+      p.add(b"SELECT $1::int8 * 3 + $2::int8", params().int8(i.checkedI64()).int8(id.checkedI64()))
+      p.add(b"SELECT 1/0", params())
+      p.add(b"SELECT $1::int8 * 5 + $2::int8", params().int8(i.checkedI64()).int8(id.checkedI64()))
+      db.pipeline(net, clock, p)
+      for (k in 0u64 until 3u64) {
+        if (!db.nextResult(net, clock)) { break }
+        while (db.next(net, clock)) {
+          val want =
+            if (k == 0u64) { i.checkedI64() * 3i64 + id.checkedI64() } else { i.checkedI64() * 5i64 + id.checkedI64() }
+          if (db.int8(0u64) != want) { wrong = wrong + 1u64 }
+        }
+        if (!db.endResult(net, clock)) {
+          val e = db.err()
+          if (k != 1u64 || e.sqlstate != "22012") {
+            failed = failed + 1u64
+            if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+          }
+        }
+      }
+      if (!db.alive()) { db.err() }
+    }
+    out.println("client $id: ${rounds * 2u64} calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, 0 transactions, ${db.cacheRepeats()} repeats")
+    db.close(net)
+    return if (wrong == 0u64) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"txheavy") {
+    // hundreds of short transactions, each a cached statement inside it: what the pooler lets fail, and that the connection is never lost for it
+    val id = num(args.bytes(3u64))
+    val rounds = num(args.bytes(4u64))
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var failed = 0u64
+    var f26000 = 0u64
+    var txs = 0u64
+    var reconnects = 0u64
+    var atCommit = 0u64
+    for (i in 0u64 until rounds) {
+      if (!db.alive()) {
+        db.err()
+        reconnects = reconnects + 1u64
+        db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+      }
+      val x = i
+      val r = db.transaction(net, clock) { tx, n, c ->
+          tx.exec(
+            n,
+            c,
+            b"INSERT INTO pins2 VALUES ($1, $2)",
+            params().int8(id.checkedI64()).int8(x.checkedI64())
+          ) &&
+          tx.exec(n, c, b"UPDATE pcount SET n = n + 1 WHERE c = $1", params().int8(id.checkedI64()))
+      }
+      if (r) {
+        txs = txs + 1u64
+      } else {
+        failed = failed + 1u64
+        val e = db.err()
+        if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        if (e.step == 66u64 && e.sqlstate != "26000") { atCommit = atCommit + 1u64 }
+      }
+    }
+    out.println("client $id: $rounds calls, 0 wrong, $failed failed ($f26000 of them 26000), 0 inserts, $txs transactions, ${db.cacheRepeats()} repeats, $reconnects reconnects, $atCommit other")
+    db.close(net)
+    return if (reconnects == 0u64 && failed == f26000) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"final") {
+    var d = direct(net, rng, clock, args)
+    var bad = 0u64
+    for (k in 3u64 until 12u64) {
+      // ID:INSERTS:TXS
+      val spec = args.bytes(k)
+      if (spec.len == 0u64) { break }
+      var parts = Buf<U64>()
+      var cur = 0u64
+      for (ch in spec) {
+        if (ch == 58u8) {
+          parts.push(cur)
+          cur = 0u64
+        } else {
+          cur = cur * 10u64 + (ch - 48u8).toU64()
+        }
+      }
+      parts.push(cur)
+      val id = parts[0].checkedI64()
+      d.one(
+        net,
+        clock,
+        b"SELECT (SELECT count(*) FROM pins WHERE c = $1), (SELECT count(*) FROM pins2 WHERE c = $1), (SELECT n FROM pcount WHERE c = $1)",
+        params().int8(id)
+      )
+      val a = d.int8(0u64)
+      val b = d.int8(1u64)
+      val n = d.int8(2u64)
+      if (a != parts[1].checkedI64() || b != parts[2].checkedI64() || n != parts[2].checkedI64()) {
+        bad = bad + 1u64
+        out.println("WRONG client $id: table has $a inserts, $b transactions, counter $n; the client counted ${parts[1]} and ${parts[2]}")
+      }
+    }
+    out.println("final: $bad wrong")
+    return if (bad == 0u64) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"killed") {
+    val rounds = num(args.bytes(3u64))
+    var d = direct(net, rng, clock, args)
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var wrong = 0u64
+    var oks = 0u64
+    var took = 0u64
+    var reconnects = 0u64
+    var first = ""
+    for (i in 0u64 until rounds) {
+      if (!db.alive()) {
+        db.err()
+        var got = false
+        for (z in 0u64 until 60u64) {
+          db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+          if (db.ok()) {
+            got = true
+            break
+          }
+          db.err()
+          nap(net, 100u64)
+        }
+        if (!got) {
+          out.println("no connection through the pooler any more")
+          return 1u8
+        }
+        reconnects = reconnects + 1u64
+      }
+      val id = 1000000i64 + i.checkedI64()
+      val id2 = id + 500000i64
+      // six shapes in turn: transaction(), exec(), a batch, a pipeline, a script, a batch with a large second statement (a rest may wait)
+      val shape = i % 6u64
+      val byTx = shape == 0u64
+      var r = true
+      if (shape == 0u64) {
+        r = db.transaction(net, clock) { tx, n, c -> tx.exec(
+          n,
+          c,
+          b"INSERT INTO kt VALUES ($1)",
+          params().int8(id)
+        ) }
+      } else if (shape == 1u64) {
+        r = db.exec(net, clock, b"INSERT INTO kt VALUES ($1)", params().int8(id))
+      } else if (shape == 4u64) {
+        val sql = "INSERT INTO kt VALUES ($id); INSERT INTO kt VALUES ($id2)"
+        r = db.script(net, clock, sql.utf8)
+        r = db.finish(net, clock) && r
+      } else {
+        var q = queries()
+        q.add(b"INSERT INTO kt VALUES ($1)", params().int8(id))
+        if (shape == 3u64) { q.add(
+          b"INSERT INTO kt VALUES ($1)",
+          params().int8(id2)
+        ) } else if (shape == 5u64) { q.add(
+          b"SELECT length($1::bytea)",
+          params().bytea(Bytes.zeros(300000u64))
+        ) } else { q.add(b"SELECT 1", params()) }
+        r = if (shape == 3u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+        r = db.finish(net, clock) && r
+      }
+      val want = if (shape == 3u64 || shape == 4u64) { 2i64 } else { 1i64 }
+      val e = db.err()
+      val alive = db.alive()
+      val st = db.status()
+      // the session behind the pooler may be killed at this moment: settle, then ask PostgreSQL itself
+      d.one(
+        net,
+        clock,
+        b"SELECT count(*) FROM kt WHERE id = $1 OR id = $2",
+        params().int8(id).int8(id2)
+      )
+      val n = d.int8(0u64)
+      val there = n > 0i64
+      if (r) { oks = oks + 1u64 }
+      if (there) { took = took + 1u64 }
+      var bad = false
+      if (r && n != want) { bad = true }
+      if (!r && there && (!e.mayHaveRun || e.isRetryable())) { bad = true }
+      if (!r && !e.failed()) { bad = true }
+      if (alive && st != Tx.None) { bad = true }
+      if (bad) {
+        wrong = wrong + 1u64
+        if (first == "") { val how = if (byTx) { "transaction" } else { "shape $shape" }
+          first = "round $i by $how: r=$r rows=$n of $want alive=$alive ${say(e)}" }
+      }
+    }
+    out.println("killed: $rounds rounds, $oks true, $took rows there, $reconnects reconnects, $wrong wrong $first")
+    db.close(net)
+    d.close(net)
+    return if (wrong == 0u64) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"ddl") {
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var t = ""
+    var good = true
+    for (i in 0u64 until 3u64) { db.one(net, clock, b"SELECT * FROM dt", params()) }
+    db.err()
+    var d = direct(net, rng, clock, args)
+    d.exec(net, clock, b"ALTER TABLE dt ADD COLUMN b int8 DEFAULT 9", params())
+    // the pooler's server session for this client may be another one now: the statement must still give the new shape
+    val shaped = db.one(net, clock, b"SELECT * FROM dt", params()) && db.int8(0u64) == 7i64 &&
+      db.int8(1u64) == 9i64 && db.ok()
+    t = "$t ddl: $shaped ${say(db.err())} (repeats ${db.cacheRepeats()});"
+    // a pooler that keeps its own prepared statement by the text of the SQL may keep the old plan: how long does it last?
+    var still = 0u64
+    for (z in 0u64 until 3u64) {
+      if (!(db.one(
+        net,
+        clock,
+        b"SELECT * FROM dt",
+        params()
+      ) && db.int8(1u64) == 9i64)) { still = still + 1u64 }
+      db.err()
+    }
+    t = "$t then $still of 3 more fail;"
+    val di = db.exec(net, clock, b"DISCARD ALL", params())
+    t = "$t discard all: $di ${say(db.err())};"
+    val after = db.one(net, clock, b"SELECT * FROM dt", params()) && db.int8(1u64) == 9i64
+    t = "$t then select: $after ${say(db.err())};"
+    val da = db.exec(net, clock, b"DEALLOCATE ALL", params())
+    t = "$t deallocate all: $da ${say(db.err())};"
+    val after2 = db.one(net, clock, b"SELECT * FROM dt", params()) && db.int8(1u64) == 9i64
+    t = "$t then select: $after2 ${say(db.err())}"
+    good = after && after2 && good
+    out.println("ddl through the pooler (cache $cache):$t")
+    db.close(net)
+    d.close(net)
+    return if (good) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"ddltx") {
+    // A statement used only inside transactions after a DDL that changes its result type, a client that logs in after the DDL, two clients and
+    // two DDLs in a row, and prepare() of a new client outside and inside a transaction: each fails at most once for each DDL, then works
+    var d = direct(net, rng, clock, args)
+    d.exec(net, clock, b"DROP TABLE IF EXISTS dtx", params())
+    d.exec(net, clock, b"CREATE TABLE dtx (a int8)", params())
+    d.exec(net, clock, b"INSERT INTO dtx VALUES (1)", params())
+    var a = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var fa = 0u64
+    var fb = 0u64
+    var tail = true
+    for (ddl in 0u64 until 3u64) {
+      // before the first DDL the table has one column, after the k-th it has k + 1
+      if (ddl == 1u64) { d.exec(
+        net,
+        clock,
+        b"ALTER TABLE dtx ADD COLUMN c1 int8 DEFAULT 11",
+        params()
+      ) }
+      if (ddl == 2u64) { d.exec(
+        net,
+        clock,
+        b"ALTER TABLE dtx ADD COLUMN c2 int8 DEFAULT 12",
+        params()
+      ) }
+      val k = ddl
+      for (z in 0u64 until 6u64) {
+        val r = a.transaction(net, clock) { tx, n, c ->
+            tx.one(n, c, b"SELECT * FROM dtx", params()) &&
+            tx.int8(k) == (if (k == 0u64) { 1i64 } else { 10i64 + k.checkedI64() })
+        }
+        if (!r) {
+          fa = fa + 1u64
+          a.err()
+          if (z >= 3u64) { tail = false }
+        }
+      }
+    }
+    // a client that logs in after the two DDLs
+    var b = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    for (z in 0u64 until 6u64) {
+      val r = b.transaction(net, clock) { tx, n, c -> tx.one(
+        n,
+        c,
+        b"SELECT * FROM dtx",
+        params()
+      ) && tx.int8(2u64) == 12i64 }
+      if (!r) {
+        fb = fb + 1u64
+        b.err()
+        if (z >= 3u64) { tail = false }
+      }
+    }
+    // prepare() of a client that logs in now: outside a transaction, then inside one; once more is allowed
+    // in session mode each client keeps a server connection (a pool of 2): the first two let go before the third comes
+    a.close(net)
+    b.close(net)
+    var cc = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var triesOut = 0u64
+    var lastErr = ""
+    var gotOut = false
+    for (z in 0u64 until 3u64) {
+      if (!gotOut) {
+        triesOut = triesOut + 1u64
+        val ps = cc.prepare(net, clock, b"SELECT * FROM dtx", params())
+        if (ps == null) {
+          lastErr = cc.err().describe()
+        } else {
+          gotOut = true
+        }
+      }
+    }
+    var triesIn = 0u64
+    var gotIn = false
+    for (z in 0u64 until 3u64) {
+      if (!gotIn) {
+        triesIn = triesIn + 1u64
+        gotIn = cc.transaction(net, clock) { tx, n, c ->
+            val p2 = tx.prepare(n, c, b"SELECT * FROM dtx", params())
+          if (p2 != null) { tx.queryPrepared(
+            n,
+            c,
+            p2,
+            params()
+          ) && tx.next(n, c) && tx.int8(2u64) == 12i64 && !tx.next(n, c) } else { false }
+        }
+        if (!gotIn) { lastErr = "$lastErr / ${cc.err().describe()}" }
+      }
+    }
+    val good =
+      tail && fa <= 2u64 && fb <= 1u64 && gotOut && gotIn && triesOut <= 2u64 && triesIn <= 2u64
+    out.println("ddltx through the pooler (cache $cache): client A failed $fa (a DDL each: at most 2), a client that logged in after both failed $fb (at most 1), the last 3 of each round all right: $tail, prepare outside $triesOut tries, inside $triesIn tries [$good] $lastErr")
+    cc.close(net)
+    d.close(net)
+    return if (good) { 0u8 } else { 1u8 }
+  }
+  if (mode == b"sv1" || mode == b"sv2") {
+    // a column changes its type under a cached INSERT with a parameter of open type (the value is stored changed, no error): `sv1 PORT CACHE KIND NAME` makes
+    // the table sv_NAME (one for each case, so that no case inherits the statements of another) and uses the statement from 4 clients (so that both server
+    // connections of the pooler hold it); `sv2 PORT CACHE KIND NAME` runs after the DDL from 4 new clients and says how many of the 24 rows hold the right
+    // value. KIND: plain, or cast ($2::float8)
+    val kind = args.bytes(3u64)
+    val kname = if (kind == b"cast") { "cast" } else { "plain" }
+    var tbl = Bytes()
+    tbl.append(b"sv_")
+    tbl.append(args.bytes(4u64))
+    var sql = Bytes()
+    sql.append(b"INSERT INTO ")
+    sql.append(tbl)
+    sql.append(if (kind == b"cast") { b" VALUES ($1, $2::float8)" } else { b" VALUES ($1, $2)" })
+    var d = direct(net, rng, clock, args)
+    var okAll = true
+    if (mode == b"sv1") {
+      var q1 = Bytes()
+      q1.append(b"DROP TABLE IF EXISTS ")
+      q1.append(tbl)
+      d.exec(net, clock, q1, params())
+      var q2 = Bytes()
+      q2.append(b"CREATE TABLE ")
+      q2.append(tbl)
+      q2.append(b" (id int8, f float4)")
+      d.exec(net, clock, q2, params())
+    }
+    val base = if (mode == b"sv1") { 0i64 } else { 1000i64 }
+    for (c in 0u64 until 4u64) {
+      var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+      for (i in 0u64 until 6u64) {
+        okAll = db.exec(
+          net,
+          clock,
+          sql,
+          params().int8(base + (c * 6u64 + i).checkedI64()).float8(3.14159265358979f64)
+        ) && okAll
+        if (!db.ok()) { db.err() }
+      }
+      db.close(net)
+    }
+    var right = -1i64
+    var q3 = Bytes()
+    q3.append(b"SELECT count(*) FROM ")
+    q3.append(tbl)
+    q3.append(b" WHERE id >= 1000 AND f = 3.14159265358979::float8")
+    if (d.one(net, clock, q3, params())) { right = d.int8(0u64) }
+    if (mode == b"sv1") {
+      out.println("sv1 ($kname): rows stored $okAll")
+    } else {
+      out.println("sv2 ($kname): no error $okAll, the right value in $right of 24 rows")
+    }
+    d.close(net)
+    return 0u8
+  }
+  if (mode == b"ddlp") {
+    // A PARAMETER type that changes: INSERT with a text parameter into an int4 column, and the column becomes text. Old clients (one that uses the
+    // statement only inside transactions, one only outside) and clients that log in after the change: each fails a few times at most, then works
+    var d = direct(net, rng, clock, args)
+    d.exec(net, clock, b"DROP TABLE IF EXISTS dtp", params())
+    d.exec(net, clock, b"CREATE TABLE dtp (a int4)", params())
+    var ot = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var oo = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    for (z in 0u64 until 4u64) {
+      ot.transaction(net, clock) { tx, n, c -> tx.exec(
+        n,
+        c,
+        b"INSERT INTO dtp VALUES ($1)",
+        params().text("7")
+      ) }
+      oo.exec(net, clock, b"INSERT INTO dtp VALUES ($1)", params().text("7"))
+    }
+    ot.err()
+    oo.err()
+    d.exec(net, clock, b"ALTER TABLE dtp ALTER a TYPE text", params())
+    var ft = 0u64
+    var fo = 0u64
+    var tail = true
+    for (z in 0u64 until 8u64) {
+      val r = ot.transaction(net, clock) { tx, n, c -> tx.exec(
+        n,
+        c,
+        b"INSERT INTO dtp VALUES ($1)",
+        params().text("abc")
+      ) }
+      if (!r) {
+        ft = ft + 1u64
+        ot.err()
+        if (z >= 4u64) { tail = false }
+      }
+      val r2 = oo.exec(net, clock, b"INSERT INTO dtp VALUES ($1)", params().text("abc"))
+      if (!r2) {
+        fo = fo + 1u64
+        oo.err()
+        if (z >= 4u64) { tail = false }
+      }
+    }
+    ot.close(net)
+    oo.close(net)
+    var nt = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var no = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    var fnt = 0u64
+    var fno = 0u64
+    for (z in 0u64 until 8u64) {
+      val r = nt.transaction(net, clock) { tx, n, c -> tx.exec(
+        n,
+        c,
+        b"INSERT INTO dtp VALUES ($1)",
+        params().text("abc")
+      ) }
+      if (!r) {
+        fnt = fnt + 1u64
+        nt.err()
+        if (z >= 4u64) { tail = false }
+      }
+      val r2 = no.exec(net, clock, b"INSERT INTO dtp VALUES ($1)", params().text("abc"))
+      if (!r2) {
+        fno = fno + 1u64
+        no.err()
+        if (z >= 4u64) { tail = false }
+      }
+    }
+    val good = tail && ft <= 1u64 && fo <= 1u64 && fnt <= 2u64 && fno <= 2u64
+    out.println("ddlp through the pooler (cache $cache): a changed parameter type: old clients failed $ft (in transactions) and $fo (outside), new clients $fnt and $fno (at most 1, 1, 2, 2), the last 4 all right: $tail [$good]")
+    nt.close(net)
+    no.close(net)
+    d.close(net)
+    return if (good) { 0u8 } else { 1u8 }
+  }
+  out.println("unknown mode")
+  2u8
+}

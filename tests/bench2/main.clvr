@@ -1,0 +1,145 @@
+package bench2
+
+// The hand-written loop on pgwire_rows, 12 rows a call, in a program of its own: a second call site of
+// pgwire_rows in the cursor's program would change the cursor (tests/bench). `bench2 hand-rows ROWS ROUNDS`
+// runs the query of tests/bench on 127.0.0.1:$PGPORT; it reads every span it is given, the ten words of
+// a row, so that none of the work is dropped. Exits 1 if a sum is wrong.
+import pgwire.{pgwire_init, pgwire_next, pgwire_rows, pgwire_track, pgwire_int4, pgwire_int8, pgwire_put_startup,
+  pgwire_put_parse, pgwire_put_bind, pgwire_put_execute, pgwire_put_sync, pgwire_param_int4,
+  PGWIRE_ERR, ACCEPT_NONE, MSG_ROW, MSG_READY, MSG_ERROR, EV_KIND, EV_B}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+partial fun sendAll(net: &mut Net, c: U64, b: &Bytes): Bool {
+  var at = 0u64
+  while (at < b.len) {
+    val r = net.send(c, b.sub(at, b.len - at))
+    if (r == 0u64 || r > b.len) { return false }
+    at = at + r
+  }
+  true
+}
+
+// the hand-written loop: login with no password, then `rounds` queries
+partial fun hand(out: &mut Out, net: &mut Net, port: U64, rows: U64, rounds: U64, many: Bool): U8 {
+  val c = net.connect(b"127.0.0.1", port)
+  if (c == 0u64) { return 2u8 }
+  net.setNoDelay(c, 1u64)
+  var st: Array<U64, 24> = [0; 24]
+  var q: Array<U64, 64> = [0; 64]
+  pgwire_init(st, q, ACCEPT_NONE, 0u64, 0u64)
+  var o = Bytes.zeros(4096u64)
+  val s = pgwire_put_startup(o, 0u64, b"postgres", b"postgres", b"")
+  if (!sendAll(net, c, o.sub(0u64, s))) { return 3u8 }
+  var rb = Bytes.zeros(16384u64)
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 16> = [0; 16]
+  var sp: Array<U32, 120> = [0; 120]
+  var v: Array<I64, 1> = [0; 1]
+  var at = 0u64
+  var end = 0u64
+  var ready = false
+  var queries = 0u64
+  var sum = 0u64
+  var acc = 0u64
+  var got = 0u64
+  while (queries <= rounds) {
+    if (ready) {
+      ready = false
+      if (queries > 0u64) {
+        if (got != rows || sum != 4u64 * (rows * (rows + 1u64) / 2u64)) { return 10u8 }
+        if (acc == 1u64 && got == 0u64) { return 11u8 }
+      }
+      queries = queries + 1u64
+      if (queries > rounds) { break }
+      got = 0u64
+      sum = 0u64
+      val none: Array<U32, 1> = [23u32]
+      val bin: Array<U16, 1> = [1u16]
+      var n = pgwire_put_parse(
+        o,
+        0u64,
+        b"",
+        b"SELECT g, g::int8 * 3, 'abcdefghijklmnopqrst'::text, NULL::int4, g::float8 FROM generate_series(1, $1) g",
+        none
+      )
+      var vals = [0u8; 8]
+      val vn = pgwire_param_int4(vals, 0u64, rows.truncU32().truncI32())
+      n = pgwire_put_bind(o, n, b"", b"", bin, vals.sub(0u64, vn), 1u64, bin)
+      n = pgwire_put_execute(o, n, b"", 0u64)
+      n = pgwire_put_sync(o, n)
+      if (pgwire_track(st, q, o, 0u64, n) >= PGWIRE_ERR) { return 4u8 }
+      if (!sendAll(net, c, o.sub(0u64, n))) { return 5u8 }
+    }
+    val r = net.recv(c, rb.sub(end, rb.len - end))
+    if (r == 0u64 || r > rb.len) { return 6u8 }
+    end = end + r
+    var more = true
+    while (more) {
+      if (many) {
+        val from = at
+        val k = pgwire_rows(st, q, rb, at, end, ev, sp, 5u64)
+        if (k > 0u64) {
+          for (r in 0u64 until ev[EV_B]) {
+            val b = r * 10u64
+            for (z in 0u64 until 10u64) { acc = acc +% sp[b + z].toU64() }
+            if (pgwire_int4(
+              rb,
+              from + sp[b].toU64(),
+              sp[b + 1u64].toU64(),
+              v
+            ) != 0u64) { return 8u8 }
+            sum = sum +% v[0].truncU64()
+            if (pgwire_int8(
+              rb,
+              from + sp[b + 2u64].toU64(),
+              sp[b + 3u64].toU64(),
+              v
+            ) != 0u64) { return 8u8 }
+            sum = sum +% v[0].truncU64()
+            got = got + 1u64
+          }
+          at = at + k
+        }
+      }
+      val m = pgwire_next(st, q, rb, at, end, ev, cols)
+      if (m >= PGWIRE_ERR) { return 7u8 }
+      if (m == 0u64) { more = false } else {
+        at = at + m
+        if (ev[EV_KIND] == MSG_ROW) {
+          if (pgwire_int4(rb, cols[0], cols[1], v) != 0u64) { return 8u8 }
+          sum = sum +% v[0].truncU64()
+          if (pgwire_int8(rb, cols[2], cols[3], v) != 0u64) { return 8u8 }
+          sum = sum +% v[0].truncU64()
+          got = got + 1u64
+        }
+        if (ev[EV_KIND] == MSG_ERROR) { return 9u8 }
+        if (ev[EV_KIND] == MSG_READY) {
+          ready = true
+          more = false
+        }
+      }
+    }
+    val rest = end - at
+    for (i in 0u64 until rest) { rb[i] = rb[at + i] }
+    at = 0u64
+    end = rest
+  }
+  0u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  val rows = num(args.bytes(1u64))
+  val rounds = num(args.bytes(2u64))
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  if (mode == b"hand-rows") { return hand(out, net, port, rows, rounds, true) }
+  2u8
+}

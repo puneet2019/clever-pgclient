@@ -1,0 +1,50 @@
+package seriesidle
+
+// A healthy connection cannot reach the wall. A call WITHOUT a time limit waits for the server (pg_sleep) for seconds, as a query, a batch, a pipeline and a script: it must end well, after the time that the server took, and never with
+// "internal: no progress". In a build in which every wait returns at once  the same program ends in milliseconds with the wall's failure: that is the wall working; in a build that does not
+// reach the wall from pause() it spins for the whole time and ends well. The line it prints says which: `idle: KIND ms RESULT`.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(NO_LIMIT)
+  val wantWall = args.env(b"IDLE_WALL") != null
+  var bad = 0u64
+  for (kind in 0u64 until 4u64) {
+    var db = pgConnect(net, rng, clock, o.share(), b"")
+    val t0 = clock.now()
+    var r = false
+    if (kind == 0u64) {
+      r = db.exec(net, clock, b"SELECT pg_sleep(3)", params())
+    } else if (kind == 3u64) {
+      r = db.script(net, clock, b"SELECT pg_sleep(3)")
+      if (r) { r = db.finish(net, clock) }
+    } else {
+      var q = queries()
+      q.add(b"SELECT pg_sleep(3)", params())
+      r = if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      if (r) { r = db.finish(net, clock) }
+    }
+    val e = db.err()
+    val ms = (clock.now() - t0) / 1000000u64
+    val walled = e.message.contains("no progress")
+    // IDLE_WALL=1 (a build in which every wait returns at once): the call must end by the wall, quickly
+    val good = if (wantWall) { !r && walled && ms < 2500u64 } else { r && ms >= 2900u64 && !walled }
+    if (!good) { bad = bad + 1u64 }
+    out.println("idle: kind $kind: $ms ms, result $r, walled $walled [${e.describe()}]")
+    db.close(net)
+    db.err()
+  }
+  out.println("idle: $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

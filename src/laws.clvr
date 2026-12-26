@@ -1,0 +1,257 @@
+package pgclient
+
+// The laws: claims about the functions of rules.clvr, which the code calls as they are (no copy
+// of them here). Proven by the kernel (bv) unless tests/tested_laws.txt says otherwise.
+
+// ---- mayHaveRun ------------------------------------------------------------------------------
+
+law unsent_did_not_run(r: Bool, e: Bool, b: Bool, k: Bool, p: Bool): !mayRun(false, r, e, b, k, p)
+  proof by bv
+
+// outside a transaction a lost connection or a time out never says "no"
+law lost_is_unknown(e: Bool, b: Bool, p: Bool): mayRun(true, false, e, b, false, p)
+  proof by bv
+
+// CALL, COMMIT, CREATE INDEX CONCURRENTLY, DO ..: an error at Execute is no proof
+law unknown_word_is_unknown(b: Bool): mayRun(true, true, false, b, false, false)
+  proof by bv
+
+// a batch that had completed a statement never says "no" outside a transaction
+law batch_is_unknown(r: Bool, e: Bool, p: Bool): mayRun(true, r, e, true, false, p)
+  proof by bv
+
+law open_transaction_undoes(s: Bool, e: Bool, b: Bool, p: Bool): !mayRun(s, true, e, b, true, p)
+  proof by bv
+
+// ---- the end of a result and of a series -----------------------------------------------------
+
+law a_result_needs_its_end(f: Bool): !resultWell(false, f)
+  proof by bv
+
+law a_failed_result_is_not_good(e: Bool): !resultWell(e, true)
+  proof by bv
+
+law an_ended_result_without_failure_is_good(e: Bool): resultWell(e, false) == e
+  proof by bv
+
+law a_series_needs_its_last_ready(a: Bool, w: Bool): !seriesWell(false, a, w)
+  proof by bv
+
+law a_series_needs_every_answer(r: Bool, w: Bool): !seriesWell(r, false, w)
+  proof by bv
+
+law a_failed_whole_is_not_well(r: Bool, a: Bool): !seriesWell(r, a, true)
+  proof by bv
+
+law a_series_is_well_only_by_all_three(r: Bool, a: Bool, w: Bool): seriesWell(r, a, w) ==
+  (r && a && !w)
+  proof by bv
+
+// ---- what a series may have kept -------------------------------------------------------------
+
+law kept_stays(p: Bool, i: Bool, c: U64, o: U64): keptAfter(p, i, true, c, o)
+  proof by bv
+
+law a_plain_error_keeps_nothing(p: Bool, i: Bool): !keptAfter(p, i, false, 0u64, 1u64)
+  proof by bv
+
+law an_error_leaves_nothing_uncommitted(w: Bool, c: U64): !workAfter(w, c, 1u64)
+  proof by bv
+
+law an_unanswered_statement_of_a_pipeline_outside_a_transaction_may_have_kept(c: U64): c == 3u64 ||
+  c == 4u64 || keptAfter(true, false, false, c, 2u64)
+  proof by bv
+
+law a_commit_that_worked_or_left_may_have_kept(p: Bool, i: Bool, o: U64): o == 1u64 ||
+  keptAfter(p, i, false, 2u64, o)
+  proof by bv
+
+law a_rollback_keeps_nothing(p: Bool, i: Bool, o: U64): !keptAfter(p, i, false, 3u64, o)
+  proof by bv
+
+law a_begin_keeps_nothing(p: Bool, i: Bool, o: U64): !keptAfter(p, i, false, 4u64, o)
+  proof by bv
+
+law a_statement_inside_a_transaction_keeps_nothing_by_itself(p: Bool, c: U64, o: U64): c == 2u64 ||
+  keptAfter(p, true, false, c, o) == false
+  proof by bv
+
+law an_open_transaction_is_not_committed_by_the_end(w: Bool, k: Bool): keptEnd(true, w, k) == k
+  proof by bv
+
+law work_is_committed_by_the_end_of_an_implicit_transaction(k: Bool): keptEnd(false, true, k)
+  proof by bv
+
+// ---- which calls start -----------------------------------------------------------------------
+
+law starts_only_clean(u: Bool, a: Bool, i: Bool): (meets(u, a, i) == 0u64) == (!u && a && !i)
+  proof by bv
+
+law first_failure_stays(a: Bool, i: Bool): meets(true, a, i) == 1u64
+  proof by bv
+
+law closed_before_busy(i: Bool): meets(false, false, i) == 2u64
+  proof by bv
+
+// ---- time ------------------------------------------------------------------------------------
+
+law left_is_within_limit(limit: U64, spent: U64): leftNs(limit, spent) <= limit
+  proof by bv
+
+law nothing_left_when_spent(limit: U64, spent: U64):
+  limit == NO_LIMIT || spent < limit || leftNs(limit, spent) == 0u64
+  proof by bv
+
+law wait_is_never_zero_while_time_is_left(left: U64): left == 0u64 || waitMs(left) >= 1u64
+
+law no_limit_stays(spent: U64): leftNs(NO_LIMIT, spent) == NO_LIMIT && waitMs(NO_LIMIT) == NO_LIMIT
+  proof by bv
+
+// ---- SCRAM iteration counts ------------------------------------------------------------------
+
+law iterations_below_the_floor_are_refused(n: U64, l: U64, m: U64, ms: U64):
+  n >= l || !iterOk(n, l, m, ms)
+  proof by bv
+
+law iterations_above_the_cap_are_refused(n: U64, l: U64, m: U64, ms: U64):
+  n <= m || !iterOk(n, l, m, ms)
+  proof by bv
+
+law iterations_too_slow_for_the_time_are_refused(n: U64, l: U64, m: U64, ms: U64):
+  ms >= 8000000000000000u64 || n <= 250u64 * ms || !iterOk(n, l, m, ms)
+  proof by bv
+
+law iterations_in_range_and_time_are_taken(n: U64, l: U64, m: U64, ms: U64):
+  n < l || n > m || ms >= 8000000000000000u64 || n > 250u64 * ms || iterOk(n, l, m, ms)
+  proof by bv
+
+// ---- buffers ---------------------------------------------------------------------------------
+
+law the_tail_keeps_its_bytes(at: U64, end: U64): at > end || tailEnd(at, end) + at == end
+  proof by bv
+
+law a_buffer_never_outgrows_its_cap(size: U64, need: U64, cap: U64):
+  size > cap || grown(size, need, cap) <= cap
+  proof by bv
+
+law a_buffer_that_can_grow_holds_the_message(size: U64, need: U64, cap: U64):
+  size >= cap || need > cap || grown(size, need, cap) >= need
+  proof by bv
+
+law a_read_takes_at_least_one_row_and_at_most_64(w: U64):
+  rowsCap(w) >= 1u64 && rowsCap(w) <= 64u64
+  proof by bv
+
+law a_read_takes_at_most_4096_values(w: U32):
+  w.toU64() >= 4096u64 || rowsCap(w.toU64()) * w.toU64() <= 4096u64
+  proof by bv(timeout = 120)
+
+// ---- looking at a failure ----------------------------------------------------------------------
+
+// V1: after err() has seen the misfits there were, one more is an unseen failure again
+law a_misfit_after_a_look_blocks(m: U64): m == 0xFFFF_FFFF_FFFF_FFFFu64 || holds(false, m + 1u64, m)
+  proof by bv
+
+law looking_unblocks(m: U64): !holds(false, m, m)
+  proof by bv
+
+law an_unseen_failure_blocks(m: U64, s: U64): holds(true, m, s)
+  proof by bv
+
+// ---- a COMMIT that may have been taken ------------------------------------------------
+
+// a byte of a COMMIT that has left is enough to say it may have run; with nothing sent, it did not
+law a_commit_with_a_byte_sent_may_have_run(f: U64, p: U64): p == 0u64 || executeSent(true, f, p)
+  proof by bv
+
+law a_commit_with_nothing_sent_did_not_run(f: U64): !executeSent(true, f, 0u64)
+  proof by bv
+
+// any other statement needs its Execute whole out: all but the 5 bytes of the Sync
+law another_statement_needs_its_execute_sent(f: U64, p: U64):
+  executeSent(false, f, p) == (f >= 5u64 && p >= f -% 5u64)
+  proof by bv
+
+// ---- the statement cache -------------------------------------------------------------------------
+
+// a pooler in transaction mode that allows no prepared statements turns the cache off, whatever was asked
+law a_pooler_without_prepared_statements_turns_the_cache_off(n: U64): cacheAllowed(
+  n,
+  true,
+  true,
+  0u64
+) == 0u64
+  proof by bv
+
+// the cache is never larger than asked, never larger than the pooler allows, never above the limit
+law the_cache_is_never_larger_than_asked(
+  n: U64,
+  poolTx: Bool,
+  max: U64
+): cacheAllowed(n, poolTx, true, max) <= n
+  proof by bv
+
+law the_cache_is_never_larger_than_the_pooler_allows(n: U64, max: U64):
+  max == 0u64 || cacheAllowed(n, false, true, max) <= max
+  proof by bv
+
+law the_cache_stays_within_its_limit(
+  n: U64,
+  known: Bool,
+  poolTx: Bool,
+  max: U64
+): cacheAllowed(n, poolTx, known, max) <= CACHE_N_MAX
+  proof by bv
+
+// ---- COMMIT, floats, rows ------------------------------------------------------------------------
+
+law only_a_statement_that_keeps_is_aborted_by_a_rollback_tag(t: Bool): !abortedBy(false, t) &&
+  abortedBy(true, true)
+  proof by bv
+
+law a_float_is_never_taken_for_text(oid: U64):
+  !(oid == 25u64 || oid == 17u64 || oid == 19u64 || oid == 1043u64 || oid == 1042u64 || oid == 705u64) ||
+  !floatFits(oid)
+  proof by bv
+
+law numbers_take_a_float(oid: U64): !(oid == 700u64 || oid == 701u64 || oid == 1700u64) ||
+  floatFits(oid)
+  proof by bv
+
+law one_never_waits_for_a_row_that_has_no_room(w: U64): rowsHeld(w) >= 2u64 && rowsHeld(w) <= 64u64
+  proof by bv
+
+law a_turn_without_a_byte_and_without_a_wait_is_no_progress(): !madeProgress(0u64, 0u64, 0u64, 0u64)
+  proof by bv
+
+law any_byte_or_wait_is_progress(p: U64, r: U64, s: U64, w: U64): madeProgress(p, r, s, w) ==
+  (p > 0u64 || r > 0u64 || s > 0u64 || w > 0u64)
+  proof by bv
+
+law a_wait_that_returns_at_once_is_no_work(ns: U64): waitCounts(ns) == (ns >= 1000000u64)
+  proof by bv
+
+law a_wait_of_less_than_a_millisecond_is_no_work(): !waitCounts(999999u64) && waitCounts(1000000u64)
+  proof by bv
+
+law a_block_that_was_not_open_does_not_end(
+  now: Bool,
+  tagEnds: Bool
+): !blockEnded(false, now, tagEnds)
+  proof by bv
+
+law a_status_outside_ends_a_block_that_was_open(tagEnds: Bool): blockEnded(true, false, tagEnds)
+  proof by bv
+
+law a_block_that_is_still_open_ends_only_by_what_the_tag_says(tagEnds: Bool): blockEnded(
+  true,
+  true,
+  tagEnds
+) == tagEnds
+  proof by bv
+
+law a_batch_or_script_that_the_server_failed_is_never_well_whatever_else_is_true(
+  r: Bool,
+  a: Bool
+): !seriesWell(r, a, true)
+  proof by bv

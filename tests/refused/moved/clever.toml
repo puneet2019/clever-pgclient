@@ -1,0 +1,9 @@
+[package]
+name = "moved"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "moved"
+entry = "main.clvr"

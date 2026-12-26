@@ -1,0 +1,259 @@
+package seriesst
+
+// single cases: a start that is refused after a good series (P), chains written as text (C),
+// COMMIT PREPARED and ROLLBACK PREPARED behind comments (F), single calls after a series that was led out (S)
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, name: String): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(6000u64).set(
+      b"application_name",
+      name.utf8
+    ),
+    b""
+  )
+fun two(a: &Bytes, b: &Bytes): Queries {
+  var q = queries()
+  q.add(a, params())
+  if (b.len > 0u64) { q.add(b, params()) }
+  q
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var ck = open(net, rng, clock, port, "ck")
+  ck.exec(net, clock, b"CREATE TABLE su (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+
+  // P: a good series, read to its end; then a series that does not start; the program looks at the failure and asks finish() and nextResult()
+  // 0 the session was killed while idle; 1 a zero byte; 2 no statements; 3 begin() and a script whose BEGIN meets the killed session; 4 a zero byte in a script
+  for (kind in 1u64 until 4u64) {
+    for (how in 0u64 until 5u64) {
+      ck.exec(net, clock, b"TRUNCATE su", params())
+      var db = open(net, rng, clock, port, "victim")
+      if (kind == 1u64) { db.batch(
+        net,
+        clock,
+        two(b"SELECT 1", b"SELECT 2")
+      ) } else if (kind == 2u64) { db.pipeline(
+        net,
+        clock,
+        two(b"SELECT 1", b"SELECT 2")
+      ) } else { db.script(net, clock, b"SELECT 1; SELECT 2") }
+      val f1 = db.finish(net, clock)
+      if (how == 0u64 || how == 3u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'victim'",
+          params()
+        )
+        for (z in 0u64 until 200u64) {
+          ck.one(
+            net,
+            clock,
+            b"SELECT count(*), pg_sleep(0.005) FROM pg_stat_activity WHERE application_name = 'victim'",
+            params()
+          )
+          if (ck.int8(0u64) == 0i64) { break }
+        }
+      }
+      if (how == 3u64) { db.begin() }
+      val s = if (how == 0u64) {
+        db.batch(net, clock, two(b"INSERT INTO su VALUES (1)", b""))
+      } else if (how == 1u64) {
+        db.batch(net, clock, two(b"INSERT INTO su VALUES (1)", b"SELECT '\0'"))
+      } else if (how == 2u64) {
+        db.batch(net, clock, queries())
+      } else if (how == 3u64) {
+        db.script(net, clock, b"INSERT INTO su VALUES (1); COMMIT")
+      } else {
+        db.script(net, clock, b"INSERT INTO su VALUES (1); SELECT '\0'")
+      }
+      val e = db.err()
+      val n = db.nextResult(net, clock)
+      val okn = db.ok()
+      db.err()
+      val f = db.finish(net, clock)
+      t.want(
+        out,
+        "P/$kind/$how a refused start after a good series, seen, then finish()",
+        f1 && !s && !f,
+        "first finish $f1, started $s (${e.describe()}), nextResult $n with ok() $okn, finish $f"
+      )
+      db.err()
+      db.close(net)
+      db.err()
+    }
+  }
+  // Q: a script in transaction(): strings and comments in front of ROLLBACK TO, the tag is the same for ROLLBACK and ROLLBACK TO, so the block counts as ended as far as the tag tells, transaction() does not commit; the status of the last ReadyForQuery (T) is the evidence that nothing was kept
+  for (how in 0u64 until 9u64) {
+    ck.exec(net, clock, b"TRUNCATE su", params())
+    var db = open(net, rng, clock, port, "q")
+    val r = db.transaction(net, clock) { tx, n, c ->
+        val s = if (how == 0u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 1u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT E'it\\'s'; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 2u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT $x$'$x$; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 3u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; /* /* ' */ ' */ ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 4u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT 1 -- it's\n; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 5u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; ROLLBACK /* x */ WORK -- y\n TO SAVEPOINT a; INSERT INTO su VALUES (2)"
+        } else if (how == 6u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT 1 AS a$x; SELECT 2 AS b$x; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        } else if (how == 7u64) {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT 'it''s', \"a\", U&'d\\0061t'; ABORT TO a; INSERT INTO su VALUES (2)"
+        } else {
+          b"INSERT INTO su VALUES (1); SAVEPOINT a; SELECT $\xc3\xa9$ it's $\xc3\xa9$; ROLLBACK TO a; INSERT INTO su VALUES (2)"
+        }
+      tx.script(n, c, s)
+      tx.finish(n, c)
+    }
+    val e = db.err()
+    ck.one(net, clock, b"SELECT count(*) FROM su", params())
+    val rows = ck.int8(0u64)
+    // the README's outcome (a script's tag ROLLBACK is the same for ROLLBACK and ROLLBACK TO: the safe side): the block ended the transaction itself, transaction() did not commit, mayHaveRun is true;
+    // case 7 (ABORT TO) is not SQL and fails
+    // The last ReadyForQuery says T (the block is still open: the statements after the ROLLBACK TO ran inside it and were not committed), and a BEGIN keeps nothing: positive evidence, mayHaveRun false
+    // (the BEGIN in front of the script is not something kept)
+    val good = if (how == 7u64) { !r && rows == 0i64 } else { !r && rows == 0i64 && !e.mayHaveRun }
+    t.want(
+      out,
+      "Q/$how a script with ROLLBACK TO in transaction()",
+      good,
+      "returned $r, $rows rows, mayHaveRun ${e.mayHaveRun}; ${e.describe()}"
+    )
+    db.err()
+    db.close(net)
+  }
+  // C: chains as text, pipeline and batch in a transaction: what follows is inside or not
+  for (how in 0u64 until 9u64) {
+    for (kind in 1u64 until 3u64) {
+      ck.exec(net, clock, b"TRUNCATE su", params())
+      var db = open(net, rng, clock, port, "c")
+      val r = db.transaction(net, clock) { tx, n, c ->
+          val c0 =
+          if (how == 0u64) { b"ROLLBACK AND CHAIN;" } else if (how == 1u64) { b"rollback/**/and/* /* */ x */chain -- no" } else if (how == 2u64) { b"ROLLBACK AND NO CHAIN" } else if (how == 3u64) {
+            b"ROLLBACK -- AND CHAIN"
+          } else if (how == 4u64) { b"ROLLBACK /* AND CHAIN */" } else if (how == 5u64) { b"/* AND CHAIN */ ABORT WORK" } else if (how == 6u64) { b";; ROLLBACK TRANSACTION AND\n\x0bCHAIN ; ;" } else if (how == 7u64) {
+            b"/* c */ ROLLBACK -- AND /*\n"
+          } else { b"-- x\rROLLBACK AND NO CHAIN" }
+        val qs = two(c0, b"INSERT INTO su VALUES (5)")
+        if (kind == 1u64) { tx.batch(n, c, qs) } else { tx.pipeline(n, c, qs) }
+        tx.finish(n, c)
+        false
+      }
+      val e = db.err()
+      ck.one(net, clock, b"SELECT count(*) FROM su", params())
+      val rows = ck.int8(0u64)
+      t.want(
+        out,
+        "C/$how/$kind a rollback written in another way, then an INSERT",
+        !r && (e.mayHaveRun == (rows > 0i64)),
+        "$rows rows, mayHaveRun ${e.mayHaveRun}; ${e.describe()}, alive ${db.alive()}"
+      )
+      db.err()
+      db.close(net)
+    }
+  }
+  // F: COMMIT PREPARED and ROLLBACK PREPARED behind comments, alone, and first in a batch or pipeline whose second statement fails
+  for (how in 0u64 until 6u64) {
+    for (kind in 0u64 until 3u64) {
+      ck.exec(net, clock, b"TRUNCATE su", params())
+      ck.exec(net, clock, b"BEGIN", params())
+      ck.exec(net, clock, b"INSERT INTO su VALUES (77)", params())
+      ck.exec(net, clock, b"PREPARE TRANSACTION 'p1'", params())
+      val sql =
+        if (how == 0u64) { b"COMMIT PREPARED 'p1'" } else if (how == 1u64) { b"/* x */ COMMIT -- y\n PREPARED 'p1'" } else if (how == 2u64) { b";commit/**/prepared E'p\\x31'" } else if (how == 3u64) { b"ROLLBACK PREPARED 'p1'" } else if (how == 4u64) {
+          b"ROLLBACK /* TO */ PREPARED 'p1'"
+        } else { b"-- c\nrollback\nprepared\n'p1' -- AND CHAIN" }
+      var db = open(net, rng, clock, port, "f")
+      var f = false
+      if (kind == 0u64) { f = db.exec(net, clock, sql, params()) } else {
+        if (kind == 1u64) { db.batch(
+          net,
+          clock,
+          two(sql, b"SELECT 1/0")
+        ) } else { db.pipeline(net, clock, two(sql, b"SELECT 1/0")) }
+        f = db.finish(net, clock)
+      }
+      val e = db.err()
+      ck.one(net, clock, b"SELECT count(*) FROM pg_prepared_xacts", params())
+      val left = ck.int8(0u64)
+      val good =
+        if (kind == 0u64) { f && left == 0i64 } else { !f && (left == 1i64 || e.mayHaveRun) }
+      t.want(
+        out,
+        "F/$how/$kind (0 alone, 1 batch, 2 pipeline) a prepared transaction ended",
+        good,
+        "said $f, prepared left $left, mayHaveRun ${e.mayHaveRun}; ${e.describe()}"
+      )
+      db.err()
+      db.close(net)
+      ck.exec(net, clock, b"ROLLBACK PREPARED 'p1'", params())
+      ck.err()
+    }
+  }
+  // S: after a series that was led out, single calls and a new series are as on a new connection
+  for (kind in 1u64 until 4u64) {
+    var db = open(net, rng, clock, port, "s")
+    db.begin()
+    if (kind == 1u64) { db.batch(
+      net,
+      clock,
+      two(b"SELECT 1/0", b"SELECT 2")
+    ) } else if (kind == 2u64) { db.pipeline(
+      net,
+      clock,
+      two(b"SELECT 1/0", b"SELECT 2")
+    ) } else { db.script(net, clock, b"SELECT 1/0; SELECT 2") }
+    val rb = db.rollback(net, clock)
+    val e = db.err()
+    val o = db.one(net, clock, b"SELECT 5", params())
+    val v = db.int8(0u64)
+    val f0 = db.finish(net, clock)
+    val e0 = db.err()
+    db.pipeline(net, clock, two(b"SELECT 1", b"SELECT 2"))
+    val f1 = db.finish(net, clock)
+    val tr = db.transaction(net, clock) { tx, n, c -> tx.exec(
+      n,
+      c,
+      b"INSERT INTO su VALUES (9)",
+      params()
+    ) }
+    t.want(
+      out,
+      "S/$kind rollback() over an unread failing series, then single calls",
+      o && v == 5i64 && f1 && tr,
+      "rollback $rb (${e.describe()}), one $o, finish $f0 (${e0.describe()}), new series $f1, transaction $tr"
+    )
+    db.err()
+    db.close(net)
+  }
+  ck.close(net)
+  out.println("seriesst: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,13 @@
+clever-pgclient, a PostgreSQL client for CleverLang (package `pgclient`)
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+
+Third-party material
+--------------------
+The tool scripts tools/clever.sh, tools/heavy.sh, tools/prove.sh and tools/vacuity.sh are
+clever-sasl's, which took tools/clever.sh, tools/heavy.sh and tools/prove.sh from clever-libs
+(tools/heavy.sh and tools/prove.sh unchanged):
+  github.com/cleverlang/clever-libs, codecs/zstd/tools/, commit bad5ac5e
+  (Apache-2.0 WITH LLVM-exception; Copyright 2026 betterclever).

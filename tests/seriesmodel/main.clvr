@@ -1,0 +1,489 @@
+package seriesmodel
+
+// The random model: random batches and pipelines of random statements on a table of 20 ids, the answer of every statement and the table
+// compared with a model that is kept here; the cache off and on; inside transaction() (committed or rolled back) too, with statements that cannot fail.
+// Second round: a statement of kind 7 gives 0 to 2,000 rows and is left at a random row by every way of leaving (read to the end, endResult(), skip(), no row read, finish(),
+// rollback()); "good" must mean complete. With the cache on, singles, prepare(), uncached() and DEALLOCATE ALL run between the series, the hits of the series are counted
+// (the server's own count of the runs of its prepared statements, before and after) and the run fails when there are none, or when one is counted with the cache off or after
+// uncached(); every kind of statement must have been picked.
+// `seriesmodel SEED ROUNDS`.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun next(s: &mut U64): U64 {
+  s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (s >> 33u64)
+}
+
+// the model: which ids exist and their values
+data M(val ex: Buf<Bool>, val v: Buf<I64>)
+fun mNew(): M {
+  var e = Buf<Bool>()
+  var v = Buf<I64>()
+  for (i in 0u64 until 20u64) {
+    e.push(false)
+    v.push(0i64)
+  }
+  M(e, v)
+}
+fun M.dup(&this): M {
+  var e = Buf<Bool>()
+  var v = Buf<I64>()
+  for (i in 0u64 until 20u64) {
+    e.push(this.ex[i])
+    v.push(this.v[i])
+  }
+  M(e, v)
+}
+fun M.count(&this): I64 {
+  var n = 0i64
+  for (i in 0u64 until 20u64) {
+    if (this.ex[i]) { n = n + 1i64 }
+  }
+  n
+}
+
+// one random statement: its kind (0 insert, 1 update, 2 select, 3 delete, 4 count, 5 division by zero), the id and a value
+data S(val kind: U64, val id: U64, val value: I64)
+fun pick(seed: &mut U64, canFail: Bool): S {
+  val r = next(seed) % 100u64
+  val id = next(seed) % 20u64
+  val v = (next(seed) % 1000u64).checkedI64()
+  val k =
+    if (r < 26u64) { 0u64 } else if (r < 44u64) { 1u64 } else if (r < 62u64) { 2u64 } else if (r < 70u64) { 3u64 } else if (r < 78u64) { 4u64 } else if (r < 84u64) { 5u64 } else if (r < 90u64) { 6u64 } else { 7u64 }
+  // rarely a statement with a parameter of 1 to 4 MB: a rest of a piece waits on the loopback too
+  if (r == 99u64) { return S(8u64, (1u64 + next(seed) % 4u64) * 1000000u64, v) }
+  if (!canFail && (k == 5u64 || k == 6u64)) { return S(4u64, id, v) }
+  if (k == 7u64) {
+    // 0 to 2,000 rows (a quarter of them under 130), left after rr rows by the way `way`
+    val big = next(seed) % 4u64
+    val n = if (big == 0u64) { next(seed) % 130u64 } else { next(seed) % 2001u64 }
+    val rr = next(seed) % (n + 1u64)
+    val way = next(seed) % 6u64
+    return S(7u64, n, (way * 10000u64 + rr).checkedI64())
+  }
+  S(k, id, v)
+}
+// does the statement fail on this model? (an INSERT of an id that exists, the division)
+fun S.fails(&this, m: &M): Bool = this.kind == 5u64 || (this.kind == 6u64 && m.ex[this.id])
+// applies it: the rows it returns as one number (-1: no row) and the rows it changed
+data Out1(val row: I64, val affected: U64)
+fun S.apply(&this, m: &mut M): Out1 {
+  if (this.kind == 0u64 || this.kind == 6u64) {
+    m.ex[this.id] = true
+    m.v[this.id] = this.value
+    return Out1(-1i64, 1u64)
+  }
+  if (this.kind == 1u64) {
+    if (m.ex[this.id]) {
+      m.v[this.id] = m.v[this.id] + 1i64
+      return Out1(-1i64, 1u64)
+    }
+    return Out1(-1i64, 0u64)
+  }
+  if (this.kind == 2u64) {
+    return Out1(
+      if (m.ex[this.id]) { m.v[this.id] } else { -1i64 },
+      if (m.ex[this.id]) { 1u64 } else { 0u64 }
+    )
+  }
+  if (this.kind == 3u64) {
+    val had = m.ex[this.id]
+    m.ex[this.id] = false
+    return Out1(-1i64, if (had) { 1u64 } else { 0u64 })
+  }
+  if (this.kind == 7u64) {
+    return Out1(if (this.id > 0u64) { this.id.checkedI64() } else { -1i64 }, this.id)
+  }
+  if (this.kind == 8u64) { return Out1(this.id.checkedI64(), 1u64) }
+  Out1(m.count(), 1u64)
+}
+fun addTo(q: &mut Queries, s: &S) {
+  if (s.kind == 0u64) {
+    q.add(
+      b"INSERT INTO m VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET v = $2",
+      params().int8(s.id.checkedI64()).int8(s.value)
+    )
+  } else if (s.kind == 6u64) {
+    q.add(b"INSERT INTO m VALUES ($1, $2)", params().int8(s.id.checkedI64()).int8(s.value))
+  } else if (s.kind == 1u64) {
+    q.add(b"UPDATE m SET v = v + 1 WHERE id = $1", params().int8(s.id.checkedI64()))
+  } else if (s.kind == 2u64) {
+    q.add(b"SELECT v FROM m WHERE id = $1", params().int8(s.id.checkedI64()))
+  } else if (s.kind == 3u64) {
+    q.add(b"DELETE FROM m WHERE id = $1", params().int8(s.id.checkedI64()))
+  } else if (s.kind == 4u64) {
+    q.add(b"SELECT count(*) FROM m", params())
+  } else if (s.kind == 8u64) {
+    q.add(b"SELECT length($1::bytea)::int8", params().bytea(Bytes.zeros(s.id)))
+  } else if (s.kind == 7u64) {
+    q.add(b"SELECT g::int8 FROM generate_series(1, $1) g", params().int8(s.id.checkedI64()))
+  } else {
+    q.add(b"SELECT 1/0", params())
+  }
+}
+
+// reads the table into a model
+partial fun table(db: &mut Pg, net: &mut Net, clock: &mut Clock): M {
+  var m = mNew()
+  if (db.query(net, clock, b"SELECT id, v FROM m", params())) {
+    while (db.next(net, clock)) {
+      val id = db.int8(0u64).checkedU64()
+      m.ex[id] = true
+      m.v[id] = db.int8(1u64)
+    }
+  }
+  m
+}
+
+// reads the results of the series one by one into got / gotOk; a statement of kind 7 is read and left the way it says. The result: the reading was cut short by
+// finish() or rollback() (the rest is not compared). A kind-7 result is pushed as the model's own when it was read as it should be, else as a wrong one.
+fun readAll(
+  p: &mut Pg,
+  n: &mut Net,
+  c: &mut Clock,
+  stmts: &Buf<S>,
+  allowRb: Bool,
+  allowFin: Bool,
+  got: &mut Buf<Out1>,
+  gotOk: &mut Buf<Bool>
+): Bool {
+  var early = false
+  for (k in 0u64 until 200u64) {
+    if (early) { break }
+    if (!p.nextResult(n, c)) { break }
+    if (k < stmts.len && stmts[k].kind == 7u64) {
+      val s = stmts[k]
+      val total = s.id
+      val way0 = (s.value.checkedU64()) / 10000u64
+      val rr = (s.value.checkedU64()) % 10000u64
+      val way =
+        if (way0 == 5u64 && !allowRb) { 1u64 } else if (way0 == 4u64 && !allowFin) { 3u64 } else { way0 }
+      val want = if (way == 0u64) { total } else if (rr < total) { rr } else { total }
+      var rows = 0u64
+      var sum = 0i64
+      for (j in 0u64 until want) {
+        if (!p.next(n, c)) { break }
+        rows = rows + 1u64
+        sum = sum + p.int8(0u64)
+      }
+      var fine = rows == want && sum == (want * (want + 1u64) / 2u64).checkedI64()
+      var okRes = false
+      if (way == 0u64) {
+        // read to the end: no row beyond the last
+        if (p.next(n, c)) { fine = false }
+        val aff = p.affected()
+        if (aff != total) { fine = false }
+        okRes = p.endResult(n, c)
+      } else if (way == 1u64 || way == 3u64) {
+        okRes = p.endResult(n, c)
+      } else if (way == 2u64) {
+        okRes = p.skip(n, c)
+        if (!p.endResult(n, c)) { okRes = false }
+      } else if (way == 4u64) {
+        okRes = p.finish(n, c)
+        early = true
+      } else {
+        okRes = p.rollback(n, c)
+        early = true
+      }
+      // a failure of the series that nobody has looked at stays unseen after finish() and rollback(): look at it
+      p.err()
+      got.push(if (fine) { Out1(
+        if (total > 0u64) { total.checkedI64() } else { -1i64 },
+        total
+      ) } else { Out1(-2i64, 0u64) })
+      gotOk.push(true)
+    } else {
+      var row = -1i64
+      for (j in 0u64 until 5000u64) {
+        if (!p.next(n, c)) { break }
+        row = p.int8(0u64)
+      }
+      got.push(Out1(row, p.affected()))
+      val okRes = p.endResult(n, c)
+      gotOk.push(okRes)
+      if (!okRes) { p.err() }
+    }
+  }
+  early
+}
+
+// the server's count of the runs of its prepared statements (generic and custom plans): what the series ran as hits is the difference
+partial fun runs(db: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  db.uncached()
+  var n = -1i64
+  if (db.one(
+    net,
+    clock,
+    b"SELECT coalesce(sum(generic_plans + custom_plans), 0)::int8 FROM pg_prepared_statements",
+    params()
+  )) { n = db.int8(0u64) }
+  n
+}
+// singles of a statement that changes nothing: the entry is made and used
+partial fun warmOne(db: &mut Pg, net: &mut Net, clock: &mut Clock, which: U64) {
+  for (i in 0u64 until 3u64) {
+    if (which == 0u64) {
+      db.exec(net, clock, b"UPDATE m SET v = v + 1 WHERE id = $1", params().int8(-1i64))
+    } else if (which == 1u64) {
+      db.exec(net, clock, b"SELECT v FROM m WHERE id = $1", params().int8(0i64))
+    } else if (which == 2u64) {
+      db.exec(net, clock, b"DELETE FROM m WHERE id = $1", params().int8(-1i64))
+    } else if (which == 3u64) {
+      db.exec(net, clock, b"SELECT count(*) FROM m", params())
+    } else {
+      db.exec(net, clock, b"SELECT g::int8 FROM generate_series(1, $1) g", params().int8(3i64))
+    }
+    db.err()
+  }
+}
+
+partial fun plansText(db: &mut Pg, net: &mut Net, clock: &mut Clock): String {
+  db.uncached()
+  var t = ""
+  if (db.query(
+    net,
+    clock,
+    b"SELECT left(statement, 36), (generic_plans + custom_plans)::int8 FROM pg_prepared_statements ORDER BY 1",
+    params()
+  )) {
+    for (j in 0u64 until 40u64) {
+      if (!db.next(net, clock)) { break }
+      t = "$t [${db.text(0u64)} ${db.int8(1u64)}]"
+    }
+  }
+  db.err()
+  t
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var seed = num(args.bytes(0u64)) * 7919u64 + 12345u64
+  val rounds = num(args.bytes(1u64))
+  // CPG_VIA: the port of tests/kill/cut.pl (CUT_SMALL=1: a socket that looks like a real network), which only forwards here
+  val via = num(args.env(b"CPG_VIA") ?: b"0")
+  val port = if (via > 0u64) { via } else { num(args.env(b"PGPORT") ?: b"5432") }
+  val cache = num(args.env(b"CPG_CACHE") ?: b"0")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(20000u64).statementCache(cache).set(
+      b"application_name",
+      if (via > 0u64) { b"p0" } else { b"model" }
+    ),
+    b""
+  )
+  db.exec(net, clock, b"DROP TABLE IF EXISTS m", params())
+  db.exec(net, clock, b"CREATE TABLE m (id int8 PRIMARY KEY, v int8 NOT NULL)", params())
+  var model = mNew()
+  var bad = 0u64
+  var checks = 0u64
+  var picked = Buf<U64>()
+  for (i in 0u64 until 9u64) { picked.push(0u64) }
+  var hitSum = 0i64
+  var probes = 0u64
+  var probeBad = 0u64
+  var uncachedRuns = 0u64
+  var prepared = 0u64
+  for (round in 0u64 until rounds) {
+    val shape = next(seed) % 6u64
+    // 0, 1: a batch; 2, 3: a pipeline; 4: a batch in transaction() (cannot fail); 5: a pipeline in transaction()
+    val inTx = shape >= 4u64
+    val pipeline = shape == 2u64 || shape == 3u64 || shape == 5u64
+    val len = 1u64 + next(seed) % 90u64
+    var stmts = Buf<S>()
+    var q = queries()
+    for (i in 0u64 until len) {
+      val s = pick(seed, !inTx)
+      picked[s.kind] = picked[s.kind] + 1u64
+      stmts.push(s)
+      addTo(q, s)
+    }
+    val commit = next(seed) % 3u64 != 0u64
+    var after = model.dup()
+    // what the model says: results (row, affected, failed) in order
+    var results = Buf<Out1>()
+    var failedAt = 999u64
+    var worked = Buf<Bool>()
+    if (pipeline) {
+      for (i in 0u64 until len) {
+        val s = stmts[i]
+        if (s.fails(after)) {
+          results.push(Out1(-1i64, 0u64))
+          worked.push(false)
+        } else {
+          results.push(s.apply(after))
+          worked.push(true)
+        }
+      }
+    } else {
+      var work = after.dup()
+      for (i in 0u64 until len) {
+        val s = stmts[i]
+        if (failedAt == 999u64) {
+          if (s.fails(work)) {
+            failedAt = i
+            results.push(Out1(-1i64, 0u64))
+            worked.push(false)
+          } else {
+            results.push(s.apply(work))
+            worked.push(true)
+          }
+        }
+      }
+      if (failedAt == 999u64) { after = work }
+    }
+    var got = Buf<Out1>()
+    var gotOk = Buf<Bool>()
+    var ranOk = true
+    var n = 0u64
+    var early = false
+    var uncachedNow = false
+    if (cache != 0u64) {
+      // between the series: singles that make entries, prepare(), DEALLOCATE ALL, uncached()
+      if (next(seed) % 2u64 == 0u64) { warmOne(db, net, clock, next(seed) % 5u64) }
+      if (next(seed) % 10u64 == 0u64) { db.exec(net, clock, b"DEALLOCATE ALL", params()) }
+      if (next(seed) % 10u64 == 0u64) {
+        val ps = db.prepare(net, clock, b"SELECT v FROM m WHERE id = $1", params().int8(0i64))
+        if (ps != null) {
+          prepared = prepared + 1u64
+          db.closePrepared(ps)
+        }
+        db.err()
+      }
+      uncachedNow = !inTx && next(seed) % 8u64 == 0u64
+    }
+    val h0 = runs(db, net, clock)
+    val pt0 = plansText(db, net, clock)
+    if (uncachedNow) {
+      db.uncached()
+      uncachedRuns = uncachedRuns + 1u64
+    }
+    val allowRb = !inTx && len <= 40u64
+    if (inTx) {
+      db.transaction(net, clock) { tx, n2, c2 ->
+          if (pipeline) { tx.pipeline(n2, c2, q) } else { tx.batch(n2, c2, q) }
+        early = readAll(tx, n2, c2, stmts, false, false, got, gotOk)
+        commit
+      }
+      db.err()
+      if (!commit) { after = model.dup() }
+    } else {
+      val started = if (pipeline) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+      early = readAll(db, net, clock, stmts, allowRb, true, got, gotOk)
+      if (!started) { ranOk = false }
+    }
+    val aliveAfter = db.alive()
+    val errAfter = db.err()
+    // what finish() and nextResult() speak for, asked at random moments: after the series itself, after a single call, after a refused start, twice in a row
+    if (!early) {
+      val probe = next(seed) % 5u64
+      if (probe != 0u64) {
+        probes = probes + 1u64
+        // a series read to its end: finish() is true unless the server failed a batch (a pipeline says it per statement); inside transaction() the block is over, and so is the series
+        var wantFin = !inTx && (pipeline || failedAt == 999u64)
+        if (probe == 2u64) {
+          // not cached: a single call that makes an entry would be counted as a run of an entry by the count of the hits
+          db.uncached()
+          db.exec(net, clock, b"SELECT 1", params())
+          db.err()
+          wantFin = false
+        } else if (probe == 3u64) {
+          db.batch(net, clock, queries())
+          db.err()
+          wantFin = false
+        }
+        val f1 = db.finish(net, clock)
+        val pe1 = db.err()
+        val n1 = db.nextResult(net, clock)
+        db.err()
+        var f2 = f1
+        if (probe == 4u64) {
+          f2 = db.finish(net, clock)
+          db.err()
+        }
+        // a series that is not the last start says State, or the failure of the refused start, and never "all well"
+        val stateSaid = wantFin || pe1.failed()
+        if (f1 != wantFin || f2 != wantFin || n1 || !stateSaid) {
+          probeBad = probeBad + 1u64
+          if (probeBad <= 3u64) { out.println("WRONG probe $probe after round $round shape $shape: finish $f1 / $f2 (want $wantFin), nextResult $n1, ${pe1.describe()}") }
+        }
+      }
+    }
+    // compare the results one by one
+    checks = checks + 1u64
+    var good = ranOk && (got.len == results.len || (early && got.len < results.len))
+    if (good) {
+      for (i in 0u64 until got.len) {
+        if (gotOk[i] != worked[i]) { good = false }
+        if (worked[i] && (got[i].row != results[i].row || got[i].affected != results[i].affected)) { good = false }
+      }
+    }
+    val h1 = runs(db, net, clock)
+    val pt1 = plansText(db, net, clock)
+    model = after
+    if (h0 >= 0i64 && h1 >= h0) {
+      val delta = h1 - h0
+      if (cache == 0u64 && delta != 0i64) { good = false }
+      if (uncachedNow && delta != 0i64) { good = false }
+      if (cache != 0u64 && !uncachedNow) { hitSum = hitSum + delta }
+    } else {
+      // a DEALLOCATE ALL of the series itself or a refused count: the count is not comparable
+    }
+    val t2 = table(db, net, clock)
+    val te = db.err()
+    var tdiff = ""
+    for (i in 0u64 until 20u64) {
+      if (t2.ex[i] != model.ex[i] || (model.ex[i] && t2.v[i] != model.v[i])) {
+        good = false
+        tdiff = "$tdiff {$i: table ${t2.ex[i]} ${t2.v[i]}, model ${model.ex[i]} ${model.v[i]}}"
+      }
+    }
+    if (!good) {
+      bad = bad + 1u64
+      if (bad < 6u64) {
+        var why = ""
+        for (i in 0u64 until stmts.len) {
+          if (stmts[i].kind == 7u64) { why = "$why <$i: n ${stmts[i].id} way ${stmts[i].value.checkedU64() / 10000u64} rows ${stmts[i].value.checkedU64() % 10000u64}>" }
+        }
+        for (i in 0u64 until got.len) {
+          if (i < results.len && (gotOk[i] != worked[i] || got[i].row != results[i].row || got[i].affected != results[i].affected)) { why = "$why [$i: ok ${gotOk[i]} want ${worked[i]}, row ${got[i].row} want ${results[i].row}, affected ${got[i].affected} want ${results[i].affected}, kind ${stmts[i].kind}, value ${stmts[i].value}]" }
+        }
+        out.println("WRONG round $round shape $shape len $len: ${got.len} of ${results.len} results, early $early, ranOk $ranOk, alive $aliveAfter (${errAfter.describe()}), table: ${te.describe()}, runs $h0 -> $h1 uncachedNow $uncachedNow inTx $inTx before$pt0 after$pt1$why$tdiff")
+      }
+    }
+  }
+  // the checks that the run is not empty: every kind was picked, hits were counted when the cache is on
+  var missing = 0u64
+  for (i in 0u64 until 9u64) {
+    if (picked[i] == 0u64) { missing = missing + 1u64 }
+  }
+  if (missing > 0u64) {
+    out.println("WRONG $missing kinds of statements were never picked")
+    bad = bad + 1u64
+  }
+  if (probeBad > 0u64) { bad = bad + 1u64 }
+  if (probes == 0u64) {
+    out.println("WRONG no probe was made")
+    bad = bad + 1u64
+  }
+  if (cache != 0u64 && hitSum == 0i64) {
+    out.println("WRONG the cache is on and no series statement was ever a hit")
+    bad = bad + 1u64
+  }
+  db.close(net)
+  out.println("$checks series, $bad wrong, kinds picked ${picked[0u64]} ${picked[1u64]} ${picked[2u64]} ${picked[3u64]} ${picked[4u64]} ${picked[5u64]} ${picked[6u64]} ${picked[7u64]} ${picked[8u64]}, hits $hitSum, uncached $uncachedRuns, probes $probes ($probeBad wrong), prepare() $prepared (seed ${num(args.bytes(0u64))}, cache $cache, via $via)")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,96 @@
+package serieslate
+
+// A failure of the client's (a float taken for text) and one of the server's in a pipeline. Part 1, the same statement: the server's error takes the place (its message carries the hint of the client's, which describe() leaves out for class 22). Part 2, two statements, the client's first and unseen while the server's comes: the server's waits (`lateErr`), the program then sees the client's with err(), and finish() says the server's.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  var bad = 0u64
+  // part 1: both in one statement
+  var d1 = pgConnect(net, rng, clock, o.share(), b"")
+  d1.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE FUNCTION sl_f(t text) RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  d1.err()
+  d1.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE FUNCTION sl_t() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  d1.exec(net, clock, b"CREATE TABLE IF NOT EXISTS sl_c (id int8)", params())
+  d1.exec(net, clock, b"DROP TRIGGER IF EXISTS sl_tr ON sl_c", params())
+  d1.exec(
+    net,
+    clock,
+    b"CREATE CONSTRAINT TRIGGER sl_tr AFTER INSERT ON sl_c DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sl_t()",
+    params()
+  )
+  d1.err()
+  var q1 = queries()
+  q1.add(b"SELECT sl_f($1 || 'x')", params().float8(1.5))
+  d1.pipeline(net, clock, q1)
+  d1.nextResult(net, clock)
+  val g1 = d1.endResult(net, clock)
+  val e1 = d1.err()
+  val ok1 = !g1 && e1.sqlstate == "40001"
+  if (!ok1) { bad = bad + 1u64 }
+  val v1 = if (ok1) { "ok" } else { "WRONG" }
+  out.println("late: one statement: endResult $g1 [${e1.describe()}] $v1")
+  d1.close(net)
+  d1.err()
+  // part 2: two statements
+  var d2 = pgConnect(net, rng, clock, o.share(), b"")
+  var q2 = queries()
+  q2.add(b"SELECT $1 || 'x'", params().float8(1.5))
+  q2.add(b"SELECT 1/0", params())
+  d2.pipeline(net, clock, q2)
+  d2.nextResult(net, clock)
+  d2.endResult(net, clock)
+  d2.nextResult(net, clock)
+  d2.endResult(net, clock)
+  val first = d2.err()
+  val f = d2.finish(net, clock)
+  val e2 = d2.err()
+  val ok2 = first.kind == Fail.Untyped && !f && e2.sqlstate == "22012"
+  if (!ok2) { bad = bad + 1u64 }
+  val v2 = if (ok2) { "ok" } else { "WRONG" }
+  out.println("late: two statements: first [${first.describe()}], finish $f [${e2.describe()}] $v2")
+  d2.close(net)
+  d2.err()
+  // part 3: the client's failure last, the server's at the Sync (a deferred constraint): finish() says it after err() read the client's
+  var d3 = pgConnect(net, rng, clock, o.share(), b"")
+  var q3 = queries()
+  q3.add(b"INSERT INTO sl_c VALUES (1)", params())
+  q3.add(b"SELECT $1 || 'x'", params().float8(1.5))
+  d3.pipeline(net, clock, q3)
+  for (k in 0u64 until 4u64) {
+    if (!d3.nextResult(net, clock)) { break }
+    d3.endResult(net, clock)
+  }
+  val first3 = d3.err()
+  val f3 = d3.finish(net, clock)
+  val e3 = d3.err()
+  val ok3 = !f3 && e3.failed()
+  if (!ok3) { bad = bad + 1u64 }
+  val v3 = if (ok3) { "ok" } else { "WRONG" }
+  out.println("late: deferred: first [${first3.describe()}], finish $f3 [${e3.describe()}] state ${e3.sqlstate} $v3")
+  d3.close(net)
+  d3.err()
+  out.println("late: $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

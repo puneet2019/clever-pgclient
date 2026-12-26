@@ -1,0 +1,11 @@
+package prepared_private
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust().statementCache(4u64), b"")
+  val ps = db.prepare(net, clock, b"SELECT 1", params()) ?: return 1u8
+  val q = ps.sql
+  0u8
+}

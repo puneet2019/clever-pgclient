@@ -1,0 +1,52 @@
+package many
+
+// 100,000 queries by one() on a heap of 8 MiB, against a real PostgreSQL 17 server (tests/pg.sh
+// starts it): the receive buffer goes back to its start between queries and grows and shrinks
+// for the rows of a megabyte that come every 10,000 queries, and nothing else is kept. Every
+// value is checked. Exits 1 if one is wrong or the connection fails.
+import pgclient.*
+
+@limits(heap = 8 MiB)
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var port = 0u64
+  val pv = args.env(b"PGPORT") ?: b"5432"
+  for (c in pv) { port = port * 10u64 + (c - 48u8).toU64() }
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust()
+  var db = pgConnect(net, rng, clock, o, b"")
+  var wrong = 0u64
+  val t0 = clock.now()
+  for (i in 0u64 until 100000u64) {
+    if (i % 10000u64 == 5000u64) {
+      if (db.one(
+        net,
+        clock,
+        b"SELECT length(repeat('x', 1000000))::int8, repeat('y', 1000000)",
+        params()
+      )) {
+        if (db.int8(0u64) != 1000000i64 || db.text(1u64).utf8.len != 1000000u64) { wrong = wrong + 1u64 }
+      } else {
+        wrong = wrong + 1u64
+        out.println("big row $i: ${db.err().describe()}")
+        break
+      }
+    } else if (db.one(
+      net,
+      clock,
+      b"SELECT $1::int8 + 1, $2::text",
+      params().int8(i.checkedI64()).text("v")
+    )) {
+      if (db.int8(0u64) != i.checkedI64() + 1i64 || db.text(1u64) != "v") { wrong = wrong + 1u64 }
+    } else {
+      wrong = wrong + 1u64
+      out.println("query $i: ${db.err().describe()}")
+      break
+    }
+  }
+  val ms = (clock.now() - t0) / 1000000u64
+  val alive = db.alive() && db.ok()
+  db.close(net)
+  out.println("100000 queries in $ms ms, $wrong wrong, connection ok: $alive")
+  if (wrong == 0u64 && alive) { 0u8 } else { 1u8 }
+}

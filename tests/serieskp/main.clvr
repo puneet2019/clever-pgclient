@@ -1,0 +1,194 @@
+package serieskp
+
+// `kp CUTPORT`: fixed cases of what was kept. Part 1 without a cut, part 2 with the server's bytes cut after 1 to 420.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun text(i: U64): String {
+  if (i == 0u64) { return "ROLLBACK; INSERT INTO r VALUES (1); INSERT INTO r VALUES (2)" }
+  if (i == 1u64) { return "SAVEPOINT a; ROLLBACK TO a; ROLLBACK; INSERT INTO r VALUES (1)" }
+  if (i == 2u64) { return "BEGIN; INSERT INTO r VALUES (1); SAVEPOINT a; ROLLBACK TO a; COMMIT; SELECT 1/0" }
+  if (i == 3u64) { return "BEGIN; INSERT INTO r VALUES (1); SAVEPOINT a; ROLLBACK TO a; COMMIT AND CHAIN; SELECT 1/0" }
+  if (i == 4u64) { return "BEGIN; INSERT INTO r VALUES (1); SAVEPOINT a; ROLLBACK TO a; INSERT INTO r VALUES (2); COMMIT; INSERT INTO r VALUES (3); SELECT 1/0" }
+  if (i == 5u64) { return "ROLLBACK AND CHAIN; INSERT INTO r VALUES (1)" }
+  if (i == 6u64) { return "INSERT INTO r VALUES (1); SAVEPOINT a; ROLLBACK TO a; INSERT INTO r VALUES (2)" }
+  "ROLLBACK; INSERT INTO r VALUES (1); SELECT 1/0"
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val via = num(args.bytes(0u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS r (id int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var bad = 0u64
+  for (t in 0u64 until 8u64) {
+    for (way in 0u64 until 9u64) {
+      ck.exec(net, clock, b"TRUNCATE r", params())
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(4000u64),
+        b""
+      )
+      val sc = text(t)
+      var last = false
+      var name = ""
+      if (way == 0u64) {
+        name = "script, finish"
+        db.script(net, clock, sc.utf8)
+        last = db.finish(net, clock)
+      } else if (way == 1u64) {
+        name = "begin, script, rollback, finish"
+        db.begin()
+        db.script(net, clock, sc.utf8)
+        db.rollback(net, clock)
+        db.err()
+        last = db.finish(net, clock)
+      } else if (way == 2u64) {
+        name = "transaction { script, finish, true }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.script(n, c, text(t).utf8)
+          tx.finish(n, c)
+          true
+        }
+      } else if (way == 3u64) {
+        name = "transaction { script, finish, false }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.script(n, c, text(t).utf8)
+          tx.finish(n, c)
+          false
+        }
+      } else if (way == 4u64) {
+        name = "transaction { script, finish, failing single call }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.script(n, c, text(t).utf8)
+          tx.finish(n, c)
+          tx.err()
+          tx.exec(n, c, b"SELECT 1/0", params())
+          true
+        }
+      } else if (way == 6u64) {
+        name = "transaction { SELECT 1, script, finish, true }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.exec(n, c, b"SELECT 1", params())
+          tx.script(n, c, text(t).utf8)
+          tx.finish(n, c)
+          true
+        }
+      } else if (way == 7u64) {
+        name = "transaction { SELECT 1, script, false }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.exec(n, c, b"SELECT 1", params())
+          tx.script(n, c, text(t).utf8)
+          false
+        }
+      } else if (way == 8u64) {
+        name = "transaction { SELECT 1, script, finish, failing single call }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.exec(n, c, b"SELECT 1", params())
+          tx.script(n, c, text(t).utf8)
+          tx.finish(n, c)
+          tx.err()
+          tx.exec(n, c, b"SELECT 1/0", params())
+          true
+        }
+      } else {
+        name = "transaction { script, false }"
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.script(n, c, text(t).utf8)
+          false
+        }
+      }
+      val e = db.err()
+      db.close(net)
+      db.err()
+      ck.one(net, clock, b"SELECT count(*) FROM r", params())
+      val rows = ck.int8(0u64)
+      if (!last && rows > 0i64 && !e.mayHaveRun) {
+        bad = bad + 1u64
+        out.println("HIDDEN $rows rows: $name: $sc: ${e.describe()}")
+      }
+    }
+  }
+  out.println("part 1: 72 cases, HIDDEN $bad")
+  for (way in 0u64 until 8u64) {
+    var hidden = 0u64
+    var withRow = 0u64
+    var first = ""
+    for (cut in 1u64 until 421u64) {
+      ck.exec(net, clock, b"TRUNCATE r", params())
+      val app = "s$cut"
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(4000u64).port(via).set(
+          b"application_name",
+          app.utf8
+        ),
+        b""
+      )
+      if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+      var q = queries()
+      q.add(b"SELECT 1/0", params())
+      if (way < 4u64) { q.add(b"ROLLBACK", params()) }
+      q.add(b"INSERT INTO r VALUES (6)", params())
+      if (way % 2u64 == 1u64) { q.add(b"BEGIN", params()) }
+      var last = false
+      if (way < 2u64) {
+        last = db.transaction(net, clock) { tx, n, c ->
+            tx.pipeline(n, c, q)
+          true
+        }
+      } else if (way < 4u64) {
+        db.begin()
+        db.pipeline(net, clock, q)
+        last = db.rollback(net, clock)
+      } else if (way >= 6u64) {
+        // no begin(): the failure is met, rollback() is the clean-up
+        db.pipeline(net, clock, q)
+        last = db.rollback(net, clock)
+      } else {
+        db.pipeline(net, clock, q)
+        last = db.finish(net, clock)
+      }
+      val e = db.err()
+      db.close(net)
+      db.err()
+      for (z in 0u64 until 400u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE application_name = $1",
+          params().text(app)
+        )
+        if (ck.int8(0u64) == 0i64) { break }
+      }
+      ck.one(net, clock, b"SELECT count(*) FROM r", params())
+      val rows = ck.int8(0u64)
+      if (rows > 0i64) { withRow = withRow + 1u64 }
+      if (rows > 0i64 && !last && !e.mayHaveRun) {
+        hidden = hidden + 1u64
+        if (hidden == 1u64) { first = "first at $cut: ${e.describe()} at ${e.query}" }
+      }
+    }
+    if (!ck.ok()) { out.println("check ${ck.err().describe()}"); return 1u8 }
+    bad = bad + hidden
+    out.println("part 2 way $way: 420 cuts, $withRow with the row, HIDDEN $hidden $first")
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

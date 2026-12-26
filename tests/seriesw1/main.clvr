@@ -1,0 +1,79 @@
+package seriesw1
+
+// Every way in that a message refused by the client (a COPY, a row longer than maxMessage, a client_encoding that is not UTF8) or a FATAL can take while a large rest waits behind it: a batch or a pipeline with 9 MB
+// behind the statement, then every exit (finish, rollback, close, exec, nextResult to the end). A loop that turns without progress takes seconds with the wall of tests/serieswall.sh; every call must take less than 1 s.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun sh(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()} place ${e.query} ran ${e.mayHaveRun}]" } else { "[-]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(8000u64).maxMessage(100000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  var cases = 0u64
+  var slow = 0u64
+  for (c in 0u64 until 4u64) {
+    for (kind in 0u64 until 2u64) {
+      for (way in 0u64 until 5u64) {
+        var a = pgConnect(net, rng, clock, o.share(), b"")
+        var q = queries()
+        q.add(b"SELECT 1", params())
+        if (c == 0u64) { q.add(b"COPY (SELECT 5) TO STDOUT", params()) }
+        if (c == 1u64) { q.add(b"SELECT repeat('x', 1000000)", params()) }
+        if (c == 2u64) { q.add(b"SET client_encoding TO 'LATIN1'", params()) }
+        if (c == 3u64) { q.add(b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+        q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+        val st = if (kind == 1u64) { a.batch(net, clock, q) } else { a.pipeline(net, clock, q) }
+        // the first result is read (the 9 MB wait behind it), and the session is given time to end
+        a.nextResult(net, clock)
+        a.endResult(net, clock)
+        a.err()
+        ck.exec(net, clock, b"SELECT pg_sleep(0.2)", params())
+        var line = "case $c kind $kind way $way started $st"
+        var t = clock.now()
+        var r = false
+        if (way == 0u64) { r = a.finish(
+          net,
+          clock
+        ) } else if (way == 1u64) { r = a.rollback(
+          net,
+          clock
+        ) } else if (way == 2u64) { r = a.close(net) } else if (way == 3u64) { r = a.exec(
+          net,
+          clock,
+          b"SELECT 1",
+          params()
+        ) } else {
+          for (z in 0u64 until 8u64) {
+            val m = a.nextResult(net, clock)
+            if (m) { a.endResult(net, clock) }
+            if (!m) { break }
+          }
+        }
+        val ms = (clock.now() - t) / 1000000u64
+        val e1 = a.err()
+        line = "$line; call $r in $ms ms ${sh(e1)}"
+        t = clock.now()
+        val x = a.exec(net, clock, b"SELECT 1", params())
+        val ms2 = (clock.now() - t) / 1000000u64
+        line = "$line; exec $x in $ms2 ms"
+        a.close(net)
+        if (ms >= 1000u64 || ms2 >= 1000u64) { slow = slow + 1u64 }
+        cases = cases + 1u64
+        out.println(line)
+      }
+    }
+  }
+  out.println("w1: $cases cases, $slow calls of 1 s or more")
+  0u8
+}

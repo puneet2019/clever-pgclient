@@ -1,0 +1,512 @@
+package faults
+
+// The client against the scripted server of tests/fake (docs/DESIGN.md "What is only tested"):
+// `faults MODE PORT [ARG..]`, one mode for each way the server misbehaves, each started by
+// tests/run.sh with the fake in the mode of the same name. Every case says what must come out.
+// What they have in common: the call returns within its time limit (plus 100 ms), nothing traps,
+// ok() is false unless the whole answer arrived, and the rows given out are a prefix of the rows
+// sent. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: &String, good: Bool, seen: &String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+fun opts(port: U64, ms: U64): PgOptions =
+  pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().connectTimeout(ms).timeout(ms)
+
+fun contains(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { same = false }
+    }
+    if (same) { return true }
+  }
+  false
+}
+
+fun elapsed(clock: &mut Clock, since: U64): U64 = (clock.now() - since) / 1000000u64
+
+// the rows of the fake's answer are 1, 2, 3: those given out must be a prefix of them
+fun prefix(sum: I64, n: U64): Bool =
+  (n == 0u64 && sum == 0i64) || (n == 1u64 && sum == 1i64) || (n == 2u64 && sum == 3i64) ||
+  (n == 3u64 && sum == 6i64)
+
+// one query by variant 0 exec, 1 each, 2 one: the number of rows given out, their sum
+partial fun run(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  variant: U64,
+  rows: &mut Array<I64, 2>
+): Bool {
+  rows[0] = 0i64
+  rows[1] = 0i64
+  if (variant == 0u64) { return db.exec(net, clock, b"SELECT x FROM t", params()) }
+  if (variant == 1u64) {
+    db.query(net, clock, b"SELECT x FROM t", params())
+    while (db.next(net, clock)) {
+      rows[1] = rows[1] + db.int8(0u64)
+      rows[0] = rows[0] + 1i64
+    }
+    return db.ok()
+  }
+  db.one(net, clock, b"SELECT x FROM t", params())
+}
+
+partial fun cut(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  len: U64, loginLen: U64) {
+  var rows: Array<I64, 2> = [0; 2]
+  var slowest = 0u64
+  var wrong = 0u64
+  var cases = 0u64
+  var successes = 0u64
+  for (variant in 0u64 until 3u64) {
+    for (k in 0u64 until len + 1u64) {
+      val t0 = clock.now()
+      var db = pgConnect(net, rng, clock, opts(port, 3000u64), b"")
+      var good = true
+      var ok = db.ok()
+      if (ok) { ok = run(db, net, clock, variant, rows) }
+      val e = db.err()
+      val ms = elapsed(clock, t0)
+      if (ms > slowest) { slowest = ms }
+      val whole = k >= len
+      if (variant == 2u64) {
+        // one(): three rows are a Count error, whatever arrived
+        if (ok) { good = false }
+        if (whole && e.kind != Fail.Count) { good = false }
+      } else {
+        if (ok != whole) { good = false }
+      }
+      if (!whole) {
+        val want = if (k < loginLen) { Fail.Connect } else { Fail.Closed }
+        // one() that has seen a second row says Count: the cut came after it
+        val counted = variant == 2u64 && k >= loginLen && e.kind == Fail.Count
+        if (e.kind != want && !counted) { good = false }
+      }
+      if (variant == 1u64 && !prefix(rows[1], rows[0].truncU64())) { good = false }
+      if (variant == 1u64 && whole && rows[0] != 3i64) { good = false }
+      // a cut ends at once; one that waited for the limit (3000) did not notice it
+      if (ms > 2500u64) { good = false }
+      cases = cases + 1u64
+      if (ok) { successes = successes + 1u64 }
+      if (!good) {
+        wrong = wrong + 1u64
+        out.println("WRONG variant $variant cut after $k of $len bytes: ok=$ok ${e.describe()} rows ${rows[0]} in $ms ms")
+      }
+      db.close(net)
+    }
+  }
+  t.want(out, "cut after every byte, three ways to read", wrong == 0u64 && successes == 2u64 + 0u64,
+    "$cases cases, $wrong wrong, $successes ok (the two whole answers), slowest $slowest ms")
+}
+
+partial fun slow(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  name: &String) {
+  var rows: Array<I64, 2> = [0; 2]
+  var allGood = true
+  var seen = ""
+  var db = pgConnect(net, rng, clock, opts(port, 15000u64), b"")
+  var ok = db.ok()
+  // three queries on one connection: each gets its own rows, none the rows of another
+  for (round in 0u64 until 3u64) {
+    val variant = if (round == 1u64) { 0u64 } else { 1u64 }
+    val t0 = clock.now()
+    if (ok) { ok = run(db, net, clock, variant, rows) }
+    val ms = elapsed(clock, t0)
+    val e = db.err()
+    if (!ok || (variant == 1u64 && (rows[0] != 3i64 || rows[1] != 6i64))) { allGood = false }
+    seen = "$seen query $round: ok=$ok rows ${rows[0]} $ms ms ${e.describe()};"
+  }
+  db.close(net)
+  t.want(out, name, allGood, seen)
+}
+
+partial fun notices(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var big = Bytes.zeros(8388608u64)
+  big.fill(120u8)
+  val text = String.fromUtf8(big) ?: ""
+  val t0 = clock.now()
+  var db = pgConnect(net, rng, clock, opts(port, 20000u64), b"")
+  var ok = db.ok()
+  if (ok) { ok = db.exec(net, clock, b"SELECT length($1::text)", params().text(text)) }
+  val ms = elapsed(clock, t0)
+  val e = db.err()
+  t.want(
+    out,
+    "8 MiB of notices before the server reads our 8 MiB parameter",
+    ok && ms < 15000u64,
+    "ok=$ok in $ms ms ${e.describe()}"
+  )
+  db.close(net)
+}
+
+partial fun deaf(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var big = Bytes.zeros(8388608u64)
+  big.fill(120u8)
+  val text = String.fromUtf8(big) ?: ""
+  var db = pgConnect(net, rng, clock, opts(port, 500u64), b"")
+  val t0 = clock.now()
+  val ok = db.exec(net, clock, b"SELECT length($1::text)", params().text(text))
+  val ms = elapsed(clock, t0)
+  val e = db.err()
+  t.want(
+    out,
+    "a server that does not read: the 8 MiB parameter times out",
+    !ok && e.kind == Fail.Timeout && ms >= 400u64 && ms < 3000u64 && !db.alive(),
+    "ok=$ok $ms ms ${e.describe()}"
+  )
+  db.close(net)
+}
+
+partial fun silent(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  where: &String, inResult: Bool) {
+  val t0 = clock.now()
+  var db = pgConnect(net, rng, clock, opts(port, 1000u64), b"")
+  var ok = db.ok()
+  var n = 0u64
+  if (ok && inResult) {
+    db.query(net, clock, b"SELECT x FROM t", params())
+    while (db.next(net, clock)) {
+      db.int8(0u64)
+      n = n + 1u64
+    }
+    ok = db.ok()
+  }
+  val ms = elapsed(clock, t0)
+  val e = db.err()
+  t.want(
+    out,
+    "a silent server $where",
+    !ok && e.kind == Fail.Timeout && ms >= 900u64 && ms < 1700u64 && !db.alive(),
+    "ok=$ok after $ms ms, $n rows, ${e.describe()}"
+  )
+  db.close(net)
+}
+
+partial fun fatalIdle(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = pgConnect(net, rng, clock, opts(port, 3000u64), b"")
+  val ok0 = db.ok()
+  val u = clock.now()
+  while (clock.now() - u < 400000000u64) {}
+  val ok = db.exec(net, clock, b"SELECT 1", params())
+  val e = db.err()
+  t.want(
+    out,
+    "FATAL while idle, then a query",
+    ok0 && !ok && e.kind == Fail.Closed && e.sqlstate == "57P01" && !e.mayHaveRun && !db.alive(),
+    "ok=$ok ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+  db.close(net)
+}
+
+partial fun unasked(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = pgConnect(net, rng, clock, opts(port, 3000u64), b"")
+  val ok0 = db.ok()
+  val u = clock.now()
+  while (clock.now() - u < 200000000u64) {}
+  val ok = db.exec(net, clock, b"SELECT 1", params())
+  val e = db.err()
+  t.want(
+    out,
+    "a reply nobody asked for",
+    ok0 && !ok && e.kind == Fail.Protocol && !e.mayHaveRun && !db.alive(),
+    "ok=$ok ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+  db.close(net)
+}
+
+partial fun scram(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  // the fake asks, in turn, for 1, 4095, 1000001, 1000000, 1000000 and 4096 iterations
+  val names = [
+    "1 iteration",
+    "4,095 iterations",
+    "1,000,001 iterations",
+    "1,000,000 iterations with 1 s left"
+  ]
+  for (c in 0u64 until 4u64) {
+    val ms = if (c == 3u64) { 1000u64 } else { 5000u64 }
+    val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().scram().connectTimeout(ms)
+    val t0 = clock.now()
+    var db = pgConnect(net, rng, clock, o, b"pencil")
+    val took = elapsed(clock, t0)
+    val e = db.err()
+    val d = e.describe()
+    val has = contains(e.message, b"SCRAM iterations")
+    val nm = names[c].share()
+    t.want(
+      out,
+      "a server that asks for $nm",
+      !db.ok() && e.kind == Fail.Connect && took < ms + 100u64 && took < 300u64 && has,
+      "$took ms, $d"
+    )
+    db.close(net)
+  }
+  // the controls: counts the client takes are started, and then the unproven exchange is refused
+  for (c in 0u64 until 2u64) {
+    val o =
+      pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().scram().connectTimeout(10000u64)
+    val t0 = clock.now()
+    var db = pgConnect(net, rng, clock, o, b"pencil")
+    val took = elapsed(clock, t0)
+    val e = db.err()
+    val d = e.describe()
+    val computed = if (c == 0u64) { took >= 400u64 } else { took < 400u64 }
+    val nm = if (c == 0u64) { "1,000,000 iterations with 10 s" } else { "4,096 iterations" }
+    t.want(
+      out,
+      "control: $nm is computed",
+      e.kind != Fail.None && computed && e.kind != Fail.Config,
+      "$took ms, $d"
+    )
+    db.close(net)
+  }
+}
+
+partial fun noPlain(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).trust()
+  var db = pgConnect(net, rng, clock, o, b"")
+  val e = db.err()
+  t.want(
+    out,
+    "without plaintext(): Config, nothing sent",
+    e.kind == Fail.Config && !db.alive(),
+    e.describe()
+  )
+  val o2 = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext()
+  var d2 = pgConnect(net, rng, clock, o2, b"")
+  val e2 = d2.err()
+  t.want(
+    out,
+    "without a way to log in: Config",
+    e2.kind == Fail.Config && !d2.alive(),
+    e2.describe()
+  )
+  // the control: a connection that is allowed reaches the server
+  var d3 = pgConnect(net, rng, clock, o.plaintext(), b"")
+  d3.err()
+  d3.close(net)
+}
+
+// the options of a login by SCRAM against the fake: Connect, quickly, and nothing logged in
+partial fun refused(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  name: &String, want: &Bytes, kind: Fail) {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().scram().trust().connectTimeout(5000u64)
+  val t0 = clock.now()
+  var db = pgConnect(net, rng, clock, o, b"pencil")
+  val took = elapsed(clock, t0)
+  val e = db.err()
+  val good = !db.alive() && e.kind == kind && took < 3000u64 &&
+    (want.len == 0u64 || contains(e.message, want))
+  t.want(out, name, good, "$took ms, ${e.describe()}")
+  db.close(net)
+}
+
+// one statement against a server that does a wrong thing: what must come out
+partial fun wrongServer(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  mode: &Bytes) {
+  val big = mode == b"early-rows" || mode == b"flood-deaf"
+  var text = ""
+  if (big) {
+    var b = Bytes.zeros(8388608u64)
+    b.fill(120u8)
+    text = String.fromUtf8(b) ?: ""
+  }
+  val limit =
+    if (mode == b"endless-notices" || mode == b"flood-deaf") { 1000u64 } else if (big) { 1500u64 } else { 3000u64 }
+  val o =
+    if (mode == b"notices-row") { opts(port, limit).maxMessage(1024u64) } else { opts(port, limit) }
+  var db = pgConnect(net, rng, clock, o, b"")
+  val t0 = clock.now()
+  var ok = false
+  if (mode == b"notices-row") {
+    ok = db.one(net, clock, b"SELECT 1", params())
+  } else if (big) {
+    ok = db.exec(net, clock, b"SELECT length($1::text)", params().text(text))
+  } else {
+    ok = db.exec(net, clock, b"SELECT 1", params())
+  }
+  val ms = elapsed(clock, t0)
+  val e = db.err()
+  var good = false
+  if (mode == b"suspended" || mode == b"wide-row") { good = !ok && e.kind == Fail.Protocol && !db.alive() }
+  if (mode == b"two-errors") { good = !ok && e.sqlstate == "23505" }
+  if (mode == b"endless-notices") { good = !ok && e.kind == Fail.Timeout && ms >= 900u64 && ms < 3500u64 && !db.alive() }
+  if (mode == b"flood-deaf") { good = !ok && e.kind == Fail.Timeout && ms >= 900u64 && ms < 3500u64 && !db.alive() }
+  if (mode == b"early-rows") { good = !ok && e.kind == Fail.Timeout && ms >= 1400u64 && ms < 4000u64 }
+  if (mode == b"notices-row") { good = ok || e.mayHaveRun }
+  val mname = String.fromUtf8(mode.toBuf()) ?: "?"
+  t.want(out, "a server that does this: $mname", good, "ok=$ok after $ms ms, ${e.describe()}")
+  db.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"cut") { cut(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    num(args.bytes(2u64)),
+    num(args.bytes(3u64))
+  ) }
+  else if (mode == b"drip") { slow(out, t, net, rng, clock, port, "one byte at a time") }
+  else if (mode == b"stall") { slow(out, t, net, rng, clock, port, "a stall after every message") }
+  else if (mode == b"notices") { notices(out, t, net, rng, clock, port) }
+  else if (mode == b"deaf") { deaf(out, t, net, rng, clock, port) }
+  else if (mode == b"silent-connect") { silent(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "at the connection",
+    false
+  ) }
+  else if (mode == b"silent-login") { silent(out, t, net, rng, clock, port, "in the login", false) }
+  else if (mode == b"silent-result") { silent(out, t, net, rng, clock, port, "in a result", true) }
+  else if (mode == b"fatal-idle") { fatalIdle(out, t, net, rng, clock, port) }
+  else if (mode == b"unasked") { unasked(out, t, net, rng, clock, port) }
+  else if (mode == b"scram") { scram(out, t, net, rng, clock, port) }
+  else if (mode == b"no-plaintext") { noPlain(out, t, net, rng, clock, port) }
+  else if (mode == b"scram-badsig") { refused(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "a wrong server signature",
+    b"signature",
+    Fail.Connect
+  ) }
+  else if (mode == b"scram-nosig") { refused(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "AuthenticationOk without the server's signature",
+    b"",
+    Fail.Connect
+  ) }
+  else if (mode == b"scram-dup") { refused(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "two iteration counts",
+    b"single iteration count",
+    Fail.Connect
+  ) }
+  else if (mode == b"no-scram") { refused(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "no plain SCRAM-SHA-256 offered",
+    b"SCRAM-SHA-256",
+    Fail.Connect
+  ) }
+  else if (mode == b"no-encoding") { refused(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "no client_encoding reported",
+    b"client_encoding",
+    Fail.Protocol
+  ) }
+  else if (mode == b"suspended" || mode == b"wide-row" || mode == b"two-errors" || mode == b"endless-notices" || mode == b"early-rows" || mode == b"flood-deaf" || mode == b"notices-row") { wrongServer(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    mode
+  ) }
+  else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

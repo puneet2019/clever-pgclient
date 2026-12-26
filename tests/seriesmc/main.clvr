@@ -1,0 +1,163 @@
+package seriesmc
+
+// Minimal cases out of the random test: PREPARE TRANSACTION without a BEGIN, a COMMIT that fails inside a block, a script that fails in transaction() with 40001 (needless true)
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun list(c: U64): Queries {
+  var q = queries()
+  if (c == 0u64) {
+    q.add(b"INSERT INTO mc VALUES (1)", params())
+    q.add(b"PREPARE TRANSACTION 'mc'", params())
+  } else if (c == 1u64) {
+    q.add(b"PREPARE TRANSACTION 'mc'", params())
+    q.add(b"INSERT INTO mc VALUES (1)", params())
+  } else if (c == 2u64) {
+    q.add(b"INSERT INTO mc VALUES (1)", params())
+    q.add(b"PREPARE TRANSACTION 'mc'", params())
+    q.add(b"SELECT 1/0", params())
+  } else if (c == 3u64) {
+    q.add(b"INSERT INTO mcd VALUES (0)", params())
+    q.add(b"COMMIT", params())
+    q.add(b"INSERT INTO mc VALUES (1)", params())
+  } else if (c == 4u64) {
+    q.add(b"SELECT f40001()", params())
+  } else {
+    q.add(b"INSERT INTO mc VALUES (1)", params())
+    q.add(b"COMMIT", params())
+  }
+  q
+}
+fun text(c: U64): String =
+  if (c == 0u64) { "INSERT INTO mc VALUES (1); PREPARE TRANSACTION 'mc'" } else if (c == 1u64) { "PREPARE TRANSACTION 'mc'; INSERT INTO mc VALUES (1)" } else if (c == 2u64) { "INSERT INTO mc VALUES (1); PREPARE TRANSACTION 'mc'; SELECT 1/0" } else if (c == 3u64) { "INSERT INTO mcd VALUES (0); COMMIT; INSERT INTO mc VALUES (1)" } else if (c == 4u64) { "SELECT f40001()" } else { "INSERT INTO mc VALUES (1); COMMIT" }
+fun go(tx: &mut Pg, n: &mut Net, c: &mut Clock, kind: U64, k: U64) {
+  if (kind == 1u64) { tx.batch(
+    n,
+    c,
+    list(k)
+  ) } else if (kind == 2u64) { tx.pipeline(n, c, list(k)) } else { tx.script(
+    n,
+    c,
+    text(k).utf8
+  ) }
+}
+// The session of the case is gone before anything is judged or cleaned (a session that goes on after close() can commit after the oracle has looked, or leave its locks): wait for it, 10 s, else the case is wrong
+fun gone(ck: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(5000u64)
+  var ck = pgConnect(net, rng, clock, o, b"")
+  ck.exec(net, clock, b"CREATE TABLE mc (a int8)", params())
+  ck.exec(net, clock, b"CREATE TABLE mcd (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED)", params())
+  ck.exec(net, clock, b"INSERT INTO mcd VALUES (0)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE FUNCTION f40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  for (c in 0u64 until 6u64) {
+    for (kind in 1u64 until 4u64) {
+      for (way in 0u64 until 8u64) {
+        var db = pgConnect(net, rng, clock, o, b"")
+        var last = false
+        var name = "finish()"
+        if (way == 0u64) {
+          go(db, net, clock, kind, c)
+          last = db.finish(net, clock)
+        } else if (way == 1u64) {
+          name = "transaction{series, finish, true}"
+          last = db.transaction(net, clock) { tx, n, k ->
+              go(tx, n, k, kind, c)
+            tx.finish(n, k)
+            tx.err()
+            true
+          }
+        } else if (way == 2u64) {
+          name = "transaction{series, finish, err, false}"
+          last = db.transaction(net, clock) { tx, n, k ->
+              go(tx, n, k, kind, c)
+            tx.finish(n, k)
+            tx.err()
+            false
+          }
+        } else if (way == 3u64) {
+          name = "transaction{series, finish}"
+          last = db.transaction(net, clock) { tx, n, k ->
+              go(tx, n, k, kind, c)
+            tx.finish(n, k)
+          }
+        } else if (way == 5u64) {
+          name = "transaction{series, finish, err, exec INSERT, false}"
+          last = db.transaction(net, clock) { tx, n, k ->
+              go(tx, n, k, kind, c)
+            tx.finish(n, k)
+            tx.err()
+            tx.exec(n, k, b"INSERT INTO mc VALUES (9)", params())
+            false
+          }
+        } else if (way == 6u64) {
+          name = "series, rollback, finish"
+          go(db, net, clock, kind, c)
+          db.rollback(net, clock)
+          db.err()
+          last = db.finish(net, clock)
+        } else if (way == 7u64) {
+          name = "series, close"
+          go(db, net, clock, kind, c)
+          last = db.close(net)
+        } else {
+          name = "transaction{exec, series, finish}"
+          last = db.transaction(net, clock) { tx, n, k ->
+              tx.exec(n, k, b"SELECT 1", params())
+            go(tx, n, k, kind, c)
+            tx.finish(n, k)
+          }
+        }
+        val e = db.err()
+        db.close(net)
+        db.err()
+        if (!gone(
+          ck,
+          net,
+          clock
+        )) { out.println("WRONG: the session of the case is still there after 10 s"); return 1u8 }
+        ck.one(
+          net,
+          clock,
+          b"SELECT (SELECT count(*) FROM mc) + (SELECT count(*) FROM pg_prepared_xacts)",
+          params()
+        )
+        val rows = ck.int8(0u64)
+        ck.exec(net, clock, b"ROLLBACK PREPARED 'mc'", params())
+        ck.err()
+        ck.exec(net, clock, b"TRUNCATE mc", params())
+        val w =
+          if (!last && rows > 0i64 && !e.mayHaveRun) { "HIDDEN" } else if (!last && rows == 0i64 && e.mayHaveRun) { "needless" } else { "ok" }
+        if (w != "ok" || c == 4u64) { out.println("$w: ${text(c)} | kind $kind $name: $last, ${e.describe()}, mayHaveRun ${e.mayHaveRun} isRetryable ${e.isRetryable()}, kept $rows") }
+      }
+    }
+  }
+  0u8
+}

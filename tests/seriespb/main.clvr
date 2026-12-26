@@ -1,0 +1,100 @@
+package seriespb
+
+// The BEGIN of begin() or transaction() fails in the server (a cancel, sent by v/pb.pl) and the answers are lost. `pb PORT ROUNDS WAY`
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val via = num(args.bytes(0u64))
+  val rounds = num(args.bytes(1u64))
+  val way = num(args.bytes(2u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS pb (a int8)", params())
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var hidden = 0u64
+  var kept = 0u64
+  for (r in 0u64 until rounds) {
+    val app = if (way >= 3u64) { "y${r % 400u64}" } else { "z${r % 400u64}" }
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(b"127.0.0.1", b"postgres").port(via).plaintext().trust().timeout(4000u64).set(
+        b"application_name",
+        app.utf8
+      ),
+      b""
+    )
+    if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+    var q = queries()
+    if (way >= 2u64) { q.add(b"BEGIN", params()) }
+    q.add(b"SELECT 1", params())
+    q.add(b"INSERT INTO pb VALUES (1)", params())
+    var last = false
+    if (way == 0u64) {
+      db.begin()
+      db.pipeline(net, clock, q)
+      last = db.finish(net, clock)
+    } else if (way == 1u64) {
+      last = db.transaction(net, clock) { tx, n, c ->
+          tx.pipeline(n, c, q)
+        tx.finish(n, c)
+      }
+    } else if (way == 3u64 || way == 4u64) {
+      // single calls in a block whose BEGIN was cancelled; the block goes on after the failure
+      last = db.transaction(net, clock) { tx, n, c ->
+          tx.exec(n, c, b"SELECT 1", params())
+        tx.err()
+        tx.exec(n, c, b"INSERT INTO pb VALUES (1)", params())
+        way == 3u64
+      }
+    } else if (way == 5u64) {
+      db.begin()
+      db.exec(net, clock, b"SELECT 1", params())
+      db.err()
+      db.exec(net, clock, b"INSERT INTO pb VALUES (1)", params())
+      // rollback() true says: outside a transaction and alive; is the row gone?
+      last = !db.rollback(net, clock)
+    } else {
+      db.pipeline(net, clock, q)
+      last = db.finish(net, clock)
+    }
+    val e = db.err()
+    db.close(net)
+    db.err()
+    for (z in 0u64 until 5000u64) {
+      ck.one(
+        net,
+        clock,
+        b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE application_name = $1",
+        params().text(app)
+      )
+      if (ck.int8(0u64) == 0i64) { break }
+    }
+    ck.one(net, clock, b"SELECT count(*) FROM pb", params())
+    if (ck.int8(0u64) > 0i64) {
+      kept = kept + 1u64
+      if (!last && !e.mayHaveRun) {
+        hidden = hidden + 1u64
+        if (hidden == 1u64) { out.println("HIDDEN round $r: ${e.describe()} at ${e.query}, mayHaveRun ${e.mayHaveRun}, the row is there") }
+      }
+      ck.exec(net, clock, b"TRUNCATE pb", params())
+    }
+  }
+  out.println("way $way: $rounds rounds, the row kept (BEGIN failed) $kept, HIDDEN $hidden")
+  if (hidden == 0u64) { 0u8 } else { 1u8 }
+}

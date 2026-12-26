@@ -1,0 +1,9 @@
+[package]
+name = "bench2"
+
+[deps]
+pgwire = { path = "../../../deps/pgwire", caps = [] }
+
+[[bin]]
+name = "bench2"
+entry = "main.clvr"

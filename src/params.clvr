@@ -1,0 +1,181 @@
+package pgclient
+
+import std.*
+
+// The values for $1, $2, .., in order (docs/DESIGN.md "Parameters"); null is SQL NULL, with the
+// type of its function. Whole numbers, Bool and Bytes go in binary with their type. Text goes
+// with its type left open, as a quoted literal in SQL would, so it fits uuid, jsonb, enums,
+// dates .. So do floats, as the shortest digits that read back to the same bits: exact for
+// real, double precision and numeric. A value of this type is built by its owner and never
+// reaches the connection except through the internal functions at the end.
+
+data Params(private val values: Bytes, private val types: Buf<U32>, private val formats: Buf<U16>,
+  private val floats: Buf<Bool>)
+
+internal const OID_BOOL: U32 = 16u32
+internal const OID_BYTEA: U32 = 17u32
+internal const OID_INT8: U32 = 20u32
+internal const OID_INT4: U32 = 23u32
+internal const OID_FLOAT4: U32 = 700u32
+internal const OID_FLOAT8: U32 = 701u32
+internal const OID_NUMERIC: U32 = 1700u32
+
+fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<Bool>())
+
+// one value of `oid`, in format 0 (text) or 1 (binary); float: it is a float sent as text
+private fun addValue(p: Params, oid: U32, format: U16, float: Bool, v: &Bytes): Params {
+  var q = p
+  q.types.push(oid)
+  q.formats.push(format)
+  q.floats.push(float)
+  q.values.pushBe32(v.len.truncU32())
+  q.values.append(v)
+  q
+}
+private fun addNull(p: Params, oid: U32): Params {
+  var q = p
+  q.types.push(oid)
+  q.formats.push(0u16)
+  q.floats.push(false)
+  q.values.pushBe32(0xFFFFFFFFu32)
+  q
+}
+fun Params.int4(this, v: I32?): Params {
+  if (v == null) { return addNull(this, OID_INT4) }
+  var b = Bytes()
+  b.pushBe32(v.truncU32())
+  addValue(this, OID_INT4, 1u16, false, b)
+}
+fun Params.int8(this, v: I64?): Params {
+  if (v == null) { return addNull(this, OID_INT8) }
+  var b = Bytes()
+  b.pushBe64(v.truncU64())
+  addValue(this, OID_INT8, 1u16, false, b)
+}
+fun Params.bool(this, v: Bool?): Params {
+  if (v == null) { return addNull(this, OID_BOOL) }
+  var b = Bytes()
+  b.push(if (v) { 1u8 } else { 0u8 })
+  addValue(this, OID_BOOL, 1u16, false, b)
+}
+
+// the text of a float for the server: the shortest digits that read back to the same bits, and
+// the words the server knows for the values that have no digits
+private fun floatText(bits: U64, exp: U64, width: U64, digits: &String): String {
+  val topExp = if (width == 32u64) { 0xFFu64 } else { 0x7FFu64 }
+  if (exp != topExp) { return "$digits" }
+  val mant = if (width == 32u64) { bits & 0x7F_FFFFu64 } else { bits & 0xF_FFFF_FFFF_FFFFu64 }
+  val neg = (bits >> (width - 1u64)) == 1u64
+  if (mant != 0u64) { "NaN" } else if (neg) { "-Infinity" } else { "Infinity" }
+}
+fun Params.float4(this, v: F32?): Params {
+  if (v == null) { return addNull(this, OID_FLOAT4) }
+  val bits = v.toBits().toU64()
+  val s = floatText(bits, (bits >> 23u64) & 0xFFu64, 32u64, v.toStr())
+  addValue(this, 0u32, 0u16, true, s.utf8)
+}
+fun Params.float8(this, v: F64?): Params {
+  if (v == null) { return addNull(this, OID_FLOAT8) }
+  val bits = v.toBits()
+  val s = floatText(bits, (bits >> 52u64) & 0x7FFu64, 64u64, v.toStr())
+  addValue(this, 0u32, 0u16, true, s.utf8)
+}
+fun Params.text(this, v: &String): Params = addValue(this, 0u32, 0u16, false, v.utf8)
+fun Params.textOrNull(this, v: &String?): Params {
+  val o = v.share()
+  if (o == null) { return addNull(this, 0u32) }
+  addValue(this, 0u32, 0u16, false, o.utf8)
+}
+fun Params.bytea(this, v: &Bytes): Params = addValue(this, OID_BYTEA, 1u16, false, v)
+fun Params.byteaOrNull(this, v: &Bytes?): Params {
+  val o = v.share()
+  if (o == null) { return addNull(this, OID_BYTEA) }
+  addValue(this, OID_BYTEA, 1u16, false, o)
+}
+// digits, exact, of the type numeric: for money
+fun Params.numeric(this, v: &String): Params = addValue(this, OID_NUMERIC, 0u16, false, v.utf8)
+fun Params.numericOrNull(this, v: &String?): Params {
+  val o = v.share()
+  if (o == null) { return addNull(this, OID_NUMERIC) }
+  addValue(this, OID_NUMERIC, 0u16, false, o.utf8)
+}
+// empty again, its memory kept
+fun Params.clear(this): Params {
+  var p = this
+  p.values.clear()
+  p.types.clear()
+  p.formats.clear()
+  p.floats.clear()
+  p
+}
+
+// ---- what the connection reads ---------------------------------------------------------------
+
+internal fun parCount(p: &Params): U64 = p.types.len
+internal fun parSize(p: &Params): U64 = p.values.len
+internal fun parTypes(p: &Params): Buf<U32> = p.types.share()
+internal fun parFormats(p: &Params): Buf<U16> = p.formats.share()
+internal fun parValues(p: &Params): Bytes = p.values.share()
+internal fun parFloats(p: &Params): Buf<Bool> = p.floats.share()
+
+// ---- a list of statements in a compact form (batch, pipeline) --------------------------------------------------------------------------
+// The SQL of all statements in one buffer, the values and the types of all parameters in others, and for each statement where it begins: about 12
+// bytes of bookkeeping for a statement, so that a hundred thousand of them fit a small heap. Offsets are 32 bits: a list holds under 4 GiB of each.
+
+data Qa(val sql: Bytes, val sqlAt: Buf<U32>, val vals: Bytes, val valAt: Buf<U32>, val types: Buf<U32>, val fmts: Buf<U16>, val floats: Buf<Bool>,
+  val parAt: Buf<U32>, val n: U64)
+
+internal fun qaNew(): Qa {
+  var a = Buf<U32>()
+  a.push(0u32)
+  var b = Buf<U32>()
+  b.push(0u32)
+  var c = Buf<U32>()
+  c.push(0u32)
+  Qa(Bytes(), a, Bytes(), b, Buf<U32>(), Buf<U16>(), Buf<Bool>(), c, 0u64)
+}
+fun Qa.addOne(&mut this, sql: &Bytes, p: &Params) {
+  this.sql.append(sql)
+  this.sqlAt.push(this.sql.len.truncU32())
+  this.vals.append(p.values)
+  this.valAt.push(this.vals.len.truncU32())
+  for (i in 0u64 until p.types.len) {
+    this.types.push(p.types[i])
+    this.fmts.push(p.formats[i])
+    this.floats.push(p.floats[i])
+  }
+  this.parAt.push(this.types.len.truncU32())
+  this.n = this.n + 1u64
+}
+fun Qa.sqlOf(&this, i: U64): Bytes {
+  val a = this.sqlAt[i].toU64()
+  val b = this.sqlAt[i + 1u64].toU64()
+  var r = Bytes()
+  r.append(this.sql.sub(a, b - a))
+  r
+}
+fun Qa.sqlSize(&this, i: U64): U64 = this.sqlAt[i + 1u64].toU64() - this.sqlAt[i].toU64()
+fun Qa.count(&this, i: U64): U64 = this.parAt[i + 1u64].toU64() - this.parAt[i].toU64()
+fun Qa.valSize(&this, i: U64): U64 = this.valAt[i + 1u64].toU64() - this.valAt[i].toU64()
+fun Qa.paramsOf(&this, i: U64): Params {
+  var v = Bytes()
+  val va = this.valAt[i].toU64()
+  v.append(this.vals.sub(va, this.valAt[i + 1u64].toU64() - va))
+  var t = Buf<U32>()
+  var f = Buf<U16>()
+  var fl = Buf<Bool>()
+  for (k in this.parAt[i].toU64() until this.parAt[i + 1u64].toU64()) {
+    t.push(this.types[k])
+    f.push(this.fmts[k])
+    fl.push(this.floats[k])
+  }
+  Params(v, t, f, fl)
+}
+// does any byte of the SQL of the list hold a zero?
+fun Qa.hasNul(&this): Bool {
+  val all = this.sql.share()
+  for (b in all) {
+    if (b == 0u8) { return true }
+  }
+  false
+}

@@ -1,0 +1,9 @@
+[package]
+name = "prepared_private"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "prepared_private"
+entry = "main.clvr"

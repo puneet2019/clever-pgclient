@@ -1,0 +1,90 @@
+package seriesbf
+
+// The BEGIN of begin() fails (px.pl changes its text) in front of a batch, pipeline, script or single call; the failure is seen; then an INSERT and commit(). Nothing may be kept, commit() must be false. `bf PORT_OF_px`
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+// The session of the case is gone before anything is judged or cleaned (a session that goes on after close() can commit after the oracle has looked, or leave its locks): wait for it, 10 s, else the case is wrong
+fun gone(ck: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+  }
+  false
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(4000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(4000u64)
+  var ck = pgConnect(net, rng, clock, o.share(), b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS bf (a int8)", params())
+  var bad = 0u64
+  for (kind in 0u64 until 4u64) {
+    for (how in 0u64 until 3u64) {
+      var db = pgConnect(net, rng, clock, px.share().set(b"application_name", b"x1"), b"")
+      db.begin()
+      var q = queries()
+      q.add(b"SELECT 1", params())
+      if (kind == 0u64) { db.exec(
+        net,
+        clock,
+        b"SELECT 1",
+        params()
+      ) } else if (kind == 1u64) { db.batch(
+        net,
+        clock,
+        q
+      ) } else if (kind == 2u64) { db.pipeline(
+        net,
+        clock,
+        q
+      ) } else { db.script(net, clock, b"SELECT 1") }
+      if (kind > 0u64) { db.finish(net, clock) }
+      db.err()
+      val failed = db.status() == Tx.Failed
+      var x = true
+      if (how != 2u64) {
+        x = db.exec(net, clock, b"INSERT INTO bf VALUES (1)", params())
+        db.err()
+      } else { x = false }
+      val c = if (how == 1u64) { db.rollback(net, clock) } else { db.commit(net, clock) }
+      db.err()
+      val y = db.exec(net, clock, b"SELECT 1", params())
+      db.close(net)
+      db.err()
+      if (!gone(
+        ck,
+        net,
+        clock
+      )) { out.println("WRONG: the session of the case is still there after 10 s"); return 1u8 }
+      ck.one(net, clock, b"SELECT count(*) FROM bf", params())
+      val n = ck.int8(0u64)
+      ck.exec(net, clock, b"DELETE FROM bf", params())
+      val good = failed && !x && n == 0i64 && y && (if (how == 1u64) { c } else { !c })
+      if (!good) {
+        bad = bad + 1u64
+        val w = if (how == 1u64) { "rollback()" } else { "commit()" }
+        out.println("WRONG kind $kind how $how: status Failed $failed, exec(INSERT) $x, $w $c, exec after it $y, kept $n")
+      }
+    }
+  }
+  out.println("bf: 12 cases, $bad wrong")
+  0u8
+}

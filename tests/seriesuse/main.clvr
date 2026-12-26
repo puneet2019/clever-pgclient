@@ -1,0 +1,180 @@
+package seriesuse
+
+// TimeoutOnce() and uncached() are used up by the next call that starts something, whatever comes of it (started, refused, failed, Busy, an unseen failure). A setting never reaches a
+// later, unrelated call. For each of the starting calls (query, exec, one, maybe, prepare, begin, commit, transaction, batch, pipeline, script) and each reason of refusal (an unseen failure, a series open,
+// a result open, and for the three series calls an empty list or a zero byte): the setting is said, the call is refused, the connection is cleaned, and then
+//   A (timeoutOnce(50)): a call of 0.3 s must end well, with the usual limit
+//   B (uncached()): the same statement twice makes an entry (the second call), as it does on a connection that never said uncached().
+// Controls: the setting does reach the call that it was said for.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+data Tally(val bad: U64, val total: U64)
+fun Tally.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(9000u64).statementCache(8u64),
+    b""
+  )
+fun one1(sql: &Bytes): Queries {
+  var q = queries()
+  q.add(sql, params())
+  q
+}
+// the starting call number c; for the series calls `bad` makes it an empty list (1) or a zero byte (2); true when it started
+partial fun call(db: &mut Pg, net: &mut Net, clock: &mut Clock, c: U64, bad: U64): Bool {
+  if (c == 0u64) {
+    db.query(net, clock, b"SELECT 41", params())
+  } else if (c == 1u64) {
+    db.exec(net, clock, b"SELECT 41", params())
+  } else if (c == 2u64) {
+    db.one(net, clock, b"SELECT 41", params())
+  } else if (c == 3u64) {
+    db.maybe(net, clock, b"SELECT 41", params())
+  } else if (c == 4u64) {
+    val p = db.prepare(net, clock, b"SELECT 41", params())
+    p != null
+  } else if (c == 5u64) {
+    db.begin()
+    true
+  } else if (c == 6u64) {
+    db.commit(net, clock)
+  } else if (c == 7u64) {
+    db.transaction(net, clock) { tx, n, k -> true }
+  } else if (c == 8u64) {
+    db.batch(
+      net,
+      clock,
+      if (bad == 1u64) { queries() } else if (bad == 2u64) { one1(b"SELECT '\0'") } else { one1(b"SELECT 41") }
+    )
+  } else if (c == 9u64) {
+    db.pipeline(
+      net,
+      clock,
+      if (bad == 1u64) { queries() } else if (bad == 2u64) { one1(b"SELECT '\0'") } else { one1(b"SELECT 41") }
+    )
+  } else {
+    db.script(net, clock, if (bad == 2u64) { b"SELECT '\0'" } else { b"SELECT 41" })
+  }
+}
+// the situation before the call: 0 an unseen failure, 1 a series open, 2 a result open; 3 nothing (the call itself is wrong)
+partial fun situation(db: &mut Pg, net: &mut Net, clock: &mut Clock, r: U64) {
+  if (r == 0u64) {
+    db.exec(net, clock, b"SELECT 1/0", params())
+  } else if (r == 1u64) {
+    db.pipeline(net, clock, one1(b"SELECT 1"))
+  } else if (r == 2u64) {
+    db.query(net, clock, b"SELECT 1", params())
+  }
+}
+partial fun clean(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  db.err()
+  db.finish(net, clock)
+  db.err()
+  for (j in 0u64 until 10u64) { if (!db.next(net, clock)) { break } }
+  db.err()
+  db.rollback(net, clock)
+  db.err()
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = Tally(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  // controls: the settings reach the call that they were said for
+  var c1 = open(net, rng, clock, port)
+  c1.timeoutOnce(50u64)
+  val slow = c1.exec(net, clock, b"SELECT pg_sleep(0.3)", params())
+  val e1 = c1.err()
+  t.want(
+    out,
+    "control timeoutOnce(50) reaches the next call",
+    !slow && e1.kind == Fail.Timeout,
+    e1.describe()
+  )
+  var c2 = open(net, rng, clock, port)
+  c2.uncached()
+  c2.exec(net, clock, b"SELECT 21", params())
+  c2.exec(net, clock, b"SELECT 21", params())
+  c2.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement = 'SELECT 21'",
+    params()
+  )
+  val made2 = c2.int8(0u64)
+  t.want(
+    out,
+    "control uncached() reaches the next call (no entry after two calls of the same statement)",
+    made2 == 0i64,
+    "$made2 entries"
+  )
+  for (r in 0u64 until 4u64) {
+    for (c in 0u64 until 11u64) {
+      // the empty list and the zero byte are reasons of the series calls only; the other reasons are for every call
+      val series = c >= 8u64
+      if (r == 3u64 && !series) {
+      } else {
+        for (bad in 0u64 until (if (r == 3u64) { 3u64 } else { 1u64 })) {
+          if (r == 3u64 && bad == 0u64) {
+          } else if (c == 10u64 && bad == 1u64) {
+          } else {
+            for (variant in 0u64 until 2u64) {
+              var db = open(net, rng, clock, port)
+              situation(db, net, clock, r)
+              if (variant == 0u64) { db.timeoutOnce(50u64) } else { db.uncached() }
+              val started = call(db, net, clock, c, bad)
+              clean(db, net, clock)
+              var good = false
+              var seen = ""
+              if (variant == 0u64) {
+                val ok = db.exec(net, clock, b"SELECT pg_sleep(0.3)", params())
+                val e = db.err()
+                good = ok
+                seen = "refused call started $started; then a call of 0.3 s: $ok ${e.describe()}"
+              } else {
+                db.exec(net, clock, b"SELECT 22", params())
+                db.exec(net, clock, b"SELECT 22", params())
+                db.err()
+                db.one(
+                  net,
+                  clock,
+                  b"SELECT count(*) FROM pg_prepared_statements WHERE statement = 'SELECT 22'",
+                  params()
+                )
+                val n = db.int8(0u64)
+                good = n == 1i64
+                seen =
+                  "refused call started $started; then two calls of one statement made $n entries"
+              }
+              val vn = if (variant == 0u64) { "timeoutOnce" } else { "uncached" }
+              t.want(out, "call $c reason $r bad $bad variant $vn", good, seen)
+              db.close(net)
+              db.err()
+            }
+          }
+        }
+      }
+    }
+  }
+  out.println("seriesuse: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,60 @@
+package seriesrf
+
+// A start that is refused because a getter's misfit is unseen, then err(), then what the series calls say
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  for (kind in 1u64 until 4u64) {
+    for (k in 0u64 until 3u64) {
+      for (how in 0u64 until 3u64) {
+        var db = pgConnect(net, rng, clock, o.share(), b"")
+        db.one(net, clock, b"SELECT 1::int8", params())
+        if (how == 0u64) { db.bool(0u64) } else if (how == 1u64) { db.setTimeout(0u64) } else { db.exec(
+          net,
+          clock,
+          b"SELECT 1/0",
+          params()
+        ) }
+        var q = queries()
+        q.add(b"SELECT 1", params())
+        val s = if (kind == 1u64) { db.batch(
+          net,
+          clock,
+          q
+        ) } else if (kind == 2u64) { db.pipeline(
+          net,
+          clock,
+          q
+        ) } else { db.script(net, clock, b"SELECT 1") }
+        val e = db.err()
+        val r = if (k == 0u64) { db.finish(
+          net,
+          clock
+        ) } else if (k == 1u64) { db.nextResult(net, clock) } else { db.endResult(net, clock) }
+        val fine = db.ok()
+        val e2 = db.err()
+        val tag = if (!r && fine) { "EMPTY" } else { "ok" }
+        val hn =
+          if (how == 0u64) { "getter" } else if (how == 1u64) { "setTimeout(0)" } else { "exec(1/0)" }
+        val kn =
+          if (k == 0u64) { "finish" } else if (k == 1u64) { "nextResult" } else { "endResult" }
+        out.println("$tag kind $kind unseen $hn: start $s err() [${e.describe()} ran ${e.mayHaveRun}], $kn() $r ok() $fine [${e2.describe()} ran ${e2.mayHaveRun}]")
+        db.close(net)
+        db.err()
+      }
+    }
+  }
+  0u8
+}

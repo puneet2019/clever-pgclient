@@ -1,0 +1,357 @@
+package gh
+
+// The cases (`gh`) on a real server: a copy from before the transaction used after a new login, a copy
+// that closes itself, the block that closes its connection and logs in anew, a copy that reads the original's large open
+// result, a copy that commits in the block, a good commit followed by a session the server ended, an
+// honest 40001 run again after the block's own rollback() and after one raised by COMMIT, given up outside a
+// transaction, forty old copies against forty new logins, and the oid. A line that says WRONG makes the exit code 1.
+// tests/tx.sh makes the tables.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port % 65536u64).plaintext().trust().timeout(4000u64).statementCache(port / 65536u64)
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port), b"")
+fun count(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, a: I64, b: I64): I64 {
+  var d = open(net, rng, clock, port)
+  var n = -1i64
+  if (d.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM a WHERE id BETWEEN $1 AND $2",
+    params().int8(a).int8(b)
+  )) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+fun st(d: &Pg): String {
+  if (d.status() == Tx.None) { return "None" }
+  if (d.status() == Tx.Open) { return "Open" }
+  "Failed"
+}
+fun say(e: &PgError): String {
+  if (!e.failed()) { return "no failure" }
+  val r = e.isRetryable()
+  val m = e.mayHaveRun
+  "[${e.describe()}] mayHaveRun=$m retryable=$r"
+}
+// one line; WRONG counts
+data Bad(val n: U64)
+fun report(out: &mut Out, bad: &mut Bad, v: &String, text: &String) {
+  if (v == "WRONG") { bad.n = bad.n + 1u64 }
+  out.println("$v $text")
+}
+fun ins(d: &mut Pg, n: &mut Net, c: &mut Clock, id: I64): Bool =
+  d.exec(n, c, b"INSERT INTO a VALUES ($1)", params().int8(id))
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var bad = Bad(0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432") + 65536u64 * num(args.env(b"CPG_CACHE") ?: b"0")
+  // H1 a copy from before the transaction, used in the block and again after the program has logged in anew
+  for (z in 0u64 until 2u64) {
+    val id = 100i64 + 10i64 * z.checkedI64()
+    var db = open(net, rng, clock, port)
+    var cp = db.share()
+    val r = db.transaction(net, clock) { tx, n, c ->
+        cp = tx.share()
+      ins(cp, n, c, id)
+      true
+    }
+    val e = db.err()
+    db = open(net, rng, clock, port)
+    db.begin()
+    ins(db, net, clock, id + 1i64)
+    val c1 = if (z == 0u64) { ins(
+      cp,
+      net,
+      clock,
+      id + 2i64
+    ) } else { cp.exec(net, clock, b"COMMIT", params()) }
+    val ec = cp.err()
+    val s = st(db)
+    val back = db.rollback(net, clock)
+    val eb = db.err()
+    val a1 = count(net, rng, clock, port, id + 1i64, id + 1i64)
+    val a2 = count(net, rng, clock, port, id + 2i64, id + 2i64)
+    val works = db.one(net, clock, b"SELECT 42", params()) && db.int8(0u64) == 42i64
+    val v = if (c1 || a1 != 0i64 || !back || !works) { "WRONG" } else { "ok   " }
+    report(
+      out,
+      bad,
+      v,
+      "H1.$z transaction=$r ${say(e)}; new login, begin, insert; the old copy runs: $c1 ${say(ec)}; new one: status $s rollback $back ${say(eb)} works $works; rows of the rolled back insert $a1, of the copy $a2"
+    )
+    db.close(net)
+  }
+  // H1b the old copy closes itself after the new login
+  var d1 = open(net, rng, clock, port)
+  var c1b = d1.share()
+  d1.transaction(net, clock) { tx, n, c ->
+      c1b = tx.share()
+    c1b.exec(n, c, b"SELECT 1", params())
+    true
+  }
+  d1.err()
+  d1 = open(net, rng, clock, port)
+  c1b.close(net)
+  val w1 = d1.one(net, clock, b"SELECT 42", params())
+  val v1 = if (w1) { "ok   " } else { "WRONG" }
+  report(
+    out,
+    bad,
+    v1,
+    "H1b the old copy is closed after a new login: the new one works: $w1 ${say(d1.err())}"
+  )
+  // H2 the copy closes itself in the block, another connection is opened there, then the original is used
+  for (z in 0u64 until 2u64) {
+    var db = open(net, rng, clock, port)
+    var other = db.share()
+    val r2 = db.transaction(net, clock) { tx, n, c ->
+        var k = tx.share()
+      ins(k, n, c, 200i64)
+      k.rollback(n, c)
+      k.close(n)
+      other = open(n, rng, c, port)
+      ins(other, n, c, 201i64)
+      if (z == 0u64) { tx.exec(n, c, b"SELECT 1", params()) }
+      true
+    }
+    val e2 = db.err()
+    val o2 = other.one(net, clock, b"SELECT 42", params())
+    val v2 = if (o2 && !r2) { "ok   " } else { "WRONG" }
+    report(
+      out,
+      bad,
+      v2,
+      "H2.$z the copy closed itself, another connection was opened in the block: transaction=$r2 ${say(e2)}; the other connection works: $o2 ${say(other.err())}"
+    )
+  }
+  // H3 the block closes its connection and logs in anew
+  for (z in 0u64 until 2u64) {
+    val id = 300i64 + 10i64 * z.checkedI64()
+    var db = open(net, rng, clock, port)
+    val r3 = db.transaction(net, clock) { tx, n, c ->
+        ins(tx, n, c, id)
+      if (z == 1u64) { tx.rollback(n, c) }
+      tx.close(n)
+      tx = open(n, rng, c, port)
+      tx.begin()
+      ins(tx, n, c, id + 1i64)
+      true
+    }
+    val a = count(net, rng, clock, port, id, id)
+    val b = count(net, rng, clock, port, id + 1i64, id + 1i64)
+    val v3 = if (r3 && a + b != 2i64) { "WRONG" } else { "ok   " }
+    report(
+      out,
+      bad,
+      v3,
+      "H3.$z the block closed and logged in anew: transaction=$r3 first=$a second=$b ${say(db.err())}"
+    )
+    db.close(net)
+  }
+  // H4 the original has a large result open, the copy reads it: how long, and the copy afterwards
+  var d4 = open(net, rng, clock, port)
+  var k4 = d4.share()
+  val t0 = clock.now()
+  val r4 = d4.transaction(net, clock) { tx, n, c ->
+      tx.query(
+        n,
+        c,
+        b"SELECT g::int8, repeat('x', 100) FROM generate_series(1, 200000) g",
+        params()
+      )
+    tx.next(n, c)
+    k4 = tx.share()
+    k4.skip(n, c)
+    true
+  }
+  val ms = (clock.now() - t0) / 1000000u64
+  val v4 = if (ms > 2000u64) { "WRONG" } else { "ok   " }
+  report(
+    out,
+    bad,
+    v4,
+    "H4 a copy read the original's large open result: transaction=$r4 after $ms ms (limit 4000) ${say(d4.err())}"
+  )
+  d4 = open(net, rng, clock, port)
+  d4.begin()
+  val i4 = ins(d4, net, clock, 401i64)
+  val x4 = ins(k4, net, clock, 402i64)
+  val b4 = d4.rollback(net, clock)
+  out.println("      H4b new login, insert $i4; the old copy inserts: $x4 ${say(k4.err())}; new one rolls back $b4; rows ${count(net, rng, clock, port, 401i64, 402i64)}")
+  // H5 the copy commits, then the original is used
+  for (z in 0u64 until 2u64) {
+    val id = 500i64 + z.checkedI64()
+    var db = open(net, rng, clock, port)
+    val r5 = db.transaction(net, clock) { tx, n, c ->
+        ins(tx, n, c, id)
+      var k = tx.share()
+      if (z == 0u64) { k.commit(n, c) } else { k.exec(n, c, b"COMMIT", params()) }
+      true
+    }
+    val e5 = db.err()
+    val a5 = count(net, rng, clock, port, id, id)
+    val v5 = if (!r5 && a5 == 1i64 && !e5.mayHaveRun) { "WRONG" } else { "ok   " }
+    report(out, bad, v5, "H5.$z a copy commits in the block: transaction=$r5 rows $a5 ${say(e5)}")
+  }
+  // H6 a good commit, then the server ends the idle session, then an insert
+  for (z in 0u64 until 2u64) {
+    var db = open(net, rng, clock, port)
+    db.transaction(net, clock) { tx, n, c ->
+        tx.one(n, c, b"SELECT set_config('application_name', 'h6', false)", params())
+    }
+    if (z == 1u64) { db.exec(net, clock, b"SELECT 1", params()) }
+    var k = open(net, rng, clock, port)
+    k.exec(
+      net,
+      clock,
+      b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'h6'",
+      params()
+    )
+    var evs: Array<U8, 16> = [0; 16]
+    val po = net.poller()
+    net.wait(po, evs, 200u64)
+    net.close(po)
+    val r6 = ins(db, net, clock, 600i64 + z.checkedI64())
+    val e6 = db.err()
+    val a6 = count(net, rng, clock, port, 600i64 + z.checkedI64(), 600i64 + z.checkedI64())
+    val v6 = if (e6.mayHaveRun) { "WRONG" } else { "ok   " }
+    report(
+      out,
+      bad,
+      v6,
+      "H6.$z the session ended while idle (0: after transaction(), 1: after another statement), then an insert that is never sent: $r6 ${say(e6)} rows $a6"
+    )
+    k.close(net)
+  }
+  // H7 an honest 40001; the block calls rollback() itself and returns false: is it run again?
+  // H8 40001 raised by the COMMIT (a deferred constraint trigger), honest
+  for (z in 0u64 until 5u64) {
+    var db = open(net, rng, clock, port)
+    db.exec(net, clock, b"SELECT setval('tw', 1, false)", params())
+    val id = 700i64 + z.checkedI64()
+    var tries = 0u64
+    var done = false
+    for (attempt in 0u64 until 5u64) {
+      tries = tries + 1u64
+      val d = db.transaction(net, clock) { tx, n, c ->
+          var good = false
+        if (z == 4u64) {
+          good = tx.exec(n, c, b"INSERT INTO q VALUES ($1)", params().int8(id)) && ins(tx, n, c, id)
+        } else {
+          good = ins(tx, n, c, id) && tx.exec(n, c, b"SELECT raise40001_twice()", params())
+          if (!good && z == 1u64) { tx.rollback(n, c) }
+          if (!good && z == 2u64) {
+            tx.exec(n, c, b"ROLLBACK", params())
+            tx.rollback(n, c)
+          }
+          if (!good && z == 3u64) { tx.skip(n, c) }
+        }
+        good
+      }
+      if (d) {
+        done = true
+        break
+      }
+      if (!db.err().isRetryable()) { break }
+    }
+    val a7 = count(net, rng, clock, port, id, id)
+    val what = [
+      "plain",
+      "block calls rollback()",
+      "block runs ROLLBACK (refused) and rollback()",
+      "block calls skip()",
+      "40001 raised by COMMIT"
+    ]
+    val w = what[z].share()
+    val v7 = if (done && a7 == 1i64) { "ok   " } else { "WRONG" }
+    report(
+      out,
+      bad,
+      v7,
+      "H7.$z honest 40001 twice, $w: done=$done after $tries tries, rows $a7 ${say(db.err())}"
+    )
+  }
+  // H12 given up outside a transaction: the copy goes on
+  var d12 = open(net, rng, clock, port)
+  var k12 = d12.share()
+  ins(k12, net, clock, 1200i64)
+  d12.exec(net, clock, b"SELECT 1", params())
+  d12.err()
+  val r12 = d12.transaction(net, clock) { tx, n, c -> true }
+  d12.err()
+  d12.close(net)
+  val w12 = ins(k12, net, clock, 1201i64)
+  val v12 = if (w12 && !r12) { "ok   " } else { "WRONG" }
+  report(
+    out,
+    bad,
+    v12,
+    "H12 given up outside, then transaction() refused and close(): the copy still works $w12 ${say(k12.err())}"
+  )
+  // H13 forty copies of connections that transaction() closed, then forty new logins, then every old copy is used and closed
+  var olds = Buf<Pg>()
+  for (i in 0u64 until 40u64) {
+    var d = open(net, rng, clock, port)
+    d.transaction(net, clock) { tx, n, c ->
+        var k = tx.share()
+      k.exec(n, c, b"SELECT 1", params())
+      olds.push(k.share())
+      true
+    }
+    d.err()
+  }
+  var news = Buf<Pg>()
+  for (i in 0u64 until 40u64) {
+    var d = open(net, rng, clock, port)
+    d.begin()
+    ins(d, net, clock, 1300i64 + i.checkedI64())
+    news.push(d.share())
+  }
+  var ran13 = 0u64
+  for (i in 0u64 until 40u64) {
+    var k = olds[i].share()
+    if (k.exec(net, clock, b"COMMIT", params())) { ran13 = ran13 + 1u64 }
+    k.err()
+    k.close(net)
+    var k2 = olds[i].share()
+    k2.close(net)
+  }
+  var good13 = 0u64
+  for (i in 0u64 until 40u64) {
+    var d = news[i].share()
+    if (d.status() == Tx.Open && d.one(
+      net,
+      clock,
+      b"SELECT 42",
+      params()
+    ) && d.rollback(net, clock)) { good13 = good13 + 1u64 }
+    d.close(net)
+  }
+  val a13 = count(net, rng, clock, port, 1300i64, 1339i64)
+  val v13 = if (ran13 == 0u64 && good13 == 40u64 && a13 == 0i64) { "ok   " } else { "WRONG" }
+  report(
+    out,
+    bad,
+    v13,
+    "H13 forty old copies against forty new logins: $ran13 ran, $good13 of 40 new ones whole, $a13 rows kept"
+  )
+  // oid on the real server
+  var o = open(net, rng, clock, port)
+  o.one(net, clock, b"SELECT 0::oid, 2147483648::oid, 4294967295::oid, NULL::oid, 7::oid", params())
+  val x = o.int8(0u64) == 0i64 && o.int8(1u64) == 2147483648i64 && o.int8(2u64) == 4294967295i64 &&
+    o.int8OrNull(3u64) == null && o.int8OrNull(4u64) == 7i64 && o.ok()
+  report(out, bad, if (x) { "ok   " } else { "WRONG" }, "oid by int8: $x ${say(o.err())}")
+  out.println("${bad.n} wrong")
+  if (bad.n == 0u64) { 0u8 } else { 1u8 }
+}

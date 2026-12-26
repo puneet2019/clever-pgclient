@@ -1,0 +1,347 @@
+package second
+
+// The tests of the against a real
+// PostgreSQL 17 server (tests/pg.sh starts it): the statements that begin with something the
+// server skips, a misfit of a copy, the message of a float for a domain, the last
+// column number, and the cases that earlier checks missed. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+fun opts(port: U64, ms: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port % 65536u64).plaintext().trust().timeout(ms).statementCache(port / 65536u64)
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { same = false }
+    }
+    if (same) { return true }
+  }
+  false
+}
+
+// a failed transaction, the failure seen
+partial fun broken(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  db.exec(net, clock, b"BEGIN", params())
+  db.exec(net, clock, b"SELECT no_such", params())
+  db.err()
+}
+// the way out of whatever state the statement left
+partial fun mend(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  db.err()
+  db.exec(net, clock, b"ROLLBACK", params())
+  db.err()
+}
+
+// the statement in a failed transaction, by call `via`: 0 exec, 1 query and next, 2 maybe, 3 each.
+// true when the call said it was fine
+partial fun tried(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, via: U64): Bool {
+  if (via == 0u64) { return db.exec(net, clock, sql, params()) }
+  if (via == 1u64) {
+    if (!db.query(net, clock, sql, params())) { return false }
+    while (db.next(net, clock)) {}
+    return db.ok()
+  }
+  if (via == 2u64) {
+    db.maybe(net, clock, sql, params())
+    return db.ok()
+  }
+  db.each(net, clock, sql, params()) { r -> }
+}
+
+// A statement that is not a ROLLBACK or ABORT, answered by the tag ROLLBACK, is Aborted
+// whatever the server skips before its first word; ROLLBACK and ABORT are no failure
+partial fun aborted(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock,
+  port: U64) {
+  var db = pgConnect(net, rng, clock, opts(port, 5000u64), b"")
+  val bads = [
+    b"/* save */ COMMIT",
+    b"-- save\nCOMMIT",
+    b"/* a /* b */ c */ end",
+    b";COMMIT",
+    b"; ;commit",
+    b"\x0cCOMMIT",
+    b"\x0bCOMMIT",
+    b"PREPARE TRANSACTION 'x'",
+    b"commit work",
+    b"CoMMiT TRANSACTION",
+    b"END WORK",
+    b"COMMIT AND CHAIN",
+    b"COMMIT AND NO CHAIN",
+    b"COMMIT/**/WORK",
+    b"COMMIT--x",
+    b"COMMIT",
+    b"END",
+    b"-- a\r\n/* b */\t\n COMMIT"
+  ]
+  val goods = [b"ROLLBACK", b"ABORT", b"ROLLBACK AND CHAIN", b"/* x */ ROLLBACK", b";abort",
+    b"-- x\nrollback"]
+  var wrong = 0u64
+  var first = ""
+  for (i in 0u64 until bads.len) {
+    for (v in 0u64 until 4u64) {
+      broken(db, net, clock)
+      val r = tried(db, net, clock, bads[i], v)
+      val e = db.err()
+      if (r || e.kind != Fail.Aborted || e.mayHaveRun) {
+        wrong = wrong + 1u64
+        if (first == "") { first = "spelling $i by way $v: r=$r ${e.describe()}" }
+      }
+      mend(db, net, clock)
+    }
+  }
+  t.want(
+    out,
+    "${bads.len} spellings of a COMMIT in a failed transaction, by exec, next, maybe and each: Aborted, none run",
+    wrong == 0u64,
+    "$wrong wrong $first"
+  )
+  wrong = 0u64
+  first = ""
+  for (i in 0u64 until goods.len) {
+    for (v in 0u64 until 4u64) {
+      broken(db, net, clock)
+      val r = tried(db, net, clock, goods[i], v)
+      val e = db.err()
+      if (!r || e.kind != Fail.None) {
+        wrong = wrong + 1u64
+        if (first == "") { first = "good $i by way $v: r=$r ${e.describe()}" }
+      }
+      mend(db, net, clock)
+    }
+  }
+  t.want(
+    out,
+    "ROLLBACK and ABORT, with what the server skips, are no failure",
+    wrong == 0u64,
+    "$wrong wrong $first"
+  )
+  // a good transaction: every spelling of COMMIT is fine
+  var wr3 = 0u64
+  val fine =
+    [b"/* save */ COMMIT", b";COMMIT", b"end", b"COMMIT AND NO CHAIN", b"-- x\ncommit work"]
+  for (i in 0u64 until fine.len) {
+    db.exec(net, clock, b"BEGIN", params())
+    val r = db.exec(net, clock, fine[i], params())
+    if (!r || db.err().kind != Fail.None) { wr3 = wr3 + 1u64 }
+    mend(db, net, clock)
+  }
+  t.want(out, "COMMIT of a good transaction, in five spellings", wr3 == 0u64, "$wr3 wrong")
+  // an unterminated comment and the like: an answer, no trap, no loop; the connection goes on
+  val odd = [b"/* COMMIT", b"-- COMMIT", b"/* /* */ COMMIT", b"/", b"-", b";;;;", b"/*", b"--"]
+  var live = 0u64
+  for (i in 0u64 until odd.len) {
+    for (v in 0u64 until 4u64) {
+      tried(db, net, clock, odd[i], v)
+      db.err()
+      if (db.exec(net, clock, b"SELECT 1", params()) && db.err().kind == Fail.None) {
+        live = live + 1u64
+      }
+    }
+  }
+  t.want(
+    out,
+    "an unterminated comment, a lone slash or dash, nothing but semicolons: answered, connection usable",
+    live == odd.len * 4u64,
+    "$live of ${odd.len * 4u64}"
+  )
+  db.close(net)
+}
+
+// A misfit through a copy stops the original; the last column number
+partial fun copies(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock,
+  port: U64) {
+  var db = pgConnect(net, rng, clock, opts(port, 5000u64), b"")
+  db.exec(net, clock, b"CREATE TABLE sdel (id int8)", params())
+  db.exec(net, clock, b"INSERT INTO sdel SELECT g FROM generate_series(1, 10) g", params())
+  // a copy of the connection
+  db.one(net, clock, b"SELECT 'x'::text, 5::int8", params())
+  var c = db.share()
+  c.int8(0u64)
+  val del = db.exec(net, clock, b"DELETE FROM sdel WHERE id > $1", params().int8(0i64))
+  val e = db.err()
+  t.want(
+    out,
+    "a misfit of a copy of the connection: the original sends nothing",
+    !del && e.kind == Fail.Decode,
+    "del=$del ${e.describe()}"
+  )
+  val left = db.one(net, clock, b"SELECT count(*) FROM sdel", params())
+  t.want(out, "and the 10 rows are still there", left && db.int8(0u64) == 10i64, "left=$left")
+  // a copy that fitted does not block
+  db.one(net, clock, b"SELECT 7::int8", params())
+  var c2 = db.share()
+  val good = c2.int8(0u64) == 7i64
+  t.want(
+    out,
+    "a copy whose getter fits blocks nothing",
+    good && db.exec(net, clock, b"SELECT 1", params()),
+    "free"
+  )
+  // a Row kept from each()
+  var kept = 0u64
+  db.each(net, clock, b"SELECT 'x'::text", params()) { r ->
+      var k = r.share()
+    k.int8(0u64)
+    kept = kept + 1u64
+  }
+  val del2 = db.exec(net, clock, b"DELETE FROM sdel WHERE id > $1", params().int8(0i64))
+  val e2 = db.err()
+  t.want(
+    out,
+    "a misfit of a copy of a Row from each(): the original sends nothing",
+    kept == 1u64 && !del2 && e2.kind == Fail.Decode,
+    e2.describe()
+  )
+  val left2 = db.one(net, clock, b"SELECT count(*) FROM sdel", params())
+  t.want(out, "and the 10 rows are still there (each)", left2 && db.int8(0u64) == 10i64, "10")
+  // Good values after a seen misfit
+  db.one(net, clock, b"SELECT 5::int8, 'a'::text", params())
+  db.int8(1u64)
+  db.err()
+  val v9 = db.int8OrNull(0u64)
+  t.want(out, "a good value after a seen misfit is a value, not null", v9 == 5i64, "5")
+
+  // The last column number in every getter, in lend and in column
+  val big = 0xFFFF_FFFF_FFFF_FFFFu64
+  db.one(net, clock, b"SELECT 1::int8", params())
+  db.int4(big)
+  db.int8(big)
+  db.bool(big)
+  db.float4(big)
+  db.float8(big)
+  db.text(big)
+  db.bytes(big)
+  db.int4OrNull(big)
+  db.int8OrNull(big)
+  db.boolOrNull(big)
+  db.float4OrNull(big)
+  db.float8OrNull(big)
+  db.textOrNull(big)
+  db.bytesOrNull(big)
+  var lent = 0u64
+  db.lend(big) { b -> lent = lent + 1u64 }
+  db.lend(big - 1u64) { b -> lent = lent + 1u64 }
+  val e5 = db.err()
+  t.want(
+    out,
+    "column 2^64-1 in every getter and lend: no trap, a Decode failure",
+    lent == 0u64 && e5.kind == Fail.Decode,
+    e5.describe()
+  )
+  val again = db.one(net, clock, b"SELECT 1::int8", params())
+  t.want(out, "and the connection goes on", again && db.int8(0u64) == 1i64, "1")
+  db.exec(net, clock, b"DROP TABLE sdel", params())
+  db.close(net)
+}
+
+// The type a float is given
+partial fun floats(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock,
+  port: U64) {
+  var db = pgConnect(net, rng, clock, opts(port, 5000u64), b"")
+  db.exec(net, clock, b"CREATE DOMAIN sdom AS float8", params())
+  val d = db.one(net, clock, b"SELECT $1::sdom", params().float8(1.5f64))
+  val ed = db.err()
+  t.want(
+    out,
+    "a float for a domain is refused with the right words",
+    !d && ed.kind == Fail.Untyped && has(ed.message, b"domain") && has(ed.message, b"::float8"),
+    ed.describe()
+  )
+  // The second parameter only
+  val s = db.one(
+    net,
+    clock,
+    b"SELECT ($1::float8 > 0)::int4, $2 || 'x'",
+    params().float8(1.0f64).float8(2.5f64)
+  )
+  val es = db.err()
+  t.want(
+    out,
+    "a float for the second parameter that the server took as text",
+    !s && es.kind == Fail.Untyped && has(es.message, b"$2"),
+    es.describe()
+  )
+  // Varchar
+  val v = db.one(net, clock, b"SELECT $1::varchar", params().float8(1.5f64))
+  val ev = db.err()
+  t.want(out, "a float for varchar", !v && ev.kind == Fail.Untyped, ev.describe())
+  val ok =
+    db.one(net, clock, b"SELECT $1::float8 + $2::numeric", params().float8(1.5f64).float8(1.0f64))
+  t.want(out, "a float for float8 and numeric is fine", ok && db.err().kind == Fail.None, "fine")
+  db.exec(net, clock, b"DROP DOMAIN sdom", params())
+  db.close(net)
+}
+
+// The time limit counts the waiting of every query, and each query has the whole of it
+partial fun clockwork(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock,
+  port: U64) {
+  // Eight queries of 150 ms under a limit of 600 ms: 1,200 ms in all, none over the limit
+  var db = pgConnect(net, rng, clock, opts(port, 600u64), b"")
+  var done = 0u64
+  for (i in 0u64 until 8u64) {
+    if (db.exec(net, clock, b"SELECT pg_sleep(0.15)", params())) { done = done + 1u64 }
+  }
+  val e7 = db.err()
+  t.want(
+    out,
+    "eight queries of 150 ms under a limit of 600 ms each: the time of one is not the time of the next",
+    done == 8u64 && e7.kind == Fail.None,
+    "$done of 8, ${e7.describe()}"
+  )
+  db.close(net)
+  // A query of 900 ms under a limit of 500 ms: cut at about 500 ms, whatever the waiting before
+  var d5 = pgConnect(net, rng, clock, opts(port, 500u64), b"")
+  val t0 = clock.now()
+  val ok5 = d5.exec(net, clock, b"SELECT pg_sleep(0.9)", params())
+  val ms = (clock.now() - t0) / 1000000u64
+  val e5 = d5.err()
+  t.want(
+    out,
+    "the first wait of a call counts: 900 ms under a limit of 500 ms is a Timeout, cut before the 900 ms of the query",
+    !ok5 && e5.kind == Fail.Timeout && ms >= 400u64 && ms < 1500u64,
+    "$ms ms ${e5.describe()}"
+  )
+  d5.close(net)
+  // the server notices the closed socket when its sleep ends: let it say so before live.sh counts the
+  // sessions that ended without Terminate
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, 1500u64)
+  net.close(p)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432") + 65536u64 * num(args.env(b"CPG_CACHE") ?: b"0")
+  aborted(out, t, net, rng, clock, port)
+  copies(out, t, net, rng, clock, port)
+  floats(out, t, net, rng, clock, port)
+  clockwork(out, t, net, rng, clock, port)
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,94 @@
+package speed
+
+// Batches and pipelines of D statements `SELECT v FROM kv WHERE k = $1` with random keys, for a number of seconds: the statements, the time, and the
+// sum of every value decoded (checked against the keys: v = 3 * k). `speed MODE DEPTH SECONDS CACHE KEYS SEED` (MODE batch or pipeline). The comparison with pgbench
+// (libpq, pipeline mode) is tests/speed.sh. Every value is read through the getters and summed here; pgbench does not decode the values it receives.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val pipeline = args.bytes(0u64) == b"pipeline"
+  val depth = num(args.bytes(1u64))
+  val seconds = num(args.bytes(2u64))
+  val cache = num(args.bytes(3u64))
+  val keys = num(args.bytes(4u64))
+  var seed = num(args.bytes(5u64)) * 2654435761u64 + 1u64
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("no connection: ${db.err().describe()}")
+    return 1u8
+  }
+  // the same statement on its own first, so that with the cache on it is an entry (and its first use in a batch is a hit)
+  for (w in 0u64 until 3u64) { db.exec(
+    net,
+    clock,
+    b"SELECT v FROM kv WHERE k = $1",
+    params().int8(1i64)
+  ) }
+  val t0 = clock.now()
+  val limit = seconds * 1000000000u64
+  var statements = 0u64
+  var sum = 0i64
+  var want = 0i64
+  var wrong = 0u64
+  var rounds = 0u64
+  for (r in 0u64 until 100000000u64) {
+    if (clock.now() - t0 >= limit) { break }
+    var q = queries()
+    var ks = Buf<I64>()
+    for (i in 0u64 until depth) {
+      seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64
+      val k = ((seed >> 33u64) % keys).checkedI64() + 1i64
+      ks.push(k)
+      q.add(b"SELECT v FROM kv WHERE k = $1", params().int8(k))
+    }
+    val ok = if (pipeline) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+    if (!ok) {
+      wrong = wrong + 1u64
+      db.err()
+      break
+    }
+    var idx = 0u64
+    for (z in 0u64 until 1000u64) {
+      if (!db.nextResult(net, clock)) { break }
+      for (y in 0u64 until 4u64) {
+        if (!db.next(net, clock)) { break }
+        sum = sum + db.int8(0u64)
+      }
+      if (idx < depth) { want = want + 3i64 * ks[idx] }
+      idx = idx + 1u64
+      if (!db.endResult(net, clock)) {
+        wrong = wrong + 1u64
+        db.err()
+      }
+    }
+    if (!db.finish(net, clock)) {
+      wrong = wrong + 1u64
+      db.err()
+    }
+    statements = statements + depth
+    rounds = rounds + 1u64
+  }
+  val ms = (clock.now() - t0) / 1000000u64
+  db.close(net)
+  out.println("speed ${args.bytes(0u64).len} depth $depth: $statements statements in $ms ms, $rounds rounds, sum $sum want $want wrong $wrong")
+  if (wrong == 0u64 && sum == want) { 0u8 } else { 1u8 }
+}

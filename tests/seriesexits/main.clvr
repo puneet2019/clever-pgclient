@@ -1,0 +1,380 @@
+package seriesexits
+
+// One enumeration over the exits of a series. Every exit (finish(), rollback(), the end of transaction() with true and with false, close(), a call that meets the series) x every phase of the series
+// (0 before the first result, 1 inside a result, 2 between two results, 3 after the last result, 4 the loss is seen by a read, 5 the loss is seen by a send (a large piece waits), 6 the BEGIN of begin() or transaction()
+// failed (the proxy tests/seriesdc/px.pl changes it to BEGIX), 7 the start was refused, 8 an unseen failure of another kind, 9 a float taken for text together with a failure of the server, 101 statements, 10 a FATAL (pg_terminate_backend) in the series, 11 the server changes client_encoding in it), with and without an err() before the exit x the three
+// kinds x the three contexts (none, begin(), transaction()) x four lists of statements (the last is one INSERT .. RETURNING alone). The oracle is the table of states (docs/DESIGN.md), as invariants that need no list of expected values:
+//   HIDDEN      a failure with mayHaveRun false and a row of the series there (a second connection looks when every other session is gone)
+//   EMPTY       a call that returns false with an empty err(), except transaction() whose block returned false itself
+//   UNUSABLE    rollback() was true and the connection does not work afterwards (exec(SELECT 1) false, or status() is not None)
+//   SLOW        a case over 2.5 s (a hang)
+// `seriesexits PORT_OF_px`. Exits 1 if any case is wrong.
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) {
+    if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() }
+  }
+  x
+}
+fun shapeList(shape: U64): Queries {
+  var q = queries()
+  if (shape == 0u64) {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"SELECT 1", params())
+    q.add(b"SELECT 2", params())
+  } else if (shape == 1u64) {
+    q.add(b"SELECT 1", params())
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+  } else if (shape == 3u64) {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+  } else {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"COMMIT", params())
+    q.add(b"SELECT 1", params())
+  }
+  q
+}
+fun shapeText(shape: U64, phase: U64): String =
+  if (phase == 18u64) { "INSERT INTO ex VALUES (1) RETURNING a; INSERT INTO ex VALUES (2); SELECT pg_sleep(1)" } else if (phase == 10u64) { "INSERT INTO ex VALUES (1) RETURNING a; SELECT pg_terminate_backend(pg_backend_pid()); SELECT 1" } else if (phase == 11u64) { "INSERT INTO ex VALUES (1) RETURNING a; SET client_encoding TO 'LATIN1'; SELECT 1" } else if (shape == 0u64) { "INSERT INTO ex VALUES (1) RETURNING a; SELECT 1; SELECT 2" } else if (shape == 1u64) { "SELECT 1; INSERT INTO ex VALUES (1) RETURNING a" } else if (shape == 3u64) { "INSERT INTO ex VALUES (1) RETURNING a" } else { "INSERT INTO ex VALUES (1) RETURNING a; COMMIT; SELECT 1" }
+// the list of a phase: 5 is the large piece that waits, 7 a statement that is refused (a zero byte), 9 a float taken for text and the same statement fails at the server, then 100 more
+fun phaseList(phase: U64, shape: U64): Queries {
+  var q = queries()
+  if (phase == 5u64) {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"COMMIT", params())
+    q.add(b"INSERT INTO ex VALUES (2)", params())
+    q.add(b"SELECT 1", params())
+    q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  } else if (phase == 7u64) {
+    var z = Bytes.zeros(3u64)
+    z[0u64] = 83u8
+    z[1u64] = 0u8
+    z[2u64] = 49u8
+    q.add(z, params())
+  } else if (phase == 10u64) {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"SELECT pg_terminate_backend(pg_backend_pid())", params())
+    q.add(b"SELECT 1", params())
+  } else if (phase == 11u64) {
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"SET client_encoding TO 'LATIN1'", params())
+    q.add(b"SELECT 1", params())
+  } else if (phase >= 12u64 && phase <= 15u64) {
+    // A statement with a failure of the client's (a float taken for text) AND one of the server's (a CHECK): the only one (12), the first (13), a middle one (14), the last one (15)
+    if (phase == 14u64 || phase == 15u64) { q.add(b"SELECT 1", params()) }
+    if (phase == 15u64) { q.add(b"SELECT 2", params()) }
+    q.add(b"INSERT INTO exc VALUES ($1)", params().float8(1.5))
+    if (phase == 13u64 || phase == 14u64) { q.add(b"SELECT 1", params()) }
+    if (phase == 13u64) { q.add(b"SELECT 2", params()) }
+  } else if (phase == 16u64) {
+    // a failure of the server's at the Sync (a deferred constraint) behind a failure of the client's (a float taken for text)
+    q.add(b"INSERT INTO ext VALUES ($1)", params().float8(1.5))
+    q.add(b"INSERT INTO exd VALUES (0)", params())
+  } else if (phase == 17u64) {
+    // A statement's OWN failure (a CHECK of the server), then a row that is kept, then the connection is lost while the large piece is sent: the loss is read behind the failure
+    q.add(b"INSERT INTO exc VALUES ('a')", params())
+    q.add(b"INSERT INTO ex VALUES (2) RETURNING a", params())
+    q.add(b"SELECT 3", params())
+    q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  } else if (phase == 18u64) {
+    // The results before the loss are all good, a row is kept, the rest of the series is lost
+    q.add(b"INSERT INTO ex VALUES (1) RETURNING a", params())
+    q.add(b"INSERT INTO ex VALUES (2)", params())
+    q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
+  } else if (phase == 9u64) {
+    q.add(b"INSERT INTO exc VALUES ($1)", params().float8(1.5))
+    for (i in 0u64 until 100u64) { q.add(b"SELECT 1", params()) }
+  } else {
+    return shapeList(shape)
+  }
+  q
+}
+fun start(p: &mut Pg, n: &mut Net, c: &mut Clock, kind: U64, shape: U64, phase: U64): Bool {
+  if (kind == 3u64) {
+    var sql = Bytes()
+    sql.append(shapeText(shape, phase).utf8)
+    if (phase == 7u64) { sql.append(b"; SELECT 1") }
+    p.script(n, c, sql)
+  } else if (kind == 1u64) {
+    p.batch(n, c, phaseList(phase, shape))
+  } else {
+    p.pipeline(n, c, phaseList(phase, shape))
+  }
+}
+// brings the series into its phase
+fun adv(p: &mut Pg, n: &mut Net, c: &mut Clock, phase: U64, shape: U64) {
+  if (phase == 17u64 || phase == 18u64) {
+    // read the results that came, the way depends on the shape: nextResult()+endResult(), +next()+endResult(), +skip(), two results
+    // the program is late: the answers of the first statements AND the end of the connection are both waiting when it reads (the proxy ends the connection 60 ms after the large piece)
+    val t0 = c.now()
+    for (z in 0u64 until 100000000u64) { if (c.now() - t0 > 300000000u64) { break } }
+    p.nextResult(n, c)
+    if (shape == 1u64) { p.next(n, c) }
+    if (shape == 2u64) {
+      p.skip(n, c)
+    } else {
+      p.endResult(n, c)
+      if (shape == 3u64) {
+        p.nextResult(n, c)
+        p.endResult(n, c)
+      }
+    }
+    return
+  }
+  if (phase >= 12u64) {
+    // the usual loop, with err() after each failed result
+    for (k in 0u64 until 20u64) {
+      if (!p.nextResult(n, c)) { break }
+      for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+      if (!p.endResult(n, c)) { p.err() }
+    }
+    return
+  }
+  if (phase == 1u64 || phase == 8u64) {
+    p.nextResult(n, c)
+    p.next(n, c)
+    if (phase == 8u64) { p.bool(0u64) }
+  } else if (phase == 2u64) {
+    p.nextResult(n, c)
+    p.endResult(n, c)
+  } else if (phase == 3u64) {
+    for (k in 0u64 until 20u64) {
+      if (!p.nextResult(n, c)) { break }
+      for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+      p.endResult(n, c)
+    }
+  } else if (phase == 4u64) {
+    p.nextResult(n, c)
+  }
+}
+partial fun rows(ck: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  for (z in 0u64 until 4000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*), pg_sleep(0.001) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { break }
+  }
+  ck.one(net, clock, b"SELECT (SELECT count(*) FROM ex) + (SELECT count(*) FROM ext)", params())
+  val r = ck.int8(0u64)
+  ck.exec(net, clock, b"DELETE FROM ex", params())
+  ck.exec(net, clock, b"DELETE FROM ext", params())
+  ck.exec(net, clock, b"DELETE FROM exd WHERE id > 0", params())
+  ck.err()
+  r
+}
+fun stepName(k: U64): String =
+  if (k == 0u64) { "err()" } else if (k == 1u64) { "exec(SELECT 1)" } else if (k == 2u64) { "finish()" } else if (k == 3u64) { "nextResult()" } else if (k == 4u64) { "next()" } else if (k == 5u64) { "endResult()" } else if (k == 6u64) { "skip()" } else if (k == 7u64) { "status() and alive()" } else if (k == 8u64) { "batch + finish()" } else if (k == 9u64) { "pipeline + finish()" } else if (k == 10u64) { "script + finish()" } else if (k == 11u64) { "begin() + rollback()" } else if (k == 12u64) { "commit()" } else if (k == 13u64) { "rollback()" } else if (k == 14u64) { "transaction{exec}" } else if (k == 15u64) { "exec(SELECT 1) again" } else { "close()" }
+partial fun postStep(p: &mut Pg, n: &mut Net, c: &mut Clock, k: U64): Bool {
+  if (k == 0u64) {
+    p.err()
+    return true
+  }
+  if (k == 1u64 || k == 15u64) { return p.exec(n, c, b"SELECT 1", params()) }
+  if (k == 2u64) { return p.finish(n, c) }
+  if (k == 3u64) { return p.nextResult(n, c) }
+  if (k == 4u64) { return p.next(n, c) }
+  if (k == 5u64) { return p.endResult(n, c) }
+  if (k == 6u64) { return p.skip(n, c) }
+  if (k == 7u64) { return p.alive() || p.status() == Tx.None }
+  if (k == 8u64 || k == 9u64 || k == 10u64) {
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    val st = if (k == 8u64) { p.batch(
+      n,
+      c,
+      q
+    ) } else if (k == 9u64) { p.pipeline(n, c, q) } else { p.script(n, c, b"SELECT 1") }
+    if (!st) { return false }
+    return p.finish(n, c)
+  }
+  if (k == 11u64) {
+    p.begin()
+    return p.rollback(n, c)
+  }
+  if (k == 12u64) { return p.commit(n, c) }
+  if (k == 13u64) { return p.rollback(n, c) }
+  if (k == 14u64) { return p.transaction(n, c) { tx, nn, cc -> tx.exec(
+    nn,
+    cc,
+    b"SELECT 1",
+    params()
+  ) } }
+  true
+}
+fun noErrShow(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+fun kn(k: U64): String =
+  if (k == 1u64) { "batch" } else if (k == 2u64) { "pipeline" } else { "script" }
+fun show(e: &PgError): String =
+  if (e.failed()) { "[${e.describe()}; mayHaveRun ${e.mayHaveRun}]" } else { "[no error]" }
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(4000u64)
+  val px = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(4000u64)
+  var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS ex (a int8)", params())
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS exc (a text CHECK (length(a) > 1000))", params())
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS ext (a text)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE TABLE IF NOT EXISTS exd (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+  ck.exec(
+    net,
+    clock,
+    b"INSERT INTO exd SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM exd WHERE id = 0)",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  val dbg = num(args.env(b"EX_DBG") ?: b"0")
+  // `seriesexits PORT`: all cases in this process; `seriesexits PORT count`: the number of cases; `seriesexits PORT N`: case N only, and then EVERY public call after its exit (the driver, tests/seriesexits.sh, gives each case a process and a limit)
+  val a1 = args.bytes(1u64)
+  val countMode = a1 == b"count"
+  val only = num(a1)
+  var idx = 0u64
+  var cases = 0u64
+  var hidden = 0u64
+  var empty = 0u64
+  var unusable = 0u64
+  var slow = 0u64
+  var printed = 0u64
+  for (ctx in 0u64 until 3u64) {
+    for (kind in 1u64 until 4u64) {
+      for (phase in 0u64 until 19u64) {
+        for (shape in 0u64 until 4u64) {
+          for (ee in 0u64 until 2u64) {
+            val skip = (phase == 5u64 && kind == 3u64) ||
+              ((phase == 9u64 || (phase >= 12u64 && phase != 18u64)) && kind == 3u64) ||
+              (phase == 6u64 && ctx == 0u64) ||
+              ((phase >= 5u64 && phase != 8u64 && phase < 17u64) && shape > 0u64)
+            if (!skip) {
+              // the exits: with transaction(): 0 finish() inside and true, 1 rollback() inside and true, 2 true, 3 false; without: 0 finish(), 1 rollback(), 4 close(), 5 exec()
+              val nex = 4u64
+              for (ex in 0u64 until nex) {
+                idx = idx + 1u64
+                val doit = !countMode && (only == 0u64 || idx == only)
+                val xw =
+                  if (ctx == 2u64) { ex } else if (ex == 2u64) { 4u64 } else if (ex == 3u64) { 5u64 } else { ex }
+                val app =
+                  if (phase == 4u64 || (phase == 18u64 && kind == 3u64)) { b"w150" } else if (phase == 5u64 || phase == 17u64 || phase == 18u64) { b"w100000" } else if (phase == 6u64) { b"x1" } else { b"-" }
+                if (doit) {
+                  var db = pgConnect(net, rng, clock, px.share().set(b"application_name", app), b"")
+                  var a = false
+                  var e = ck.err()
+                  val t0 = clock.now()
+                  var usable = true
+                  if (ctx == 2u64) {
+                    a = db.transaction(net, clock) { tx, n, c ->
+                        start(tx, n, c, kind, shape, phase)
+                      adv(tx, n, c, phase, shape)
+                      if (ee == 1u64) { tx.err() }
+                      if (xw == 0u64) { tx.finish(n, c) }
+                      if (xw == 1u64) { tx.rollback(n, c) }
+                      xw != 3u64
+                    }
+                    e = db.err()
+                  } else {
+                    if (ctx == 1u64) { db.begin() }
+                    start(db, net, clock, kind, shape, phase)
+                    adv(db, net, clock, phase, shape)
+                    if (ee == 1u64) { db.err() }
+                    if (xw == 0u64) {
+                      a = db.finish(net, clock)
+                      e = db.err()
+                    } else if (xw == 1u64) {
+                      a = db.rollback(net, clock)
+                      e = db.err()
+                      // (phase 4: the proxy forwards nothing after its 60 ms: nothing can work afterwards, whatever the library does)
+                      if (a && phase != 4u64 && phase < 17u64) {
+                        val x = db.exec(net, clock, b"SELECT 1", params())
+                        db.err()
+                        if (!x || db.status() != Tx.None) { usable = false }
+                      }
+                    } else if (xw == 4u64) {
+                      a = db.close(net)
+                      e = db.err()
+                    } else {
+                      // a call that meets the series: refused while it is open; the finish() after it leads it out
+                      a = db.exec(net, clock, b"SELECT 1", params())
+                      if (!a && phase < 17u64) {
+                        db.err()
+                        a = db.finish(net, clock)
+                      }
+                      // (phases 17 and 18: the failure of this very call is what is looked at: the loss, said for the whole series)
+                      e = db.err()
+                    }
+                  }
+                  val ms = (clock.now() - t0) / 1000000u64
+                  var postBad = ""
+                  if (only != 0u64) {
+                    // EVERY public call after the exit, each with and without err() before it (ee), each says what it did before it starts, so that a call that never returns is named by the last line
+                    for (stp in 0u64 until 17u64) {
+                      out.println("step $stp ${stepName(stp)}")
+                      val s0 = clock.now()
+                      val sr = postStep(db, net, clock, stp)
+                      // with err() in between (ee 1) or without (the next call meets the failure that nobody has seen)
+                      val failedNow = !db.ok()
+                      val se = if (ee == 1u64) { db.err() } else { noErrShow() }
+                      val sm = (clock.now() - s0) / 1000000u64
+                      if (!sr && !failedNow && stp != 3u64 && stp != 4u64 && stp != 6u64 && stp != 7u64) { postBad = "EMPTY after the exit: step $stp ${stepName(stp)} returned false with an empty err()" }
+                      if (sm > 2500u64) { postBad = "SLOW after the exit: step $stp ${stepName(stp)} took $sm ms" }
+                      if (ee == 0u64) { out.println("  -> $sr ${show(se)}") }
+                    }
+                  }
+                  db.close(net)
+                  db.err()
+                  // the wall ("internal: no progress") is never a normal way out
+                  if (e.message.contains("no progress")) { postBad = "WALL: ${e.describe()}" }
+                  val kept = rows(ck, net, clock)
+                  cases = cases + 1u64
+                  var tag = ""
+                  if (phase >= 12u64 && kind == 1u64 && xw == 0u64 && ctx != 2u64 && (phase < 16u64 || ctx == 0u64) && a) {
+                    tag = "TRUE"
+                    hidden = hidden + 1u64
+                  } else if (postBad.len > 0u64) {
+                    tag = "POST"
+                    slow = slow + 1u64
+                  } else if (!a && !e.failed() && !(ctx == 2u64 && xw == 3u64)) {
+                    tag = "EMPTY"
+                    empty = empty + 1u64
+                  } else if (!a && !e.mayHaveRun && kept > 0i64 && e.kind != Fail.Busy) {
+                    tag = "HIDDEN"
+                    hidden = hidden + 1u64
+                  } else if (!usable) {
+                    tag = "UNUSABLE"
+                    unusable = unusable + 1u64
+                  } else if (ms > 2500u64) {
+                    tag = "SLOW"
+                    slow = slow + 1u64
+                  }
+                  if (dbg == 1u64 && xw == 4u64 && ctx == 0u64 && phase == 1u64) { out.println("EMPTY dbg ${kn(kind)} shape $shape err $ee: returned $a ${show(e)}, kept $kept") }
+                  if (tag.len > 0u64 && printed < 40u64) {
+                    printed = printed + 1u64
+                    out.println("$tag ctx $ctx ${kn(kind)} shape $shape phase $phase err $ee exit $xw: returned $a ${show(e)}, kept $kept, $ms ms $postBad")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (countMode) { out.println("count $idx"); return 0u8 }
+  out.println("seriesexits: $cases cases, HIDDEN $hidden, EMPTY $empty, UNUSABLE $unusable, SLOW $slow")
+  if (hidden + empty + unusable + slow == 0u64) { 0u8 } else { 1u8 }
+}

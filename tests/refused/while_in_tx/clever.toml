@@ -1,0 +1,9 @@
+[package]
+name = "while_in_tx"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "while_in_tx"
+entry = "main.clvr"

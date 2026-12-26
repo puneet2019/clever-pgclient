@@ -1,0 +1,46 @@
+package seriesfail
+
+// A pipeline of 20,000 statements in which every one fails (SELECT 1/0) or none does (SELECT 1), read to the end: the time that the client needs must not grow with the number of statements that are
+// out, for each failure (a failure of a statement used to walk all of them). `seriesfail MODE` with MODE fail or ok, and PGPORT; prints how many results and failures it saw. tests/seriesfail.sh
+// measures the CPU of the two runs and holds the ratio to a bound.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val failing = args.bytes(0u64) == b"fail"
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(60000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  if (!db.ok()) { out.println("no connection: ${db.err().describe()}"); return 1u8 }
+  var q = queries()
+  for (i in 0u64 until 20000u64) {
+    if (failing) { q.add(b"SELECT 1/0", params()) } else { q.add(b"SELECT 1", params()) }
+  }
+  var results = 0u64
+  var failed = 0u64
+  if (db.pipeline(net, clock, q)) {
+    for (k in 0u64 until 20001u64) {
+      if (!db.nextResult(net, clock)) { break }
+      results = results + 1u64
+      db.next(net, clock)
+      if (!db.endResult(net, clock)) {
+        failed = failed + 1u64
+        db.err()
+      }
+    }
+  }
+  db.finish(net, clock)
+  db.close(net)
+  out.println("fail: $results results, $failed failed")
+  if (results == 20000u64 && failed == (if (failing) { 20000u64 } else { 0u64 })) { 0u8 } else { 1u8 }
+}

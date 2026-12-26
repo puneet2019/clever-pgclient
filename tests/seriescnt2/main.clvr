@@ -1,0 +1,177 @@
+package seriescnt2
+
+// mayHaveRun and `ended` counted in the parser, here for what follows a BEGIN that the server did not answer with BEGIN counts as outside a transaction in a
+// pipeline [BEGIN nonsense, INSERT, INSERT]. The cut must have cut: a run in which no connection was lost fails. `seriescnt2 MODE CUTPORT`: MODE c cuts after K bytes to the server, s after K bytes to the client.
+// HIDDEN: a row is in the table and the last word (finish(), commit() or transaction()) is a failure with mayHaveRun false. TRUE: the last word is true and a row is missing.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun ins(i: U64): Bytes {
+  var b = Bytes()
+  b.append(if (i == 1u64) { b"INSERT INTO r VALUES (1)" } else { b"INSERT INTO r VALUES (2)" })
+  b
+}
+fun listOf(kind: U64): Queries {
+  var q = queries()
+  if (kind == 1u64) {
+    q.add(ins(1u64), params())
+    q.add(b"COMMIT", params())
+    q.add(ins(2u64), params())
+    q.add(b"SELECT 1/0", params())
+  } else if (kind == 2u64) {
+    q.add(b"BEGIN nonsense", params())
+    q.add(ins(1u64), params())
+    q.add(ins(2u64), params())
+  } else if (kind == 3u64) {
+    q.add(b"CALL pc(1)", params())
+    q.add(b"SELECT 1/0", params())
+  } else {
+    q.add(ins(1u64), params())
+    q.add(ins(2u64), params())
+  }
+  q
+}
+fun rest(tx: &mut Pg, n: &mut Net, c: &mut Clock) {
+  for (k in 0u64 until 9u64) {
+    if (!tx.nextResult(n, c)) { break }
+    tx.endResult(n, c)
+    tx.err()
+  }
+}
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val mode = args.bytes(0u64)
+  val cut = num(args.bytes(1u64))
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
+    b""
+  )
+  ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS r (id int8)", params())
+  ck.exec(
+    net,
+    clock,
+    b"CREATE OR REPLACE PROCEDURE pc(i int8) LANGUAGE plpgsql AS 'BEGIN INSERT INTO r VALUES (i); COMMIT; END'",
+    params()
+  )
+  if (!ck.ok()) { out.println("setup ${ck.err().describe()}"); return 1u8 }
+  var bad = 0u64
+  // 0 script; 1 batch with COMMIT; 2 pipeline BEGIN..COMMIT; 3 batch CALL; 4 transaction{batch}; 5 transaction{pipeline}; 6 transaction{script}; 7 begin, pipeline, commit;
+  // 8 transaction{pipeline, all seen, returns true}; 9 begin, script with COMMIT; 10 pipeline, everything seen first, then finish()
+  for (kind in 2u64 until 3u64) {
+    var cases = 0u64
+    var hidden = 0u64
+    var wrongTrue = 0u64
+    var useless = 0u64
+    var trues = 0u64
+    var alive = 0u64
+    for (k in 1u64 until 420u64) {
+      ck.exec(net, clock, b"TRUNCATE r", params())
+      val app = if (mode == b"c") { "c$k" } else { "s$k" }
+      var db = pgConnect(
+        net,
+        rng,
+        clock,
+        pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(4000u64).port(cut).set(
+          b"application_name",
+          app.utf8
+        ),
+        b""
+      )
+      if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+      cases = cases + 1u64
+      var last = false
+      if (kind == 0u64) {
+        db.script(net, clock, b"INSERT INTO r VALUES (1); INSERT INTO r VALUES (2)")
+        last = db.finish(net, clock)
+      } else if (kind == 1u64 || kind == 3u64) {
+        db.batch(net, clock, listOf(kind))
+        last = db.finish(net, clock)
+      } else if (kind == 2u64) {
+        db.pipeline(net, clock, listOf(kind))
+        last = db.finish(net, clock)
+      } else if (kind == 4u64 || kind == 5u64 || kind == 6u64 || kind == 8u64) {
+        last = db.transaction(net, clock) { tx, n, c ->
+            if (kind == 4u64) { tx.batch(
+              n,
+              c,
+              listOf(kind)
+            ) } else if (kind == 6u64) { tx.script(
+              n,
+              c,
+              b"INSERT INTO r VALUES (1); INSERT INTO r VALUES (2)"
+            ) } else { tx.pipeline(
+              n,
+              c,
+              listOf(kind)
+            ) }
+          if (kind == 8u64) {
+            tx.err()
+            rest(tx, n, c)
+            tx.err()
+            true
+          } else { tx.finish(n, c) }
+        }
+      } else if (kind == 7u64) {
+        db.begin()
+        db.pipeline(net, clock, listOf(kind))
+        last = db.finish(net, clock)
+        if (last) { last = db.commit(net, clock) }
+      } else if (kind == 9u64) {
+        db.begin()
+        db.script(net, clock, b"INSERT INTO r VALUES (1); INSERT INTO r VALUES (2); COMMIT")
+        last = db.finish(net, clock)
+      } else {
+        db.pipeline(net, clock, listOf(kind))
+        db.err()
+        rest(db, net, clock)
+        db.err()
+        last = db.finish(net, clock)
+      }
+      val e = db.err()
+      if (db.alive()) { alive = alive + 1u64 }
+      db.close(net)
+      db.err()
+      for (z in 0u64 until 400u64) {
+        ck.one(
+          net,
+          clock,
+          b"SELECT count(*), pg_sleep(0.002) FROM pg_stat_activity WHERE application_name = $1",
+          params().text(app)
+        )
+        if (ck.int8(0u64) == 0i64) { break }
+      }
+      ck.one(net, clock, b"SELECT count(*) FROM r", params())
+      val rows = ck.int8(0u64)
+      if (!ck.ok()) { out.println("check ${ck.err().describe()}"); return 1u8 }
+      if (last) { trues = trues + 1u64 }
+      if (!last && rows > 0i64 && !e.mayHaveRun) {
+        hidden = hidden + 1u64
+        if (hidden <= 2u64) { out.println("HIDDEN kind $kind cut $k: $rows rows, ${e.describe()} at ${e.query}") }
+      }
+      if (last) {
+        wrongTrue = wrongTrue + 1u64
+        if (wrongTrue <= 2u64) { out.println("TRUE kind $kind cut $k: said true, $rows rows; ${e.describe()}") }
+      }
+      if (!last && rows == 0i64 && e.mayHaveRun) { useless = useless + 1u64 }
+    }
+    val mn = if (mode == b"c") { "c" } else { "s" }
+    val lost = cases - alive
+    out.println("seriescnt2 $mn kind $kind: $cases cuts, $lost lost, $trues true, HIDDEN $hidden, TRUE $wrongTrue, said ran though nothing is there $useless")
+    bad = bad + hidden + wrongTrue
+    if (lost == 0u64) {
+      out.println("WRONG nothing was cut: no connection was lost")
+      bad = bad + 1u64
+    }
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

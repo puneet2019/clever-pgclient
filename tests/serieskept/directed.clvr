@@ -1,0 +1,385 @@
+package serieskept
+
+import pgclient.*
+
+// The cases that lengths 1 to 3 over fixed statements cannot see: a series of four statements that goes on after its ROLLBACK, an error after the tag (a deferred unique
+// constraint and a deferred constraint trigger that fail at the commit; 40001 at the commit with a second connection), CALL and DO that commit and then fail, a session that ends by itself (statement_timeout, a
+// cancel, a terminate, idle_in_transaction_session_timeout, transaction_timeout, a terminate inside the commit), an empty statement, a rule that changes the tag, COPY. Each runs as a batch, a pipeline and a
+// script (a single call too, where it is one statement), in the contexts and ways of the enumeration, and with a cut behind each whole message. The oracle is the same: a second connection that looks only when the
+// first session is gone from pg_stat_activity (by its backend pid), and reads every table the cases write.
+
+// the series over the window (1,017 to 1,120 statements): [INSERT, COMMIT, 1,100 x SELECT 2], [CALL that commits, 1,100 x SELECT 2], [ROLLBACK, CALL that commits, 1,100 x SELECT 2]
+fun windowCase(c: U64): Bool = c >= 25u64 && c <= 27u64
+fun winCtx(cb: U64): U64 = if (cb < 14u64) { cb / 7u64 } else { 2u64 + (cb - 14u64) / 4u64 }
+fun winWay(cb: U64): U64 {
+  if (cb < 14u64) {
+    val w = cb % 7u64
+    return if (w == 0u64) { 0u64 } else if (w == 1u64) { 2u64 } else if (w == 2u64) { 6u64 } else if (w == 3u64) { 8u64 } else if (w == 4u64) { 10u64 } else { 6u64 + w }
+  }
+  val j = (cb - 14u64) % 4u64
+  if (j == 3u64) { 13u64 } else { 3u64 + j }
+}
+fun special(c: U64): Bool = c >= 18u64 && c <= 20u64
+fun dlen(c: U64): U64 =
+  if (c >= 28u64 && c <= 31u64) { 3u64 } else if (c == 25u64) { 1102u64 } else if (c == 26u64) { 1101u64 } else if (c == 27u64) { 1102u64 } else if (c == 23u64) { 5u64 } else if (c == 0u64 || c == 4u64) { 4u64 } else if (c == 2u64 || c == 6u64 || c == 7u64 || c == 12u64 || c == 17u64 || c == 18u64 || c == 19u64 || c == 21u64 || c == 22u64 || c == 24u64) { 2u64 } else if (c == 5u64) { 3u64 } else { 1u64 }
+fun dtext(c: U64, i: U64): String {
+  if (c == 0u64) {
+    if (i == 0u64) { return "SAVEPOINT a" }
+    if (i == 1u64) { return "ROLLBACK TO a" }
+    if (i == 2u64) { return "ROLLBACK" }
+    return "INSERT INTO sk VALUES (11)"
+  }
+  if (c == 1u64) { return "INSERT INTO skd VALUES (0)" }
+  if (c == 2u64) { return if (i == 0u64) { "SELECT 1" } else { "INSERT INTO skd VALUES (0)" } }
+  if (c == 3u64) { return "INSERT INTO skt VALUES (1)" }
+  if (c == 4u64) {
+    if (i == 0u64) { return "BEGIN" }
+    if (i == 1u64) { return "SELECT 1" }
+    if (i == 2u64) { return "INSERT INTO skd VALUES (0)" }
+    return "COMMIT"
+  }
+  if (c == 5u64) {
+    if (i == 0u64) { return "SET statement_timeout = 100" }
+    if (i == 1u64) { return "SELECT 1" }
+    return "SELECT pg_sleep(1)"
+  }
+  if (c == 6u64) { return if (i == 0u64) { "SELECT 1" } else { "SELECT pg_cancel_backend(pg_backend_pid()), pg_sleep(1)" } }
+  if (c == 7u64) { return if (i == 0u64) { "SELECT 1" } else { "SELECT pg_terminate_backend(pg_backend_pid()), pg_sleep(1)" } }
+  if (c == 8u64) { return "INSERT INTO skk VALUES (1)" }
+  if (c == 9u64) { return "DO 'BEGIN INSERT INTO sk VALUES (5); COMMIT; INSERT INTO sk VALUES (0); END'" }
+  if (c == 10u64) { return "CALL skp()" }
+  if (c == 11u64) { return "" }
+  if (c == 12u64) { return if (i == 0u64) { "" } else { "INSERT INTO sk VALUES (17)" } }
+  if (c == 13u64) { return "INSERT INTO skv VALUES (18)" }
+  if (c == 14u64) { return "INSERT INTO skn VALUES (19)" }
+  if (c == 15u64) { return "COPY sk FROM STDIN" }
+  if (c == 16u64) { return "COPY (SELECT 1) TO STDOUT" }
+  if (c == 17u64) { return if (i == 0u64) { "SELECT 1" } else { "COPY sk FROM STDIN" } }
+  if (c == 18u64 || c == 19u64) { return if (i == 0u64) { "SELECT 1" } else { "INSERT INTO sk VALUES (31)" } }
+  if (c == 21u64) { return if (i == 0u64) { "SELECT f40001()" } else { "INSERT INTO sk VALUES (60)" } }
+  if (c == 22u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (61)" } else { "SELECT f40001()" } }
+  if (c == 23u64) {
+    if (i == 0u64) { return "BEGIN" }
+    if (i == 1u64) { return "INSERT INTO sk VALUES (62)" }
+    if (i == 2u64) { return "INSERT INTO skd VALUES (0)" }
+    if (i == 3u64) { return "COMMIT" }
+    return "INSERT INTO sk VALUES (63)"
+  }
+  if (c == 25u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (70)" } else if (i == 1u64) { "COMMIT" } else { "SELECT 2" } }
+  if (c == 26u64) { return if (i == 0u64) { "CALL skq()" } else { "SELECT 2" } }
+  if (c == 27u64) { return if (i == 0u64) { "ROLLBACK" } else if (i == 1u64) { "CALL skq()" } else { "SELECT 2" } }
+  //: a script that sees only tags: [ROLLBACK; INSERT; PREPARE TRANSACTION] (inside a block, PREPARE answers with its own tag and holds the INSERT); an error of a COMMIT-like statement that does not end the block
+  // (COMMIT foo: a syntax error, a name too long for PREPARE TRANSACTION, ROLLBACK foo): the block is failed (E), not ended, and what follows does not run
+  if (c == 28u64) { return if (i == 0u64) { "ROLLBACK" } else if (i == 1u64) { "INSERT INTO sk VALUES (80)" } else { "PREPARE TRANSACTION 'skp1'" } }
+  if (c == 29u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (82)" } else if (i == 1u64) { "COMMIT foo" } else { "INSERT INTO sk VALUES (83)" } }
+  if (c == 30u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (84)" } else if (i == 1u64) { "PREPARE TRANSACTION 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'" } else { "INSERT INTO sk VALUES (85)" } }
+  if (c == 31u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (86)" } else if (i == 1u64) { "ROLLBACK foo" } else { "INSERT INTO sk VALUES (87)" } }
+  if (c == 24u64) { return if (i == 0u64) { "INSERT INTO sk VALUES (64)" } else { "PREPARE TRANSACTION 'skp1'" } }
+  "COMMIT"
+}
+// 1: the failure comes at the commit of the transaction the series ran in; 2: it fails whenever it is read; 0: no demand
+fun dmode(c: U64): U64 =
+  if (c >= 1u64 && c <= 3u64) { 1u64 } else if (c == 8u64) { 1u64 } else if (c == 4u64 || c == 5u64 || c == 6u64 || c == 7u64 || c == 21u64 || c == 22u64 || c == 23u64 || c == 29u64 || c == 30u64 || c == 31u64) { 2u64 } else { 0u64 }
+// the rows that a series that worked leaves behind (-1: no demand)
+fun dexp(c: U64): I64 =
+  if (c == 11u64 || c == 14u64) { 0i64 } else if (c == 12u64 || c == 13u64) { 1i64 } else { -1i64 }
+// readAll for the directed cases: the INSERTs INTO sk of a pipeline whose results were read and worked are explained (each committed by itself)
+fun isSkInsert(c: U64, i: U64): Bool {
+  val t = dtext(c, i).utf8
+  t.len > 22u64 && t[0u64] == 73u8 && t[12u64] == 115u8 && t[13u64] == 107u8 && t[14u64] == 32u8
+}
+partial fun readAllD(
+  p: &mut Pg,
+  n: &mut Net,
+  c: &mut Clock,
+  acc: &mut Acc,
+  cs: U64,
+  kind: U64
+): Bool {
+  var ok = true
+  for (k in 0u64 until 200u64) {
+    if (!p.nextResult(n, c)) { break }
+    for (j in 0u64 until 10u64) { if (!p.next(n, c)) { break } }
+    if (!p.endResult(n, c)) {
+      val e = p.err()
+      ok = false
+      if (e.mayHaveRun) { acc.ran = true }
+    } else if (kind == 2u64 && k < dlen(cs) && isSkInsert(cs, k)) {
+      acc.good = acc.good + 1u64
+    }
+  }
+  p.ok() && ok
+}
+fun dstart(p: &mut Pg, n: &mut Net, c: &mut Clock, kind: U64, cs: U64) {
+  if (kind == 4u64) {
+    p.exec(n, c, dtext(cs, 0u64).utf8, params())
+  } else if (kind == 3u64) {
+    var sql = Bytes()
+    for (i in 0u64 until dlen(cs)) {
+      if (i > 0u64) { sql.append(b"; ") }
+      sql.append(dtext(cs, i).utf8)
+    }
+    p.script(n, c, sql)
+  } else {
+    var q = queries()
+    for (i in 0u64 until dlen(cs)) { q.add(dtext(cs, i).utf8, params()) }
+    if (kind == 1u64) { p.batch(n, c, q) } else { p.pipeline(n, c, q) }
+  }
+}
+data DStat(val cases: U64, val wrong: U64, val kept: U64, val sqlstates: U64)
+// one case; returns the line of the fault, or "" (the oracle: rows of every table the cases write)
+partial fun dcase(
+  ck: &mut Pg,
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  cs: U64,
+  kind: U64,
+  ctx: U64,
+  way: U64,
+  st: &mut DStat,
+  app: String
+): String {
+  var acc = Acc(false, false, 0u64)
+  var last = true
+  if (cs == 18u64 || cs == 19u64) {
+    // a session that ends by itself while the program is away: idle_in_transaction_session_timeout, transaction_timeout (set before begin())
+    if (cs == 18u64) { db.exec(
+      net,
+      clock,
+      b"SET idle_in_transaction_session_timeout = 100",
+      params()
+    ) } else { db.exec(net, clock, b"SET transaction_timeout = 100", params()) }
+    db.begin()
+    db.exec(net, clock, b"INSERT INTO sk VALUES (30)", params())
+    ck.exec(net, clock, b"SELECT pg_sleep(0.5)", params())
+    db.err()
+    dstart(db, net, clock, kind, cs)
+    last = if (way == 0u64) { db.finish(net, clock) } else { readAll(
+      db,
+      net,
+      clock,
+      acc,
+      1u64,
+      0u64,
+      0u64,
+      0u64
+    ) }
+  } else if (cs == 20u64) {
+    // 40001 at the COMMIT: the other session wrote first (a write skew under SERIALIZABLE)
+    db.exec(net, clock, b"BEGIN ISOLATION LEVEL SERIALIZABLE", params())
+    db.exec(net, clock, b"SELECT count(*) FROM skx", params())
+    db.exec(net, clock, b"INSERT INTO skx VALUES (1)", params())
+    ck.script(
+      net,
+      clock,
+      b"BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM skx; INSERT INTO skx VALUES (2); COMMIT"
+    )
+    ck.finish(net, clock)
+    db.err()
+    dstart(db, net, clock, kind, cs)
+    last = if (way == 0u64) { db.finish(net, clock) } else { readAll(
+      db,
+      net,
+      clock,
+      acc,
+      1u64,
+      0u64,
+      0u64,
+      0u64
+    ) }
+  } else if (ctx >= 2u64) {
+    last = db.transaction(net, clock) { tx, n, c ->
+        if (ctx == 3u64) { tx.exec(n, c, b"SELECT 1", params()) }
+      dstart(tx, n, c, kind, cs)
+      if (way == 4u64) {
+        true
+      } else if (way == 9u64) {
+        loopNoErr(tx, n, c)
+        true
+      } else if (way == 13u64) {
+        readSome(tx, n, c, 1u64)
+        true
+      } else {
+        val f = if (kind == 4u64) { tx.ok() } else { tx.finish(n, c) }
+        if (!f) {
+          val e = tx.err()
+          if (e.mayHaveRun) { acc.ran = true }
+        }
+        way == 3u64
+      }
+    }
+  } else {
+    if (ctx == 1u64) { db.begin() }
+    dstart(db, net, clock, kind, cs)
+    if (way == 0u64) {
+      last = if (kind == 4u64) { db.ok() } else { db.finish(net, clock) }
+    } else if (way == 1u64) {
+      last =
+        if (kind == 4u64) { db.ok() } else { readAllD(db, net, clock, acc, cs, kind) }
+    } else if (way == 6u64) {
+      loopNoErr(db, net, clock)
+      last = if (kind == 4u64) { db.ok() } else { db.finish(net, clock) }
+    } else if (way == 7u64) {
+      loopNoErr(db, net, clock)
+      last = db.rollback(net, clock)
+    } else if (way == 8u64) {
+      loopNoErr(db, net, clock)
+      last = db.exec(net, clock, b"SELECT 1", params())
+      if (!last) {
+        db.err()
+        last = db.finish(net, clock)
+      }
+    } else if (way == 10u64) {
+      if (!isCutApp(app.share()) && !windowCase(cs)) { loopNoErr(db, net, clock) }
+      last = db.close(net)
+    } else if (way == 11u64 || way == 12u64) {
+      readSome(db, net, clock, if (way == 11u64) { 1u64 } else { 5u64 })
+      last = db.rollback(net, clock)
+    } else {
+      last = db.rollback(net, clock)
+    }
+  }
+  val e = db.err()
+  val failed = !last || e.failed()
+  val ran = e.mayHaveRun || acc.ran
+  val alive = db.alive()
+  val sqlstate = e.sqlstate.share()
+  val retry = e.isRetryable()
+  // the first session must be gone before the second one looks: by its backend pid
+  ck.one(
+    net,
+    clock,
+    b"SELECT coalesce(max(pid), 0)::int8 FROM pg_stat_activity WHERE application_name = $1 AND usename = 'postgres' AND pid <> pg_backend_pid()",
+    params().text(app)
+  )
+  val pid = ck.int8(0u64)
+  db.close(net)
+  db.err()
+  var gone = pid == 0i64
+  for (z in 0u64 until 5000u64) {
+    if (gone) { break }
+    ck.one(net, clock, b"SELECT count(*) FROM pg_stat_activity WHERE pid = $1", params().int8(pid))
+    if (ck.int8(0u64) == 0i64) { gone = true } else if (z > 2u64) { ck.one(
+      net,
+      clock,
+      b"SELECT pg_sleep(0.0005)",
+      params()
+    ) }
+  }
+  ck.one(
+    net,
+    clock,
+    b"SELECT (SELECT count(*) FROM sk WHERE id > 0) + (SELECT count(*) FROM skd WHERE id > 0) + (SELECT count(*) FROM skt) + (SELECT count(*) FROM skk) + (SELECT count(*) FROM skx WHERE id = 1) + (SELECT count(*) FROM pg_prepared_xacts)",
+    params()
+  )
+  val rows = ck.int8(0u64)
+  ck.exec(net, clock, b"ROLLBACK PREPARED 'skp1'", params())
+  ck.err()
+  ck.script(
+    net,
+    clock,
+    b"DELETE FROM sk WHERE id > 0; DELETE FROM skd WHERE id > 0; DELETE FROM skt; DELETE FROM skk; DELETE FROM skx"
+  )
+  ck.finish(net, clock)
+  if (!ck.ok()) { val ce = ck.err(); return "the oracle failed: ${ce.describe()}" }
+  st.cases = st.cases + 1u64
+  if (rows > 0i64) { st.kept = st.kept + 1u64 }
+  if (!gone) { return "the session ${pid} was still in pg_stat_activity after 10 s: the oracle must not look" }
+  if (!last && !e.failed() && !(ctx >= 2u64 && way == 5u64) && way != 1u64) { return "false with an EMPTY err() (way $way): no call returns false without saying why" }
+  val committed =
+    (ctx == 0u64 && (way <= 1u64 || way == 6u64)) || (ctx >= 2u64 && (way == 3u64 || way == 9u64))
+  val reads = way == 0u64 || way == 1u64 || way == 3u64 || way == 6u64 || way == 9u64
+  if (rows > acc.good.checkedI64() && failed && !ran && !(way == 8u64 && e.kind == Fail.Busy)) { return "HIDDEN: failure with mayHaveRun false and $rows rows kept: ${e.describe()}" }
+  if (rows > 0i64 && failed && retry) { return "RETRYABLE: rows were kept and isRetryable() is true: ${e.describe()}" }
+  val m = dmode(cs)
+  if (!special(cs) && !failed && ((m == 1u64 && committed) || (m == 2u64 && reads))) { return "the failure at the end was not reported: the series said success (rows $rows)" }
+  if ((cs == 7u64 || cs == 8u64) && failed && ((m == 1u64 && committed) || (m == 2u64 && reads)) && alive) { return "a FATAL was taken for the answer of a statement: the connection is still alive (${e.describe()})" }
+  if ((cs == 18u64 || cs == 19u64) && (!failed || alive)) { return "the session ended by itself and the series said ${e.describe()}, alive $alive" }
+  if (cs == 20u64) {
+    if (!failed || (way == 0u64 && sqlstate.utf8 != b"40001")) { return "40001 at the COMMIT expected, got ${e.describe()}, failed $failed" }
+    if (rows != 0i64) { return "40001 at the COMMIT, and rows $rows" }
+    if (way == 0u64 && !ran && retry) { st.sqlstates = st.sqlstates + 1u64 }
+  }
+  val x = dexp(cs)
+  if (x >= 0i64 && !failed && committed && !isCutApp(app) && rows != x) { return "a series that worked left $rows rows, not $x" }
+  ""
+}
+fun isCutApp(app: String): Bool = app.utf8 != b"sk"
+partial fun directedAll(
+  out: &mut Out,
+  ck: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  port: U64,
+  cutPort: U64,
+  isCut: Bool
+): U64 {
+  ck.script(
+    net,
+    clock,
+    b"CREATE TABLE IF NOT EXISTS skd (id int8 UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO skd SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM skd WHERE id = 0); CREATE TABLE IF NOT EXISTS skt (id int8); CREATE TABLE IF NOT EXISTS skk (id int8); CREATE TABLE IF NOT EXISTS skx (id int8); CREATE TABLE IF NOT EXISTS skn (id int8); CREATE OR REPLACE FUNCTION skt_fail() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''deferred failure''; END'; CREATE OR REPLACE FUNCTION skk_kill() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(2); RETURN NULL; END'; DROP TRIGGER IF EXISTS skt_c ON skt; CREATE CONSTRAINT TRIGGER skt_c AFTER INSERT ON skt DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION skt_fail(); DROP TRIGGER IF EXISTS skk_c ON skk; CREATE CONSTRAINT TRIGGER skk_c AFTER INSERT ON skk DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION skk_kill(); CREATE OR REPLACE VIEW skv AS SELECT id FROM sk; CREATE OR REPLACE RULE skv_ins AS ON INSERT TO skv DO INSTEAD INSERT INTO sk VALUES (NEW.id); CREATE OR REPLACE RULE skn_ins AS ON INSERT TO skn DO INSTEAD NOTHING; CREATE OR REPLACE FUNCTION f40001() RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE SQLSTATE ''40001''; END'; CREATE OR REPLACE PROCEDURE skq() LANGUAGE plpgsql AS 'BEGIN INSERT INTO sk VALUES (71); COMMIT; END'; CREATE OR REPLACE PROCEDURE skp() LANGUAGE plpgsql AS 'BEGIN INSERT INTO sk VALUES (6); COMMIT; INSERT INTO sk VALUES (0); END'"
+  )
+  ck.finish(net, clock)
+  if (!ck.ok()) { out.println("setup of the directed cases: ${ck.err().describe()}"); return 1u64 }
+  var st = DStat(0u64, 0u64, 0u64, 0u64)
+  val dt0 = clock.now()
+  var printed = 0u64
+  for (cs in 0u64 until 32u64) {
+    for (kind in 1u64 until 5u64) {
+      if ((kind < 4u64 || dlen(cs) == 1u64) && (!special(cs) || kind < 4u64) && !(isCut && (special(cs) || windowCase(cs)))) {
+        // without a cut: contexts none, begin(), transaction{} (without and with an exec() before) and their ways; the special cases have a prelude of their own; with a cut: behind each whole message
+        val combos =
+          if (isCut) { 28u64 } else if (special(cs)) { 2u64 } else if (kind == 4u64) { 8u64 } else if (windowCase(cs)) { 22u64 } else { 22u64 }
+        for (cb in 0u64 until combos) {
+          var ctx = 0u64
+          var way = 0u64
+          if (!isCut && !special(cs)) {
+            ctx =
+              if (kind == 4u64) { cb / 2u64 } else if (windowCase(cs)) { winCtx(cb) } else { comboCtx(cb) }
+            way =
+              if (kind == 4u64) { (if (ctx < 2u64) { 0u64 } else { 3u64 }) + (if (ctx < 2u64) { cb % 2u64 } else { 0u64 }) } else if (windowCase(cs)) { winWay(cb) } else { comboWay(cb) }
+          } else if (special(cs)) {
+            way = cb
+          }
+          var app = "sk"
+          var port2 = port
+          if (isCut) {
+            app = if (cb < 16u64) { "a${cb + 1u64}" } else { "b${cb - 15u64}" }
+            port2 = cutPort
+          }
+          var db = pgConnect(
+            net,
+            rng,
+            clock,
+            pgOptions(
+              b"127.0.0.1",
+              b"postgres"
+            ).port(port2).plaintext().trust().timeout(8000u64).set(
+              b"application_name",
+              app.utf8
+            ),
+            b""
+          )
+          if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u64 }
+          val note = dcase(ck, db, net, clock, cs, kind, ctx, way, st, app)
+          if (note.len > 0u64) {
+            st.wrong = st.wrong + 1u64
+            if (printed < 14u64) {
+              printed = printed + 1u64
+              out.println("WRONG directed case $cs kind $kind context $ctx way $way cut $cb: $note")
+            }
+          }
+        }
+      }
+    }
+  }
+  val bm = if (isCut) { "cut" } else { "run" }
+  out.println("serieskept directed $bm: ${st.cases} cases, WRONG ${st.wrong}, rows kept in ${st.kept}, 40001 at the COMMIT retryable ${st.sqlstates}, ${(clock.now() - dt0) / 1000000000u64} s")
+  if (!isCut && st.sqlstates != 3u64) {
+    out.println("WRONG directed: 40001 at the COMMIT said retryable ${st.sqlstates} times of 3 (batch, pipeline, script)")
+    return st.wrong + 1u64
+  }
+  st.wrong
+}

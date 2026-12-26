@@ -1,0 +1,9 @@
+[package]
+name = "poke_socket"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "poke_socket"
+entry = "main.clvr"

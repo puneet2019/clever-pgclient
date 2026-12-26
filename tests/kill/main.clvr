@@ -1,0 +1,149 @@
+package kill
+
+// mayHaveRun against the truth. The proxy (srv/cut.pl) cuts connection number k; statements of
+// several kinds, each with its own id; afterwards the table says what happened.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+fun sqlOf(kind: U64): Bytes {
+  if (kind == 0u64) { return b"INSERT INTO r VALUES ($1)" }
+  if (kind == 1u64) { return b"CALL pcommit($1)" }
+  if (kind == 2u64) { return b"SELECT fins($1)" }
+  if (kind == 3u64) { return b"CALL pcommitfail($1)" }
+  if (kind == 4u64) { return b"INSERT INTO r VALUES ($1), ($1 / 0)" }
+  if (kind == 5u64) { return b"INSERT INTO rd VALUES ($1, 99)" }
+  if (kind == 6u64) { return b"INSERT INTO r SELECT $1 FROM pg_sleep(0.005)" }
+  if (kind == 7u64) { return b"DO 'BEGIN INSERT INTO r VALUES (currval(''sq'')); COMMIT; PERFORM 1/0; END'" }
+  b"INSERT INTO r VALUES ($1)"
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cut = args.bytes(0u64)             // or s2c or kill
+  val from = num(args.bytes(1u64))
+  val to = num(args.bytes(2u64))
+  val cacheN = num(args.env(b"CPG_CACHE") ?: b"0")
+  val base =
+    pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(3000u64).statementCache(cacheN)
+  var ck = pgConnect(net, rng, clock, base.port(port), b"")
+  if (!ck.ok()) {
+    out.println("no server ${ck.err().describe()}")
+    return 1u8
+  }
+  var n = 0u64
+  var ran = 0u64
+  var wrong = 0u64
+  var said = 0u64
+  var useless = 0u64
+  var oks = 0u64
+  var id = from.checkedI64() * 1000i64 + (if (cut == b"s2c") { 500i64 } else { 0i64 })
+  for (kind in 0u64 until 9u64) {
+    for (way in 0u64 until 3u64) {
+      for (k in from until to) {
+        // kinds 0 to 7 outside a transaction; kind 8: inside one, then nothing more
+        val name = Bytes()
+        id = id + 1i64
+        val app = "$k"
+        val mode = if (cut == b"kill") { b"n" } else { if (cut == b"s2c") { b"s" } else { b"c" } }
+        var a = Bytes()
+        a.append(mode)
+        a.append(app.utf8)
+        val o = pgOptions(
+          b"127.0.0.1",
+          b"postgres"
+        ).plaintext().trust().timeout(3000u64).statementCache(cacheN).port(num(args.env(b"CPG_CUTPORT") ?: b"6100")).set(
+          b"application_name",
+          a
+        )
+        // the id of this case must not be in the tables before it starts (rows of an earlier run with the same ids were taken for effects of the case)
+        ck.one(
+          net,
+          clock,
+          b"SELECT (SELECT count(*) FROM r WHERE id = $1) + (SELECT count(*) FROM rd WHERE id = $1)",
+          params().int8(id)
+        )
+        if (ck.int8(0u64) > 0i64) {
+          out.println("WRONG case $k: rows of the id $id are in the tables BEFORE the case starts (ids reused)")
+          return 1u8
+        }
+        var db = pgConnect(net, rng, clock, o, b"")
+        if (!db.ok()) {
+          out.println("no connection: ${db.err().describe()}")
+          return 1u8
+        }
+        if (kind == 7u64) { ck.exec(net, clock, b"SELECT setval('sq', $1)", params().int8(id)) }
+        var begun = true
+        if (kind == 8u64) { begun = db.exec(net, clock, b"BEGIN /*skip*/", params()) }
+        val p = if (kind == 7u64) { params() } else { params().int8(id) }
+        // in this session currval needs nextval first
+        var r = false
+        if (kind == 7u64) {
+          val sql = "DO 'BEGIN INSERT INTO r VALUES ($id); COMMIT; PERFORM 1/0; END'"
+          r = db.exec(net, clock, sql.utf8, p)
+        } else if (way == 0u64) {
+          r = db.exec(net, clock, sqlOf(kind), p)
+        } else if (way == 1u64) {
+          r = db.query(net, clock, sqlOf(kind), p)
+          while (db.next(net, clock)) { r = true }
+          r = db.ok()
+        } else {
+          r = db.maybe(net, clock, sqlOf(kind), p)
+          r = db.ok()
+        }
+        val e = db.err()
+        // wait until the server has no session of ours but ck
+        for (z in 0u64 until 200u64) {
+          if (kind != 8u64 || !db.alive()) {
+            ck.one(
+              net,
+              clock,
+              b"SELECT count(*) FROM pg_stat_activity WHERE application_name ~ '^[nsc][0-9]' AND (state = 'active' OR $1)",
+              params().bool(!db.alive())
+            )
+            if (ck.int8(0u64) == 0i64) { break }
+            nap(net, 2u64)
+          }
+        }
+        db.close(net)
+        if (kind == 8u64) { nap(net, 5u64) }
+        ck.one(
+          net,
+          clock,
+          b"SELECT (SELECT count(*) FROM r WHERE id = $1) + (SELECT count(*) FROM rd WHERE id = $1)",
+          params().int8(id)
+        )
+        val there = ck.int8(0u64) > 0i64
+        if (!ck.ok()) {
+          out.println("check: ${ck.err().describe()}")
+          return 1u8
+        }
+        n = n + 1u64
+        if (there) { ran = ran + 1u64 }
+        if (r) { oks = oks + 1u64 }
+        var bad = false
+        if (r && !there && kind != 8u64) { bad = true }
+        if (!r && there && !e.mayHaveRun) { bad = true }
+        if (!r && !e.failed()) { bad = true }
+        if (!r && !e.mayHaveRun) { said = said + 1u64 }
+        if (!r && e.mayHaveRun && !there) { useless = useless + 1u64 }
+        if (bad) {
+          wrong = wrong + 1u64
+          if (wrong < 20u64) { out.println("WRONG kind $kind way $way cut $k: r=$r in the table $there ran=${e.mayHaveRun} ${e.describe()}") }
+        }
+      }
+    }
+  }
+  out.println("$n cases, $oks succeeded, $ran took effect, $wrong wrong; mayHaveRun false $said times, true without effect $useless times")
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

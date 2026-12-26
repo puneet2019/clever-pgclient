@@ -1,0 +1,329 @@
+package live
+
+// The client against a real PostgreSQL 17 server (tests/pg.sh starts it): the logins (SCRAM,
+// a wrong password, a server that asks for the password in clear, one that lets us in without a
+// password when we wanted SCRAM, 1,000,000 iterations), the encoding (a LATIN1 database,
+// SET client_encoding), and the values of every getter, with the expected values written by hand
+// from the SQL. `live MODE`: login, latin, values. Exits 1 if any check fails.
+import pgclient.*
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun contains(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len == 0u64) { return true }
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { same = false }
+    }
+    if (same) { return true }
+  }
+  false
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { x = x * 10u64 + (c - 48u8).toU64() }
+  x
+}
+
+fun ms(clock: &mut Clock, since: U64): U64 = (clock.now() - since) / 1000000u64
+
+partial fun login(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  p: U64
+) {
+  val scram = pgOptions(b"127.0.0.1", b"app").port(p).database(b"shop").plaintext().scram()
+  var a = pgConnect(net, rng, clock, scram, b"correct horse")
+  val ok =
+    a.ok() && a.one(net, clock, b"SELECT current_user::text", params()) && a.text(0u64) == "app"
+  t.want(out, "SCRAM with the right password", ok && !a.encrypted(), "logged in as app")
+  a.close(net)
+
+  val secret = b"wrong-secret-77"
+  var w = pgConnect(net, rng, clock, scram, secret)
+  val e = w.err()
+  val leak =
+    contains(e.message, secret) || contains(e.describe(), secret) || contains(e.detail, secret)
+  t.want(
+    out,
+    "SCRAM with a wrong password",
+    e.kind == Fail.Connect && e.sqlstate == "28P01" && !leak && !w.alive(),
+    e.describe()
+  )
+
+  // the server may let us in without a password only when we said so: this role has none
+  val noPw = pgOptions(b"127.0.0.1", b"postgres").port(p).plaintext().scram()
+  var n = pgConnect(net, rng, clock, noPw, b"anything")
+  val en = n.err()
+  t.want(
+    out,
+    "a server that asks for no password, when we want SCRAM",
+    en.kind == Fail.Connect && !n.alive(),
+    en.describe()
+  )
+  val trust = pgOptions(b"127.0.0.1", b"postgres").port(p).plaintext().trust()
+  var tr = pgConnect(net, rng, clock, trust, b"")
+  t.want(
+    out,
+    "trust, when we said so",
+    tr.ok() && tr.one(net, clock, b"SELECT 1::int8", params()) && tr.int8(0u64) == 1i64,
+    "1"
+  )
+  tr.close(net)
+
+  // the password in clear is never sent: pgwire refuses what we did not say we accept
+  val clear = pgOptions(b"127.0.0.1", b"carol").port(p).plaintext().scram()
+  var c = pgConnect(net, rng, clock, clear, b"in the clear")
+  val ec = c.err()
+  t.want(
+    out,
+    "a server that asks for the password in clear",
+    ec.kind == Fail.Connect && !c.alive() && contains(ec.message, b"does not accept") &&
+      !contains(ec.message, b"in the clear"),
+    ec.describe()
+  )
+
+  // a floor of 1,000 and a cap of 2,000 refuse the 4,096 of this server
+  val cap = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).port(p).database(b"shop").plaintext().scram().scramIterations(1u64, 2000u64)
+  var k = pgConnect(net, rng, clock, cap, b"correct horse")
+  val ek = k.err()
+  t.want(
+    out,
+    "a cap below what the server asks",
+    ek.kind == Fail.Connect && contains(ek.message, b"4096 SCRAM iterations"),
+    ek.describe()
+  )
+
+  // 1,000,000 iterations: taken with time, refused with 1 s left, never computed then
+  val slowOk = pgOptions(
+    b"127.0.0.1",
+    b"slow"
+  ).port(p).database(b"shop").plaintext().scram().connectTimeout(60000u64)
+  val t0 = clock.now()
+  var s = pgConnect(net, rng, clock, slowOk, b"many rounds")
+  val took = ms(clock, t0)
+  t.want(out, "1,000,000 iterations with time", s.ok() && s.alive(), "$took ms")
+  s.close(net)
+  val slowNo = pgOptions(
+    b"127.0.0.1",
+    b"slow"
+  ).port(p).database(b"shop").plaintext().scram().connectTimeout(1000u64)
+  val t1 = clock.now()
+  var s2 = pgConnect(net, rng, clock, slowNo, b"many rounds")
+  val took2 = ms(clock, t1)
+  val e2 = s2.err()
+  t.want(
+    out,
+    "1,000,000 iterations with 1 s left",
+    e2.kind == Fail.Connect && took2 < 1100u64 && !s2.alive(),
+    "$took2 ms, ${e2.describe()}"
+  )
+
+  // the wrong way to ask: no plaintext(), no way to log in
+  val none = pgOptions(b"127.0.0.1", b"app").port(p)
+  var z = pgConnect(net, rng, clock, none, b"x")
+  t.want(
+    out,
+    "no plaintext(): Config",
+    z.err().kind == Fail.Config && !z.alive(),
+    "refused before any connection"
+  )
+  var r =
+    pgConnect(net, rng, clock, pgOptions(b"127.0.0.1", b"app").port(1u64).plaintext().trust(), b"")
+  val er = r.err()
+  t.want(out, "nothing listens: Connect", er.kind == Fail.Connect && !r.alive(), er.describe())
+}
+
+partial fun latin(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  p: U64
+) {
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(p).database(b"latin").plaintext().trust()
+  var d = pgConnect(net, rng, clock, o, b"")
+  t.want(out, "a LATIN1 database is reached", d.ok(), "connected")
+  d.exec(net, clock, b"CREATE TABLE names (s text)", params())
+  val jose = "José"
+  d.exec(net, clock, b"INSERT INTO names VALUES ($1)", params().text(jose))
+  t.want(
+    out,
+    "José is stored as 4 characters",
+    d.one(net, clock, b"SELECT length(s)::int8 FROM names", params()) && d.int8(0u64) == 4i64,
+    "4 characters in the table"
+  )
+  val back = d.one(net, clock, b"SELECT s FROM names", params())
+  val s = d.text(0u64)
+  t.want(
+    out,
+    "and read back as it was",
+    back && s == "José" && s.utf8.len == 5u64,
+    "$s, ${s.utf8.len} bytes"
+  )
+  val set = d.exec(net, clock, b"SET client_encoding TO LATIN1", params())
+  val e = d.err()
+  t.want(
+    out,
+    "SET client_encoding later: Protocol, closed",
+    !set && e.kind == Fail.Protocol && !d.alive(),
+    e.describe()
+  )
+  d.close(net)
+}
+
+partial fun values(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  p: U64
+) {
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(p).plaintext().trust()
+  var d = pgConnect(net, rng, clock, o, b"")
+  val sql =
+    b"SELECT 32767::int2, '-2147483648'::int4, 9223372036854775807::int8, true, false, 1.5::float4, 'Infinity'::float8, '-Infinity'::float4, 'NaN'::float8, '-0'::float8, 'héllo'::text, ''::text, 'ab'::varchar, 'x'::char(3), 'n'::name, '{\"a\": 1}'::jsonb, '{\"a\": 1}'::json, '\\x00ff10'::bytea, NULL::int4, NULL::text, 0.1::float8, 3.4028235e38::float4"
+  val ok = d.one(net, clock, sql, params())
+  t.want(out, "a row of every getter: the query", ok, "one row")
+  t.want(
+    out,
+    "int2 by int4 and int8",
+    d.int4(0u64) == 32767i32 && d.int8(0u64) == 32767i64,
+    "32767"
+  )
+  t.want(
+    out,
+    "int4 limit",
+    d.int4(1u64) == -2147483648i32 && d.int8(1u64) == -2147483648i64,
+    "-2147483648"
+  )
+  t.want(out, "int8 limit", d.int8(2u64) == 9223372036854775807i64, "9223372036854775807")
+  t.want(out, "bool", d.bool(3u64) && !d.bool(4u64), "true, false")
+  t.want(
+    out,
+    "float4 and its widening",
+    d.float4(5u64) == 1.5f32 && d.float8(5u64) == 1.5f64,
+    "1.5"
+  )
+  val inf = d.float8(6u64)
+  t.want(out, "float8 infinity", inf.toBits() == 0x7FF0000000000000u64, "Infinity")
+  t.want(out, "float4 negative infinity", d.float4(7u64).toBits() == 0xFF800000u32, "-Infinity")
+  t.want(out, "float8 NaN", d.float8(8u64) != d.float8(8u64), "NaN")
+  t.want(out, "float8 negative zero", d.float8(9u64).toBits() == 0x8000000000000000u64, "-0")
+  t.want(out, "text with a non-ASCII character", d.text(10u64) == "héllo", "héllo")
+  t.want(
+    out,
+    "empty text is not NULL",
+    d.text(11u64) == "" && (d.textOrNull(11u64) ?: "x") == "",
+    "empty"
+  )
+  t.want(
+    out,
+    "varchar, char(3), name",
+    d.text(12u64) == "ab" && d.text(13u64) == "x  " && d.text(14u64) == "n",
+    "ab, x  , n"
+  )
+  t.want(
+    out,
+    "jsonb and json",
+    d.text(15u64) == "{\"a\": 1}" && d.text(16u64) == "{\"a\": 1}",
+    "{\"a\": 1}"
+  )
+  t.want(out, "bytea", d.bytes(17u64) == x"00ff10", "00ff10")
+  t.want(
+    out,
+    "NULL by OrNull",
+    d.int4OrNull(18u64) == null && d.textOrNull(19u64) == null,
+    "null, null"
+  )
+  t.want(
+    out,
+    "float8 0.1 is the nearest double",
+    d.float8(20u64).toBits() == 0x3FB999999999999Au64,
+    "0.1"
+  )
+  t.want(out, "float4 maximum", d.float4(21u64).toBits() == 0x7F7FFFFFu32, "3.4028235e38")
+  t.want(out, "none of that misfit", d.ok(), "ok()")
+  // the way the server types a text parameter: open, so it fits uuid, an enum, jsonb
+  val u = d.one(
+    net,
+    clock,
+    b"SELECT ($1::uuid)::text, ($2::jsonb)::text",
+    params().text("123e4567-e89b-12d3-a456-426614174000").text("[1, 2]")
+  )
+  t.want(
+    out,
+    "text parameters keep their type open",
+    u && d.text(0u64) == "123e4567-e89b-12d3-a456-426614174000" && d.text(1u64) == "[1, 2]",
+    "uuid, jsonb"
+  )
+  val n = d.one(
+    net,
+    clock,
+    b"SELECT $1::int4, $2::int8, $3::bool, $4::bytea, $5::numeric::text",
+    params().int4(-7i32).int8(1099511627776i64).bool(true).bytea(x"0102").numeric("1.50")
+  )
+  t.want(
+    out,
+    "typed parameters",
+    n && d.int4(0u64) == -7i32 && d.int8(1u64) == 1099511627776i64 && d.bool(2u64) &&
+      d.bytes(3u64) == x"0102" && d.text(4u64) == "1.50",
+    "int4, int8, bool, bytea, numeric"
+  )
+  val nl = d.one(
+    net,
+    clock,
+    b"SELECT ($1::int8 IS NULL), ($2::text IS NULL)",
+    params().int8(null).textOrNull(null)
+  )
+  t.want(out, "NULL parameters", nl && d.bool(0u64) && d.bool(1u64), "both NULL")
+  val f = d.one(
+    net,
+    clock,
+    b"SELECT $1::float8, $2::float4",
+    params().float8(0.1f64).float4(16777217.0f32)
+  )
+  t.want(
+    out,
+    "floats go as the shortest digits and come back as the same bits",
+    f && d.float8(0u64).toBits() == 0x3FB999999999999Au64 &&
+      d.float4(1u64).toBits() == 0x4B800000u32,
+    "same bits"
+  )
+  d.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val mode = args.bytes(0u64)
+  if (mode == b"login") { login(out, t, net, rng, clock, port) }
+  else if (mode == b"latin") { latin(out, t, net, rng, clock, port) }
+  else if (mode == b"values") { values(out, t, net, rng, clock, port) }
+  else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

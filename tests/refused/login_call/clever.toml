@@ -1,0 +1,9 @@
+[package]
+name = "login_call"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "login_call"
+entry = "main.clvr"
