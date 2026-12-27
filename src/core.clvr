@@ -2,7 +2,7 @@ package pgclient
 
 import pgwire.*
 
-// What a connection holds, and the rules of docs/DESIGN.md "State" that need no I/O: which
+// What a connection holds, and the rules of docs/DESIGN.md "Failures and state" that need no I/O: which
 // calls start (an unseen failure, a copy, a closed socket, an open result), how a failure is
 // kept and seen, how a flight is built and its replies read (`parse`), which pgwire error
 // becomes which Fail. Nothing here waits or touches the network: pump.clvr does, and calls
@@ -48,7 +48,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   maxMsg          the longest message taken
 //   watching        the interest the poller has for the socket
 //   short           the last receive took less than there was room for: the socket was empty then
-//   seenMisses      the getter misfits of this copy's row that err() has reported (V1: a misfit after a seen
+//   seenMisses      the getter misfits of this copy's row that err() has reported (a misfit after a seen
 //                   failure is new); seenTotal the same for the misfits of every copy
 //   begun           begin() was called and BEGIN has not been sent: it goes with the next statement
 //   ended           how many times a transaction was ended in a flight (the state said so, or the statement did)
@@ -59,7 +59,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   cache           the statement cache (cache.clvr); asked: the n of the options; poolTx, poolMax, poolKnown: what the pooler announced
 //   ghost, ghostPoll  the socket and poller this copy gave up when another copy was used: transaction() closes them
 //   ser             the batch, pipeline or script that is being read (series.clvr)
-//   keeps           the statement is not a ROLLBACK or ABORT (V3: answered by the tag ROLLBACK, it kept nothing)
+//   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
 internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
   val hold: Bool, val dead: Bool, val logging: Bool, val limit: U64, val dflt: U64, val spent: U64, val mark: U64,
@@ -69,7 +69,7 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val plain: Bool, val block: Bool, val floats: Buf<Bool>, val maxMsg: U64, val watching: U64, val short: Bool, val seenMisses: U64, val keeps: Bool, val seenTotal: U64,
   val begun: Bool, val ended: U64, val isCommit: Bool, val committed: Bool, val endsText: Bool, val ghost: U64, val ghostPoll: U64, val kept: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
-  val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool)
+  val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -144,7 +144,10 @@ internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
     0u64,
     false,
     false,
-    false
+    false,
+    cancelNew(),
+    notesNew(),
+    notsNew()
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -201,7 +204,7 @@ fun Core.serLossPlace(&mut this) {
     this.pend = le
     this.pendLoss = true
   }
-  this.open = false
+  this.noFlight()
   this.ser.phase = PH_RUN
   this.lossEnded = false
 }
@@ -214,7 +217,7 @@ fun Core.endForGood(&mut this, reported: Bool, ran: Bool) {
   if (reported) { this.noteEnd(ran) } else { this.noteLost() }
   this.cache.dropRepeat()
   this.dead = true
-  this.open = false
+  this.noFlight()
   // a series whose loss is not placed yet (phase LOSS) that ends here (a refused message, a FATAL, a client_encoding): serParse places the loss at once and the phase leaves LOSS
   if (this.ser.phase == PH_LOSS) { this.lossEnded = true }
 }
@@ -234,7 +237,7 @@ fun Core.noteEnd(&mut this, ran: Bool) {
 // mode with 0 the cache stays off whatever was asked, and a positive number caps it.
 fun Core.notePooler(&mut this, name: &Bytes, value: &Bytes) {
   if (name == b"pgbouncer.pool_mode") {
-    this.poolTx = value == b"transaction"
+    this.poolTx = value == b"transaction" || value == b"statement"
     this.poolKnown = true
   } else if (name == b"pgbouncer.max_prepared_statements") {
     var x = 0u64
@@ -267,7 +270,7 @@ fun Core.whole(&this): Bool =
   this.failure.kind == Fail.None && rowTotal(this.row) == this.seenTotal
 // An unseen failure: one that err() has not returned, or a getter misfit (of any copy) after
 // the last time err() was called, whatever was looked at before. Every call that starts something
-// returns false. The rule is `holds` (rules.clvr), which the V1 laws are about.
+// returns false. The rule is `holds` (rules.clvr), which the laws about misfits are about.
 fun Core.blocked(&this): Bool =
   holds(this.failure.kind != Fail.None && !this.seen, rowTotal(this.row), this.seenTotal)
 // ok(): nothing has failed. A question: it changes nothing, and does not count as looking.
@@ -285,7 +288,7 @@ fun Core.failWith(&mut this, kind: Fail, why: &String, ran: Bool) {
 }
 // err(): the failure, or one of kind None, and the only call that counts as looking at it. An unseen
 // failure comes first and is the one returned; a getter misfit after a failure that was seen is a
-// failure of its own (V1), turned into one here, so that err() again gives the same.
+// failure of its own, turned into one here, so that err() again gives the same.
 fun Core.errNow(&mut this): PgError {
   val m = rowMisses(this.row)
   val all = rowTotal(this.row)
@@ -368,10 +371,12 @@ fun Core.current(&mut this): Bool {
     this.ghost = this.h
     this.ghostPoll = this.poll
     this.h = 0u64
-    this.open = false
+    this.noFlight()
     this.inside = false
     this.n = 0u64
     this.i = 0u64
+    // a stale copy gives out nothing any more: what it kept was given out by the copy that took over (or can be), and a second giving out is a duplicate
+    this.nots = notsNew()
     this.fail(failed(Fail.Closed, "the connection was used through a copy of it (share)", sentOwn))
     return false
   }
@@ -380,7 +385,7 @@ fun Core.current(&mut this): Bool {
   true
 }
 
-// What every call that starts something asks first (docs/DESIGN.md "State"): rule 1 an unseen
+// What every call that starts something asks first (docs/DESIGN.md "Failures and state"): rule 1 an unseen
 // failure, rule 2 a copy, rule 3 a closed socket, rule 4 an open result; then the call begins and
 // a failure that was seen is forgotten.
 fun Core.callStart(&mut this) {
@@ -389,6 +394,10 @@ fun Core.callStart(&mut this) {
   this.once = 0u64
   this.callUnc = this.cache.noCache
   this.cache.noCache = false
+}
+// Every call of the program that really starts has a number (the counter is shared by the copies of the connection): the handle cancels the call that it was entered for. It is taken where the call is past every refusal (the end of guard(), the ROLLBACK of rollback()), not in callStart: a refused call (Busy, an unseen failure, a stale copy) must not change the number while `running` holds the old one.
+fun Core.takeCallNo(&mut this) {
+  this.cancel.callNo = this.cancel.calls.fetchAdd(1u64) + 1u64
 }
 fun Core.guard(&mut this): Bool {
   this.callStart()
@@ -436,6 +445,7 @@ fun Core.guard(&mut this): Bool {
   this.n = 0u64
   this.i = 0u64
   this.hold = false
+  this.takeCallNo()
   true
 }
 
@@ -749,7 +759,7 @@ fun Core.wallTurn(&mut this): Bool {
   val st =
     "phase ${this.ser.phase} open ${this.open} dead ${this.dead} inside ${this.inside} rest ${this.ser.restN} need ${this.need} n ${this.n} h ${this.h}"
   this.endForGood(false, false)
-  this.open = false
+  this.noFlight()
   this.inside = false
   if (this.ser.phase == PH_LOSS) { this.ser.phase = PH_RUN }
   this.lossEnded = false
@@ -941,6 +951,10 @@ fun Core.parse0(&mut this, most: U64) {
       val earlyE = stepE == 80u64 || stepE == 66u64 || stepE == 68u64
       val ranE = this.mayRunNow(ev[EV_C] != 1u64, earlyE) || this.committed
       var e = errorOf(buf, ev, ranE)
+      // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
+      if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }
+      // an error while a DISCARD or DEALLOCATE is in the flight or the series: it may have failed half way, so every entry is forgotten before the next call
+      if (this.cache.discards == 1u64) { this.cache.discards = 2u64 }
       // a Parse with the comment behind the text: "syntax error at end of input" would point behind the caller's own SQL
       if (this.cache.ftext > 0u64 && ev[EV_STEP] == 80u64 && e.position > this.cache.fchars + 1u64) { e.position = this.cache.fchars + 1u64 }
       val ranErr = e.mayHaveRun
@@ -973,8 +987,14 @@ fun Core.parse0(&mut this, most: U64) {
           )
         }
       }
+    } else if (kind == MSG_NOTICE) {
+      // a notice is no failure and changes nothing of the result: it is kept for the program to read (notify.clvr)
+      this.noteNotice(buf, ev[EV_AT], ev[EV_LEN])
+    } else if (kind == MSG_NOTIFY) {
+      // a notification is no result and no failure and changes nothing of the series: it is kept for notification() (notify.clvr), wherever it arrives: between rows, between results, in the grace time, behind a 57014
+      this.noteNotification(buf, ev)
     } else if (kind == MSG_READY) {
-      this.open = false
+      this.noFlight()
       // a hit that the server refused at Bind with 0A000 or 26000 may still be repeated (tryRepeat): nothing else keeps its values
       if (!(this.srvErr && (this.pend.step == 66u64 || this.pend.step == 68u64) && this.cache.mode != 0u64)) { this.cache.dropRepeat() }
       this.cache.closed(this.cache.closedN)
@@ -1011,6 +1031,25 @@ fun Core.parse0(&mut this, most: U64) {
 
 // The ReadyForQuery that ends a series has come: what the server said about a failed batch is known now (everything of it that ran is rolled
 // back when every statement up to the failed one is plain), and what may have been kept and what ended a transaction is counted.
+// The failure of a statement (or of the end of a batch or script) that the server finished after our cancel: a Timeout, mayHaveRun true, at its place. An earlier failure that nobody has seen keeps its place and this one waits in `lateErr`.
+// (`pend` can hold a failure of the client's own when this is called: a float that the server took as text, `Untyped`, set at the ParameterDescription of a statement that ends although our cancel went out; the Timeout then waits in `lateErr`, and
+// `finAfter` is set all the same: no test can tell it from `lateErr` alone, which keeps `finish()` false by itself.)
+fun Core.serFinishedAfterCancel(&mut this, q: U64) {
+  // the series says so too, beside `srv`: finish() is false after it, seen or not
+  this.cancel.finAfter = true
+  val e = failedQ(
+    Fail.Timeout,
+    "the time limit struck, but the server had finished the statement: it may have taken effect",
+    true,
+    q
+  )
+  if (this.pend.kind == Fail.None) {
+    this.pend = e
+  } else if (this.ser.lateErr.kind == Fail.None) {
+    this.ser.lateErr = e
+  }
+}
+
 fun Core.serFinal(&mut this, now: Bool) {
   // the end of a batch or script: what was done in its implicit transaction is committed when the server says idle (an error undid it already)
   if (this.ser.kind != 2u64) { this.serKeepEnd(now) }
@@ -1296,13 +1335,26 @@ fun Core.serParse(&mut this, most: U64) {
       val ranS =
         if (ev[EV_C] == 1u64) { this.mayRunNow(false, earlyS) || this.committed } else { false }
       var e = errorOf(buf, ev, ranS)
-      // an error at the Sync of a batch (a deferred constraint) comes after every statement: its place is the last statement's, and it says so
-      if (si >= this.ser.total && this.ser.kind != 3u64 && !(ev[EV_C] == 1u64 && this.ser.kind == 2u64)) {
+      // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
+      if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }
+      // an error while a DISCARD or DEALLOCATE is in the flight or the series: it may have failed half way, so every entry is forgotten before the next call
+      if (this.cache.discards == 1u64) { this.cache.discards = 2u64 }
+      // an error at the Sync of a batch (a deferred constraint, or a 57014 of our cancel at the Sync) comes after every statement: its place is the last statement's, and it says so. A pipeline never gets here: its last statement's ReadyForQuery ends the flight, so no message of it
+      // follows with `ends == total` (the exception for a FATAL of a pipeline that stood here could not be reached: proved by reading, `noFlight` is called at that ReadyForQuery, and the parser does not run after it)
+      if (si >= this.ser.total && this.ser.kind != 3u64) {
         e.query = this.ser.total - 1u64
         val m0 = "at the end of the batch (its Sync): ${e.message}"
         e.message = m0
       } else {
         e.query = si
+      }
+      // every ErrorResponse 57014 of a statement from the first unanswered one at the strike on (the server is often further than the client had read, so our cancel can hit a later one, and it signals the process twice for one request, so it can stop two statements): a Timeout, whether the connection stays or is closed. A batch and a script have no first unanswered statement that the client can name (the server's answers wait for the Sync, the
+      // script is one message): their one failure is the only one that can come, and a 57014 after our cancel is ours
+      if (this.cancel.serSent && ev[EV_C] != 1u64 && e.sqlstate == "57014" && (this.ser.kind != 2u64 || si >= this.cancel.firstAt)) {
+        this.cancel.seen57 = true
+        val m57 = e.message.share()
+        e.kind = Fail.Timeout
+        e.message = "the time limit struck and the query was cancelled: $m57"
       }
       // the error is a fact of statement si (a script: of a statement that it cannot name, taken as one that may commit by itself); BEGIN of begin() that failed is no statement of the series
       if (ev[EV_C] == 1u64) {
@@ -1344,6 +1396,8 @@ fun Core.serParse(&mut this, most: U64) {
       }
       val is25 = e.sqlstate == "25P02"
       val is26 = e.sqlstate == "26000"
+      // a 57014 (our cancel, or the server's own) says nothing of the cached entry either
+      val is57 = e.sqlstate == "57014"
       this.srvErr = true
       // an ErrorResponse is never dropped without a word. A failure of the client's (a float taken for text ..) holds the place: when it belongs to the same statement and nobody has seen it, the server's is
       // reported, with the hint of the client's added (the float is probably the cause); else the server's waits (`lateErr`) and comes at the next failure, at the latest at finish()
@@ -1358,7 +1412,7 @@ fun Core.serParse(&mut this, most: U64) {
       }
       if (this.pend.kind == Fail.None) { this.pend = e }
       // an error at Bind of a hit says the entry is wrong (25P02 says nothing of it): it is forgotten; unless it is 26000 the next text is a new one
-      if (ev[EV_STEP] == 66u64 && this.ser.kind != 3u64 && si < this.ser.total && !is25) {
+      if (ev[EV_STEP] == 66u64 && this.ser.kind != 3u64 && si < this.ser.total && !is25 && !is57) {
         val nm = this.ser.names[si % this.ser.ring].share()
         if (nm.len > 0u64) {
           val ix = this.cache.findName(nm)
@@ -1393,9 +1447,24 @@ fun Core.serParse(&mut this, most: U64) {
           )
         }
       }
+    } else if (kind == MSG_NOTICE) {
+      // a notice is no failure and changes nothing of the result: it is kept for the program to read (notify.clvr)
+      this.noteNotice(buf, ev[EV_AT], ev[EV_LEN])
+    } else if (kind == MSG_NOTIFY) {
+      // a notification is no result and no failure and changes nothing of the series: it is kept for notification() (notify.clvr), wherever it arrives: between rows, between results, in the grace time, behind a 57014
+      this.noteNotification(buf, ev)
     } else if (kind == MSG_READY) {
       val s = pgwire_status(this.st)
       val now = s == 84u64 || s == 69u64
+      // What holds for a single call holds for a series: after our cancel went out, what was unanswered at the strike is no success. In a pipeline every statement from `firstAt` on that ends without an ErrorResponse before the first 57014 (behind it a statement that ends without an error is what the server says: the second signal can have cut the wait of a standby, and the server's warning is in notice()), and the end of a batch or a script that the
+      // server did not fail, is a Timeout, mayHaveRun true (a COMMIT whose wait for a standby our cancel cut looks like a success: the same at the Sync of a batch and at the ReadyForQuery of a statement)
+      if (this.cancel.serSent) {
+        if (this.ser.kind == 2u64) {
+          if (this.ser.ends >= this.cancel.firstAt && !this.cancel.seen57 && this.ser.errAt != this.ser.ends) { this.serFinishedAfterCancel(this.ser.ends) }
+        } else if (!this.ser.srv) {
+          this.serFinishedAfterCancel(if (this.ser.kind == 1u64 && this.ser.total > 0u64) { this.ser.total - 1u64 } else if (this.ser.ends > 0u64) { this.ser.ends - 1u64 } else { 0u64 })
+        }
+      }
       if (this.ser.kind == 2u64) {
         // a pipeline's statement is over; the last one ends the series; inside or outside comes from the status byte
         if (blockEnded(this.ser.inTx, now, false)) { this.ended = this.ended + 1u64 }
@@ -1406,7 +1475,7 @@ fun Core.serParse(&mut this, most: U64) {
         this.ser.rend = true
         if (this.ser.ends < this.ser.total) { break }
       }
-      this.open = false
+      this.noFlight()
       this.ser.ready = true
       this.serFinal(now)
       if (this.ser.kind == 2u64) { break }

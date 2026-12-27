@@ -148,7 +148,7 @@ law a_read_takes_at_most_4096_values(w: U32):
 
 // ---- looking at a failure ----------------------------------------------------------------------
 
-// V1: after err() has seen the misfits there were, one more is an unseen failure again
+// After err() has seen the misfits there were, one more is an unseen failure again
 law a_misfit_after_a_look_blocks(m: U64): m == 0xFFFF_FFFF_FFFF_FFFFu64 || holds(false, m + 1u64, m)
   proof by bv
 
@@ -254,4 +254,307 @@ law a_batch_or_script_that_the_server_failed_is_never_well_whatever_else_is_true
   r: Bool,
   a: Bool
 ): !seriesWell(r, a, true)
+  proof by bv
+
+// ---- the cancel -------------------------------------------------------------------------------
+
+// Each function is fixed by its laws: mayCancel by seven that say "not" for one cause each and one that says "yes" when none is there; usableAfter by the common conditions and one law per kind; cancelOutcome by one law per row
+// of its table; the others by a law each for every case.
+
+// no grace time, no cancel: the connection is closed at the limit as it always was
+law no_grace_no_cancel(
+  k: Bool,
+  f: Bool,
+  r: Bool,
+  e: Bool,
+  l: Bool,
+  c: Bool
+): !mayCancel(0u64, k, f, r, e, l, c)
+  proof by bv
+
+law no_cancel_without_the_key(g: U64, f: Bool, r: Bool, e: Bool, l: Bool, c: Bool): !mayCancel(
+  g,
+  false,
+  f,
+  r,
+  e,
+  l,
+  c
+)
+  proof by bv
+
+// no flight whose end was not read: nothing to cancel
+law no_cancel_without_a_flight(g: U64, k: Bool, r: Bool, e: Bool, l: Bool, c: Bool): !mayCancel(
+  g,
+  k,
+  false,
+  r,
+  e,
+  l,
+  c
+)
+  proof by bv
+
+// a rest that waits: the server is inside a message and would notice the cancel only after it
+law no_cancel_with_a_rest(g: U64, k: Bool, f: Bool, e: Bool, l: Bool, c: Bool): !mayCancel(
+  g,
+  k,
+  f,
+  true,
+  e,
+  l,
+  c
+)
+  proof by bv
+
+// a statement that ends a transaction is never cancelled
+law no_cancel_for_a_commit(g: U64, k: Bool, f: Bool, r: Bool, l: Bool, c: Bool): !mayCancel(
+  g,
+  k,
+  f,
+  r,
+  true,
+  l,
+  c
+)
+  proof by bv
+
+law no_cancel_in_the_login(g: U64, k: Bool, f: Bool, r: Bool, e: Bool, c: Bool): !mayCancel(
+  g,
+  k,
+  f,
+  r,
+  e,
+  true,
+  c
+)
+  proof by bv
+
+// a copy that is not the current handle never cancels
+law no_cancel_from_a_copy(g: U64, k: Bool, f: Bool, r: Bool, e: Bool, l: Bool): !mayCancel(
+  g,
+  k,
+  f,
+  r,
+  e,
+  l,
+  false
+)
+  proof by bv
+
+law a_clear_flight_is_cancelled(g: U64): mayCancel(g, true, true, false, false, false, true) ==
+  (g > 0u64)
+  proof by bv
+
+law a_rest_waits_when_a_statement_or_bytes_wait(p: U64, n: U64, r: U64): restWaiting(p, n, r) ==
+  (p < n || r > 0u64)
+  proof by bv
+
+// every cancel connection ended cleanly and the last ReadyForQuery was read, or the connection is not usable, whatever the kind
+law an_unclean_cancel_closes(
+  kind: U64,
+  s: Bool,
+  sent: U64,
+  total: U64,
+  un: U64,
+  l: Bool
+): !usableAfter(kind, s, sent, total, un, false, l)
+  proof by bv
+
+law no_ready_closes(
+  kind: U64,
+  s: Bool,
+  sent: U64,
+  total: U64,
+  un: U64,
+  c: Bool
+): !usableAfter(kind, s, sent, total, un, c, false)
+  proof by bv
+
+// a batch whose Sync has not left is closed (reading on would need that Sync and would commit half a batch); with it the batch is usable
+law a_batch_needs_its_sync(s: Bool, sent: U64, total: U64, un: U64): usableAfter(
+  1u64,
+  s,
+  sent,
+  total,
+  un,
+  true,
+  true
+) == s
+  proof by bv
+
+// a pipeline is usable only when every statement has left and exactly one is unanswered; in every other case it is lost
+law a_pipeline_needs_all_sent_and_one_unanswered(
+  s: Bool,
+  sent: U64,
+  total: U64,
+  un: U64
+): usableAfter(
+  2u64,
+  s,
+  sent,
+  total,
+  un,
+  true,
+  true
+) == (sent == total && un == 1u64)
+  proof by bv
+
+law a_single_flight_or_a_script_is_usable(
+  kind: U64,
+  s: Bool,
+  sent: U64,
+  total: U64,
+  un: U64
+): kind == 1u64 || kind == 2u64 || usableAfter(kind, s, sent, total, un, true, true)
+  proof by bv
+
+law a_reason_of_its_own_is_its_own(
+  s: Bool,
+  r: Bool,
+  f: Bool,
+  c: Bool
+): cancelOutcome(s, true, r, f, c) == OUT_OWN
+  proof by bv
+
+// no ReadyForQuery is no proof, whatever else was read, with a cancel sent or not
+law no_proof_without_ready(s: Bool, f: Bool, c: Bool): cancelOutcome(s, false, false, f, c) ==
+  OUT_NOPROOF
+  proof by bv
+
+// once the strike has begun a ready without an error is never a success: the server finished it, whether a cancel was sent or not
+law a_finished_call_is_not_a_success(s: Bool, c: Bool): cancelOutcome(s, false, true, false, c) ==
+  OUT_FINISHED
+  proof by bv
+
+law an_error_57014_after_our_cancel_is_the_cancel(): cancelOutcome(true, false, true, true, true) ==
+  OUT_TIMEOUT
+  proof by bv
+
+// a 57014 when no cancel of ours was sent is the server's own (statement_timeout)
+law a_57014_without_our_cancel_is_the_servers(): cancelOutcome(false, false, true, true, true) ==
+  OUT_SERVER
+  proof by bv
+
+law another_error_stays_the_servers(s: Bool): cancelOutcome(s, false, true, true, false) ==
+  OUT_SERVER
+  proof by bv
+
+law a_finished_call_may_have_run(b: Bool): outcomeMayRun(OUT_FINISHED, b)
+  proof by bv
+
+law the_other_outcomes_keep_what_was_known(o: U64, b: Bool): o == OUT_FINISHED ||
+  outcomeMayRun(o, b) == b
+  proof by bv
+
+law only_no_proof_and_a_reason_of_its_own_close(o: U64): outcomeCloses(o) ==
+  (o == OUT_NOPROOF || o == OUT_OWN)
+  proof by bv
+
+law a_timeout_is_a_cancelled_call_that_ended_without_a_reason_of_its_own(o: U64): outcomeIsTimeout(o) ==
+  (o == OUT_TIMEOUT || o == OUT_FINISHED || o == OUT_NOPROOF)
+  proof by bv
+
+law the_close_waits_for_the_grace_under_a_second(g: U64): g >= 1000u64 || closeWaitMs(g) == g
+  proof by bv
+
+law the_close_waits_a_second_at_most(g: U64): g < 1000u64 || closeWaitMs(g) == 1000u64
+  proof by bv
+
+// the connection stays open only when the outcome does not close it and the connection is usable
+law the_connection_stays_open_only_when_nothing_closes_it(o: U64, u: Bool): staysOpen(o, u) ==
+  (!(o == OUT_NOPROOF || o == OUT_OWN) && u)
+  proof by bv
+
+// the handles of other tasks: nothing is sent without a session and a flight; the next flight goes only when no request is under way and none was given up; a request given up is the one whose end is not known
+law no_request_without_a_session(r: U64): !cancelMaySend(0u64, r)
+  proof by bv
+
+law no_request_without_a_flight(l: U64): !cancelMaySend(l, 0u64)
+  proof by bv
+
+law a_request_goes_with_a_session_and_a_flight(l: U64, r: U64): cancelMaySend(l, r) ==
+  (l != 0u64 && r != 0u64)
+  proof by bv
+
+law a_request_given_up_closes_the_connection(b: U64, e: U64, g: U64): g == 0u64 ||
+  cancelGate(b, e, g) == 2u64
+  proof by bv
+
+law nothing_under_way_goes(b: U64, g: U64): g != 0u64 || cancelGate(b, b, g) == 0u64
+  proof by bv
+
+law a_request_under_way_waits(b: U64, e: U64): b == e || cancelGate(b, e, 0u64) == 1u64
+  proof by bv
+
+law only_an_unclean_end_is_given_up(c: U64): cancelGivenUp(c) == (c == CR_UNCLEAN)
+  proof by bv
+
+law a_clean_end_and_no_connection_are_not_given_up(): !cancelGivenUp(CR_CLEAN) &&
+  !cancelGivenUp(CR_NONE)
+  proof by bv
+
+law a_57014_after_our_cancel_is_a_timeout(): ourCancelIsTimeout(true, false, true)
+  proof by bv
+
+law no_cancel_sent_no_timeout(b: Bool, n: Bool): !ourCancelIsTimeout(false, b, n)
+  proof by bv
+
+law a_57014_held_before_the_strike_stays_the_servers(
+  s: Bool,
+  n: Bool
+): !ourCancelIsTimeout(s, true, n)
+  proof by bv
+
+law no_57014_no_timeout(s: Bool, b: Bool): !ourCancelIsTimeout(s, b, false)
+  proof by bv
+
+law a_request_needs_a_session(r0: U64, r1: U64): !cancelStillSame(0u64, r0, r1)
+  proof by bv
+
+law a_request_needs_a_call_that_was_running_when_it_was_entered(
+  l: U64,
+  r1: U64
+): !cancelStillSame(l, 0u64, r1)
+  proof by bv
+
+law a_request_for_a_call_that_has_ended_is_not_sent(l: U64, r0: U64, r1: U64): r0 == r1 ||
+  !cancelStillSame(l, r0, r1)
+  proof by bv
+
+law a_request_goes_to_the_call_it_was_entered_for(l: U64, r0: U64): l == 0u64 || r0 == 0u64 ||
+  cancelStillSame(l, r0, r0)
+  proof by bv
+
+law a_request_waits_ten_minutes_at_most(ms: U64): cancelWaitMs(ms) <= 600000u64
+  proof by bv
+
+law a_request_waits_as_long_as_it_was_told_up_to_ten_minutes(ms: U64): ms > 600000u64 ||
+  cancelWaitMs(ms) == ms
+  proof by bv
+
+law a_longer_request_waits_ten_minutes(ms: U64): ms <= 600000u64 || cancelWaitMs(ms) == 600000u64
+  proof by bv
+
+law a_room_that_dropped_takes_nothing(b: U64, s: U64): !notFits(b, s, true)
+  proof by bv
+
+law the_room_never_goes_over_one_mebibyte(b: U64, s: U64, d: Bool): !notFits(b, s, d) ||
+  (s <= NOTS_MAX && b <= NOTS_MAX - s)
+  proof by bv
+
+law a_notification_that_fits_is_kept(b: U64, s: U64): b > NOTS_MAX || s > NOTS_MAX ||
+  b + s > NOTS_MAX || notFits(b, s, false)
+  proof by bv
+
+law the_queue_is_compacted_when_empty_places_are_the_larger_half(
+  h: U64,
+  n: U64
+): !notsCompact(h, n) || (h >= 64u64 && h <= n && h >= n - h)
+  proof by bv
+
+law a_queue_with_nothing_empty_is_not_compacted(n: U64): !notsCompact(0u64, n)
+  proof by bv
+
+law a_queue_with_few_empty_places_is_not_compacted(h: U64, n: U64): h >= 64u64 || !notsCompact(h, n)
   proof by bv

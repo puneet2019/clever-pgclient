@@ -751,9 +751,16 @@ partial fun rules(
   val etm = db.err()
   t.want(
     out,
-    "begin(), then a statement that times out: Timeout, closed, None, mayHaveRun false (the transaction was never committed)",
-    !tm && etm.kind == Fail.Timeout && !db.alive() && db.status() == Tx.None && !etm.mayHaveRun,
+    "begin(), then a statement that times out: it is cancelled, Timeout, the connection stays and the transaction is Failed, mayHaveRun false (a plain statement that the server aborted)",
+    !tm && etm.kind == Fail.Timeout && db.alive() && db.status() == Tx.Failed && !etm.mayHaveRun,
     etm.describe()
+  )
+  val rbk = db.rollback(net, clock)
+  t.want(
+    out,
+    "the rollback after the cancel leads out of the failed transaction and the connection answers",
+    rbk && db.status() == Tx.None && db.alive(),
+    db.err().describe()
   )
   db = open(net, rng, clock, port)
   db.begin()

@@ -29,6 +29,9 @@ size() { stat -c %s "$1" 2> /dev/null || stat -f %z "$1"; }
 # What the kernel takes is not a constant: on a busy machine it takes 64 KB or 128 KB more now and then. Then the message that was to be cut goes out whole, and close() rightly sends its Terminate (5 bytes) behind it: no rest
 # waited and the run says nothing. Such a run is known by its bytes, the kernel is measured again and the case repeated, 8 times at most; a case that never had a rest is WRONG.
 TRIES=8
+# mayHaveRun in the last line of the program
+ranOf() { echo "$line" | sed -n 's/.*; ran \(true\|false\);.*/\1/p'; }
+closeRanOf() { echo "$line" | sed -n 's/.*; closeran \(true\|false\);.*/\1/p'; }
 # whole FULL CUT: CUT is FULL, or FULL and one whole Terminate (a Terminate inside a cut message is not that: the bytes before it differ from FULL)
 whole() {
   local f c
@@ -50,8 +53,12 @@ for kind in 3 1 2 4; do
     P0=8000000
     run 0 $kind $ctl $P0 "$out/seriesclose.c0"
     T0=$(size "$out/seriesclose.c0")
-    run 1.5 $kind $way $P0 "$out/seriesclose.k0"
-    K=$(size "$out/seriesclose.k0")
+    # what the kernel took is measured, and once more when it took the whole message (a busy machine does that now and then)
+    for t in 1 2; do
+      run 1.5 $kind $way $P0 "$out/seriesclose.k0"
+      K=$(size "$out/seriesclose.k0")
+      [[ $K -gt 100000 && $K -lt $T0 ]] && break
+    done
     ov=$((T0 - P0))
     echo "   seriesclose kind $kind way $way: the message is $T0 bytes for $P0, the kernel took $K"
     [[ $K -gt 100000 && $K -lt $T0 ]] || { echo "   WRONG: seriesclose kind $kind way $way: the kernel took $K of $T0: no rest waited (VACUOUS)"; bad=1; continue; }
@@ -62,8 +69,21 @@ for kind in 3 1 2 4; do
         tot=$(size "$out/seriesclose.full")
         run 1.5 $kind $way $pp "$out/seriesclose.cut"
         n=$(size "$out/seriesclose.cut")
-        whole "$out/seriesclose.full" "$out/seriesclose.cut" || break
-        echo "   seriesclose kind $kind way $way d $d: the kernel took the whole message this time ($n bytes of $tot), try $try: measured again"
+        if whole "$out/seriesclose.full" "$out/seriesclose.cut"; then
+          # the message went out whole: close() rightly sent its Terminate and the run says nothing about a cut; but what it says about mayHaveRun is judged where it is certain: after finish() (way 1) the failure of the series is
+          # the program's err(), after the series was left alone for a while (way 0) it is the failure of close(); the ways 2 and 3 are inside a transaction that nobody committed, where false is right
+          if [[ $way == 1 ]]; then
+            [[ $(ranOf) == true ]] || { echo "   WRONG: seriesclose kind $kind way $way d $d: the message went out whole and mayHaveRun is '$(ranOf)', not true: $line"; bad=1; }
+          elif [[ $way == 0 ]]; then
+            [[ $(closeRanOf) == true ]] || { echo "   WRONG: seriesclose kind $kind way $way d $d: the message went out whole and mayHaveRun of close() is '$(closeRanOf)', not true: $line"; bad=1; }
+          fi
+          echo "   seriesclose kind $kind way $way d $d: the kernel took the whole message this time ($n bytes of $tot), try $try: measured again"
+        elif [[ $((tot - n)) -gt $((d + 4096)) ]]; then
+          # the cut run is short by more than d and a few KB: K was measured too large (the kernel took 64 KB less this time)
+          echo "   seriesclose kind $kind way $way d $d: the cut run is short ($n bytes of $tot), try $try: measured again"
+        else
+          break
+        fi
         run 1.5 $kind $way $P0 "$out/seriesclose.k0"
         K=$(size "$out/seriesclose.k0")
       done
@@ -79,11 +99,10 @@ for kind in 3 1 2 4; do
     done
   done
 done
-# T2, T13, T14: a series cut inside a second piece and inside a rest says false when the statement that matters had not left. The kind 5 (a batch after begin(); a pipeline after begin() sends its BEGIN alone and waits for the answer, so no rest can wait there): [SELECT of 40 KB, INSERT,
+# A series cut inside a second piece and inside a rest says false when the statement that matters had not left. The kind 5 (a batch after begin(); a pipeline after begin() sends its BEGIN alone and waits for the answer, so no rest can wait there): [SELECT of 40 KB, INSERT,
 # COMMIT padded to P bytes]: the first piece is the 40 KB statement, the second ends in the large COMMIT; the kernel takes all but the last d bytes (the Execute and the Sync are 10 and 5 of them): nothing is kept before the
 # COMMIT's Execute has left, so d >= 30 says false (an exact number: 3 values of d x 2 kinds), d = 1 and 2 (the Execute whole) say true. Kind 7 (a batch outside a transaction, [SELECT of 40 KB, SELECT 1, SELECT 1 padded]):
 # nothing is committed before the Sync has begun to leave: d >= 5 says false (3 values), d = 1 true or false (printed). The 40 KB statement is a piece of its own: the cut is in the second piece, in its rest.
-ranOf() { echo "$line" | sed -n 's/.*; ran \(true\|false\);.*/\1/p'; }
 for kind in 5 7; do
   ctl=8; cutway=6
   [[ $kind == 7 ]] && { ctl=9; cutway=1; }

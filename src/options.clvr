@@ -1,6 +1,6 @@
 package pgclient
 
-// How to reach the server (docs/DESIGN.md "Options"): a value that holds no password, built by
+// How to reach the server (docs/DESIGN.md "Shape"): a value that holds no password, built by
 // chained methods that return a changed copy. Two things have no default and make pgConnect
 // fail until they are said: plaintext() (this version cannot encrypt) and a way to log in.
 // Every field is private to this file; the connection reads them through the internal
@@ -13,7 +13,7 @@ data PgOptions(private val host: Bytes, private val user: Bytes, private val por
   private val database: Bytes, private val settings: Bytes, private val clear: Bool,
   private val accept: U64, private val connectMs: U64, private val queryMs: U64,
   private val maxMessage: U64, private val leastIter: U64, private val mostIter: U64,
-  private val nul: Bool, private val cacheN: U64, private val hashMask: U64)
+  private val nul: Bool, private val cacheN: U64, private val hashMask: U64, private val graceMs: U64)
 
 // options for the server at host (a name or an address), logging in as user
 fun pgOptions(host: &Bytes, user: &Bytes): PgOptions {
@@ -36,7 +36,8 @@ fun pgOptions(host: &Bytes, user: &Bytes): PgOptions {
     1000000u64,
     false,
     0u64,
-    0xFFFF_FFFF_FFFF_FFFFu64
+    0xFFFF_FFFF_FFFF_FFFFu64,
+    2000u64
   )
 }
 fun PgOptions.port(this, port: U64): PgOptions = this.copy(port = port)
@@ -67,6 +68,8 @@ fun PgOptions.set(this, name: &Bytes, value: &Bytes): PgOptions {
 fun PgOptions.connectTimeout(this, ms: U64): PgOptions = this.copy(connectMs = ms)
 // how long one query may keep the program waiting for the server, in all; 30 s unless said
 fun PgOptions.timeout(this, ms: U64): PgOptions = this.copy(queryMs = ms)
+// the time that a call which has reached its limit may take for what the server does about it before the connection is closed: 2,000 ms unless said, 0 for none (closed at the limit)
+fun PgOptions.cancelGrace(this, ms: U64): PgOptions = this.copy(graceMs = ms)
 // the longest message (a row, mostly) taken from the server; 16 MiB unless said. It must fit the
 // program's heap (`@limits(heap = ..)`, 64 MiB unless said)
 // The statement cache (docs/DESIGN.md "The statement cache"): n entries (at most 4,096; 256 is a good number), off when n is 0, which is
@@ -121,6 +124,7 @@ internal fun optProblem(o: &PgOptions): String {
   if (o.leastIter == 0u64 || o.mostIter < o.leastIter || o.mostIter > 2147483647u64) {
     return "scramIterations: 1 <= least <= most <= 2147483647"
   }
+  if (o.graceMs > 600000u64) { return "cancelGrace is 0 to 600000 ms" }
   if (o.nul) { return "a setting has a zero byte in its name or value" }
   if (sets(o.settings, b"client_encoding")) {
     return "client_encoding is always UTF8 and cannot be set"
@@ -161,6 +165,7 @@ internal fun optAccept(o: &PgOptions): U64 = o.accept
 internal fun optConnectMs(o: &PgOptions): U64 = o.connectMs
 internal fun optQueryMs(o: &PgOptions): U64 = o.queryMs
 internal fun optMaxMessage(o: &PgOptions): U64 = o.maxMessage
+internal fun optGrace(o: &PgOptions): U64 = o.graceMs
 internal fun optCache(o: &PgOptions): U64 = o.cacheN
 internal fun optHashMask(o: &PgOptions): U64 = o.hashMask
 internal fun optLeast(o: &PgOptions): U64 = o.leastIter

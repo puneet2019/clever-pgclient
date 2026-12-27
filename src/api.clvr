@@ -67,6 +67,7 @@ fun pgConnect(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptio
   core.asked = optCache(options)
   core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
   core.cache.hmask = optHashMask(options)
+  core.cancel.grace = optGrace(options)
   var hex = Bytes()
   for (i in 0u64 until 8u64) {
     val b = entropy[i].toU64()
@@ -131,6 +132,33 @@ fun Pg.encrypted(&this): Bool = false
 // the rows the last statement reported
 fun Pg.affected(&this): U64 =
   if (this.core.failure.kind != Fail.None) { 0u64 } else { this.core.affected }
+// the process of the server that serves this connection, and whether its key was read (for the tests of the cancel: the key itself is read by nobody)
+internal fun pgProcess(db: &Pg): U64 = db.core.cancel.pid
+internal fun pgKeyKept(db: &Pg): Bool = db.core.cancel.known
+internal fun pgKeyValue(db: &Pg): U64 = db.core.cancel.key
+// the number of the last call of the program that started (for the tests of the handle: a request is sent to one number)
+internal fun pgCallNo(db: &Pg): U64 = db.core.cancel.callNo
+// whether a transaction is live at the server and has been begun (rollback() sends a ROLLBACK, and so takes a number, exactly then: for the tests of the handle)
+internal fun pgTxLive(db: &Pg): Bool = db.core.txLive() && !db.core.begun
+// the length of the queue of notifications, empty places in front included (for the test that it does not grow while one is always left behind)
+internal fun pgNotsLen(db: &Pg): U64 = db.core.nots.items.len
+// whether a row is held for the getters (one() keeps its row), and what the next call forgets of the cache's DISCARD state (for the tests)
+internal fun pgHold(db: &Pg): Bool = db.core.hold
+internal fun pgDiscards(db: &Pg): U64 = db.core.cache.discards
+// uncached() said before a call is used up by it, also by a call that waits (for the tests)
+internal fun pgCallUnc(db: &Pg): Bool = db.core.callUnc || db.core.cache.noCache
+internal fun pgCallOnce(db: &Pg): U64 = db.core.callOnce
+// the counters of what may have been kept and of the transactions that a flight ended (for the tests of what a closed connection says)
+internal fun pgKept(db: &Pg): U64 = db.core.kept
+internal fun pgEnded(db: &Pg): U64 = db.core.ended
+// The oldest notice that the server sent and the program has not read, null when there is none. Notices are kept (the newest 64, each message cut at 8 KiB) wherever they came (between rows, in a series, while logging in); this call
+// starts nothing: it takes no claim, uses up nothing and says nothing of failures.
+fun Pg.notice(&mut this): PgNotice? = this.core.takeNotice()
+// how many notices were dropped because the room was full, since the program last asked (asking sets it to 0)
+fun Pg.noticesLost(&mut this): U64 = this.core.takeLost()
+// The handle with which another part of the program (a task of its own, with its own Net and Clock) cancels the call that is running here: see PgCancel.cancel. It is a value that can be copied; asking for it starts nothing, takes
+// no claim and uses nothing up. After close() or a lost connection it is a handle that does nothing.
+fun Pg.canceller(&this): PgCancel = cancelHandle(this.core.cancel)
 // the time limit of every query from now on; NO_LIMIT for none, 0 is refused (Fail.Config)
 fun Pg.setTimeout(&mut this, ms: U64) {
   if (ms == 0u64) {
@@ -356,7 +384,7 @@ internal fun queriesQa(q: &Queries): Qa = q.a.share()
 
 // batch: the statements go in pieces with one Sync at the end. Outside a transaction they are one implicit transaction: the first failure skips the
 // rest and the server undoes the statements before it (unless one of them ends the transaction itself: COMMIT, CALL that commits ..). Read the
-// results with nextResult(), next() and the getters, endResult() after each, or finish(). A true return says the statements were sent, nothing more.
+// results with nextResult(), next() and the getters, endResult() after each, or finish(). A true return says that the first piece was sent (a rest of it may still wait to go out), nothing more.
 fun Pg.batch(&mut this, net: &mut Net, clock: &mut Clock, q: &Queries): Bool =
   this.core.serStart(net, clock, 1u64, queriesQa(q))
 // pipeline: a Sync for each statement; each fails alone and the others go on. In an open transaction a failure aborts the transaction, and each
@@ -388,3 +416,23 @@ fun Pg.finish(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.core.serFree()
   r
 }
+
+// ---- LISTEN and NOTIFY ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// listen() and unlisten() take the channel as a name (an identifier, quoted: any 1 to 63 bytes without a zero byte, a double quote too), nothing else of the statement. A new login has no LISTEN. In a transaction they hold from its COMMIT on.
+fun Pg.listen(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bool =
+  this.core.listenCall(net, clock, b"LISTEN", channel, true)
+fun Pg.unlisten(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bool =
+  this.core.listenCall(net, clock, b"UNLISTEN", channel, false)
+// pg_notify($1, $2): the channel and the payload are values, not text of the statement
+fun Pg.notify(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  channel: &String,
+  payload: &String
+): Bool =
+  this.exec(net, clock, b"SELECT pg_notify($1, $2)", params().text(channel).text(payload))
+// The next notification: one that was kept first (they arrive during any other call and are kept in order, 1 MiB); a call that waits up to `ms` otherwise (0: what has arrived, no wait). null with ok() true: none came. null with
+// err(): see README (the number of dropped ones, Busy, State, Closed). It waits without a flight: no cancel is sent for it, and the time limit of the connection does not apply.
+fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNotification? =
+  this.core.waitNotification(net, clock, ms)

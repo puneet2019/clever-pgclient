@@ -213,6 +213,8 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     return false
   }
   var noHit = false
+  if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
+  this.cache.discards = 0u64
   // uncached() before a series holds for the whole series and is used up by it
   val unc = this.callUnc
   this.callUnc = false
@@ -240,17 +242,35 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
       }
       if (this.cache.n > 0u64 && !noHit) {
         val sq0 = q.sqlOf(i)
-        if (firstWord(sq0, b"DISCARD") || firstWord(sq0, b"DEALLOCATE")) { noHit = true }
+        if (firstWord(sq0, b"DISCARD") || firstWord(sq0, b"DEALLOCATE")) {
+          noHit = true
+          this.cache.discards = 1u64
+        }
       }
+    } else if (this.cache.n > 0u64) {
+      // a script: behind another statement the server refuses a DISCARD (25001), so the first word of its text is enough
+      val sq0 = q.sqlOf(i)
+      if (firstWord(
+        sq0,
+        b"DISCARD"
+      ) || firstWord(sq0, b"DEALLOCATE")) { this.cache.discards = 1u64 }
     }
   }
   this.trim()
   this.wall = false
+  this.cancel.serSent = false
+  this.cancel.seen57 = false
+  this.cancel.finAfter = false
+  this.cancel.sentNow = false
+  // a series has its own last look at the limit
+  this.cancel.looked = false
+  this.cancel.got = false
   this.spent = 0u64
   this.limit = if (this.callOnce != 0u64) { this.callOnce } else { this.dflt }
   this.callOnce = 0u64
   this.begin(clock)
   if (!this.idleLook(net)) { return false }
+  if (!this.cancelsQuiet(net, clock)) { return false }
   if (this.begun && kind != 1u64) {
     // a script cannot carry the BEGIN of begin() in its own flight, and in front of a pipeline a failed BEGIN would not skip the statements behind it (each has a Sync of its own): BEGIN goes first, alone, and is answered;
     // `inside` is true by that evidence, the status of the ReadyForQuery. A batch keeps the BEGIN in its flight: one Sync covers both
@@ -293,6 +313,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
   this.pendLoss = false
   this.srvErr = false
   this.open = true
+  this.cancel.running.store(this.cancel.callNo)
   if (kind == 3u64) {
     // the simple protocol: one Query message
     var out = this.out.share()
@@ -303,7 +324,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     val n = pgwire_put_query(out, 0u64, sq1)
     if (isErr(n)) {
       this.out = out
-      this.open = false
+      this.noFlight()
       this.ser = serNew()
       this.failWith(Fail.Config, "the script is longer than the server reads", false)
       return false
@@ -316,7 +337,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     this.q = q
     this.out = out
     if (isErr(t)) {
-      this.open = false
+      this.noFlight()
       this.ser.kind = 0u64
       this.failWith(Fail.Protocol, "pgwire refused to queue the script", false)
       return false
@@ -953,7 +974,7 @@ fun Core.serFinish(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!have && !seriesWell(
     this.ser.ready,
     this.ser.ends >= this.ser.total,
-    this.ser.kind != 2u64 && this.ser.srv
+    (this.ser.kind != 2u64 && this.ser.srv) || this.cancel.finAfter
   )) {
     if (this.ser.hasErr) {
       first = this.ser.firstErr.share()
@@ -1058,7 +1079,7 @@ fun Core.serEndTail(&mut this, keep: &PgError, keepSeen: Bool) {
   this.ser.claim = true
   // whatever ends a series for a connection that is gone ends the flight too: `open` belongs to the same step (open with dead set made drain() turn for ever)
   if (!this.aliveNow()) {
-    this.open = false
+    this.noFlight()
     this.inside = false
   }
   val saidBefore = this.ser.said

@@ -1,0 +1,528 @@
+package cancelmodel
+
+// The random model of the time limits that keep the connection, the handle of another task, notices and LISTEN (tests/cancelmodel): `cancelmodel ROUNDS SEED`, the cache by CPG_CACHE. One program per seed: a connection that, round after round, does one of seventeen things drawn at random, with a second connection (the judge)
+// reading the table afterwards: a statement that the limit strikes, one that the handle of another task cancels, a cancel() with nothing running and one after a refused call, a block, transaction(), a batch, a pipeline and a script
+// each struck at a random statement, a burst of notifications (up to 20,000: more than the room), a copy made by share(), notices, a hit of the statement cache that is struck. Every statement that must be struck sleeps 30 s, so that
+// nothing can end by itself on a busy machine. What the model demands: no call says success that did not run; a call that failed with its row found says mayHaveRun true; a statement that did not run left no row; a usable
+// connection answers with its own value and `status()` of a struck block is Failed; no cancel hits another call than its own (every call after a cancel is right); no repeat of a hit after a 57014; every notification of the
+// bursts is given out once, in order, or counted as dropped. Every line says ok or WRONG.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun leadNum(s: &String): U64 {
+  val b = s.utf8
+  var x = 0u64
+  for (c in b) {
+    if (c < 48u8 || c > 57u8) { break }
+    x = x * 10u64 + (c - 48u8).toU64()
+  }
+  x
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+fun opts(p: U64, limitMs: U64, cache: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(p).plaintext().trust().timeout(limitMs).cancelGrace(800u64).statementCache(cache)
+
+// does the text hold the words?
+fun hasWord(t: &String, w: &Bytes): Bool {
+  val b = t.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+
+// the rows of the table for this id, from the judge
+partial fun rowsOf(net: &mut Net, clock: &mut Clock, ck: &mut Pg, id: I64): I64 {
+  ck.one(net, clock, b"SELECT count(*) FROM cm WHERE id = $1", params().int8(id))
+  ck.int8(0u64)
+}
+
+// what the series said, result by result: how many, how many were good, whether any said mayHaveRun, whether a 57014 came as a Server failure
+data Said(
+  val results: U64,
+  val good: U64,
+  val ran: Bool,
+  val server57: Bool,
+  val timeouts: U64,
+  val failed: Bool,
+  val finished: U64
+)
+
+partial fun readSeries(db: &mut Pg, net: &mut Net, clock: &mut Clock): Said {
+  var results = 0u64
+  var good = 0u64
+  var ran = false
+  var s57 = false
+  var timeouts = 0u64
+  var finished = 0u64
+  for (k in 0u64 until 20u64) {
+    if (!db.nextResult(net, clock)) { break }
+    while (db.next(net, clock)) {}
+    results = results + 1u64
+    if (db.endResult(net, clock)) { good = good + 1u64 } else {
+      val e = db.err()
+      if (e.mayHaveRun) { ran = true }
+      if (e.kind == Fail.Server && e.sqlstate == "57014") { s57 = true }
+      if (e.kind == Fail.Timeout) { timeouts = timeouts + 1u64 }
+      if (e.kind == Fail.Timeout && hasWord(
+        e.message,
+        b"had finished"
+      )) { finished = finished + 1u64 }
+    }
+  }
+  val fin = db.finish(net, clock)
+  val e2 = db.err()
+  if (e2.mayHaveRun) { ran = true }
+  Said(results, good, ran, s57, timeouts, !fin || e2.failed(), finished)
+}
+
+// the burst of notifications of op 10: all that is kept, taken with notification(0), and the number that was dropped
+partial fun takeBurst(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  chan: &String,
+  inOrder: &mut Bool,
+  lost: &mut U64
+): U64 {
+  var n = 0u64
+  inOrder = true
+  lost = 0u64
+  var want = 1u64
+  for (z in 0u64 until 100000u64) {
+    val k = db.notification(net, clock, 0u64)
+    if (k == null) {
+      val e = db.err()
+      if (e.kind == Fail.TooLarge) { lost = leadNum(e.message) } else { break }
+    } else {
+      if (k.channel == chan) {
+        var pn = 0u64
+        val pb = k.payload.utf8
+        for (c in pb) { if (c >= 48u8 && c <= 57u8) { pn = pn * 10u64 + (c - 48u8).toU64() } }
+        if (pn != want) { inOrder = false }
+        want = want + 1u64
+        n = n + 1u64
+      }
+    }
+  }
+  n
+}
+
+suspend fun model(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val rounds = num(args.bytes(0u64))
+  val seed = num(args.bytes(1u64))
+  val cache = num(args.env(b"CPG_CACHE") ?: b"0")
+  val p = num(args.env(b"PGPORT") ?: b"5432")
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  // CPG_VIA: the port of a proxy that holds the CancelRequest back (tests/cancel/slowcancel.pl): the cancel then comes after a statement that the strike left has ended by itself, and the call is told so
+  val via = num(args.env(b"CPG_VIA") ?: b"0")
+  val pc0 = if (via > 0u64) { via } else { p }
+  var ck = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 0u64), b"")
+  var db = pgConnect(mnet, rng, mclock, opts(pc0, 20000u64, cache), b"")
+  // every seed has a channel of its own: the programs run side by side and would hear each other
+  val chan = "cm$seed"
+  db.listen(mnet, mclock, chan)
+  var wrong = 0u64
+  var renewed = 0u64
+  var ops: Array<U64, 20> = [0; 20]
+  var struck = 0u64
+  var byHandle = 0u64
+  var finished = 0u64
+  var x = seed * 7919u64 + 17u64
+  for (i in 0u64 until rounds) {
+    if (!db.alive()) {
+      db.err()
+      db = pgConnect(mnet, rng, mclock, opts(pc0, 20000u64, cache), b"")
+      db.listen(mnet, mclock, chan)
+      renewed = renewed + 1u64
+    }
+    x = x *% 6364136223846793005u64 +% 1442695040888963407u64
+    val op = (x >> 33u64) % 18u64
+    ops[op] = ops[op] + 1u64
+    val tag = (seed * 1000000u64 + i * 10u64).checkedI64()
+    var why = ""
+    val slow = b"INSERT INTO cm SELECT $1 FROM pg_sleep(30)"
+    if (op == 0u64) {
+      // a fast statement: success, its row
+      val r = db.exec(mnet, mclock, b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+      if (!r || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) != 1i64) { why = "a fast INSERT: $r, rows ${rowsOf(mnet, mclock, ck, tag)}" }
+    } else if (op == 1u64) {
+      // a statement that the limit strikes (a limit of its own for this call: every other call has a large one, so that a busy machine does not strike a call that is meant to end): Timeout 57014, mayHaveRun false (a plain statement outside a block), no row, usable
+      db.timeoutOnce(80u64 + (seed % 5u64) * 10u64)
+      val r = db.exec(mnet, mclock, slow, params().int8(tag))
+      val e = db.err()
+      if (e.kind == Fail.Timeout) { struck = struck + 1u64 }
+      if (r || e.kind != Fail.Timeout || e.mayHaveRun || !db.alive() || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) !=
+          0i64) { why = "a struck INSERT: $r ${e.describe()} mayHaveRun ${e.mayHaveRun} alive ${db.alive()}" }
+    } else if (op == 2u64) {
+      // a statement that the handle of another task cancels (no limit): the server's own 57014, usable, no row, and the handle's cancel said true
+      val pc = db.canceller()
+      val (cn, r1) = cur.split()
+      cur = r1
+      val (cc, r2) = curC.split()
+      curC = r2
+      var said = false
+      var r = true
+      scope {
+        var n1 = cn
+        var c1 = cc
+        val t = spawn {
+          nap(n1, 60u64)
+          pc.cancel(n1, c1, 3000u64)
+        }
+        db.timeoutOnce(20000u64)
+        r = db.exec(mnet, mclock, slow, params().int8(tag))
+        said = t.await()
+      }
+      val e = db.err()
+      if (said && e.isCanceled()) { byHandle = byHandle + 1u64 }
+      if (r || !said || !e.isCanceled() || !db.alive() || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) !=
+          0i64) { why = "an INSERT cancelled by the handle: $r, the handle said $said, ${e.describe()}, alive ${db.alive()}" }
+    } else if (op == 3u64) {
+      // a cancel() with nothing running says false; so after a refused call (a result is open, a call is refused, the result is read): nothing is sent, the next call is right
+      val pc = db.canceller()
+      val (cn, r1) = cur.split()
+      cur = r1
+      val (cc, r2) = curC.split()
+      curC = r2
+      var s1 = true
+      var s2 = true
+      scope {
+        var n1 = cn
+        var c1 = cc
+        val t = spawn { pc.cancel(n1, c1, 500u64) }
+        s1 = t.await()
+      }
+      db.query(mnet, mclock, b"SELECT 1", params())
+      val refused = db.exec(mnet, mclock, b"SELECT 2", params())
+      val eb = db.err()
+      while (db.next(mnet, mclock)) {}
+      val (cn2, r3) = cur.split()
+      cur = r3
+      val (cc2, r4) = curC.split()
+      curC = r4
+      scope {
+        var n2 = cn2
+        var c2 = cc2
+        val t2 = spawn { pc.cancel(n2, c2, 500u64) }
+        s2 = t2.await()
+      }
+      val nx = db.exec(mnet, mclock, b"SELECT 3", params())
+      if (s1 || s2 || refused || eb.kind != Fail.Busy || !nx) { why = "cancel() with nothing running said $s1, after a refused call $s2; refused $refused ${eb.describe()}, the next call $nx" }
+    } else if (op == 4u64) {
+      // a block: a fast insert, a struck one: the block is Failed, rollback() leaves no row of either
+      db.begin()
+      val a = db.exec(mnet, mclock, b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+      db.timeoutOnce(80u64)
+      val b = db.exec(mnet, mclock, slow, params().int8(tag + 1i64))
+      val e = db.err()
+      val st = db.status()
+      if (e.kind == Fail.Timeout) { struck = struck + 1u64 }
+      val rb = db.rollback(mnet, mclock)
+      if (!a || b || e.kind != Fail.Timeout || st != Tx.Failed || !rb || db.status() != Tx.None || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) != 0i64 || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag + 1i64
+      ) != 0i64) {
+        why =
+          "a struck statement in a block: $a $b ${e.describe()} status failed ${st == Tx.Failed}, rollback $rb"
+      }
+    } else if (op == 5u64) {
+      // transaction() with a struck statement: false with the Timeout, no row, outside a block afterwards
+      val r = db.transaction(mnet, mclock) { tx, n, c ->
+          tx.exec(n, c, b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+        tx.timeoutOnce(80u64)
+        tx.exec(n, c, b"INSERT INTO cm SELECT $1 FROM pg_sleep(30)", params().int8(tag + 1i64))
+      }
+      val e = db.err()
+      if (e.kind == Fail.Timeout) { struck = struck + 1u64 }
+      if (r || !(e.kind == Fail.Timeout) || (db.alive() && db.status() != Tx.None) || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) != 0i64 || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag + 1i64
+      ) != 0i64) {
+        why = "transaction() with a struck statement: $r ${e.describe()}"
+      }
+    } else if (op == 6u64) {
+      // transaction() that commits: true, both rows
+      val r = db.transaction(mnet, mclock) { tx, n, c ->
+          tx.exec(n, c, b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+        tx.exec(n, c, b"INSERT INTO cm VALUES ($1)", params().int8(tag + 1i64))
+      }
+      if (!r || rowsOf(mnet, mclock, ck, tag) != 1i64 || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag + 1i64
+      ) != 1i64) { why = "transaction() that commits: $r ${db.err().describe()}" }
+    } else if (op == 7u64 || op == 8u64 || op == 9u64) {
+      // a batch, a pipeline or a script: a fast statement, the slow one, a fast one; the strike falls at the slow one
+      var s = Said(0u64, 0u64, false, false, 0u64, false, 0u64)
+      db.timeoutOnce(80u64)
+      if (op == 9u64) {
+        val sql =
+          "INSERT INTO cm VALUES ($tag); INSERT INTO cm SELECT ${tag + 1i64} FROM pg_sleep(30); INSERT INTO cm VALUES (${tag + 2i64})"
+        db.script(mnet, mclock, sql.utf8)
+      } else {
+        var q = queries()
+        q.add(b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+        q.add(slow, params().int8(tag + 1i64))
+        q.add(b"INSERT INTO cm VALUES ($1)", params().int8(tag + 2i64))
+        if (op == 7u64) { db.batch(mnet, mclock, q) } else { db.pipeline(mnet, mclock, q) }
+      }
+      s = readSeries(db, mnet, mclock)
+      if (s.timeouts > 0u64) { struck = struck + 1u64 }
+      finished = finished + s.finished
+      val r0 = rowsOf(mnet, mclock, ck, tag)
+      val r1 = rowsOf(mnet, mclock, ck, tag + 1i64)
+      val r2 = rowsOf(mnet, mclock, ck, tag + 2i64)
+      // the slow one never has a row; a batch and a script are one implicit transaction (undone); in a pipeline the first is its own commit, the third may have run after the 57014
+      if (r1 != 0i64 || s.server57 || s.good == s.results && !s.failed) { why = "a struck series (op $op): the slow row $r1, a 57014 as a server failure ${s.server57}, results ${s.results} good ${s.good}" }
+      if (why == "" && op != 8u64 && (r0 != 0i64 || r2 != 0i64)) { why = "a struck batch or script left rows: $r0 $r2" }
+      if (why == "" && op == 8u64 && r0 == 1i64 && s.good == 0u64) { why = "a pipeline: the first statement committed and no result was good" }
+      if (why == "" && op == 8u64 && r2 == 1i64 && !s.ran && db.alive()) { why = "a pipeline: the third statement ran and nothing said mayHaveRun" }
+    } else if (op == 10u64) {
+      // a burst of notifications from one statement: every one is given out once in order, or counted as dropped
+      var burst = 1u64 + (x >> 20u64) % 40u64
+      if ((x >> 50u64) % 20u64 == 0u64) { burst = 20000u64 }
+      val sql = "SELECT pg_notify('$chan', g::text) FROM generate_series(1, $burst) g"
+      val r = db.exec(mnet, mclock, sql.utf8, params())
+      var inOrder = false
+      var lost = 0u64
+      val got = takeBurst(db, mnet, mclock, chan, inOrder, lost)
+      if (!r || !inOrder || got + lost != burst || (burst < 1000u64 && lost != 0u64)) { why = "a burst of $burst notifications: $r, given out $got in order $inOrder, dropped $lost" }
+    } else if (op == 11u64) {
+      // a copy by share(): the copy works, the first one is stale and says so; the program goes on with the copy
+      var b = db.share()
+      val r = b.exec(mnet, mclock, b"INSERT INTO cm VALUES ($1)", params().int8(tag))
+      val old = db.exec(mnet, mclock, b"SELECT 1", params())
+      val eo = db.err()
+      if (!r || old || eo.kind != Fail.Closed || rowsOf(
+        mnet,
+        mclock,
+        ck,
+        tag
+      ) != 1i64) { why = "a copy by share(): the copy $r, the first one $old ${eo.describe()}" }
+      db = b
+    } else if (op == 12u64) {
+      // a notice: RAISE NOTICE is kept for notice(), no failure
+      val r = db.exec(mnet, mclock, b"DO 'BEGIN RAISE NOTICE ''n''; END'", params())
+      val nt = db.notice()
+      if (!r || nt == null) { why = "a notice: $r" }
+      while (db.notice() != null) {}
+    } else if (op == 13u64 && cache > 0u64) {
+      // a hit of the cache that the limit strikes, or that the handle of another task cancels (no limit struck): the failure, no repeat of the statement (the number of repeats stays), the next call right
+      val sq = b"SELECT pg_sleep($1::float8)"
+      for (w in 0u64 until 3u64) { db.exec(mnet, mclock, sq, params().float8(0.0f64)) }
+      val rep0 = db.cacheRepeats()
+      var r = true
+      var said = true
+      val viaHandle = (x >> 8u64) % 2u64 == 1u64
+      if (viaHandle) {
+        val pc = db.canceller()
+        val (cn, r1) = cur.split()
+        cur = r1
+        val (cc, r2) = curC.split()
+        curC = r2
+        scope {
+          var n1 = cn
+          var c1 = cc
+          val t = spawn {
+            nap(n1, 60u64)
+            pc.cancel(n1, c1, 3000u64)
+          }
+          db.timeoutOnce(20000u64)
+          r = db.exec(mnet, mclock, sq, params().float8(30.0f64))
+          said = t.await()
+        }
+      } else {
+        db.timeoutOnce(80u64)
+        r = db.exec(mnet, mclock, sq, params().float8(30.0f64))
+      }
+      val e = db.err()
+      val nx = db.exec(mnet, mclock, sq, params().float8(0.0f64))
+      if (viaHandle) {
+        if (e.isCanceled() && said) { byHandle = byHandle + 1u64 }
+      } else if (e.kind == Fail.Timeout) {
+        struck = struck + 1u64
+      }
+      val kindOk = if (viaHandle) { e.isCanceled() && said } else { e.kind == Fail.Timeout }
+      if (r || !kindOk || db.cacheRepeats() != rep0 || !nx) { why = "a struck or cancelled hit (by the handle $viaHandle): $r ${e.describe()} repeats ${db.cacheRepeats()} (was $rep0), the next call $nx" }
+    } else if (op == 15u64) {
+      // notification() called at random moments while a result or a series is open: it touches nothing of it, every row comes, finish() is right; two are kept, one is given at a random row, the other at another
+      var shape = (x >> 14u64) % 4u64
+      val rows = 3u64 + (x >> 24u64) % 200u64
+      val a1 = 1u64 + (x >> 40u64) % rows
+      val a2 = 1u64 + (x >> 46u64) % rows
+      db.notify(mnet, mclock, chan, "1")
+      db.notify(mnet, mclock, chan, "2")
+      val sql = "SELECT g::int8 FROM generate_series(1, $rows) g"
+      if (shape == 0u64) {
+        db.query(mnet, mclock, sql.utf8, params())
+      } else {
+        var q = queries()
+        q.add(sql.utf8, params())
+        q.add(b"SELECT 77::int8", params())
+        if (shape == 1u64) { db.batch(mnet, mclock, q) }
+        if (shape == 2u64) { db.pipeline(mnet, mclock, q) }
+        if (shape == 3u64) {
+          val sc = "$sql; SELECT 77::int8"
+          db.script(mnet, mclock, sc.utf8)
+        }
+        db.nextResult(mnet, mclock)
+      }
+      var n = 0u64
+      var sum = 0i64
+      var given = 0u64
+      for (z in 0u64 until 10000u64) {
+        if (!db.next(mnet, mclock)) { break }
+        n = n + 1u64
+        sum = sum + (if (shape == 3u64) { num(db.bytes(0u64)).checkedI64() } else { db.int8(0u64) })
+        if (n == a1 || n == a2) {
+          val k = db.notification(mnet, mclock, 0u64)
+          if (k != null) { given = given + 1u64 } else { db.err() }
+        }
+      }
+      var tail = db.ok()
+      if (shape >= 1u64) {
+        db.endResult(mnet, mclock)
+        tail = db.nextResult(
+          mnet,
+          mclock
+        ) && db.next(
+          mnet,
+          mclock
+        ) && (if (shape == 3u64) { num(db.bytes(0u64)).checkedI64() } else { db.int8(0u64) }) ==
+          77i64 &&
+          db.finish(mnet, mclock) && !db.err().failed()
+      }
+      // the notifications that were not asked for in the result are still there
+      var left = 0u64
+      for (z in 0u64 until 5u64) {
+        val k = db.notification(mnet, mclock, 0u64)
+        if (k == null) { break }
+        left = left + 1u64
+      }
+      val askedTwice = a1 != a2
+      if (n != rows || sum != (rows * (rows + 1u64) / 2u64).checkedI64() || !tail || given + left != 2u64 || (askedTwice && given != 2u64)) {
+        why =
+          "a notification inside an open result (shape $shape, $rows rows, asked at $a1 and $a2): $n rows, sum ${sum}, the rest $tail, given $given, left $left"
+      }
+    } else if (op == 17u64) {
+      // a pipeline struck at 80 ms whose first statement sleeps 200 ms and the second 30 s: beside a proxy that holds the CancelRequest back (CPG_VIA) the first statement ends by itself first and is told so (Timeout, mayHaveRun true, a row);
+      // otherwise the cancel finds it and it is the 57014 (no row); the slow one has never a row
+      db.timeoutOnce(80u64)
+      var q = queries()
+      q.add(b"INSERT INTO cm SELECT $1 FROM pg_sleep(0.2)", params().int8(tag))
+      q.add(slow, params().int8(tag + 1i64))
+      db.pipeline(mnet, mclock, q)
+      val s = readSeries(db, mnet, mclock)
+      if (s.timeouts > 0u64) { struck = struck + 1u64 }
+      finished = finished + s.finished
+      val r0 = rowsOf(mnet, mclock, ck, tag)
+      val r1 = rowsOf(mnet, mclock, ck, tag + 1i64)
+      if (r1 != 0i64 || s.server57) { why = "a struck pipeline with a medium statement: the slow row $r1, a 57014 as a server failure ${s.server57}" }
+      if (why == "" && s.finished > 0u64 && r0 != 1i64) { why = "a statement told finished after the cancel left no row ($r0)" }
+      if (why == "" && r0 == 1i64 && s.good == 0u64 && !s.ran) { why = "the medium statement ran, no result was good and nothing said mayHaveRun" }
+    } else if (op == 16u64) {
+      // a payload of random characters (control characters, the C1 controls, the direction marks, 4 bytes) arrives byte for byte
+      var pb = Buf<U8>()
+      var y = x
+      val len = 1u64 + (x >> 12u64) % 8u64
+      for (c in 0u64 until len) {
+        y = y *% 6364136223846793005u64 +% 1442695040888963407u64
+        val pick = (y >> 40u64) % 6u64
+        if (pick == 0u64) { pb.push(1u8 + ((y >> 20u64) % 31u64).truncU8()) }
+        else if (pick == 1u64) { pb.push(97u8 + ((y >> 20u64) % 26u64).truncU8()) }
+        else if (pick == 2u64) { pb.push(0xC2u8); pb.push(0x80u8 + ((y >> 20u64) % 32u64).truncU8()) }
+        else if (pick == 3u64) { pb.push(0xE2u8); pb.push(0x80u8); pb.push(0x8Eu8 + ((y >> 20u64) % 2u64).truncU8()) }
+        else if (pick == 4u64) { pb.push(0xE2u8); pb.push(0x80u8); pb.push(0xAAu8 + ((y >> 20u64) % 5u64).truncU8()) }
+        else { pb.push(0xF0u8); pb.push(0x9Fu8); pb.push(0x98u8); pb.push(0x80u8 + ((y >> 20u64) % 16u64).truncU8()) }
+      }
+      val pl = String.fromUtf8(pb) ?: "bad"
+      val r = db.notify(mnet, mclock, chan, pl)
+      val k = db.notification(mnet, mclock, 0u64)
+      if (!r || k == null || k.payload != pl) { why = "a payload of random characters: $r, given back ${if (k == null) { false } else { k.payload == pl }}" }
+    } else {
+      // a plain fast query with rows
+      db.one(mnet, mclock, b"SELECT $1::int8", params().int8(tag))
+      if (!db.ok() || db.int8(0u64) != tag) { why = "a query: ${db.err().describe()}" }
+    }
+    if (why == "" && db.alive()) {
+      db.timeoutOnce(10000u64)
+      db.one(mnet, mclock, b"SELECT 42::int8", params())
+      if (!db.ok() || db.int8(0u64) != 42i64) { why = "the next call after op $op is not right: ${db.err().describe()}" }
+      db.err()
+    }
+    if (why != "") {
+      wrong = wrong + 1u64
+      if (wrong <= 3u64) { out.println("cancelmodel seed $seed round $i op $op: WRONG $why") }
+    }
+  }
+  var spread = ""
+  for (k in 0u64 until 18u64) { spread = "$spread ${ops[k]}" }
+  val verdict = if (wrong == 0u64) { "ok" } else { "WRONG" }
+  out.println("cancelmodel seed $seed cache $cache: $rounds rounds, connections renewed $renewed, wrong $wrong: $verdict")
+  out.println("cancelmodel counts:$spread; struck $struck; by the handle $byHandle; finished after the cancel $finished")
+  db.close(mnet)
+  ck.close(mnet)
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  model(out, clock, rng, net, args)
+}

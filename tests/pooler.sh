@@ -103,7 +103,7 @@ mix() { # PORT CACHE ROUNDS NAME [MODE]: prints the totals, sets bad
   local st=0
   for p in "${pids[@]}"; do wait "$p" || st=1; done
   [[ -n $rc ]] && { : > "$stop"; wait $rc 2> /dev/null; }
-  local failed=0 f26=0 wrong=0 reps=0 recon=0 spec=()
+  local failed=0 f26=0 wrong=0 reps=0 recon=0 pend=0 spec=()
   for i in 1 2 3 4; do
     local l
     l=$(tail -1 "$out/pooler.$name.$i.log")
@@ -114,10 +114,15 @@ mix() { # PORT CACHE ROUNDS NAME [MODE]: prints the totals, sets bad
     spec+=("$i:$(numof 's/.*, \([0-9]*\) inserts.*/\1/p' "$l"):$(numof 's/.*, \([0-9]*\) transactions.*/\1/p' "$l")")
     reps=$((reps + $(numof 's/.*, \([0-9]*\) repeats.*/\1/p' "$l")))
     recon=$((recon + $(numof_opt 's/.*, \([0-9]*\) reconnects.*/\1/p' "$l")))
+    pend=$((pend + $(numof_opt 's/.*, \([0-9]*\) ended by the pooler.*/\1/p' "$l")))
   done
+  # on port 6502 the console sends RECONNECT every 30 ms, and PgBouncer ends the session of a client whose server login it meets (FATAL 08P01, server_login_retry): the calls that it ended and the closed ones behind it
+  # are no fault there, counted apart and printed; on every other port they are failures like the rest
+  # the bound: the console renews the server connections 33 times a second, and a run of 640 calls has had 0 to 29 calls ended by it (more when the machine is busy with other suites); above 60 something else is wrong (a client that sends a message that the server refuses ended 199 of 600), and the run is red
+  if [[ $port == 6502 ]]; then [[ $pend -le 60 ]] || { echo "   WRONG: $name: $pend calls ended by the pooler on port 6502 (at most 60 are due)"; st=1; }; failed=$((failed - pend)); else [[ $pend == 0 ]] || { echo "   WRONG: $name: $pend calls ended by the pooler on port $port, where nothing renews the server connections"; st=1; }; fi
   [[ $MISSING == 0 ]] || { st=1; echo "   WRONG: $name: a client's summary line is missing or not of the expected form"; }
   timeout 30 "$bin" final 0 0 "${spec[@]}" > "$out/pooler.$name.final.log" 2>&1 || { st=1; cat "$out/pooler.$name.final.log" | head -5; }
-  echo "   $name: 4 clients x $rounds rounds, $failed failed calls ($f26 of them 26000), $reps repeats hid a 0A000 or 26000, $recon connections lost, the table agrees with the clients: $([[ $st == 0 ]] && echo yes || echo NO)"
+  echo "   $name: 4 clients x $rounds rounds, $failed failed calls ($f26 of them 26000), $pend ended by the pooler (6502 only: not counted as failed), $reps repeats hid a 0A000 or 26000, $recon connections lost, the table agrees with the clients: $([[ $st == 0 ]] && echo yes || echo NO)"
   FAILED_LAST=$failed
   F26_LAST=$f26
   [[ $st == 0 ]] || bad=1

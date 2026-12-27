@@ -3,7 +3,7 @@
 #   R:SEED  results made from a seed, cut into random pieces, notices between the rows (the rows of the batch)
 #   O:SEED  one row between notices; T:K:MS  K rows, MS ms apart, then silence
 #   F:Z     notices of Z bytes without end; W:  rows without end
-#   X:N     one row of N columns (V10)
+#   X:N     one row of N columns
 # From with W and X added.
 use strict; use warnings; use IO::Socket::INET; use Time::HiRes qw(sleep time);
 $SIG{CHLD}='IGNORE'; $SIG{PIPE}='IGNORE';

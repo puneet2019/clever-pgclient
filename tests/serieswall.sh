@@ -38,6 +38,30 @@ if (cd tests/seriesw1 && clever build --no-lock --cgu 1 -o "$D/w1" > "$D/w1.buil
 else
   head -20 "$D/w1.build.log"; bad=1
 fi
+# notices: a series behind which the large rest waits, and one that the end of the session cuts, with notices in front
+if (cd tests/notices && clever build --no-lock --cgu 1 -o "$D/nt" > "$D/nt.build.log" 2>&1); then
+  PGPORT=${WALL_PORT:-5497} bash tests/pg.sh bash tests/notices.sh "$D/nt/notices" shapes > "$D/nt.log" 2>&1 || bad=1
+  grep -a "notices shape\|WRONG" "$D/nt.log" | head -12 | cut -c1-300 | sed 's/^   notices shape:/   serieswall notices:/'
+  [[ $(grep -ac 'notices shape: .*: ok$' "$D/nt.log") == 8 ]] || { echo "   WRONG: serieswall: the shapes of the notices: 8 lines of ok are due"; bad=1; }
+else
+  head -20 "$D/nt.build.log"; bad=1
+fi
+# cancel: the strike, the cancel connection and the reading to the end with the wall raised (the loops of strike.clvr count their turns like every other)
+if (cd tests/cancel && clever build --no-lock --cgu 1 -o "$D/cn" > "$D/cn.build.log" 2>&1); then
+  PGPORT=${WALL_PORT:-5497} bash tests/pg.sh bash tests/cancel.sh "$D/cn/cancel" > "$D/cn.log" 2>&1 || bad=1
+  grep -a "^   cancel\|WRONG" "$D/cn.log" | head -30 | cut -c1-200 | sed 's/^   cancel/   serieswall cancel/'
+  [[ $(grep -ac '^   cancel: .*: ok$' "$D/cn.log") == 9 && $(grep -ac '^   cancel script [A-Za-z0-9]*: .*: ok$' "$D/cn.log") == 26 ]] || { echo "   WRONG: serieswall: the cancel suite: 9 and 26 lines of ok are due"; bad=1; }
+else
+  head -20 "$D/cn.build.log"; bad=1
+fi
+# canceller: the handle, the request that holds the next call back, the nap of cancelsQuiet, with the wall raised (fewer rounds of the race)
+if (cd tests/canceller && clever build --no-lock --cgu 1 -o "$D/cr" > "$D/cr.build.log" 2>&1); then
+  PGPORT=${WALL_PORT:-5497} bash tests/pg.sh bash tests/canceller.sh "$D/cr/canceller" > "$D/cr.log" 2>&1 || bad=1
+  grep -a "^   canceller [a-z]*:\|^   canceller race (\|WRONG" "$D/cr.log" | head -30 | cut -c1-200 | sed 's/^   canceller/   serieswall canceller/'
+  [[ $(grep -ac '^   canceller [a-z]*: .*: ok$' "$D/cr.log") == 23 ]] || { echo "   WRONG: serieswall: the canceller suite: 23 lines of ok are due"; bad=1; }
+else
+  head -20 "$D/cr.build.log"; bad=1
+fi
 rc=0
 # (WALL_WK=0: the programs only, for a look at one of them)
 if [[ ${WALL_WK:-1} == 1 ]]; then

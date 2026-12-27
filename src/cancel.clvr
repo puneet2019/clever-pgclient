@@ -1,0 +1,238 @@
+package pgclient
+
+import pgwire.*
+
+// What a connection holds for a cancel, and the pure rules about it (laws in laws.clvr). A cancel of a query is a request on a connection of its own that names the process and its key,
+// both of which the server sends in BackendKeyData at the login. The key is a secret: it is in no string, no failure and no log, and nothing here makes one from it.
+
+// the process and the key of the backend, the grace time of the options (0: no cancel), whether the key is known (a flag: 0 is a possible key), whether this flight has had its last look at the limit (`looked`: one for each flight, cleared by flight()), and whether that look brought bytes (`got`: the caller parses them)
+internal data Cancel(
+  val pid: U64,
+  val key: U64,
+  val grace: U64,
+  val known: Bool,
+  val looked: Bool,
+  val got: Bool,
+  val sentNow: Bool,
+  val serSent: Bool,
+  val seen57: Bool,
+  val finAfter: Bool,
+  val firstAt: U64,
+  val calls: Atomic<U64>,
+  val callNo: U64,
+  val live: Atomic<U64>,
+  val running: Atomic<U64>,
+  val begun: Atomic<U64>,
+  val ended: Atomic<U64>,
+  val gave: Atomic<U64>,
+  val host: Array<U8, 48>,
+  val hostLen: U64,
+  val port: U64
+)
+
+// The atomics are shared by the connection, its copies and every PgCancel made from it: `live` 1 from the login to the end of the session, `running` 1 while a flight is out, `begun`, `ended` and `gave` count the requests of
+// PgCancel.cancel (begun at the start; ended when the cancel connection ended cleanly or nothing was sent; gave when the outcome is not known).
+internal fun cancelNew(): Cancel = Cancel(
+  0u64,
+  0u64,
+  2000u64,
+  false,
+  false,
+  false,
+  false,
+  false,
+  false,
+  false,
+  0u64,
+  Atomic<U64>(0u64),
+  0u64,
+  Atomic<U64>(0u64),
+  Atomic<U64>(0u64),
+  Atomic<U64>(0u64),
+  Atomic<U64>(0u64),
+  Atomic<U64>(0u64),
+  [0; 48],
+  0u64,
+  0u64
+)
+
+// BackendKeyData with a key of 4 bytes (protocol 3.0): the process and the key are kept and `known` is set (a key of 0 is a key). A second BackendKeyData replaces the first: the last one the server sent holds.
+fun Core.keepKey(&mut this, pid: U64, key: U64) {
+  this.cancel.pid = pid
+  this.cancel.key = key
+  this.cancel.known = true
+  this.cancel.live.store(1u64)
+}
+
+// The address of the server as the first connection has it, noted at the login: a cancel goes to the same address (a name that is looked up again could lead to another server).
+fun Core.notePeer(&mut this, net: &mut Net) {
+  val h = peerHost(net, this.h)
+  val u = h.utf8
+  var a: Array<U8, 48> = [0; 48]
+  val n = if (u.len > 48u64) { 0u64 } else { u.len }
+  for (i in 0u64 until n) { a[i] = u[i] }
+  this.cancel.host = a
+  this.cancel.hostLen = n
+  this.cancel.port = if (n == 0u64) { 0u64 } else { peerPort(net, this.h) }
+}
+
+// no flight is out (every place that ends one says so here)
+fun Core.noFlight(&mut this) {
+  this.open = false
+  // only the number of this copy's own call is taken away, and only by the copy that is the current one: a stale copy (made by share() while a result was open) holds the same number, and when it is asked it must not end
+  // the flight of the live one
+  if (this.turns.load() == this.turn) { this.cancel.running.compareAndSwap(
+    this.cancel.callNo,
+    0u64
+  ) }
+}
+
+// A flight is about to go out: no cancel of a PgCancel may be under way (its request could hit this statement instead of the one it was meant for), so it waits, for the time the call has, until every one that was begun has ended; and one that
+// was given up (its outcome is not known) closes the connection: Closed, nothing was sent, mayHaveRun false. False with the failure set. Then the flight counts as running.
+fun Core.cancelsQuiet(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  for (k in 0u64 until FOREVER) {
+    // gave first: a request that is given up after the other two were read must not be missed (it only ever grows)
+    val g = this.cancel.gave.load()
+    val e = this.cancel.ended.load()
+    val gate = cancelGate(this.cancel.begun.load(), e, g)
+    if (gate == 2u64) {
+      this.fail(failed(
+        Fail.Closed,
+        "a cancel of the canceller was given up: whether it reached the server is not known, so the connection is closed (nothing was sent)",
+        false
+      ))
+      this.dead = true
+      this.settle(net)
+      return false
+    }
+    if (gate == 0u64) { return true }
+    // the time of the call (NO_LIMIT: the call waits as long as the request does, which has a time of its own, 600 s at most)
+    this.charge(clock)
+    if (this.timeLeft(this.mark) == 0u64) {
+      this.lose(
+        net,
+        Fail.Timeout,
+        "the time limit struck while a cancel of another task was still under way: nothing was sent"
+      )
+      return false
+    }
+    var evs: Array<U8, 16> = [0; 16]
+    val pp = net.poller()
+    if (pp == 0u64) {
+      // no poller, no wait: the call fails as every call does that cannot wait (a busy loop would be worse)
+      this.lose(
+        net,
+        Fail.Closed,
+        "a cancel of another task is under way and the call cannot wait for it: nothing was sent"
+      )
+      return false
+    }
+    net.wait(pp, evs, 1u64)
+    net.close(pp)
+    this.ticks = this.ticks + 1u64
+  }
+  false
+}
+
+// ---- the handle for another task ---------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A plain value with which another part of the program cancels the call that is running on a connection. It holds the address of the server, the process and the key (private: in no string, no failure, no log) and the atomics that
+// the connection shares: it can be copied and used from a task of its own with its own Net and Clock. After the session is over it does nothing, and a handle of an earlier session never touches a later one (its atomics are its own).
+data PgCancel(
+  private val host: Array<U8, 48>,
+  private val hostLen: U64,
+  private val port: U64,
+  private val pid: U64,
+  private val key: U64,
+  private val live: Atomic<U64>,
+  private val running: Atomic<U64>,
+  private val begun: Atomic<U64>,
+  private val ended: Atomic<U64>,
+  private val gave: Atomic<U64>
+)
+
+// the host as bytes
+internal fun hostBytes(a: &Array<U8, 48>, n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(a[i]) }
+  b
+}
+
+// the handle of this connection (api.clvr's canceller): the fields of PgCancel are private to this file
+internal fun cancelHandle(c: &Cancel): PgCancel = PgCancel(
+  c.host,
+  c.hostLen,
+  c.port,
+  c.pid,
+  c.key,
+  c.live.share(),
+  c.running.share(),
+  c.begun.share(),
+  c.ended.share(),
+  c.gave.share()
+)
+
+// One line for a log: the process, never the key.
+fun PgCancel.describe(&this): String {
+  val p = this.pid
+  "cancel of process $p"
+}
+
+// Cancels the call that is running on the connection, if one is. TRUE says that the server took the request and its connection was read to the end; it does not say that something was cancelled: the statement may have ended already (too late),
+// or not have reached the server yet (parameters still on their way, a call that waits in a pooler's queue: too early): ask again if the call goes on. FALSE: nothing was running when it was entered, the session is over, the call that was running
+// has ended before the request was counted (a request is for one call, never for a later one), no connection could be made, or the request was given up (`ms`, at most 600,000, is the whole time for it): then the next call on the connection
+// finds it closed (Closed, nothing sent), because the request may still reach the server and hit that call. What the cancelled call says: the server's own failure, SQLSTATE 57014 (`Server`, `isCanceled()`). A COMMIT that waits for a standby
+// and is cancelled is committed: the server answers with a warning and `commit()` is true.
+fun PgCancel.cancel(&this, net: &mut Net, clock: &mut Clock, ms: U64): Bool {
+  var sentNo = 0u64
+  cancelWithNo(this, net, clock, ms, sentNo)
+}
+
+// cancel() with what the tests need: `sentNo` is set to the number of the call that the request was sent to (0 when nothing was sent). A request is exact: it is sent to the call whose number it read first, and to no other.
+internal fun cancelWithNo(
+  pc: &PgCancel,
+  net: &mut Net,
+  clock: &mut Clock,
+  ms: U64,
+  sentNo: &mut U64
+): Bool {
+  sentNo = 0u64
+  if (pc.live.load() == 0u64) { return false }
+  // The number of the call that is running comes FIRST, right after `live` and before anything that can take time: the request is for that call. The exact test of the race (tests/cancelrace.sh) names the number read here and
+  // cannot see a delay put before this line, so nothing is to be put in front of it. Then `begun`: a call that starts from here on waits for this request to end (cancelsQuiet). Then the number again: only if the same call is still running
+  // is the request sent; otherwise the call it was entered for has ended and nothing is sent (a request that waited before `begun` cannot hit a later call)
+  val r0 = pc.running.load()
+  pc.begun.fetchAdd(1u64)
+  if (!cancelStillSame(pc.live.load(), r0, pc.running.load())) {
+    pc.ended.fetchAdd(1u64)
+    return false
+  }
+  sentNo = r0
+  val t0 = clock.now()
+  val c = cancelOn(
+    net,
+    clock,
+    hostBytes(pc.host, pc.hostLen),
+    pc.port,
+    pc.pid,
+    pc.key,
+    t0 + cancelWaitMs(ms) * NS_PER_MS
+  )
+  if (cancelGivenUp(c)) {
+    pc.gave.fetchAdd(1u64)
+    return false
+  }
+  pc.ended.fetchAdd(1u64)
+  c == CR_CLEAN
+}
+
+// the only text that a Cancel makes of itself: the process, never the key
+fun Cancel.show(&this): String = "process ${this.pid}"
+
+// ---- the wait that never closes ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+// what a wait came to
+internal const WAIT_READY: U64 = 0u64
+internal const WAIT_TIME: U64 = 1u64
+internal const WAIT_LOST: U64 = 2u64
+internal const WAIT_WALL: U64 = 3u64

@@ -8,5 +8,7 @@ tmo() {
   timeout "$n" "$@"
   local rc=$?
   if [[ $rc == 124 ]]; then echo "   WRONG: $(basename "$1") STOPPED by its limit of $n s (it ran $((SECONDS - t0)) s): the time limit, not a wrong result" >&9; fi
+  # a test program that dies (a trap, a signal) is not a wrong result of its own: the code says what happened
+  if [[ $rc -ge 2 && $rc != 124 ]]; then echo "   WRONG: $(basename "$1") ended with the exit code $rc (a crash of the test program, or a signal; 1 is its own verdict)" >&9; fi
   return $rc
 }

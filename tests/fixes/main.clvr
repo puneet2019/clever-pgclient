@@ -497,7 +497,7 @@ partial fun leak(
   }
   t.want(
     out,
-    "P8 300 rounds of pgWith, close() and a refused login under a limit of open files",
+    "300 rounds of pgWith, close() and a refused login under a limit of open files",
     fine == 300u64,
     "$fine of 300"
   )

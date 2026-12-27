@@ -2,7 +2,7 @@ package pgclient
 
 import std.*
 
-// The values for $1, $2, .., in order (docs/DESIGN.md "Parameters"); null is SQL NULL, with the
+// The values for $1, $2, .., in order (docs/DESIGN.md "Shape"); null is SQL NULL, with the
 // type of its function. Whole numbers, Bool and Bytes go in binary with their type. Text goes
 // with its type left open, as a quoted literal in SQL would, so it fits uuid, jsonb, enums,
 // dates .. So do floats, as the shortest digits that read back to the same bits: exact for

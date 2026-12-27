@@ -123,6 +123,7 @@ fun Core.txRollback1(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.failure = noError()
     this.seen = false
   }
+  this.takeCallNo()
   val sent = this.flight(net, clock, b"ROLLBACK", params())
   if (sent) { this.drain(net, clock) }
   if (this.aliveNow() && !this.txLive()) { return true }
@@ -162,6 +163,9 @@ fun Core.txFinish(
     this.mayHave()
     net.close(this.ghostPoll)
     net.close(this.ghost)
+    // the session is gone: the handle sends nothing and says false
+    this.cancel.live.store(0u64)
+    this.cancel.running.store(0u64)
     this.ghost = 0u64
     this.ghostPoll = 0u64
   }

@@ -33,20 +33,29 @@ fun open(
   ms: U64,
   cache: U64,
   app: String
-): Pg =
-  pgConnect(
-    net,
-    rng,
-    clock,
-    pgOptions(
-      b"127.0.0.1",
-      b"postgres"
-    ).plaintext().trust().timeout(ms).port(port).statementCache(cache).set(
-      b"application_name",
-      app.utf8
-    ),
-    b""
+): Pg = openG(net, rng, clock, port, ms, cache, app, false, 0u64)
+// `setGrace`: the grace time of the cancel is set (the others have the library's default)
+fun openG(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  ms: U64,
+  cache: U64,
+  app: String,
+  setGrace: Bool,
+  grace: U64
+): Pg {
+  val o0 = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).plaintext().trust().timeout(ms).port(port).statementCache(cache).set(
+    b"application_name",
+    app.utf8
   )
+  val o1 = if (setGrace) { o0.cancelGrace(grace) } else { o0 }
+  pgConnect(net, rng, clock, o1, b"")
+}
 partial fun warmP(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params) {
   for (i in 0u64 until 3u64) {
     db.query(net, clock, sql, p)
@@ -196,52 +205,62 @@ partial fun main(io: Io): U8 {
       }
     }
   } else if (mode == b"slow") {
-    for (kind in 1u64 until 4u64) {
-      for (cache in 0u64 until 2u64) {
-        if (kind == 3u64 && cache == 1u64) {
-        } else {
-          // the series statement and the statement that makes the entry have the same text (a hit needs it): the pause is a parameter, 0.01 s in the series and 0 in the three quick calls; a script has no
-          // parameters and no cache, its pause is written in the text
-          val sql =
-            if (kind == 3u64) { b"SELECT g::int8, repeat('x', 1000), pg_sleep(0.01) FROM generate_series(1, 200) g" } else { b"SELECT g::int8, repeat('x', 1000), pg_sleep($1::float8) FROM generate_series(1, 200) g" }
-          var noEntry = 0u64
-          var cases = 0u64
-          var lost = 0u64
-          var short = 0u64
-          var silent = 0u64
-          var finWrong = 0u64
-          var partials = 0u64
-          for (x in 0u64 until 12u64) {
-            cases = cases + 1u64
-            var db = open(net, rng, clock, port, 300u64 + 23u64 * x, cache * 64u64, "slow")
-            if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
-            if (cache == 1u64) {
-              // the entry is made by three quick calls, without the sleep
-              warmP(db, net, clock, sql, params().float8(0.0f64))
-              // the entry must be there, with this text
-              db.one(
-                net,
-                clock,
-                b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%pg_sleep($1::float8)%'",
-                params()
-              )
-              if (db.int8(0u64) < 1i64) { noEntry = noEntry + 1u64 }
+    // `slow0` stays: it alone finds a loss that is not told (with the end no longer asked for by finish(), and with the loss dropped, every line of it says FIN 12 of 12); the lines of `slow` stop at the first told 57014 and do not see it
+    // the time limit strikes while rows arrive slowly, with the cancel (grace 2,000) and without it (grace 0). With the cancel a script and a batch (its Sync is out) are cancelled by the server, say a Timeout and keep the connection; a pipeline
+    // with three statements unanswered is lost. Without it every kind is lost
+    for (gi in 0u64 until 2u64) {
+      val grace = if (gi == 0u64) { 2000u64 } else { 0u64 }
+      val label = if (gi == 0u64) { "slow" } else { "slow0" }
+      for (kind in 1u64 until 4u64) {
+        for (cache in 0u64 until 2u64) {
+          if (kind == 3u64 && cache == 1u64) {
+          } else {
+            // the series statement and the statement that makes the entry have the same text (a hit needs it): the pause is a parameter, 0.01 s in the series and 0 in the three quick calls; a script has no
+            // parameters and no cache, its pause is written in the text
+            val sql =
+              if (kind == 3u64) { b"SELECT g::int8, repeat('x', 1000), pg_sleep(0.01) FROM generate_series(1, 200) g" } else { b"SELECT g::int8, repeat('x', 1000), pg_sleep($1::float8) FROM generate_series(1, 200) g" }
+            var noEntry = 0u64
+            var cases = 0u64
+            var lost = 0u64
+            var short = 0u64
+            var silent = 0u64
+            var finWrong = 0u64
+            var partials = 0u64
+            for (x in 0u64 until 12u64) {
+              cases = cases + 1u64
+              var db =
+                openG(net, rng, clock, port, 300u64 + 23u64 * x, cache * 64u64, "slow", true, grace)
+              if (!db.ok()) { out.println("no login ${db.err().describe()}"); return 1u8 }
+              if (cache == 1u64) {
+                // the entry is made by three quick calls, without the sleep
+                warmP(db, net, clock, sql, params().float8(0.0f64))
+                // the entry must be there, with this text
+                db.one(
+                  net,
+                  clock,
+                  b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%pg_sleep($1::float8)%'",
+                  params()
+                )
+                if (db.int8(0u64) < 1i64) { noEntry = noEntry + 1u64 }
+                db.err()
+              }
+              val c =
+                runCase(db, net, clock, kind, 0u64, sql, 3u64, x % 2u64, params().float8(0.01f64))
+              if (c.lost) { lost = lost + 1u64 }
+              if (c.shorts > 0u64) { short = short + 1u64 }
+              if (c.silent) { silent = silent + 1u64 }
+              if (c.finBad) { finWrong = finWrong + 1u64 }
+              if (c.partial) { partials = partials + 1u64 }
+              db.close(net)
               db.err()
             }
-            val c =
-              runCase(db, net, clock, kind, 0u64, sql, 3u64, x % 2u64, params().float8(0.01f64))
-            if (c.lost) { lost = lost + 1u64 }
-            if (c.shorts > 0u64) { short = short + 1u64 }
-            if (c.silent) { silent = silent + 1u64 }
-            if (c.finBad) { finWrong = finWrong + 1u64 }
-            if (c.partial) { partials = partials + 1u64 }
-            db.close(net)
-            db.err()
+            val wantLost = grace == 0u64 || kind == 2u64
+            val vacuous = partials == 0u64 || (wantLost && lost != cases) ||
+              (!wantLost && lost != 0u64) || noEntry > 0u64
+            val vw = if (vacuous) { "WRONG" } else { "no" }
+            out.println("seriescut $label kind $kind cache $cache: $cases cases, $lost lost, partial $partials, SHORT $short, SILENT $silent, FIN $finWrong, VACUOUS $vw")
+            all = all + short + silent + finWrong + (if (vacuous) { 1u64 } else { 0u64 })
           }
-          val vacuous = partials == 0u64 || lost == 0u64 || noEntry > 0u64
-          val vw = if (vacuous) { "WRONG" } else { "no" }
-          out.println("seriescut slow kind $kind cache $cache: $cases cases, $lost lost, partial $partials, SHORT $short, SILENT $silent, FIN $finWrong, VACUOUS $vw")
-          all = all + short + silent + finWrong + (if (vacuous) { 1u64 } else { 0u64 })
         }
       }
     }

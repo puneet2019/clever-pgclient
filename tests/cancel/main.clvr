@@ -1,0 +1,913 @@
+package cancel
+
+// The cancel of a single flight: `cancel MODE`. A time limit that strikes a statement that is running makes the library send a cancel on a connection of its own and read on, for at most the grace time.
+// What each case checks is what the DATA says afterwards (a row is there or it is not), the failure the call gives, and that the next query on the same connection is right at once.
+//   real          against the real server (PGPORT): a plain statement, one(), rows, an insert, a DO that keeps something, a DO that catches the cancel, a statement_timeout that nobody asked for, 21
+//                 statements that end around the limit
+//   strikes N     N strikes in a row on one connection (tests/cancel.sh watches the descriptors of the process meanwhile)
+//   script MODE PORT   against tests/cancel/srv.pl in the mode MODE
+// Every line says ok or WRONG; exit 1 if any is WRONG.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun mark(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+fun port(args: &Args): U64 = num(args.env(b"PGPORT") ?: b"5432")
+fun opts(p: U64, limitMs: U64, graceMs: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(p).plaintext().trust().timeout(limitMs).cancelGrace(graceMs)
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+
+fun ms(a: U64, b: U64): U64 = (b - a) / 1000000u64
+
+// the next query on the same connection: right at once, with its own answer
+partial fun next42(db: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  db.timeoutOnce(10000u64)
+  db.one(net, clock, b"SELECT 42::int8", params()) && db.int8(0u64) == 42i64
+}
+
+partial fun count(db: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*)::int8 FROM cancel_t",
+    params()
+  )) { db.int8(0u64) } else { -1i64 }
+}
+
+// one case against the real server: the statement, its limit, what the failure must be, the rows the table must have after it; the time the call took must be within limit + bound
+partial fun runCase(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args,
+  name: &Bytes,
+  sql: &Bytes,
+  limit: U64,
+  mode: U64,
+  wantRan: Bool,
+  wantRows: I64
+): U64 {
+  var db = pgConnect(net, rng, clock, opts(port(args), limit, 2000u64), b"")
+  var other = pgConnect(net, rng, clock, opts(port(args), 20000u64, 2000u64), b"")
+  val t0 = clock.now()
+  // mode 0: exec; 1: one; 2: rows with next
+  var done = false
+  var rows = 0u64
+  if (mode == 0u64) {
+    done = db.exec(net, clock, sql, params())
+  } else if (mode == 1u64) {
+    done = db.one(net, clock, sql, params())
+  } else {
+    if (db.query(net, clock, sql, params())) {
+      for (k in 0u64 until 1000u64) {
+        if (!db.next(net, clock)) { break }
+        rows = rows + 1u64
+      }
+    }
+    done = db.ok()
+  }
+  val took = ms(t0, clock.now())
+  val nm = String.fromUtf8(name.toBuf()) ?: ""
+  val e = db.err()
+  val timeout = e.kind == Fail.Timeout
+  val shape = !done && timeout && e.mayHaveRun == wantRan
+  val here = count(db, net, clock)
+  val there = count(other, net, clock)
+  val again = db.ok() && next42(db, net, clock)
+  val inTime = took < limit + 2500u64
+  val good = shape && here == wantRows && there == wantRows && again && inTime
+  out.println("cancel: $nm: took $took ms, failure ${e.describe()}, mayHaveRun ${e.mayHaveRun}, rows $rows, the table has $here (seen from another connection $there), the next query is right: $again: ${mark(good)}")
+  db.close(net)
+  other.close(net)
+  if (good) { 0u64 } else { 1u64 }
+}
+
+partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, args: &Args): U8 {
+  var bad = 0u64
+  var a = pgConnect(net, rng, clock, opts(port(args), 20000u64, 2000u64), b"")
+  a.exec(net, clock, b"DROP TABLE IF EXISTS cancel_t", params())
+  a.exec(net, clock, b"CREATE TABLE cancel_t (x int8)", params())
+  bad = bad + runCase(
+    out,
+    clock,
+    rng,
+    net,
+    args,
+    b"a plain statement (exec)",
+    b"SELECT pg_sleep(30)",
+    300u64,
+    0u64,
+    false,
+    0i64
+  )
+  bad = bad + runCase(
+    out,
+    clock,
+    rng,
+    net,
+    args,
+    b"a plain statement (one)",
+    b"SELECT pg_sleep(30)::text",
+    300u64,
+    1u64,
+    false,
+    0i64
+  )
+  bad = bad + runCase(
+    out,
+    clock,
+    rng,
+    net,
+    args,
+    b"rows read one by one",
+    b"SELECT g, pg_sleep(0.3) FROM generate_series(1, 100) g",
+    1000u64,
+    2u64,
+    false,
+    0i64
+  )
+  bad = bad + runCase(
+    out,
+    clock,
+    rng,
+    net,
+    args,
+    b"an insert that is cut",
+    b"INSERT INTO cancel_t SELECT g FROM generate_series(1, 2000000000) g",
+    300u64,
+    0u64,
+    false,
+    0i64
+  )
+  // a DO block is not a plain statement (it may commit by itself): mayHaveRun true; the insert in it is rolled back with the block
+  bad = bad + runCase(
+    out,
+    clock,
+    rng,
+    net,
+    args,
+    b"a DO block cut after an insert",
+    b"DO $$ BEGIN INSERT INTO cancel_t VALUES (1); PERFORM pg_sleep(30); END $$",
+    300u64,
+    0u64,
+    true,
+    0i64
+  )
+  // a statement that catches the cancel: it finishes by itself, its effect stands and the call says Timeout with mayHaveRun true (never a success)
+  var c = pgConnect(net, rng, clock, opts(port(args), 300u64, 2000u64), b"")
+  val t0 = clock.now()
+  val doneC = c.exec(
+    net,
+    clock,
+    b"DO $$ BEGIN PERFORM pg_sleep(30); EXCEPTION WHEN query_canceled THEN INSERT INTO cancel_t VALUES (7); END $$",
+    params()
+  )
+  val tookC = ms(t0, clock.now())
+  val eC = c.err()
+  val rowsC = count(c, net, clock)
+  val againC = c.ok() && next42(c, net, clock)
+  val goodC = !doneC && eC.kind == Fail.Timeout && eC.mayHaveRun && has(eC.message, b"finished") &&
+    rowsC == 1i64 && againC && tookC < 5000u64
+  out.println("cancel: a statement that catches the cancel and finishes: took $tookC ms, failure ${eC.describe()}, mayHaveRun ${eC.mayHaveRun}, the table has $rowsC, the next query is right: $againC: ${mark(goodC)}")
+  if (!goodC) { bad = bad + 1u64 }
+  c.close(net)
+  // a 57014 that nobody asked for (statement_timeout of the session): the server's own failure, no cancel of ours, the connection stays
+  var g = pgConnect(net, rng, clock, opts(port(args), 20000u64, 2000u64), b"")
+  g.exec(net, clock, b"SET statement_timeout = 300", params())
+  val t1 = clock.now()
+  val doneG = g.exec(net, clock, b"SELECT pg_sleep(30)", params())
+  val tookG = ms(t1, clock.now())
+  val eG = g.err()
+  g.exec(net, clock, b"SET statement_timeout = 0", params())
+  val againG = g.ok() && next42(g, net, clock)
+  val goodG =
+    !doneG && eG.kind == Fail.Server && eG.sqlstate == "57014" && againG && tookG < 3000u64
+  out.println("cancel: a 57014 that nobody asked for (statement_timeout): took $tookG ms, failure ${eG.describe()}, the next query is right: $againG: ${mark(goodG)}")
+  if (!goodG) { bad = bad + 1u64 }
+  g.close(net)
+  // 21 statements that end around the limit (290 to 310 ms against a limit of 300 ms): every answer is true to the data
+  var okN = 0u64
+  var cancelledN = 0u64
+  var finishedN = 0u64
+  var lied = 0u64
+  var racing = pgConnect(net, rng, clock, opts(port(args), 300u64, 2000u64), b"")
+  for (d in 0u64 until 21u64) {
+    val s = 290u64 + d
+    val before = count(racing, net, clock)
+    val sql = "INSERT INTO cancel_t SELECT 1 FROM (SELECT pg_sleep(0.$s)) s"
+    val r = racing.exec(net, clock, sql.utf8, params())
+    val e = racing.err()
+    val after = count(racing, net, clock)
+    if (r) {
+      okN = okN + 1u64
+      if (after != before + 1i64) { lied = lied + 1u64 }
+    } else if (e.kind == Fail.Timeout && !e.mayHaveRun) {
+      cancelledN = cancelledN + 1u64
+      if (after != before) { lied = lied + 1u64 }
+    } else if (e.kind == Fail.Timeout && e.mayHaveRun) {
+      finishedN = finishedN + 1u64
+      if (after != before + 1i64) { lied = lied + 1u64 }
+    } else {
+      lied = lied + 1u64
+    }
+    if (!racing.alive()) { racing = pgConnect(
+      net,
+      rng,
+      clock,
+      opts(port(args), 300u64, 2000u64),
+      b""
+    ) }
+  }
+  val goodH = lied == 0u64
+  out.println("cancel: 21 inserts that end around the limit: $okN succeeded, $cancelledN cancelled, $finishedN finished after the cancel, $lied that the table does not bear out: ${mark(goodH)}")
+  if (!goodH) { bad = bad + 1u64 }
+  racing.close(net)
+  a.exec(net, clock, b"DROP TABLE IF EXISTS cancel_t", params())
+  a.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// N strikes in a row on one connection: every call is a Timeout, every next query is right
+partial fun countOf(net: &mut Net, rng: &mut Rng, clock: &mut Clock, p: U64, sql: &Bytes): I64 {
+  var d = pgConnect(net, rng, clock, opts(p, 5000u64, 800u64), b"")
+  var n = -1i64
+  if (d.one(net, clock, sql, params())) { n = d.int8(0u64) }
+  d.close(net)
+  n
+}
+
+// `txcase PORT`: a statement that the limit strikes inside a block. begin() and a slow INSERT: Timeout, the block is Failed (the server says so), rollback() makes it right, no row is there. transaction() with such a statement, the failure seen by the body and not seen: false with the Timeout, two flights (the statement, then the ROLLBACK), no row, the connection usable and outside a block, the handle finds no call running
+partial fun txcase(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val p = port(args)
+  var bad = 0u64
+  var a = pgConnect(net, rng, clock, opts(p, 20000u64, 800u64), b"")
+  a.exec(net, clock, b"DROP TABLE IF EXISTS cancel_tx", params())
+  a.exec(net, clock, b"CREATE TABLE cancel_tx (x int8)", params())
+  var db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  val pc = db.canceller()
+  db.begin()
+  val r1 = db.exec(net, clock, b"INSERT INTO cancel_tx SELECT 1 FROM pg_sleep(5)", params())
+  val e1 = db.err()
+  val st1 = db.status()
+  val rb = db.rollback(net, clock)
+  val st2 = db.status()
+  val ok1 = !r1 && e1.kind == Fail.Timeout && e1.sqlstate == "57014" && st1 == Tx.Failed && rb &&
+    st2 == Tx.None && db.alive()
+  out.println("cancel tx: begin(), a statement that the limit strikes: ${e1.describe()}, the block is Failed ${st1 == Tx.Failed}, rollback() $rb, outside a block ${st2 == Tx.None}: ${mark(ok1)}")
+  if (!ok1) { bad = bad + 1u64 }
+  for (seen in 0u64 until 2u64) {
+    val r = db.transaction(net, clock) { tx, n, c ->
+        val done = tx.exec(n, c, b"INSERT INTO cancel_tx SELECT 2 FROM pg_sleep(5)", params())
+      if (seen == 1u64) { tx.err() }
+      done
+    }
+    val e = db.err()
+    val rows = countOf(net, rng, clock, p, "SELECT count(*)::int8 FROM cancel_tx".utf8)
+    var nap1 = false
+    val c0 = pc.cancel(net, clock, 300u64)
+    nap1 = c0
+    val nx = next42(db, net, clock)
+    val ok = !r && (seen == 1u64 || e.kind == Fail.Timeout) && db.alive() &&
+      db.status() == Tx.None && rows == 0i64 &&
+      !nap1 && nx
+    val sn = if (seen == 1u64) { "seen" } else { "unseen" }
+    out.println("cancel tx: transaction() with a statement that the limit strikes, the failure $sn by the body (a failure that the body has read is spent): $r, ${e.describe()}, rows $rows, alive ${db.alive()}, outside a block ${db.status() == Tx.None}, the handle cancelled something $nap1, the next query right $nx: ${mark(ok)}")
+    if (!ok) { bad = bad + 1u64 }
+  }
+  a.exec(net, clock, b"DROP TABLE IF EXISTS cancel_tx", params())
+  a.close(net)
+  db.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// `dc`: a DISCARD ALL that the limit stops while it drops a temporary table that another session has locked: the server has dropped the prepared statements first, the connection stays. Every entry of the client is forgotten with it: the next call
+// (single, in a block, in a pipeline, in a batch) is right, and it is no hit that the server no longer has (a block, a pipeline and a batch would meet 26000)
+partial fun dc(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, args: &Args): U8 {
+  val p = port(args)
+  var bad = 0u64
+  for (wd in 0u64 until 8u64) {
+    val way = wd % 4u64
+    // the DISCARD ALL that is stopped is a single call (the first four) or a script (the last four)
+    val asScript = wd >= 4u64
+    var w = pgConnect(net, rng, clock, opts(p, 20000u64, 800u64), b"")
+    var db = pgConnect(net, rng, clock, opts(p, 20000u64, 1000u64).statementCache(16u64), b"")
+    val x = b"SELECT 7::int8"
+    for (i in 0u64 until 3u64) { db.exec(net, clock, x, params()) }
+    db.exec(net, clock, b"CREATE TEMP TABLE tt (a int)", params())
+    db.one(
+      net,
+      clock,
+      b"SELECT 'LOCK TABLE ' || relnamespace::regnamespace || '.tt' FROM pg_class WHERE oid = 'tt'::regclass",
+      params()
+    )
+    val l = db.text(0u64)
+    w.begin()
+    w.exec(net, clock, l.utf8, params())
+    db.timeoutOnce(200u64)
+    var r = false
+    if (asScript) {
+      db.script(net, clock, b"DISCARD ALL")
+      for (z in 0u64 until 4u64) {
+        if (!db.nextResult(net, clock)) { break }
+        while (db.next(net, clock)) {}
+        db.endResult(net, clock)
+      }
+      r = db.finish(net, clock)
+    } else {
+      r = db.exec(net, clock, b"DISCARD ALL", params())
+    }
+    val e = db.err()
+    w.rollback(net, clock)
+    var how = ""
+    var r2 = false
+    if (way == 0u64) {
+      how = "a single call"
+      r2 = db.exec(net, clock, x, params())
+    } else if (way == 1u64) {
+      how = "a call in a block"
+      db.begin()
+      r2 = db.exec(net, clock, x, params())
+    } else {
+      how = if (way == 2u64) { "a pipeline" } else { "a batch" }
+      var q = queries()
+      q.add(x, params())
+      if (way == 2u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+      r2 = db.finish(net, clock)
+    }
+    val e2 = db.err()
+    db.rollback(net, clock)
+    val good = !r && e.kind == Fail.Timeout && db.alive() && r2 && !e2.failed()
+    out.println("cancel dc: a DISCARD ALL (script $asScript) that the limit stops at a locked temporary table (${e.describe()}), then $how: $r2 (${e2.describe()}): ${mark(good)}")
+    if (!good) { bad = bad + 1u64 }
+    db.close(net)
+    w.close(net)
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// `dealloc`: a script that deallocates the prepared statements and then fails (`SELECT 1; DEALLOCATE ALL; SELECT 1/0`, `DEALLOCATE ALL; SELECT 1/0`, `DISCARD ALL; SELECT 1/0`): the server has done it and does not undo it, and the client has seen the tag before the failure, so every entry is forgotten
+// with it; the next call (single, in a block, a pipeline, a batch) is a miss that works, not a hit on a name the server no longer has
+partial fun dealloc(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val p = port(args)
+  var bad = 0u64
+  for (wd in 0u64 until 12u64) {
+    val way = wd % 4u64
+    val which = wd / 4u64
+    var db = pgConnect(net, rng, clock, opts(p, 20000u64, 1000u64).statementCache(16u64), b"")
+    val x = b"SELECT 7::int8"
+    for (i in 0u64 until 3u64) { db.exec(net, clock, x, params()) }
+    var text = b"SELECT 1; DEALLOCATE ALL; SELECT 1/0"
+    var name = "SELECT 1; DEALLOCATE ALL; SELECT 1/0"
+    if (which == 1u64) {
+      text = b"DEALLOCATE ALL; SELECT 1/0"
+      name = "DEALLOCATE ALL; SELECT 1/0"
+    }
+    if (which == 2u64) {
+      text = b"DISCARD ALL; SELECT 1/0"
+      name = "DISCARD ALL; SELECT 1/0"
+    }
+    db.script(net, clock, text)
+    for (z in 0u64 until 6u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {}
+      db.endResult(net, clock)
+    }
+    db.finish(net, clock)
+    val e = db.err()
+    var how = ""
+    var r2 = false
+    if (way == 0u64) {
+      how = "a single call"
+      r2 = db.exec(net, clock, x, params())
+    } else if (way == 1u64) {
+      how = "a call in a block"
+      db.begin()
+      r2 = db.exec(net, clock, x, params())
+    } else {
+      how = if (way == 2u64) { "a pipeline" } else { "a batch" }
+      var q = queries()
+      q.add(x, params())
+      if (way == 2u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+      r2 = db.finish(net, clock)
+    }
+    val e2 = db.err()
+    db.rollback(net, clock)
+    val good = r2 && !e2.failed() && db.cacheRepeats() == 0u64
+    out.println("cancel dealloc: the script $name fails (${e.describe()}), then $how: $r2 (${e2.describe()}), repeats ${db.cacheRepeats()}: ${mark(good)}")
+    if (!good) { bad = bad + 1u64 }
+    db.close(net)
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+// `v6`: the host as an IPv6 address (`::1`): the limit's cancel and the handle go to the same address as the connection (the brackets of the address are not part of it). The server must listen on ::1 too (tests/pg.sh with PGLISTEN);
+// where the container has no ::1 the line says so and is not an ok
+suspend fun v6(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val p = port(args)
+  var cur = net
+  var curC = clock
+  val (mn, r0) = cur.split()
+  val (mc, rc0) = curC.split()
+  cur = r0
+  curC = rc0
+  var n = mn
+  var c = mc
+  var d = pgConnect(
+    n,
+    rng,
+    c,
+    pgOptions(b"::1", b"postgres").port(p).plaintext().trust().timeout(200u64).cancelGrace(2000u64),
+    b""
+  )
+  if (!d.ok()) {
+    out.println("cancel v6: NOT TESTED, no connection over ::1 in this container (${d.err().describe()}): not an ok")
+    return 0u8
+  }
+  val r = d.exec(n, c, b"SELECT pg_sleep(30)", params())
+  val e = d.err()
+  val next = d.exec(n, c, b"SELECT 1", params())
+  val pc = d.canceller()
+  val (hn, r1) = cur.split()
+  cur = r1
+  val (hc, rc1) = curC.split()
+  curC = rc1
+  var said = false
+  var q = true
+  scope {
+    var n1 = hn
+    var c1 = hc
+    val t = spawn {
+      nap(n1, 100u64)
+      pc.cancel(n1, c1, 2000u64)
+    }
+    d.timeoutOnce(NO_LIMIT)
+    q = d.exec(n, c, b"SELECT pg_sleep(30)", params())
+    said = t.await()
+  }
+  val e2 = d.err()
+  val after = d.exec(n, c, b"SELECT 2", params())
+  val good = !r && e.kind == Fail.Timeout && e.sqlstate == "57014" && next && !q && said &&
+    e2.isCanceled() && after && d.alive()
+  out.println("cancel v6: over ::1 the limit strikes ($r ${e.describe()}), the connection stays ($next), the handle cancels ($said ${e2.describe()}), the next call is right ($after): ${mark(good)}")
+  d.close(n)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+partial fun strikes(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val n = num(args.bytes(1u64))
+  var db = pgConnect(net, rng, clock, opts(port(args), 5u64, 2000u64), b"")
+  var wrong = 0u64
+  var slowest = 0u64
+  for (i in 0u64 until n) {
+    val t0 = clock.now()
+    val r = db.exec(net, clock, b"SELECT pg_sleep(30)", params())
+    val took = ms(t0, clock.now())
+    if (took > slowest) { slowest = took }
+    val e = db.err()
+    if (r || e.kind != Fail.Timeout) {
+      wrong = wrong + 1u64
+      if (wrong < 3u64) { out.println("cancel: strike $i: ${e.describe()} in $took ms") }
+    }
+    if (!next42(db, net, clock)) {
+      wrong = wrong + 1u64
+      if (wrong < 3u64) { out.println("cancel: strike $i: the next query is not right: ${db.err().describe()}") }
+    }
+  }
+  val good = wrong == 0u64 && slowest < 2500u64
+  out.println("cancel: $n strikes in a row: $wrong wrong, the slowest call $slowest ms: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// the answer (40 rows) comes 160 ms after the query, the limit is 100 ms: whatever the strike does, no failure means 40 right rows
+partial fun lateCase(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, p: U64): U8 {
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64).statementCache(0u64), b"")
+  var got = 0u64
+  var right = true
+  val t0 = clock.now()
+  if (db.query(net, clock, b"SELECT 1", params())) {
+    for (k in 0u64 until 100000u64) {
+      if (!db.next(net, clock)) { break }
+      got = got + 1u64
+      if (db.int8(0u64) != got.checkedI64()) { right = false }
+    }
+  }
+  val took = ms(t0, clock.now())
+  val e = db.err()
+  val good = (e.failed() && e.kind == Fail.Timeout) || (!e.failed() && got == 40u64 && right)
+  val said = if (e.failed()) { e.describe() } else { "no error" }
+  out.println("cancel script late: the answer comes after the limit: $got rows, took $took ms, failure $said: ${mark(good && took < 100u64 + 800u64 + 1500u64)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// a result that never ends: the call must be cut at the limit (and the grace time), not follow the rows for ever
+partial fun endlessCase(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  p: U64
+): U8 {
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64).statementCache(0u64), b"")
+  // exec(): the rows are read and dropped inside one call, so the time the library spends on them counts (next() by next() it would not: the program's own time between calls is not counted)
+  val t0 = clock.now()
+  val done = db.exec(net, clock, b"SELECT 1", params())
+  val took = ms(t0, clock.now())
+  val e = db.err()
+  val good = !done && e.failed() && e.kind == Fail.Timeout && took < 100u64 + 800u64 + 1500u64
+  out.println("cancel script endless: a result that never ends is cut at the limit plus the grace time: took $took ms, failure ${e.describe()}: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// one case against the scripted server: the limit 300 ms, the grace time `grace`
+partial fun script(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val modeB = args.bytes(1u64)
+  val mode = String.fromUtf8(modeB.toBuf()) ?: ""
+  val p = num(args.bytes(2u64))
+  if (mode == "late") { return lateCase(out, clock, rng, net, p) }
+  if (mode == "endless") { return endlessCase(out, clock, rng, net, p) }
+  val grace = 800u64
+  // the burst needs a limit that strikes while the notices are being read (about 45 ms of parsing)
+  val limit = if (mode == "burst") { 5u64 } else { 300u64 }
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    opts(
+      p,
+      limit,
+      grace
+    ).statementCache(if (mode == "repeat" || mode == "bind57" || mode == "bind57s" || mode == "lateA" || mode == "lateB" || mode == "srv57") { 16u64 } else { 0u64 }).maxMessage(3000000u64),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("cancel script $mode: WRONG no login: ${db.err().describe()}")
+    return 1u8
+  }
+  // the text of the flight that struck: a COMMIT is never cancelled; "repeat" runs the same text twice (the second one is a hit of the statement cache)
+  var sql = b"SELECT 1"
+  var pr = params()
+  if (mode == "commit") { sql = b"COMMIT" }
+  if (mode == "repeat" || mode == "bind57" || mode == "bind57s" || mode == "lateA" || mode == "lateB" || mode == "srv57") {
+    sql = b"SELECT $1::int4"
+    pr = params().int4(1i32)
+    // the statement is cached after it has been seen: the flight that strikes is a hit (no Parse)
+    for (w in 0u64 until 3u64) { db.exec(net, clock, sql, pr.share()) }
+  }
+  if (mode == "untyped") {
+    sql = b"SELECT $1"
+    pr = params().float8(1.5f64)
+  }
+  if (mode == "deaf") {
+    // 15 MB of parameter to a server that reads nothing: the flight is still being sent at the limit, so no cancel goes out (a rest that waits is no flight that a cancel can reach)
+    var big = Buf<U8>()
+    for (k in 0u64 until 15000000u64) { big.push(120u8) }
+    val bs = String.fromUtf8(big) ?: ""
+    sql = b"SELECT $1::text"
+    pr = params().text(bs)
+  }
+  val t0 = clock.now()
+  var done = false
+  if (mode == "bind57s") {
+    // the same statement as a pipeline of one: the hit that the cancel finds at its Bind is struck inside a series
+    var qq = queries()
+    qq.add(sql, pr.share())
+    db.pipeline(net, clock, qq)
+    var any = false
+    for (z in 0u64 until 4u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) { any = true }
+      done = db.endResult(net, clock)
+    }
+    db.finish(net, clock)
+    done = done && !any
+  } else if (mode == "bigrow") { done = db.one(
+    net,
+    clock,
+    b"SELECT 1",
+    params()
+  ) } else { done = db.exec(net, clock, sql, pr) }
+  val took = ms(t0, clock.now())
+  val e = db.err()
+  val timeout = e.kind == Fail.Timeout
+  val ours = has(e.message, b"the time limit struck")
+  // what must be: failure kind, mayHaveRun, whether the connection is usable afterwards, and the time
+  var good = false
+  var what = ""
+  if (mode == "finish") {
+    what = "the cancel makes the held flight finish: Timeout, it may have taken effect, usable"
+    good = !done && timeout && e.mayHaveRun && has(e.message, b"finished") && db.alive() &&
+      took < 300u64 + grace
+  } else if (mode == "ownerr") {
+    what = "the server's own error comes first: its own failure, usable"
+    good =
+      !done && e.kind == Fail.Server && e.sqlstate == "23505" && db.alive() && took < 300u64 + grace
+  } else if (mode == "fatal") {
+    what = "FATAL in the grace time: its own reason, closed"
+    good = !done && e.sqlstate == "57P01" && !db.alive() && took < 300u64 + grace
+  } else if (mode == "ignore" || mode == "nokey") {
+    what = "the cancel does nothing: after the grace time Timeout, closed"
+    good = !done && timeout && !db.alive() && took >= 300u64 + grace - 60u64 &&
+      took < 300u64 + grace + 500u64
+  } else if (mode == "hang") {
+    what = "the cancel connection never ends: Timeout within limit + grace + a bound, closed"
+    good = !done && timeout && !db.alive() && took >= 300u64 + grace - 60u64 &&
+      took < 300u64 + grace + 500u64
+  } else if (mode == "resetfinish") {
+    what = "the flight finished but the cancel connection was reset: Timeout, closed"
+    good = !done && timeout && !db.alive() && took < 300u64 + grace + 500u64
+  } else if (mode == "burst") {
+    what =
+      "the answer is in what was read at the limit: the last look lets the call end in time, or the strike finds it before it sends a cancel: Timeout, finished; never a success after a cancel"
+    good = (done && db.ok() && db.alive()) ||
+      (!done && timeout && e.mayHaveRun && has(e.message, b"finished") && db.alive())
+  } else if (mode == "commit") {
+    what = "a COMMIT is never cancelled: closed at the limit, it may have run"
+    good = !done && timeout && e.mayHaveRun && !db.alive() && took < 300u64 + 400u64
+  } else if (mode == "repeat") {
+    what =
+      "0A000-like 26000 after the strike: the server's own failure, the statement is not sent again"
+    good = !done && e.sqlstate == "26000" && db.alive() && took < 300u64 + grace
+  } else if (mode == "lateA" || mode == "lateB") {
+    what =
+      "the answer 0A000 or 26000 is in the socket when the stopped client finds that its limit is over: the server's own failure, the statement is not sent again (the log has five queries: the three, the struck one, the next call), mayHaveRun false"
+    good = !done && e.kind == Fail.Server && (e.sqlstate == "0A000" || e.sqlstate == "26000") &&
+      !e.mayHaveRun && db.alive()
+  } else if (mode == "srv57") {
+    what =
+      "the server's own 57014 at the Bind of a hit (nobody cancelled, no limit struck): its own failure, the statement is not sent again (the log has five queries), usable"
+    good =
+      !done && e.kind == Fail.Server && e.sqlstate == "57014" && db.alive() && took < 300u64 + grace
+  } else if (mode == "bind57" || mode == "bind57s") {
+    what =
+      "a hit that the cancel finds at its Bind is answered with 57014: a Timeout, usable, and the entry stays (the next call is a hit: the server's log says so)"
+    good = !done && timeout && e.sqlstate == "57014" && db.alive() && took < 300u64 + grace
+  } else if (mode == "bigcancel" || mode == "closelisten") {
+    what =
+      "the cancel is answered with its 57014 (2,000 rows before it, or later when no new cancel can be made): Timeout, usable"
+    good = !done && timeout && e.sqlstate == "57014" && db.alive()
+  } else if (mode == "z57" || mode == "eof57" || mode == "fatal57") {
+    what =
+      "our cancel was sent and a 57014 came, then silence or the end or a FATAL: Timeout whichever way it ends, closed, mayHaveRun false (the error was read)"
+    good = !done && timeout && e.sqlstate == "57014" && !e.mayHaveRun && ours && !db.alive() &&
+      took < 300u64 + grace + 500u64
+  } else if (mode == "untyped") {
+    what =
+      "the float that the server took as text, then our cancel: the 57014 is a Timeout too, the connection stays"
+    good = !done && timeout && e.sqlstate == "57014" && !e.mayHaveRun && ours && db.alive()
+  } else if (mode == "deaf") {
+    what =
+      "a flight that is still being sent at the limit with a grace time: closed at the limit, no cancel, no grace time spent"
+    good = !done && timeout && !db.alive() && took < 300u64 + 400u64
+  } else if (mode == "bigrow") {
+    what =
+      "one() holds a row of 2 MB and a second of 2 MB comes in the grace time (maxMessage 3 MB): the held row is let go, Timeout"
+    good = !done && timeout && e.sqlstate == "57014" && ours && db.alive()
+  } else if (mode == "blackhole") {
+    what = "the cancel connection cannot be made: Timeout, closed, within limit + grace + a bound"
+    good = !done && timeout && !db.alive() && took < 300u64 + grace + 500u64
+  } else if (mode == "unasked") {
+    what = "a 57014 that nobody asked for: the server's own failure, usable, no cancel"
+    good = !done && e.kind == Fail.Server && e.sqlstate == "57014" && db.alive()
+  } else {
+    what = "no special case"
+    good = done
+  }
+  // the next call: right at once where the connection is usable, Closed where it is not
+  val usable = db.alive()
+  var again = true
+  if (usable) {
+    db.timeoutOnce(10000u64)
+    again =
+      if (mode == "bind57" || mode == "bind57s") { db.exec(
+        net,
+        clock,
+        sql,
+        pr.share()
+      ) } else { db.exec(net, clock, b"SELECT 2", params()) }
+  } else {
+    db.exec(net, clock, b"SELECT 2", params())
+    again = db.err().kind == Fail.Closed
+  }
+  if (mode == "bind57" && usable) {
+    // a new text after the 57014: its Parse carries no number (the next text is not a new one because of the 57014: the log of the server has no "-- r")
+    for (w in 0u64 until 3u64) { db.exec(net, clock, b"SELECT $1::int4 + 2", pr.share()) }
+  }
+  out.println("cancel script $mode: $what: took $took ms, failure ${e.describe()}, mayHaveRun ${e.mayHaveRun}, alive $usable, the next call is right: $again: ${mark(good && again)}")
+  db.close(net)
+  if (good && again) { 0u8 } else { 1u8 }
+}
+
+// A client that waits in PgBouncer's queue (the pool of 1 is held by another session): the cancel ends cleanly and does nothing, the statement runs later, when the server connection is free.
+//   queued: the pool stays held longer than limit + grace: Timeout, closed, mayHaveRun true
+//   late: the pool is free again inside the grace time: the statement runs, and the call says Timeout with mayHaveRun true (the server finished it), never a success
+partial fun pooled(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val p = num(args.bytes(1u64))
+  val whatB = args.bytes(2u64)
+  val what = String.fromUtf8(whatB.toBuf()) ?: ""
+  var db = pgConnect(net, rng, clock, opts(p, 300u64, 1500u64), b"")
+  if (!db.ok()) {
+    out.println("cancel pooled $what: WRONG no login: ${db.err().describe()}")
+    return 1u8
+  }
+  val t0 = clock.now()
+  val done = db.exec(net, clock, b"INSERT INTO cancel_q VALUES (1)", params())
+  val took = ms(t0, clock.now())
+  val e = db.err()
+  var good = false
+  if (what == "queued") {
+    good = !done && e.kind == Fail.Timeout && e.mayHaveRun && !db.alive() && took >= 1700u64 &&
+      took < 1800u64 + 1500u64
+  } else {
+    good = !done && e.kind == Fail.Timeout && e.mayHaveRun && has(e.message, b"finished") &&
+      db.alive() && took < 1800u64
+  }
+  out.println("cancel pooled $what: a statement that waits in the pooler's queue: took $took ms, failure ${e.describe()}, mayHaveRun ${e.mayHaveRun}, alive ${db.alive()}: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// Results that arrive around the limit: `rows N ROUNDS`. For each way of reading (next, each, one, maybe, exec) the statement gives N rows after a sleep of 95 to 105 ms against a limit of 100 ms, half the rounds inside a
+// block. The one rule: NO FAILURE MEANS EVERY ROW, AND THE RIGHT ONES (one() with two rows is Fail.Count or Fail.Timeout, never true; maybe() with two the same). A failure is whatever the limit makes of it. Also counted: how many
+// calls ended with a failure, how many succeeded although they took the limit or more (the last look), the slowest call (limit + grace + a bound), and whether the next query on the connection was right.
+partial fun rowsAround(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val n = num(args.bytes(1u64))
+  val rounds = num(args.bytes(2u64))
+  val p = port(args)
+  var bad = 0u64
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+  for (way in 0u64 until 5u64) {
+    var failed = 0u64
+    var refused = 0u64
+    var okN = 0u64
+    var late = 0u64
+    var lateLater = 0u64
+    var nth = 0u64
+    var silent = 0u64
+    var nextWrong = 0u64
+    var slowest = 0u64
+    for (i in 0u64 until rounds) {
+      if (!db.alive()) {
+        db.err()
+        db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+        nth = 0u64
+      }
+      nth = nth + 1u64
+      val us = 95000u64 + (i % 12u64) * 1000u64
+      val sql = "SELECT g::int8 FROM (SELECT pg_sleep($us / 1000000.0)) s, generate_series(1, $n) g"
+      val inBlock = i % 2u64 == 1u64
+      if (inBlock) { db.begin() }
+      var got = 0u64
+      var right = true
+      var success = false
+      val t0 = clock.now()
+      if (way == 0u64) {
+        if (db.query(net, clock, sql.utf8, params())) {
+          for (k in 0u64 until 100000000u64) {
+            if (!db.next(net, clock)) { break }
+            got = got + 1u64
+            if (db.int8(0u64) != got.checkedI64()) { right = false }
+          }
+        }
+        success = db.ok()
+      } else if (way == 1u64) {
+        success = db.each(net, clock, sql.utf8, params()) { row ->
+            got = got + 1u64
+          if (row.int8(0u64) != got.checkedI64()) { right = false }
+        }
+      } else if (way == 2u64) {
+        success = db.one(net, clock, sql.utf8, params())
+        if (success) {
+          got = 1u64
+          if (db.int8(0u64) != 1i64) { right = false }
+        }
+      } else if (way == 3u64) {
+        val m = db.maybe(net, clock, sql.utf8, params())
+        success = db.ok()
+        if (m) {
+          got = 1u64
+          if (db.int8(0u64) != 1i64) { right = false }
+        }
+      } else {
+        success = db.exec(net, clock, sql.utf8, params())
+        got = n
+      }
+      val took = ms(t0, clock.now())
+      if (took > slowest) { slowest = took }
+      val e = db.err()
+      if (e.failed()) {
+        // a call that the time limit struck is a Timeout; one() and maybe() refuse a number of rows that they do not take, which is no strike
+        if (e.kind == Fail.Timeout) { failed = failed + 1u64 } else { refused = refused + 1u64 }
+      } else {
+        okN = okN + 1u64
+        if (took >= 100u64) {
+          late = late + 1u64
+          if (nth >= 3u64) { lateLater = lateLater + 1u64 }
+        }
+        // no failure: every row and the right ones (one() and maybe(): at most the one row they allow)
+        var want = n
+        if ((way == 2u64 || way == 3u64) && n > 1u64) { want = 99999999u64 }
+        if (way == 2u64 && n == 0u64) { want = 99999999u64 }
+        if (!success && !(way == 3u64 && n == 0u64)) { want = 99999999u64 }
+        if (got != want || !right) {
+          silent = silent + 1u64
+          if (silent <= 2u64) { out.println("cancel rows: n $n way $way round $i: $got rows of $n, no failure (right $right, success $success, took $took ms)") }
+        }
+      }
+      if (inBlock && db.alive()) { db.rollback(net, clock) }
+      if (db.alive()) {
+        db.timeoutOnce(10000u64)
+        val q = db.one(net, clock, b"SELECT 42::int8", params()) && db.int8(0u64) == 42i64
+        if (!q) { nextWrong = nextWrong + 1u64 }
+        db.err()
+      }
+    }
+    val good = silent == 0u64 && nextWrong == 0u64 && slowest < 100u64 + 800u64 + 1500u64
+    val wname =
+      if (way == 0u64) { "next" } else if (way == 1u64) { "each" } else if (way == 2u64) { "one" } else if (way == 3u64) { "maybe" } else { "exec" }
+    out.println("cancel rows $n $wname: $rounds rounds, failed $failed (Timeout; refused by the call itself: $refused), succeeded $okN (of them $late after the limit, $lateLater of those on the third statement of a connection or later), rows lost in silence $silent, next query wrong $nextWrong, slowest $slowest ms: ${mark(good)}")
+    if (!good) { bad = bad + 1u64 }
+  }
+  db.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  if (mode == b"txcase") { return txcase(out, clock, rng, net, args) }
+  if (mode == b"v6") { return v6(out, clock, rng, net, args) }
+  if (mode == b"dealloc") { return dealloc(out, clock, rng, net, args) }
+  if (mode == b"dc") { return dc(out, clock, rng, net, args) }
+  if (mode == b"strikes") { return strikes(out, clock, rng, net, args) }
+  if (mode == b"script") { return script(out, clock, rng, net, args) }
+  if (mode == b"pooled") { return pooled(out, clock, rng, net, args) }
+  if (mode == b"rows") { return rowsAround(out, clock, rng, net, args) }
+  real(out, clock, rng, net, args)
+}

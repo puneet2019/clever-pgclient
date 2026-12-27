@@ -66,7 +66,7 @@ partial fun mem(
   db.close(net)
 }
 
-// T15: after a series with a statement of 1 MB the connection must not keep the buffer it sent from (the kernel takes the piece whole on the loopback, so no rest ever waits to release it). 12 connections
+// After a series with a statement of 1 MB the connection must not keep the buffer it sent from (the kernel takes the piece whole on the loopback, so no rest ever waits to release it). 12 connections
 // are open at once, each held by a frame of the recursion: 12 MB kept would not fit on a heap of 8 MiB.
 // the statements are made and given away in here: nothing of the program's own keeps the 1 MB, only the connection could. The ways out of the series: 0 finish(), 1 nextResult() to the end,
 // 2 the end of transaction() with the series open, 3 close(), 4 rollback()

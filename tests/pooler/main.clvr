@@ -29,6 +29,31 @@ fun say(e: &PgError): String {
   if (!e.failed()) { return "no failure" }
   "[${e.describe()}] step=${e.step} mayHaveRun=${e.mayHaveRun} retryable=${e.isRetryable()}"
 }
+// Every failed call of a client prints one line with its reason. A call is "ended by the pooler" when PgBouncer ended the session with the FATAL 08P01 (it took a server login for failed
+// while the console renewed the server connections: server_login_retry), and the calls behind it on the connection that is closed until the client connects again (`down`). Only port 6502,
+// where the console sends RECONNECT all the time, may have them; everywhere else they are failures like any other.
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+// The call that PgBouncer ended: its FATAL 08P01 names `server_login_retry` and the connection is gone (Closed). 08P01 alone is also what PostgreSQL says to a message of ours that is malformed, which must stay a failure.
+fun told(out: &mut Out, id: U64, round: U64, what: &String, e: &PgError, down: &mut Bool): Bool {
+  val own = e.sqlstate == "08P01" && e.kind == Fail.Closed && has(e.message, b"server_login_retry")
+  val behind = !own && down && e.kind == Fail.Closed
+  if (own) { down = true }
+  val ended = own || behind
+  val tag = if (ended) { "ended by the pooler" } else { "a failure" }
+  out.println("failed call: client $id round $round $what: ${say(e)} ($tag)")
+  ended
+}
 fun nap(net: &mut Net, ms: U64) {
   var evs: Array<U8, 16> = [0; 16]
   val p = net.poller()
@@ -79,11 +104,14 @@ partial fun main(io: Io): U8 {
     var wrong = 0u64
     var failed = 0u64
     var f26000 = 0u64
+    var ended = 0u64
+    var down = false
     var ins = 0u64
     var txs = 0u64
     for (i in 0u64 until rounds) {
       if (!db.alive()) {
         db.err()
+        down = false
         db = pgConnect(net, rng, clock, opts(pport, cache), b"")
       }
       for (j in 0u64 until 4u64) {
@@ -97,6 +125,7 @@ partial fun main(io: Io): U8 {
           failed = failed + 1u64
           val ef = db.err()
           if (ef.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+          if (told(out, id, i, "one($j)", ef, down)) { ended = ended + 1u64 }
         }
       }
       calls = calls + 1u64
@@ -111,6 +140,7 @@ partial fun main(io: Io): U8 {
         failed = failed + 1u64
         val e = db.err()
         if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        if (told(out, id, i, "exec(INSERT)", e, down)) { ended = ended + 1u64 }
         // a failure that says nothing ran: the row must not be there (checked in `final` by the counts)
       }
       if (i % 5u64 == 0u64) {
@@ -136,10 +166,11 @@ partial fun main(io: Io): U8 {
           failed = failed + 1u64
           val e = db.err()
           if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+          if (told(out, id, i, "transaction()", e, down)) { ended = ended + 1u64 }
         }
       }
     }
-    out.println("client $id: $calls calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, $txs transactions, ${db.cacheRepeats()} repeats")
+    out.println("client $id: $calls calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, $txs transactions, ${db.cacheRepeats()} repeats, $ended ended by the pooler")
     db.close(net)
     return if (wrong == 0u64) { 0u8 } else { 1u8 }
   }
@@ -152,10 +183,13 @@ partial fun main(io: Io): U8 {
     var wrong = 0u64
     var failed = 0u64
     var f26000 = 0u64
+    var ended = 0u64
+    var down = false
     var ins = 0u64
     for (i in 0u64 until rounds) {
       if (!db.alive()) {
         db.err()
+        down = false
         db = pgConnect(net, rng, clock, opts(pport, cache), b"")
       }
       var q = queries()
@@ -176,6 +210,7 @@ partial fun main(io: Io): U8 {
         failed = failed + 1u64
         val e = db.err()
         if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+        if (told(out, id, i, "batch of 5 INSERTs", e, down)) { ended = ended + 1u64 }
       }
       // the same statement on its own first: with the cache on it is an entry, and the pipeline below uses it as a hit
       db.exec(
@@ -202,12 +237,13 @@ partial fun main(io: Io): U8 {
           if (k != 1u64 || e.sqlstate != "22012") {
             failed = failed + 1u64
             if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
+            if (told(out, id, i, "pipeline statement $k", e, down)) { ended = ended + 1u64 }
           }
         }
       }
       if (!db.alive()) { db.err() }
     }
-    out.println("client $id: ${rounds * 2u64} calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, 0 transactions, ${db.cacheRepeats()} repeats")
+    out.println("client $id: ${rounds * 2u64} calls, $wrong wrong, $failed failed ($f26000 of them 26000), $ins inserts, 0 transactions, ${db.cacheRepeats()} repeats, $ended ended by the pooler")
     db.close(net)
     return if (wrong == 0u64) { 0u8 } else { 1u8 }
   }
@@ -218,12 +254,15 @@ partial fun main(io: Io): U8 {
     var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
     var failed = 0u64
     var f26000 = 0u64
+    var ended = 0u64
+    var down = false
     var txs = 0u64
     var reconnects = 0u64
     var atCommit = 0u64
     for (i in 0u64 until rounds) {
       if (!db.alive()) {
         db.err()
+        down = false
         reconnects = reconnects + 1u64
         db = pgConnect(net, rng, clock, opts(pport, cache), b"")
       }
@@ -244,11 +283,15 @@ partial fun main(io: Io): U8 {
         val e = db.err()
         if (e.sqlstate == "26000") { f26000 = f26000 + 1u64 }
         if (e.step == 66u64 && e.sqlstate != "26000") { atCommit = atCommit + 1u64 }
+        if (told(out, id, i, "transaction()", e, down)) { ended = ended + 1u64 }
       }
     }
-    out.println("client $id: $rounds calls, 0 wrong, $failed failed ($f26000 of them 26000), 0 inserts, $txs transactions, ${db.cacheRepeats()} repeats, $reconnects reconnects, $atCommit other")
+    out.println("client $id: $rounds calls, 0 wrong, $failed failed ($f26000 of them 26000), 0 inserts, $txs transactions, ${db.cacheRepeats()} repeats, $reconnects reconnects, $atCommit other, $ended ended by the pooler")
     db.close(net)
-    return if (reconnects == 0u64 && failed == f26000) { 0u8 } else { 1u8 }
+    // on port 6502 the console renews the server connections all the time: a call that the pooler ended, and the reconnect behind it, are no fault there
+    val fine =
+      if (pport == 6502u64) { reconnects <= ended && failed <= f26000 + ended && ended <= 60u64 } else { reconnects == 0u64 && failed == f26000 }
+    return if (fine) { 0u8 } else { 1u8 }
   }
   if (mode == b"final") {
     var d = direct(net, rng, clock, args)

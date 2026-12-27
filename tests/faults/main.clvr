@@ -27,8 +27,12 @@ fun num(b: &Bytes): U64 {
   x
 }
 
+// the scripted servers of this suite are silent or deaf on purpose, and the program tests what the limit does to them: no cancel (cancelGrace(0)); the cancel has its own suite, tests/cancel
 fun opts(port: U64, ms: U64): PgOptions =
-  pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().connectTimeout(ms).timeout(ms)
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().connectTimeout(ms).timeout(ms).cancelGrace(0u64)
 
 fun contains(s: &String, w: &Bytes): Bool {
   val b = s.utf8

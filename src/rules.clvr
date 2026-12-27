@@ -1,7 +1,7 @@
 package pgclient
 
 // The rules that need no I/O, each a function a law can speak about (laws.clvr): what a call
-// that starts something meets (docs/DESIGN.md "State"), whether a statement may have run, how
+// that starts something meets (docs/DESIGN.md "Failures and state"), whether a statement may have run, how
 // much of a time limit is left, which SCRAM iteration counts are taken, how many rows are read
 // at once. Nothing here touches the network, the clock or a connection.
 
@@ -264,7 +264,7 @@ internal fun tagCount(b: &Bytes, at: U64, n: U64): U64 {
 }
 
 // the iteration count i= of a SCRAM server-first message, or 0 when there is none or more than one
-// (clever-sasl would compute the first and a guard that judged the last would be wrong, V4)
+// (clever-sasl would compute the first and a guard that judged the last would be wrong)
 internal fun iterationsOf(m: &Bytes): U64 {
   var found = 0u64
   var count = 0u64
@@ -400,3 +400,172 @@ internal fun endsChain(s: &Bytes): Bool {
 }
 private fun wordChar(c: U8): Bool =
   (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+
+// ---- the cancel ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// May the library send a cancel for the flight that is out? Only with a grace time (0 closes at the limit as it always did), with the key known, with a flight out whose end was not read, with no rest of a piece or of a
+// script that waits (the server is inside a message and would notice the cancel only after it), with nothing outstanding that ends a transaction (a COMMIT is never cancelled: it would be left in doubt), not in the login,
+// and only for the handle that is `current()` (a copy that is not, never cancels). One cancel per call: the strike, the cancel and the reading to the end are one call, and the flight or the series is over when it returns.
+internal fun mayCancel(
+  grace: U64,
+  known: Bool,
+  flightOut: Bool,
+  restWaits: Bool,
+  endsTx: Bool,
+  logging: Bool,
+  isCurrent: Bool
+): Bool =
+  grace > 0u64 && known && flightOut && !restWaits && !endsTx && !logging && isCurrent
+
+// a rest waits when a statement of the flight has not left (`pushed < n`) or a piece has bytes that have not
+internal fun restWaiting(pushed: U64, n: U64, restN: U64): Bool = pushed < n || restN > 0u64
+
+// Can the connection be used after the cancel? kind: 0 a single flight, 1 a batch, 2 a pipeline, 3 a script. A batch needs its Sync to have left whole (reading to a ReadyForQuery would need it, and it would commit half a batch).
+// A pipeline needs every statement to have left (`sent == total`) and exactly one to be unanswered: then it is a single flight; in every other case it is lost (no state "lost, but not dead"; `total` is never changed). A single
+// flight and a script have their Sync with what has left. And for every kind: every cancel connection has ended cleanly and the last ReadyForQuery was read.
+internal fun usableAfter(
+  kind: U64,
+  syncLeft: Bool,
+  sent: U64,
+  total: U64,
+  unanswered: U64,
+  cancelsClean: Bool,
+  lastReady: Bool
+): Bool =
+  cancelsClean && lastReady &&
+  (if (kind == 1u64) { syncLeft } else if (kind == 2u64) { sent == total && unanswered == 1u64 } else { true })
+
+// how a call that the limit struck came to its end (once strike() has begun the call never says success, whether a cancel was sent or not)
+internal const OUT_SERVER: U64 = 0u64
+internal const OUT_TIMEOUT: U64 = 1u64
+internal const OUT_FINISHED: U64 = 2u64
+internal const OUT_NOPROOF: U64 = 3u64
+internal const OUT_OWN: U64 = 4u64
+
+// What the call came to, after the strike has begun. is57014 means: an ErrorResponse 57014 read AFTER our cancel, of the statement that was the first unanswered one at the strike (an earlier 57014, one of a later statement, and one read when
+// no cancel had been sent are the server's own: OUT_SERVER; `statement_timeout` gives them too). For a single flight that is its only statement. ownReason: a FATAL, a message that is too large or malformed was read: its own reason, the connection closed.
+// No ReadyForQuery within the grace time is OUT_NOPROOF (Timeout, closed); a ReadyForQuery without an error is OUT_FINISHED (Timeout, the server finished it: NEVER a success, with a cancel sent or not, and mayHaveRun true); an ErrorResponse 57014 after
+// our cancel is OUT_TIMEOUT (mayHaveRun as for any ErrorResponse that was read); any other ErrorResponse is the server's own.
+internal fun cancelOutcome(
+  cancelSent: Bool,
+  ownReason: Bool,
+  readyRead: Bool,
+  failed: Bool,
+  is57014: Bool
+): U64 =
+  if (ownReason) {
+    OUT_OWN
+  } else if (!readyRead) {
+    OUT_NOPROOF
+  } else if (!failed) {
+    OUT_FINISHED
+  } else if (is57014 && cancelSent) {
+    OUT_TIMEOUT
+  } else {
+    OUT_SERVER
+  }
+
+// mayHaveRun of the call: true when the server finished it, otherwise what the failure (or the first look and what was read since) says
+internal fun outcomeMayRun(out: U64, otherwise: Bool): Bool = out == OUT_FINISHED || otherwise
+
+// the connection is closed behind the call: no proof of an end, or a reason of its own. Where no cancel may go out (mayCancel false: a COMMIT, a rest that waits, grace 0, no key) the caller goes to lose() BEFORE any outcome is asked for.
+// The connection stays open only when `staysOpen` says so.
+internal fun outcomeCloses(out: U64): Bool = out == OUT_NOPROOF || out == OUT_OWN
+
+// The one function that says the connection stays open after a cancel: the outcome does not close it AND usableAfter says it is usable. Neither is enough alone, and nothing else decides it.
+internal fun staysOpen(out: U64, usable: Bool): Bool = !outcomeCloses(out) && usable
+
+// the call fails as a Timeout: after our cancel, with a 57014 or with the server's finish or with no proof
+internal fun outcomeIsTimeout(out: U64): Bool =
+  out == OUT_TIMEOUT || out == OUT_FINISHED || out == OUT_NOPROOF
+
+// How long a call that closes the connection after a cancel waits for the end of the cancel connection: the grace time, but at most a second (the program asked to be back at its limit).
+// how long a request of the handle waits for the cancel connection to end: what the program said, ten minutes at most (the clock's count in nanoseconds cannot overflow)
+internal fun cancelWaitMs(ms: U64): U64 = if (ms > 600000u64) { 600000u64 } else { ms }
+internal fun closeWaitMs(grace: U64): U64 = if (grace < 1000u64) { grace } else { 1000u64 }
+
+// what one cancel connection came to: nothing was sent (no connection), it did not end cleanly, or it ended cleanly after the 16 bytes were sent whole
+internal const CR_NONE: U64 = 0u64
+internal const CR_UNCLEAN: U64 = 1u64
+internal const CR_CLEAN: U64 = 2u64
+
+// May a request of a PgCancel go to the server? Only while the session lives and a flight is out; the handle has begun the request first (see the order in PgCancel.cancel), so a flight that starts later waits for it.
+internal fun cancelMaySend(live: U64, running: U64): Bool = live != 0u64 && running != 0u64
+
+// What the next flight does about the requests of the handles: 0 goes (none under way, none given up), 1 waits (one is under way: begun and not ended), 2 closes the connection (one was given up: whether it reached the server is not known).
+internal fun cancelGate(begun: U64, ended: U64, gave: U64): U64 =
+  if (gave > 0u64) { 2u64 } else if (begun == ended) { 0u64 } else { 1u64 }
+
+// How a request ends in the counters: given up (true) unless its connection ended cleanly or no connection was made (nothing was sent).
+internal fun cancelGivenUp(c: U64): Bool = c == CR_UNCLEAN
+
+// The 57014 of a call is a Timeout (and not the server's own) when a cancel of ours was sent in this strike and the 57014 was not held before it: the one rule for every way out of strike.
+internal fun ourCancelIsTimeout(sent: Bool, heldBefore: Bool, heldNow: Bool): Bool =
+  sent && !heldBefore && heldNow
+
+// Does the text of a script hold COMMIT, END or PREPARE as a word anywhere (in any case, also inside a string or a comment: a wrong hit only means that the script is closed at the limit as it always was)? Such a script is never cancelled.
+internal fun hasEndWord(s: &Bytes): Bool {
+  for (i in 0u64 until s.len) {
+    if (i == 0u64 || !wordChar(s[i - 1u64])) {
+      if (wordAt(
+        s,
+        i,
+        b"COMMIT"
+      ) != NO_WORD || wordAt(s, i, b"END") != NO_WORD ||
+          wordAt(s, i, b"PREPARE") != NO_WORD) { return true }
+    }
+  }
+  false
+}
+
+// A request of a handle goes to the server only if the session lives, a call was running when it was entered (its number is not 0) and the same call is still running after the request was counted.
+internal fun cancelStillSame(live: U64, r0: U64, r1: U64): Bool =
+  live != 0u64 && r0 != 0u64 && r0 == r1
+
+// the room for the notifications that are kept and not yet read: 1 MiB, each counted as its channel and payload plus 64 bytes (at most about 16,000 of them), and the longest channel (the server cuts a longer one with a notice)
+internal const NOTS_MAX: U64 = 1048576u64
+internal const NOT_COST: U64 = 64u64
+internal const CHANNEL_MAX: U64 = 63u64
+
+// The rule of the room, pure: may a notification that costs `size` be kept now? Not when everything is dropped from the first drop on, and not when the room would be over 1 MiB.
+internal fun notFits(bytes: U64, size: U64, dropping: Bool): Bool =
+  !dropping && size <= NOTS_MAX && bytes <= NOTS_MAX - size
+
+// when the kept notifications move to the front of the queue: when 64 places or more are empty in front, and they are at least as many as the kept ones
+internal fun notsCompact(head: U64, len: U64): Bool =
+  head >= 64u64 && head <= len && head >= len - head
+
+// The bytes of a notification's channel or payload as a String, byte for byte: they are data, not text for a message (tame() is for what goes into failures and logs, and changes control characters, the C1 controls and the direction
+// marks). Where the bytes are valid UTF-8 nothing changes. Where they are not (a database in SQL_ASCII sends what was put in), each byte that is no part of a valid sequence becomes U+FFFD, and the notification is given all the same.
+internal fun lossless(b: &Bytes, at: U64, n: U64): String {
+  if (at > b.len || n > b.len - at) { return "" }
+  var t = Bytes()
+  var i = 0u64
+  for (k in 0u64 until n) {
+    if (i >= n) { break }
+    val c = b[at + i]
+    val c1 = if (i + 1u64 < n) { b[at + i + 1u64] } else { 0u8 }
+    val c2 = if (i + 2u64 < n) { b[at + i + 2u64] } else { 0u8 }
+    val c3 = if (i + 3u64 < n) { b[at + i + 3u64] } else { 0u8 }
+    var len = 0u64
+    if (c < 128u8) {
+      len = 1u64
+    } else if (c >= 194u8 && c <= 223u8 && c1 >= 128u8 && c1 <= 191u8) {
+      len = 2u64
+    } else if (c >= 224u8 && c <= 239u8 && c1 >= 128u8 && c1 <= 191u8 && c2 >= 128u8 && c2 <= 191u8 && !(c == 224u8 && c1 < 160u8) && !(c == 237u8 && c1 > 159u8)) {
+      len = 3u64
+    } else if (c >= 240u8 && c <= 244u8 && c1 >= 128u8 && c1 <= 191u8 && c2 >= 128u8 && c2 <= 191u8 && c3 >= 128u8 && c3 <= 191u8 && !(c == 240u8 && c1 < 144u8) && !(c == 244u8 && c1 > 143u8)) {
+      len = 4u64
+    }
+    if (len == 0u64) {
+      t.push(239u8)
+      t.push(191u8)
+      t.push(189u8)
+      i = i + 1u64
+    } else {
+      for (j in 0u64 until len) { t.push(b[at + i + j]) }
+      i = i + len
+    }
+  }
+  String.fromUtf8(t) ?: ""
+}

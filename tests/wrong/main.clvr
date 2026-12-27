@@ -201,8 +201,9 @@ partial fun main(io: Io): U8 {
   val e8 = y8.err()
   t.want(
     out,
-    "skip() beyond the time limit",
-    !s8 && e8.kind == Fail.Timeout && !y8.alive() && ms8 >= 400u64 && ms8 < 700u64,
+    "skip() beyond the time limit: the statement is cancelled, Timeout, the connection stays",
+    !s8 && e8.kind == Fail.Timeout && e8.sqlstate == "57014" && y8.alive() && ms8 >= 400u64 &&
+      ms8 < 700u64,
     "$ms8 ms, ${e8.describe()}"
   )
   y8.close(net)
@@ -297,8 +298,8 @@ partial fun main(io: Io): U8 {
   val e3b = z.err()
   t.want(
     out,
-    "time out",
-    e3b.kind == Fail.Timeout && e3b.mayHaveRun && !z.alive() && ms3 < 300u64,
+    "time out: cancelled, Timeout, a plain statement that the server aborted (mayHaveRun false), the connection stays",
+    e3b.kind == Fail.Timeout && !e3b.mayHaveRun && z.alive() && ms3 < 400u64,
     "$ms3 ms, mayHaveRun ${e3b.mayHaveRun}"
   )
   z.close(net)
@@ -324,7 +325,7 @@ partial fun main(io: Io): U8 {
     !c2 && code(z, "42703") && !z.alive(),
     "false, 42703"
   )
-  // a message over maxMessage, T8 COPY: both end the connection, with their own kinds
+  // a message over maxMessage, a COPY: both end the connection, with their own kinds
   val small =
     pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().maxMessage(1024u64)
   var big = pgConnect(net, rng, clock, small, b"")

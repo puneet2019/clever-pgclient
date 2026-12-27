@@ -81,7 +81,7 @@ time since the last count, so a server that never lets the client wait is notice
 starts a new count, so the program's own time between two calls is not counted): a program that works for a
 minute between two rows does not lose its connection, and a healthy result that is slower than the limit is cut. While connecting and logging in
 (`connectTimeout`, 10 s) the limit counts the clock, so a slow SCRAM calculation and a silent server
-both use it. A timeout closes the connection with `Fail.Timeout`: `mayHaveRun` by the rules above.
+both use it. A timeout of a single flight sends a cancel first ("The cancel"); a series is cancelled once, and the connection stays where it can ("Batches, pipelines and scripts: the rules"); a login, a flight whose rest waits and a statement that ends a transaction close the connection with `Fail.Timeout`: `mayHaveRun` by the rules above.
 
 The socket is non-blocking from the start (`watch` makes it so). `Core.sendOut` sends what the kernel
 takes; when it would block and a flight is open it reads and parses what the server sends, then waits
@@ -191,7 +191,7 @@ Everything that touches a socket, the clock or the server: the loop, the parse o
 rows, the login, the failure rules, the rule that a getter's misfit stops the next call. Against
 PostgreSQL 17.12 (`tests/live`, `tests/wrong`, `tests/table`, `tests/many`), and against the
 scripted server of `tests/fake` for what a real one will not do (`tests/faults`). The expected
-values are the SQL's and the design's: no check takes its expected value from the code under test.
+values are the SQL's and the rules': no check takes its expected value from the code under test.
 Each rule has a test, and each test was made to fail with a defect planted against it.
 
 ## Transactions
@@ -241,7 +241,7 @@ used once; the list of names owed a Close; the flight's state). `Core.build` dec
 (second use, or forced: Close*, Parse(name), Bind, Describe S(name), Execute, Sync, after evicting for room by number and by bytes), **prepare** (Parse, Describe S, Sync), or **as before**
 (unnamed). `parse` reads the events: ParseComplete number `parseAt` of the flight inserts the entry (so BEGIN's own Parse is not it); ParameterDescription gives the entry its parameter types;
 CloseComplete counts, and at ReadyForQuery that many names leave the list; the tags `DISCARD ALL` and `DEALLOCATE ALL` clear the table. `tryRepeat` (pump.clvr) runs when a flight is over and the error is Server at Bind (66) of a hit or of a new entry, or at the Describe (68) of a new entry or a prepare(), with no row given out. **Any** such error
-forgets the entry (its Close is owed; a pinned entry leaves its *mark*, see below); 25P02 (the transaction had failed already) says nothing of the entry and leaves it. The repeat is for 0A000 and 26000 only, when
+forgets the entry (its Close is owed; a pinned entry leaves its *mark*, see below); 25P02 (the transaction had failed already) and 57014 (a cancelled statement: ours, or the server's own) say nothing of the entry and leave it, in a single flight and in a series alike; and after the time limit has struck, nothing is sent again (no repeat for 0A000 or 26000: the grace time sends cancels only). The repeat of a cached statement is sent only while the call has time left (its total, not the time since the last byte: a client that was stopped and finds the answer at its last look starts nothing); the entry is forgotten all the same, and the server's failure is the call's, `mayHaveRun` false. A statement that begins with DISCARD or DEALLOCATE makes the client forget all its entries before the next call, whatever came of it (it can fail half way: the server drops the prepared statements first, the temporary tables later); the Closes that were owed stay owed. The repeat is for 0A000 and 26000 only, when
 the flight was alone and no transaction was open or begun (`rOk`), once for the call (`repeated`): the statement is sent again as a new entry (a pinned one comes back pinned through its mark). It does not use up an
 `uncached()` that the program said after `query()`. The loops that read a flight (`drain`, `step`, `singleRead`) call `tryRepeat` for it. `prepare()` never sends an Execute (`build` refuses a prepare flight that is not Parse
 and Describe); a hit is pinned and nothing is sent; with no room, or after `uncached()`, or for transaction control, it fails with Config; a prepare() that fails leaves no pin and no mark. **Marks**: the pin belongs to the key; forgetting
@@ -282,7 +282,7 @@ whose end was read): all events of one statement come after the end of the one b
 script: by its tag), `kept` and `ended` count when the statement is read; a pipeline takes the state from the status byte of each ReadyForQuery. mayHaveRun of a series has ONE rule, `keptAfter`/`workAfter`/`keptEnd` in rules.clvr (laws in laws.clvr), over the facts of each statement: its class (`stmtClass`: plain, may commit by itself, COMMIT, ROLLBACK, BEGIN), whether an
 explicit transaction was open before it, and its outcome (worked, error of the server, left without an answer). `Core.serKeep` folds a statement when it is read (`serTxStep`, the error branch of `serParse`); `serKeepEnd` folds the
 end of the implicit transaction of a batch or script; `serLossKept` is the same fold over the statements that left without an answer (and the Sync that has left), and is the only place that a loss asks (`noteLost`, `mayRunNow`, `shut`, and the parser through `serLossPlace`, which places a loss that is in phase LOSS). The error in `pend` counts for statement `pend.query` and for no other. False means evidence that nothing was kept; everything else is true (README lists what is true although nothing was kept). A lost connection is
-`broken` first: what had come is parsed to its last whole message, in the parser and nowhere else, and where it finds no further whole message the loss is placed (`ends` at that moment, the
+in phase LOSS first: what had come is parsed to its last whole message, in the parser and nowhere else, and where it finds no further whole message the loss is placed (`ends` at that moment, the
 last statement for a batch whose tags were all read), counted (`kept`, mayHaveRun) and reported (`serLoss`); a statement whose ErrorResponse was read and whose ReadyForQuery was not is
 answered with its own failure and the loss is the next place's. `fill()` is called only when the last parse stopped for want of bytes (`Core.need` is not 0), never because it stopped at its own
 limit of 64 rows. The rule by positive evidence, one table:
@@ -300,9 +300,126 @@ Which series the calls speak for is decided in one place, `Core.guard()` (`serOv
 mayHaveRun as it stood), a start that fails before a series is made leaves phase REFUSED with the start's failure, and a start refused with Busy leaves the open series alone; `serGone` answers the three calls from
 these phases (ENDED keeps its own message). The statements of a series use entries that exist and make none. The rules are tested in tests/series*.
 
+## The cancel
+
+Where the limit ends a call (`expired`, `pause`), `Core.atLimit` (strike.clvr) decides. With no grace time, in a series, in a login, with no flight open or with the flight still being sent it closes as before (`lose`). Otherwise: (1) the LAST LOOK, one for each
+flight (`cancel.looked`, cleared by `flight()`): a receive without waiting that parses nothing; if bytes came, the caller's own loop parses them as always (nothing in strike.clvr parses rows that the program may still get) and the limit is looked at again when it asks for more;
+nothing came, or the look is used up: `strike`. From here the call never says success, with a cancel sent or not (a ReadyForQuery without an error is a `Timeout` that says the server finished it); (2) `mayCancel` (rules.clvr): the key is known, a flight is out whose end was not read, no rest waits, nothing outstanding ends a transaction, the handle is current;
+if not, `lose`; (3) `cache.rOk = false` (a 0A000 or 26000 read now must not send the statement again) and the row that `one()` holds is let go; (4) each round: receive and drop what came (nothing is sent after a message that says the flight is ending: an
+ErrorResponse), send the cancel on a socket of its own (`cancelRun`: the address of the first connection, the 16 bytes sent whole, then read to the END; clean only for an orderly end; its handle and poller are closed on every path), read the first
+connection for the pause of 50, 100, 200, 400 ms .. (`readUntil`), all inside the grace time that counts from the strike; (5) `cancelOutcome` and `staysOpen` give the failure and whether the connection lives. One call: the strike, the cancel and the reading
+to the end happen inside it, and the flight is over when it returns. A ReadyForQuery without an error after our cancel is a `Timeout` with `mayHaveRun` true, never a success (a commit whose wait for a standby was cut looks like one, with the notice
+switched off). A series is struck by `strikeSeries` (the same last look first): ONE cancel (`mayCancel`: no rest of a piece waits, `serEndsTx`: no outstanding statement ends a transaction, a script has no COMMIT, END or PREPARE as a word anywhere), and nothing is read to the end
+inside the strike: the results that the program may still get stay where they are. Whether the series can stay is known at the strike whatever the cancel connection will do (it can only make a usable series unusable), so when it cannot, the wait for the end of the cancel connection is `closeWaitMs(grace)` (a second at most), not the whole grace time. `usableAfter(kind, ..)` then says whether the series is read on by the program's own calls (`wall` and `deadline` hold the grace time; at its end `atLimit` closes the connection) or the connection is closed now as a lost series
+(`lose`: what came is parsed, the loss is placed at the first statement without an answer, `total` is never changed). `serParse` turns the 57014 that follows our cancel into a Timeout (a pipeline: the first one from the statement that was the first unanswered at the strike, `firstAt`, on; a batch and a script have one failure only, and their answers wait for
+the Sync or are one message). After our cancel went out a series says success for nothing that was unanswered at the strike (the same reason as for a single call): in a pipeline the server is often further than the client had read, so our cancel can hit a later statement than `firstAt`: EVERY 57014 of a statement from `firstAt` on is the `Timeout` (the server signals the process twice for one CancelRequest, so one request can stop two statements, with good ones between them); a statement from `firstAt` on that ends with a ReadyForQuery and no error before the first 57014 (`cancel.seen57` says it was read) or with no 57014 at all is a `Timeout` with `mayHaveRun` true and the text of a finished statement ("it may have taken effect"), at its place; behind the first 57014 a statement that ends without an error is what the server says: the second signal can have cut the wait of a standby for it, and then it is told as a success, it is committed on this server, and the server's warning is in `notice()` (a 57014 read before our cancel stays a server's). The place of the failure of a batch is its last statement, of a script the last statement that ended (`ends - 1`, 0 when none). A series that was told such a `Timeout` has `finish()` false (`cancel.finAfter`, beside `srv`), seen or not, so a `transaction()` whose block returns `finish()` rolls back; a `commit()` that the program calls itself after it has seen the failure stays allowed; a batch, whose Sync is answered without an error, and a script give the results of their single statements and end in a `Timeout` with `mayHaveRun` true (`finish()` is false; `kept` counts as for a flight that ended); the connection stays usable. An ErrorResponse goes as above. There is no resend for a series: a swallowed cancel ends in a closed connection at the end of the grace time.
+
+## The canceller
+
+`Pg.canceller()` is a plain value (`PgCancel`, cancel.clvr) for another task: the address of the server (noted at the login from `peerAddr`, so that a name that is looked up again cannot lead elsewhere), the process, the key
+(private: no string, no failure, no log has it) and five atomics that the connection shares with its copies and handles: `live` (1 from the login to the end of the session; `settle` stores 0 and clears the key), `running` (the number of the call whose flight is out, 0 for none: every call of the program that really starts has a number from a counter that the copies share (taken at the end of `guard()`, after every refusal, and at the ROLLBACK of `rollback()`: a refused call changes nothing); `noFlight()` takes it away only if it is the current copy's own call: a stale copy has the same number and leaves it alone), and `begun`, `ended`, `gave` for the requests of the handles. `cancel()` reads `running` FIRST (the call it is entered for), counts `begun`, and sends only if `running` still holds the same number; otherwise
+`ended + 1` and false, so that a flight that starts meanwhile finds the request under way; no flight or no session: `ended + 1`, nothing sent. Otherwise it sends the request (`cancelOn`, the same function as the time limit's cancel: 16 bytes, read to the
+end) and counts `ended` for a clean end or when no connection was made, and `gave` for any other end. Before every flight (`flight()`, `serStart0`) `cancelsQuiet` asks `cancelGate(begun, ended, gave)`: 0 go, 1 wait (a nap of 1 ms, bounded by
+the limit of the call: at the limit `lose(Timeout)`, nothing was sent), 2 close the connection (a request that was given up: whether it will still reach the server is not known). The next statement is therefore never hit by a request that
+began before it was out; a request that begins after is a request for it. What the cancelled call says is the server's own 57014; why, and what the other clients do, is in README.
+
+## Notices
+
+A notice (a NoticeResponse: `RAISE NOTICE`, a WARNING, "skipping") is no failure and changes no result, wherever it arrives: between the rows of a result, in a batch or a pipeline, while a rest of a piece waits,
+while logging in, while the connection is idle. `parse0`, `serParse` and the login keep it in a ring (`Notes`, notify.clvr) and read on; a notice longer than `maxMessage` is a message like any other and ends the
+call with `TooLarge`. The program reads them with `db.notice()` (the oldest first, null when there is none) and asks how many were dropped with `db.noticesLost()`.
+
+**Why a queue that the program reads.** Other clients give notices to the program in four ways. libpq calls a function that the program has set (`PQsetNoticeReceiver`, by default one that prints to stderr), and
+pgx does the same through `OnNotice` of its configuration: the function runs inside the library's read loop, so what it may do is limited (it must not use the connection) and an exception or a block in it is the
+library's problem. tokio-postgres hands them to the task that drives the connection, as messages of a stream that has to be polled, and what is not polled is dropped. JDBC collects them as a chain of warnings on the
+connection or the statement (`getWarnings`), which grows until the program clears it. This library has no callbacks inside its loops (every loop is bounded by the wall and by the limit of the call, and a function of
+the program in it would be outside both) and no task to poll; a queue that the program reads when it wants to is what fits, and, as in JDBC's chain and in the lists of some Python drivers, it needs a bound.
+
+**The bounds.** Count: 64 notices (`NOTICES_MAX`). Bytes: each message is cut at 8 KiB (`NOTICE_TEXT`), at a character (a cut inside one would make the text unreadable), the severity at 64 bytes and the SQLSTATE at 5 (the protocol's own length), so the queue holds at most 64 x (8,192 + 64 + 5) = 528,704 bytes of text, about 530 KB with the strings' own overhead. When
+the room is full the OLDEST notice is dropped (the newest say what is happening now), and it is counted. The program learns of it by `noticesLost()`: the number dropped since it last asked (asking sets it to 0).
+Severity is the server's own word (`V`, in English), or the localized one (`S`) when there is none; SQLSTATE and message follow. The tests: `tests/notices` (the bounds, the cut, rows, series with the cache off and on, a
+flood of 200,000 on a heap of 64 MiB, a notice over `maxMessage`, the login with a scripted server, the shapes with a large rest, also with the wall raised by `tests/serieswall.sh`).
+
+## Listen and notify
+
+`listen()`, `unlisten()` and `notify()` are ordinary calls (`guard()`, one flight, never cached): `LISTEN "name"` with the name as an identifier (`quoteIdent`: a double quote doubled), `SELECT pg_notify($1, $2)`. The name is checked before anything is
+sent (`channelOk`: 1 to 63 bytes, no zero byte: `Config`), and `listen()` is `Config` when the pooler announced transaction or statement mode (`poolTx`).
+
+A NotificationResponse is read like a notice, by every loop that parses (`parse` and `serParse`: between rows, between the results of a series, in the strike's last look, `takeAll` and `readUntil`, the grace time, behind a 57014, during `rollback()`); it changes nothing
+of the call that reads it (no `ends`, `rend`, `ready`, `kept`) and is kept in `Core.nots` (`noteNotification`): a queue of records in the order of arrival, each costing its channel and payload plus 64 bytes, at most 1 MiB (`notFits`, three laws).
+From the first one that does not fit, `dropping` is set and every later one is dropped and counted (`lost`), until `notification()` has given out the kept ones and reported the number (`notLoss`: `TooLarge`, `mayHaveRun` false): a notification that fits after a drop would
+be given out behind a gap that nobody has told of. `close()` with a loss not reported is false (`State`, in `shut`), also when the `LISTEN` was said by `exec()` and the notifications were never read (more than 1 MiB of them: `close()` and `pgWith()` then say `State`); kept ones that were not read, below that, do not count. A copy made by `share()` that `transaction()` closes loses what it had kept (`nots` is emptied when the copy is refused), and no number is told: the failure is `Closed`.
+
+`notification(ms)` (`waitNotification`) is the first call that waits without a flight and without a failure at its end. It goes through the claim rules of every call (`callStart`, `serOver`, `blocked`, `current`), takes no call number and does not set `running`, so a
+`PgCancel` finds nothing to cancel; a `timeoutOnce()` or `uncached()` said before it is used up, `ms` is its limit. Order: an unseen failure; a kept one (also with the connection closed: a stale copy is refused before, `current()`); the number missing; `Busy`; `State` (a transaction is live
+at the server, or the BEGIN of begin() failed; after begin() alone nothing was sent and it may wait); `Closed` with the SQLSTATE of the FATAL that ended the session (`nots.deadCode`); else the loop: `idleLook` (read and parse what has arrived), look at the queue, `waitFor` (the same wait as
+every other loop: `WAIT_WALL` lands the failure as `pause` does, `WAIT_LOST` is `Closed`), until the time is up. It lets go of the row that `one()` keeps (`letGoOfRow`) only when no result and no series is open: with one open the call touches nothing of it (not the row, not the buffer, not `affected`, not the failure state): it gives a kept notification, else the number that is missing, else says `Busy`. The channel and the payload are kept byte for byte (`lossless`: valid UTF-8 as it is, each invalid byte U+FFFD; `tame` is for texts that go into failures and logs). PostgreSQL never sends a channel or a payload that is no valid UTF-8 to a client with `client_encoding` UTF8: in a database with the encoding SQL_ASCII the server checks the text on its way out and ends the listening session with FATAL 22021 (one such `pg_notify` ends every listener of the channel; the client reports the FATAL, and a new login has to listen again). The replacement by U+FFFD is the client's own guard against a server that sends such bytes anyway, and against a message cut by the proxy; a surrogate, an overlong form and a lead byte without its followers are each replaced.
+
+| loop | where | bound | what ends it |
+|---|---|---|---|
+| the wait of `notification(ms)` | `waitNotification` | `ms` (capped at `MS_CAP`), and the wall of the loops: a turn that waited and made no progress is idle (`wallTurn`) | a kept notification, the time, a FATAL or the end of the stream (`idleLook`), the wall |
+| `notification(0)` | the same, no `waitFor` | one turn | it has no loop |
+| the parse of a NotificationResponse | `parse`, `serParse` | the bytes that are there | no loop of its own |
+
+## Speed against libpq: the table
+
+`tests/speed.sh` runs the same work with this client and with a small C program on libpq 17 in pipeline mode (binary parameters and results, every value decoded and checked); the statement is `SELECT v FROM kv WHERE k = $1` with random keys over 100,000 rows.
+The figures are the medians of 7 paired rounds of 2 s on ARM64, PostgreSQL 17 on the loopback interface; CPU is the user and system time of the client process with the CPU of a run that does no work taken off.
+
+| depth | calls | cache | statements/s ours | statements/s libpq | ratio | CPU us per statement ours | CPU us per statement libpq | ratio |
+|---|---|---|---|---|---|---|---|---|
+| 1 | batch | off | 29,023 | 29,755 | 0.98 | 8.46 | 7.71 | 1.1 |
+| 1 | batch | on | 35,653 | 36,990 | 0.97 | 8.48 | 7.58 | 1.1 |
+| 1 | pipeline | off | 28,992 | 29,606 | 0.98 | 8.48 | 7.63 | 1.1 |
+| 1 | pipeline | on | 36,064 | 37,176 | 0.97 | 8.47 | 7.51 | 1.1 |
+| 16 | batch | off | 111,208 | 115,512 | 0.96 | 1.14 | 0.85 | 1.3 |
+| 16 | batch | on | 258,744 | 279,624 | 0.93 | 0.91 | 0.63 | 1.4 |
+| 16 | pipeline | off | 77,112 | 80,000 | 0.97 | 4.10 | 3.50 | 1.1 |
+| 16 | pipeline | on | 159,032 | 160,448 | 0.99 | 2.61 | 2.25 | 1.1 |
+| 128 | batch | off | 142,144 | 143,424 | 0.99 | 0.56 | 0.36 | 1.5 |
+| 128 | batch | on | 404,992 | 455,424 | 0.89 | 0.50 | 0.26 | 2.0 |
+| 128 | pipeline | off | 79,296 | 77,593 | 1.02 | 4.00 | 3.72 | 1.1 |
+| 128 | pipeline | on | 180,928 | 181,120 | 0.99 | 2.41 | 2.04 | 1.2 |
+| 1000 | batch | off | 150,425 | 149,500 | 0.99 | 0.49 | 0.28 | 1.7 |
+| 1000 | batch | on | 496,252 | 531,500 | 0.93 | 0.46 | 0.22 | 2.1 |
+| 1000 | pipeline | off | 78,882 | 79,183 | 1.00 | 4.21 | 3.75 | 1.1 |
+| 1000 | pipeline | on | 179,231 | 177,500 | 1.01 | 2.49 | 2.15 | 1.2 |
+
+
+- At depth 128 and 1,000 in batches this client sends statements at 0.89 to 0.99 of the rate of libpq, and uses 1.5 to 2.1 times its CPU for each statement; the largest ratio is in the batches with the cache on, 2.1 times at depth 1,000. In pipelines and at depth 1 it uses 1.1 to 1.2 times the CPU and sends at 0.97 to 1.02 of its rate; in batches of 16, 1.3 to 1.4 times the CPU at 0.93 to 0.96.
+- This client has a time limit on every wait for the server, a bound on memory and `mayHaveRun`, which the C program has none of; the figures say what the checks cost on this machine, not what they are worth.
+- One machine without a network says little about yours. With a network between client and server the number of round trips decides at depth 128 and more: `tests/seriespieces.sh` counts them (a batch or a pipeline of 1,000 statements takes 2 turns through a proxy with 5 ms of delay in each direction).
+
+
+## Planted defects: what each rule has against it
+
+Each rule of the time limit, the handle, the cache and LISTEN has a test that was made to fail with a defect planted against it. One line each: what was planted, which suite is red.
+
+| the defect | red in |
+|---|---|
+| no last look at the limit; a result that arrives at the limit is lost | `cancel` (rows) |
+| a cancel is sent for a COMMIT, END, PREPARE or ROLLBACK that is out (single, batch, pipeline), or for a script with END or PREPARE as a word | `cancel`, `cancelser` |
+| a cancel is sent while a rest of a piece waits to go out | `cancel`, `cancelser` |
+| the grace time is not set, or counted twice, for a struck series; a series that can stay waits only a second; a series that cannot stay waits the whole grace time | `cancelser` |
+| a pipeline is struck like a single statement; the first unanswered statement is one too high; only the first 57014 is a Timeout; the marker of the first 57014 is left over for the next series | `cancelser` |
+| what a struck series finished without an error is told as success (statement, batch end, script end, a statement that had failed); `finish()` true after it; a flag left over for the next series | `cancelser`, `listen` (standby cases) |
+| the place of a script's failure is 0 | `cancelser` |
+| the end of the cancel connection is not clean and the connection is kept (single flight, series) | `cancelkill`, `cancelser` |
+| a cancel connection that was given up counts as not begun; the next flight does not wait for a request under way | `canceller` |
+| no call numbers; the request is sent to whichever call runs after a delay; `rollback()` takes no number; a refused call takes a number | `cancelrace`, `cancelgap`, `canceller`, `cancelmodel` |
+| a stale copy ends the flight of the live one, or gives out what it had kept; the socket of a copy is closed and the handle still sends | `canceller`, `listen` |
+| a struck block is called Open instead of Failed | `cancel`, `cancelmodel` |
+| the statement is sent again after the limit struck, after a late look, or after the server's own 57014; a 57014 at Bind forgets the entry or makes the next text a new one | `cancel` |
+| a DISCARD or DEALLOCATE that fails (single call, series, script) does not make the client forget its entries; the tag DEALLOCATE ALL does not | `cancel`, `notsleak` |
+| the cut of the time of a request is wrong | `obligations` (laws) |
+| the channel is not quoted; a loss of notifications is not reported; later ones are kept after a drop; one is dropped from the front; the closed session is said before the kept notifications; `notification(0)` waits | `listen` |
+| the queue of notifications grows for good while one is always left behind | `notsleak` |
+| `notification()` throws away an open result, changes the payload, does not use up `timeoutOnce()` and `uncached()`, keeps the row of `one()`, or says that something may have run | `listen`, `notsleak`, `cancelmodel` |
+| a DISCARD in a series is not noted | `notsleak` |
+
 ## What the library does not have
 
-No cancel (a time limit closes the connection), no notices as values, no LISTEN, no dates, times or
+No dates, times or
 arrays as values, no TLS or channel binding, no asynchronous API and no pool, no COPY (pgwire has none
 either). `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive

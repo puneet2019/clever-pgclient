@@ -1,7 +1,7 @@
 package pgclient
 
 import pgwire.{pgwire_put_startup, pgwire_put_sasl_initial, pgwire_put_sasl_response, isErr, MSG_AUTH,
-  MSG_ERROR, MSG_READY, MSG_PARAMETER, EV_KIND, EV_A, EV_B, EV_C, EV_AT, EV_LEN, AUTH_OK, AUTH_SASL,
+  MSG_ERROR, MSG_READY, MSG_PARAMETER, MSG_KEY, MSG_NOTICE, EV_KIND, EV_A, EV_B, EV_C, EV_AT, EV_LEN, AUTH_OK, AUTH_SASL,
   AUTH_SASL_CONTINUE, AUTH_SASL_FINAL}
 import sasl.{sasl_scram_init, sasl_scram_start, sasl_scram_server_first, sasl_scram_server_final,
   sasl_scram_verified, sasl_scram_wipe, SASL_ERR, SCRAM_MECH, SCRAM_GS2_N, SCRAM_RAW_PASSWORD}
@@ -163,6 +163,11 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
       core.open = false
       core.settle(net)
       return false
+    } else if (kind == MSG_KEY) {
+      // BackendKeyData: the process and the key that a cancel names. The key is always 4 bytes here: pgwire refuses any other length as malformed, so the login fails before this line
+      val kb = rowCopy(core.row, ev[EV_B], ev[EV_C])
+      core.keepKey(ev[EV_A], kb.loadBe32(0u64).toU64())
+      core.notePeer(net)
     } else if (kind == MSG_PARAMETER) {
       if (ev[EV_A] > 10u64 && rowIs(core.row, ev[EV_AT], 10u64, b"pgbouncer.")) {
         core.notePooler(
@@ -182,6 +187,11 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
         }
         utf8 = true
       }
+    } else if (kind == MSG_NOTICE) {
+      // a notice while logging in: kept like any other
+      val nb = rowTakeBuf(core.row)
+      core.noteNotice(nb, ev[EV_AT], ev[EV_LEN])
+      rowPutBuf(core.row, nb)
     } else if (kind == MSG_READY) {
       if (!utf8) {
         refuse(core, net, Fail.Protocol, "the server did not report client_encoding UTF8")

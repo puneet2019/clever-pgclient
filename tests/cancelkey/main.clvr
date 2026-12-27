@@ -1,0 +1,111 @@
+package pgclient
+
+// The process and the key of BackendKeyData are kept at the login (tests/cancelkey.sh builds this program into a copy of the package, which is how it reads what is internal): the process is the one that the server
+// says it is, the key was read (it is not shown, and nothing here prints it), two connections have two processes. Exits 1 if a check fails.
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// a scripted server (tests/notices/srv.pl) that says process 77 and key 0x89ABCDEF: the login keeps exactly these, the key as the key and the process as the process
+partial fun scripted(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(1u64))).plaintext().trust().timeout(5000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  val good = db.ok() && pgProcess(db) == 77u64 && pgKeyValue(db) == 0x89ABCDEFu64 && pgKeyKept(db)
+  val w = if (good) { "yes" } else { "WRONG no" }
+  out.println("cancelkey: a server that says process 77 and key 0x89ABCDEF: both kept, the key not taken for the process: $w")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+fun mk(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+
+// A call that the limit struck inside a transaction block, with a cancel connection that did not end cleanly (tests/cancel/srv.pl, resetfinishT: the flight finishes, the ReadyForQuery says T, the cancel connection is reset): the
+// connection is closed by strike() without lose(), and the server rolls the open transaction back. What the library says then: the call fails with a Timeout (the server finished the statement), status() is None, commit() and the
+// next call say Closed, transaction() is false with the Timeout, and the counters are right: nothing was kept (a statement in a block keeps nothing) and no transaction was ended by a flight (the connection took it away).
+partial fun block(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, args: &Args): U8 {
+  var bad = 0u64
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(1u64))).plaintext().trust().timeout(300u64).cancelGrace(800u64).statementCache(0u64)
+  var db = pgConnect(net, rng, clock, o.share(), b"")
+  db.begin()
+  val done = db.exec(net, clock, b"SELECT 1", params())
+  val e1 = db.err()
+  val c1 = !done && e1.kind == Fail.Timeout && e1.mayHaveRun && !db.alive() &&
+    db.status() == Tx.None && pgKept(db) == 0u64 && pgEnded(db) == 0u64
+  out.println("cancelkey block: begin(), a statement that the limit strikes, the cancel connection reset: ${e1.describe()}, alive ${db.alive()}, status None ${db.status() == Tx.None}, kept ${pgKept(db)}, ended ${pgEnded(db)}: ${mk(c1)}")
+  if (!c1) { bad = bad + 1u64 }
+  val cm = db.commit(net, clock)
+  val e2 = db.err()
+  val c2 = !cm && e2.kind == Fail.Closed && !e2.mayHaveRun
+  out.println("cancelkey block: commit() on it: ${e2.describe()}: ${mk(c2)}")
+  if (!c2) { bad = bad + 1u64 }
+  val nx = db.exec(net, clock, b"SELECT 2", params())
+  val e3 = db.err()
+  val c3 = !nx && e3.kind == Fail.Closed && !e3.mayHaveRun
+  out.println("cancelkey block: the next call: ${e3.describe()}: ${mk(c3)}")
+  if (!c3) { bad = bad + 1u64 }
+  db.close(net)
+  var t = pgConnect(net, rng, clock, o.share().port(num(args.bytes(2u64))), b"")
+  val r = t.transaction(net, clock) { tx, n, c ->
+      tx.exec(n, c, b"SELECT 1", params())
+    true
+  }
+  val e4 = t.err()
+  val c4 = !r && e4.kind == Fail.Timeout && !t.alive() && t.status() == Tx.None &&
+    pgKept(t) == 0u64 && pgEnded(t) == 0u64
+  out.println("cancelkey block: transaction() with such a statement: false, ${e4.describe()}, alive ${t.alive()}, kept ${pgKept(t)}, ended ${pgEnded(t)}: ${mk(c4)}")
+  if (!c4) { bad = bad + 1u64 }
+  t.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  if (args.bytes(0u64) == b"scripted") { return scripted(out, clock, rng, net, args) }
+  if (args.bytes(0u64) == b"block") { return block(out, clock, rng, net, args) }
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust()
+  var bad = 0u64
+  var a = pgConnect(net, rng, clock, o.share(), b"")
+  var b = pgConnect(net, rng, clock, o.share(), b"")
+  if (!a.ok() || !b.ok()) { out.println("WRONG no connection"); return 1u8 }
+  var said = 0i64
+  if (a.one(net, clock, b"SELECT pg_backend_pid()::int8", params())) { said = a.int8(0u64) }
+  val pid = pgProcess(a)
+  val good = pid.checkedI64() == said && said > 0i64
+  val w1 = if (good) { "same" } else { "WRONG" }
+  out.println("cancelkey: the process of the connection is $pid, the server says $said: $w1")
+  if (!good) { bad = bad + 1u64 }
+  val kept = pgKeyKept(a) && pgKeyKept(b)
+  val w2 = if (kept) { "yes" } else { "WRONG no" }
+  out.println("cancelkey: the key of both connections was read: $w2")
+  if (!kept) { bad = bad + 1u64 }
+  val two = pgProcess(a) != pgProcess(b)
+  val w3 = if (two) { "yes" } else { "WRONG no" }
+  out.println("cancelkey: two connections, two processes: $w3")
+  if (!two) { bad = bad + 1u64 }
+  a.close(net)
+  b.close(net)
+  // a session that is gone leaves no key behind
+  val gone = !pgKeyKept(a) && !pgKeyKept(b)
+  val w4 = if (gone) { "yes" } else { "WRONG no" }
+  out.println("cancelkey: after close() no key is kept: $w4")
+  if (!gone) { bad = bad + 1u64 }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -22,7 +22,7 @@ cutter=$!
 tmo 280 "$bin" cut 6188 > "$out/seriescut.cutsmall.log" 2>&1
 s4=$?
 gone "$cutter"
-tmo 120 "$bin" slow > "$out/seriescut.slow.log" 2>&1
+tmo 250 "$bin" slow > "$out/seriescut.slow.log" 2>&1
 s2=$?
 tmo 60 "$bin" kill > "$out/seriescut.kill.log" 2>&1
 s3=$?

@@ -1,0 +1,114 @@
+package pgclient
+
+// The race of the handle, exact by the NUMBER of the call (tests/cancelrace.sh builds this program into a copy of the package, as tests/cancelkey.sh does, because it reads what is internal): `cancelrace ROUNDS INTX TAG`.
+// ROUNDS rounds: A (CPU-bound, 1 to 6 ms) with a request of the handle from a task of its own at a moment that moves, and B (about 8 ms of CPU) right behind A, at once, while the request may still be under way. The request says the number of the
+// call that it was sent to (`cancelWithNo`), and B knows its own number (`pgCallNo`). A HIT is a B that was cancelled (57014) while no request with B's number was sent: nothing of a clock, a margin or an allowance. A B that was cancelled by a
+// request that was sent to B's own number was cancelled as the handle says. INTX 1: every round in a transaction block (A, the rollback, B). The port is RACEPORT (PgBouncer) or PGPORT.
+@limits(heap = 64 MiB)
+
+fun rcNum(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun rcOpts(p: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(p).plaintext().trust().timeout(20000u64).cancelGrace(2000u64).statementCache(0u64)
+
+fun rcSpin(clock: &mut Clock, us: U64) {
+  val t0 = clock.now()
+  for (k in 0u64 until 4000000000u64) {
+    if (clock.now() - t0 >= us * 1000u64) { break }
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val rounds = rcNum(args.bytes(0u64))
+  val inTx = rcNum(args.bytes(1u64)) == 1u64
+  val tag = args.bytes(2u64)
+  val tagS = String.fromUtf8(tag.toBuf()) ?: ""
+  val p = rcNum(args.env(b"RACEPORT") ?: (args.env(b"PGPORT") ?: b"5432"))
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  var db = pgConnect(mnet, rng, mclock, rcOpts(p), b"")
+  var hit = 0u64
+  var own = 0u64
+  var aCancelled = 0u64
+  var aSelf = 0u64
+  var sentN = 0u64
+  var other = 0u64
+  var wrongValue = 0u64
+  var closed = 0u64
+  var noNumber = 0u64
+  for (i in 0u64 until rounds) {
+    if (!db.alive()) {
+      db.err()
+      closed = closed + 1u64
+      db = pgConnect(mnet, rng, mclock, rcOpts(p), b"")
+    }
+    val pc = db.canceller()
+    val (cn, r1) = cur.split()
+    cur = r1
+    val (cc, r2) = curC.split()
+    curC = r2
+    val workA = 20000u64 + (i % 11u64) * 25000u64
+    val delay = (i * 37u64) % 8000u64
+    if (inTx) { db.begin() }
+    var okB = false
+    var noB = 0u64
+    val sentTo = Atomic<U64>(0u64)
+    scope {
+      var n1 = cn
+      var c1 = cc
+      val t = spawn {
+        rcSpin(c1, delay)
+        var sno = 0u64
+        val said = cancelWithNo(pc, n1, c1, 3000u64, sno)
+        sentTo.store(sno)
+        said
+      }
+      val sqlA = "SELECT count(*)::int8 FROM generate_series(1, $workA)"
+      val doneA = db.exec(mnet, mclock, sqlA.utf8, params())
+      val eA0 = db.err()
+      if (doneA) { aSelf = aSelf + 1u64 } else if (eA0.isCanceled()) { aCancelled = aCancelled + 1u64 } else { other = other + 1u64 }
+      // in a block a cancelled statement leaves the transaction failed: it is rolled back first (a call of its own, with its own number)
+      if (inTx && db.alive()) {
+        // rollback() is a call of its own with a number of its own: a request that was entered for A does not find the ROLLBACK under A's number
+        // exact in both directions: the number rises exactly when a transaction is live before rollback() (the request can have hit the BEGIN that went out with A: then nothing is open, rollback() sends nothing, is true and takes no number)
+        val live = pgTxLive(db)
+        val nBefore = pgCallNo(db)
+        db.rollback(mnet, mclock)
+        val rose = pgCallNo(db) > nBefore
+        if (rose != live) { noNumber = noNumber + 1u64 }
+      }
+      // B at once
+      db.timeoutOnce(20000u64)
+      okB = db.one(mnet, mclock, b"SELECT count(*)::int8 FROM generate_series(1, 400000)", params())
+      noB = pgCallNo(db)
+      if (t.await()) { sentN = sentN + 1u64 }
+    }
+    val eB = db.err()
+    if (okB) {
+      if (db.int8(0u64) != 400000i64) { wrongValue = wrongValue + 1u64 }
+    } else if (eB.isCanceled()) {
+      if (sentTo.load() == noB) { own = own + 1u64 } else { hit = hit + 1u64 }
+    } else {
+      other = other + 1u64
+    }
+  }
+  val good = hit == 0u64 && wrongValue == 0u64 && other == 0u64 && noNumber == 0u64
+  val verdict = if (good) { "ok" } else { "WRONG" }
+  out.println("cancelrace $tagS: $rounds rounds: A ended by itself $aSelf, cancelled $aCancelled; requests that reached the server $sentN; B hit by a request that was not for it $hit (cancelled by a request for its own number: $own), B wrong $wrongValue, other failures $other, connections renewed $closed, rollback() whose number did not follow the transaction $noNumber: $verdict")
+  db.close(mnet)
+  if (good) { 0u8 } else { 1u8 }
+}

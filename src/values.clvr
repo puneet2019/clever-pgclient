@@ -2,7 +2,7 @@ package pgclient
 
 // text() of the binary forms of uuid, date, timestamp, timestamptz and numeric: the server's own text, made from the binary
 // result that every column is asked for. Pure functions on the receive buffer; row.clvr calls them. A timestamptz is written in UTC,
-// as `+00` (the server writes it in the session's time zone: set TimeZone to UTC for the same text). docs/DESIGN.md "Values".
+// as `+00` (the server writes it in the session's time zone: set TimeZone to UTC for the same text). docs/DESIGN.md "Rows".
 
 internal const OID_UUID: U32 = 2950u32
 internal const OID_DATE: U32 = 1082u32

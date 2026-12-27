@@ -1,0 +1,202 @@
+package cancelkill
+
+// A call that the limit strikes, with both connections cut or reset (tests/cancelkill): `cancelkill cancel PORT` (the CancelRequest goes through the proxy of tests/kill/cut.pl, which does what the file CK_CTL says: cut after N bytes,
+// reset, late, held, reset behind the request) and `cancelkill main PORT FROM TO` (the first connection is cut after K bytes of the answer to the struck flight, K from FROM to TO). Kinds: an INSERT that cannot end by itself
+// (a statement that sleeps 20 s), a SELECT that sleeps, a pipeline, a batch, and a call in a block. Judged against the table with a second connection: a call that failed with a row found says mayHaveRun true, no call
+// says success, a usable connection answers with its own value and a closed one says Closed, and no session of the cases is left at work. Every line says ok or WRONG.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun mark(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+fun kindName(kind: U64): String =
+  if (kind == 0u64) { "exec" } else if (kind == 1u64) { "query" } else if (kind == 2u64) { "pipeline" } else if (kind == 3u64) { "batch" } else { "block" }
+
+// one case: the statement of `kind` with the id `id` through the proxy (the application name says which cut of the main connection: `x0` none, `gK`); true when the case was right. `ck` is the judge.
+partial fun oneCase(
+  out: &mut Out,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  net: &mut Net,
+  ck: &mut Pg,
+  port: U64,
+  cutPort: U64,
+  app: &String,
+  kind: U64,
+  id: I64,
+  tag: &String,
+  mustClose: Bool
+): Bool {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).plaintext().trust().timeout(3000u64).port(cutPort).cancelGrace(600u64).set(
+    b"application_name",
+    app.utf8
+  )
+  var db = pgConnect(net, rng, clock, o, b"")
+  if (!db.ok()) {
+    out.println("cancelkill $tag: WRONG no connection: ${db.err().describe()}")
+    return false
+  }
+  // the flight that arms the cutter of the main connection (bytes are counted from its answer)
+  db.exec(net, clock, b"SELECT 1 /*go*/", params())
+  db.err()
+  db.timeoutOnce(120u64)
+  val t0 = clock.now()
+  var r = false
+  val ins = b"INSERT INTO ck SELECT $1 FROM pg_sleep(20)"
+  if (kind == 0u64) {
+    r = db.exec(net, clock, ins, params().int8(id))
+  } else if (kind == 1u64) {
+    r = db.query(net, clock, b"SELECT pg_sleep(20)", params())
+    for (z in 0u64 until 10u64) {
+      if (!db.next(net, clock)) { break }
+    }
+    r = db.ok()
+  } else if (kind == 4u64) {
+    db.begin()
+    db.timeoutOnce(120u64)
+    r = db.exec(net, clock, ins, params().int8(id))
+  } else {
+    var q = queries()
+    q.add(ins, params().int8(id))
+    if (kind == 2u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+    var any = false
+    for (z in 0u64 until 4u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {}
+      if (db.endResult(net, clock)) { any = true }
+    }
+    r = db.finish(net, clock) && any
+  }
+  val took = (clock.now() - t0) / 1000000u64
+  val e = db.err()
+  val alive = db.alive()
+  // what the server says of this session now (the session of the case may still be running its sleep): the cases end it below
+  var next = true
+  var nextWhy = ""
+  var nextKind = true
+  if (alive) {
+    if (kind == 4u64) { db.rollback(net, clock) }
+    db.timeoutOnce(5000u64)
+    next = db.one(net, clock, b"SELECT $1::int8", params().int8(id)) && db.int8(0u64) == id
+    nextWhy = db.err().describe()
+  } else {
+    // a closed connection: the first call after a series says what the series owes, then every call says Closed
+    val first = db.exec(net, clock, b"SELECT 2", params())
+    db.err()
+    val second = db.exec(net, clock, b"SELECT 2", params())
+    nextKind = !first && !second && db.err().kind == Fail.Closed
+  }
+  db.close(net)
+  // the sessions of the cases are ended (a statement that sleeps 20 s is not left at work), then the table
+  ck.exec(
+    net,
+    clock,
+    b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+    params().text(app)
+  )
+  ck.one(net, clock, b"SELECT count(*) FROM ck WHERE id = $1", params().int8(id))
+  val there = ck.int8(0u64) > 0i64
+  var good = !r && e.failed() && (alive || e.kind != Fail.None) && next && nextKind
+  if (there && !e.mayHaveRun) { good = false }
+  // a cancel connection that was reset is not an orderly end: whether the request reached the server is not known, and a late one could hit the next statement, so the connection is closed
+  if (mustClose && alive) { good = false }
+  if (took > 3000u64 + 600u64 + 1500u64) { good = false }
+  if (!good) {
+    out.println("cancelkill $tag $app ${kindName(kind)}: WRONG r=$r ${e.describe()} mayHaveRun ${e.mayHaveRun} alive $alive next $next closed-ok $nextKind row $there took $took ms (the next call: $nextWhy)")
+  }
+  good
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  val cutPort = num(args.bytes(1u64))
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val labelB = args.bytes(4u64)
+  val label = String.fromUtf8(labelB.toBuf()) ?: ""
+  var ck = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(20000u64).port(port),
+    b""
+  )
+  var idBase = num(args.bytes(5u64)) * 100000u64
+  var n = 0u64
+  var wrong = 0u64
+  val lb = label.utf8
+  val mustClose = lb.len > 8 && lb[0] == 99u8 && lb[6] == 91u8 && (lb[7] == 114u8 || lb[7] == 101u8)
+  // the cutter takes a name `x` and digits as no cut; each client has its own, so that the cleanup of one does not end the cases of another
+  val appC = "x$cutPort"
+  if (mode == b"cancel") {
+    // the cancel connection is what the file says; the main connection is not cut
+    for (kind in 0u64 until 5u64) {
+      idBase = idBase + 1u64
+      val g =
+        oneCase(
+          out,
+          rng,
+          clock,
+          net,
+          ck,
+          port,
+          cutPort,
+          appC,
+          kind,
+          idBase.checkedI64(),
+          label,
+          mustClose
+        )
+      n = n + 1u64
+      if (!g) { wrong = wrong + 1u64 }
+    }
+  } else {
+    val from = num(args.bytes(2u64))
+    val to = num(args.bytes(3u64))
+    val step = if (num(args.bytes(6u64)) == 0u64) { 1u64 } else { num(args.bytes(6u64)) }
+    for (z in 0u64 until 1000u64) {
+      val k = from + z * step
+      if (k >= to) { break }
+      for (kind in 0u64 until 5u64) {
+        idBase = idBase + 1u64
+        val app = "g$k"
+        val g =
+          oneCase(
+            out,
+            rng,
+            clock,
+            net,
+            ck,
+            port,
+            cutPort,
+            app,
+            kind,
+            idBase.checkedI64(),
+            label,
+            mustClose
+          )
+        n = n + 1u64
+        if (!g) { wrong = wrong + 1u64 }
+      }
+    }
+  }
+  val verdict = mark(wrong == 0u64)
+  out.println("cancelkill $label: $n cases, wrong $wrong: $verdict")
+  ck.close(net)
+  if (wrong == 0u64) { 0u8 } else { 1u8 }
+}

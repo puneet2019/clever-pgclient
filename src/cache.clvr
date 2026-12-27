@@ -22,7 +22,9 @@ internal data Cache(val n: U64, val hmask: U64, val hashes: Buf<U64>, val keys: 
   // the text of the named Parses: `last` only rises and numbers each new text, `cur` is what ordinary named Parses carry (0: the original
   // text); ftext is the number in this flight's Parse, fprom: a repeat whose Bind (Describe for prepare) makes it `cur`, healNew: the next flight is
   // such a repeat, fchars: the characters of the SQL, to cap an error's position
-  val last: U64, val cur: U64, val ftext: U64, val fprom: Bool, val healNew: Bool, val fchars: U64)
+  val last: U64, val cur: U64, val ftext: U64, val fprom: Bool, val healNew: Bool, val fchars: U64,
+  // 0: none; 1: a statement that begins with DISCARD or DEALLOCATE is in the flight or series that is out; 2: an error was read while it was: it can have failed half way (the server drops the prepared statements first), so every entry is forgotten before the next call
+  val discards: U64)
 
 // What the repeat of a hit needs is dropped as soon as it cannot be asked for any more (BindComplete, ReadyForQuery, a lost connection)
 fun Cache.dropRepeat(&mut this) {
@@ -39,7 +41,7 @@ internal fun copyOf(b: &Bytes): Bytes {
 internal fun cacheNew(): Cache =
   Cache(0u64, 0xFFFF_FFFF_FFFF_FFFFu64, Buf<U64>(), Buf<Bytes>(), Buf<Bytes>(), Buf<U64>(), Buf<Bytes>(), Buf<Bool>(),
     0u64, 0u64, Buf<U64>(), 0u64, Buf<Bytes>(), Bytes(), 0u64, 0u64, Bytes(), Bytes(), 0u64, 0u64, 0u64, 0u64, 0u64,
-    false, false, false, false, Bytes(), params(), false, false, false, 0u64, false, false, Buf<Bytes>(), 0u64, 0u64, 0u64, 0u64, false, false, 0u64)
+    false, false, false, false, Bytes(), params(), false, false, false, 0u64, false, false, Buf<Bytes>(), 0u64, 0u64, 0u64, 0u64, false, false, 0u64, 0u64)
 
 // FNV-1a over the key: 64 bits, and the mask of the test seam (a forced collision)
 internal fun cacheHash(key: &Bytes, mask: U64): U64 {
@@ -104,6 +106,14 @@ fun Cache.dropAt(&mut this, i: U64) {
 }
 
 // the entry goes: its Close is owed to the server
+// every entry goes, each leaving its Close owed (a Close of a name that the server no longer has is no error); the Closes that were owed before stay owed
+fun Cache.forgetEvery(&mut this) {
+  for (z in 0u64 until 100000u64) {
+    if (this.keys.len == 0u64) { break }
+    this.forget(this.keys.len - 1u64)
+  }
+}
+
 // A pinned entry that goes (an error at Bind, the repeat, DISCARD ALL) leaves its key as a mark: the pin belongs to the key, and the
 // next use of it enters at once, pinned again. Only closePrepared() ends a mark.
 fun Cache.findMark(&this, key: &Bytes): U64 {

@@ -4,7 +4,7 @@
 # of 56: the line must match, or it stops), gives back to the tests whose sizes were raised their old sizes (every replacement must match, too), and runs the suites of the GROUP in the copy, one after the other (the
 # ports of a suite are its own, so a group runs in the lane of the suites it repeats):
 #   kill    serieskill (kind 7, the batch of 60, and its count of pieces; all kinds with --full), seriestx (the case of a batch that is led out after its first pieces)
-#   model   seriesmodel (series of up to 90 statements), seriesrq (a first answer of 12 MB while 59 requests of 30 KB go out), seriesrest (a rest that waits behind a piece)
+#   model   seriesmodel (series of up to 90 statements), seriesrq (a first answer of 12 MB while 59 requests of 30 KB go out), seriesrest (a rest that waits behind a piece), notices (series of 1,100 statements with a notice each), cancelser (the time limit strikes a series)
 #   kept    serieskept (the cases over the window, and the cuts behind every message of the short series)
 #   k2      seriesk2 (1 to 166 statements)
 #   parts   the unit checks of tests/parts (not in a lane: the plants of SMALL_PLANT are shown red here)
@@ -56,7 +56,14 @@ run() { # SUITE: the suite of tests/run.sh in the copy (SMALL_ONLY=NAME: that on
   local log="$D/$1.log" rc=0
   bash tests/run.sh --suite "$1" > "$log" 2>&1 || rc=$?
   grep -a "^   series\|^   WRONG\|^FAIL\|^[A-Za-z]" "$log" | grep -av "^==\|^built" | cut -c1-220 | head -${SMALL_LINES:-14} | sed "s/^   /   seriessmall $group: /"
-  if [[ $rc != 0 ]]; then echo "   seriessmall $group: $1 is RED (rc $rc)"; bad=1; fi
+  if [[ $rc != 0 ]]; then
+    echo "   seriessmall $group: $1 is RED (rc $rc)"
+    # every line of the nested suite that says WRONG or FAIL (the filter above shows the first lines only), and its logs are kept in the package's out/red as those of any red suite
+    grep -aE 'WRONG|FAIL' "$log" | head -40 | cut -c1-260 | sed "s/^   /   seriessmall $group: /"
+    keep="$here/out/red/small-$group-$1.$$"
+    mkdir -p "$keep" 2> /dev/null && cp "$log" "$keep/" 2> /dev/null && { cp -r out/red/. "$keep/" 2> /dev/null || true; cp -r out/test/*.log "$keep/" 2> /dev/null || true; echo "   seriessmall $group: the logs of $1 are kept in $keep"; }
+    bad=1
+  fi
 }
 case $group in
   kill)
@@ -66,7 +73,9 @@ case $group in
   model)
     run seriesmodel
     run seriesrq
-    run seriesrest ;;
+    run seriesrest
+    run notices
+    run cancelser ;;
   kept) run serieskept ;;
   k2) run seriesk2 ;;
   parts) run parts ;;

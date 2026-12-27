@@ -1,6 +1,6 @@
 package pgclient
 
-// Failures (docs/DESIGN.md "Failures"): what went wrong as a value of its own, with the
+// Failures (docs/DESIGN.md "Failures and state"): what went wrong as a value of its own, with the
 // SQLSTATE and the text of the server's ErrorResponse when there was one. Nothing here holds the
 // password, and no message of ours holds a value of a parameter; the server's own message can
 // quote one (class 22), which describe() leaves out.
@@ -39,6 +39,8 @@ internal fun failed(kind: Fail, why: &String, ran: Bool): PgError {
 }
 fun PgError.failed(&this): Bool = this.kind != Fail.None
 fun PgError.isUniqueViolation(&this): Bool = this.sqlstate == "23505"
+// 57014: the statement was cancelled (by a PgCancel, by the time limit's cancel, or by the session's statement_timeout: the server's own word for all three)
+fun PgError.isCanceled(&this): Bool = this.sqlstate == "57014"
 // 40001 or 40P01: the transaction can be run again from its start
 // and only when the statement cannot have run: a COMMIT that may have been taken is never run again
 fun PgError.isRetryable(&this): Bool =

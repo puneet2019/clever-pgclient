@@ -19,7 +19,13 @@ sub cutlog { return unless $ENV{CUT_LOG}; my ($w,$p)=@_; open(my $f,'>>',$ENV{CU
 sub wr { my($s,$d)=@_; my $o=0; while($o<length $d){ my $w=syswrite($s,$d,length($d)-$o,$o); return 0 unless defined $w; $o+=$w } 1 }
 while(1){ my $c=$L->accept or next; if(fork){ close $c; next } close $L;
   my $s=IO::Socket::INET->new(PeerAddr=>'127.0.0.1',PeerPort=>$dp) or exit; for($c,$s){ setsockopt($_,6,1,1) }
-  my $in=''; sysread($c,$in,65536); my($m,$k)=$in=~/application_name\0(.)(\d+)\0/; $m='-' if $ENV{CUT_NEVER}; wr($s,$in); my $pid=0; my $lg='';
+  my $in=''; sysread($c,$in,65536);
+  # a CancelRequest (the first eight bytes say so): what the proxy does with it is in the file CK_CTL, read now: `-` passes it on and waits for the server to close; cN: the first N bytes only, then both sides closed; rN: the first N bytes, then the client's side is RESET;
+  # eN: all of it, then the client's side is reset when the server closes; dN: N milliseconds late; h: all of it, and the connection is held open for good (the server closes its side, nothing is passed back)
+  if(length($in)>=8 && unpack('N',substr($in,4,4))==80877102){ my $ctl=''; if($ENV{CK_CTL} && open(my $cf,'<',$ENV{CK_CTL})){ $ctl=<$cf>; $ctl='' unless defined $ctl; close $cf } chomp $ctl; my($cm,$cn)=$ctl=~/^(\D?)(\d*)$/; $cm='-' unless defined $cm && length $cm; $cn=0 unless length($cn//'');
+    if($cm eq 'c'){ wr($s,substr($in,0,$cn)); exit } if($cm eq 'r'){ wr($s,substr($in,0,$cn)); setsockopt($c,SOL_SOCKET,SO_LINGER,pack('ii',1,0)); exit }
+    sleep($cn/1000) if $cm eq 'd'; wr($s,$in); my $b; if($cm eq 'h'){ sysread($s,$b,65536); sleep 3600; exit } sysread($s,$b,65536); if($cm eq 'e'){ setsockopt($c,SOL_SOCKET,SO_LINGER,pack('ii',1,0)) } exit }
+  my($m,$k)=$in=~/application_name\0(.)(\d+)\0/; $m='-' if $ENV{CUT_NEVER}; wr($s,$in); my $pid=0; my $lg='';
   while($lg!~/Z\x00\x00\x00\x05I$/){ my $b; sysread($s,$b,65536) or exit; $lg.=$b; wr($c,$b) } $pid=unpack('N',$1) if $lg=~/K\0\0\0\x0c(....)/s;
   my $sel=IO::Select->new($c,$s); my ($pb,$pn)=('',0); my($up,$down)=(0,0); my $skip=0; my $t0; my ($ab,$bb,$am,$bm)=('','',0,0); my $go=0; my $msk=0; my $armed=($m eq 'g')?0:1;
   while(1){ my $to; if($m eq 'n'&&$t0){ $to=$t0+$k*0.0002-time; if($to<=0){ kill 'TERM',$pid; $m='-'; next } }

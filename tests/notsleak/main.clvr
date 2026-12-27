@@ -1,0 +1,230 @@
+package pgclient
+
+// The queue of notifications does not grow for good (tests/notsleak.sh builds this program into a copy of the package, because it reads the length of the queue): 200,000 notifications, a thousand to a call, each call
+// followed by reading all but one: one is always left behind, so the queue is never empty. Its length (the places in front that were emptied included) stays small, and what is given out is in order.
+@limits(heap = 64 MiB)
+
+fun nlNum(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+partial fun queueLen(
+  out: &mut Out,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val port = nlNum(args.env(b"PGPORT") ?: b"5432")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64),
+    b""
+  )
+  db.listen(net, clock, "lk")
+  var want = 1u64
+  var wrong = 0u64
+  var longest = 0u64
+  for (call in 0u64 until 200u64) {
+    val lo = call * 1000u64 + 1u64
+    val hi = lo + 999u64
+    val sql = "SELECT pg_notify('lk', g::text) FROM generate_series($lo, $hi) g"
+    db.exec(net, clock, sql.utf8, params())
+    // all but one are read; the one behind stays for the next call (the first call has none behind: it reads 999)
+    val take = if (call == 0u64) { 999u64 } else { 1000u64 }
+    for (z in 0u64 until take) {
+      val k = db.notification(net, clock, 0u64)
+      if (k == null) {
+        wrong = wrong + 1u64
+      } else {
+        if (nlNum(k.payload.utf8) != want) { wrong = wrong + 1u64 }
+        want = want + 1u64
+      }
+      if (pgNotsLen(db) > longest) { longest = pgNotsLen(db) }
+    }
+  }
+  val good = wrong == 0u64 && longest < 4096u64 && want == 200000u64
+  val verdict = if (good) { "ok" } else { "WRONG" }
+  out.println("notsleak: 200000 notifications with one always left behind: $want given out first-in first-out (out of order $wrong), the longest the queue was $longest places: $verdict")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// the row of one() is let go by notification() when nothing is open, and uncached() and timeoutOnce() said before it are used up by it
+partial fun holdCase(
+  out: &mut Out,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val port = nlNum(args.env(b"PGPORT") ?: b"5432")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(16u64),
+    b""
+  )
+  db.listen(net, clock, "hd")
+  db.notify(net, clock, "hd", "k")
+  db.one(net, clock, b"SELECT repeat('x', 3000000)", params())
+  val held = pgHold(db)
+  val k = db.notification(net, clock, 0u64)
+  val gone = !pgHold(db)
+  db.one(net, clock, b"SELECT repeat('x', 3000000)", params())
+  val held2 = pgHold(db)
+  val k2 = db.notification(net, clock, 0u64)
+  val gone2 = !pgHold(db)
+  db.uncached()
+  db.timeoutOnce(50u64)
+  val k3 = db.notification(net, clock, 0u64)
+  val used = !pgCallUnc(db) && pgCallOnce(db) == 0u64
+  val good = held && k != null && gone && held2 && k2 == null && gone2 && k3 == null && used
+  val verdict = if (good) { "ok" } else { "WRONG" }
+  out.println("notsleak hold: the row of one() is held ($held), let go by notification() that gives a kept one ($gone) and by one that gives nothing ($gone2); uncached() and timeoutOnce() are used up by it ($used): $verdict")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// a DISCARD or DEALLOCATE in a flight, a series or a script is noted (the forget of every entry follows an error)
+partial fun discardCase(
+  out: &mut Out,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val port = nlNum(args.env(b"PGPORT") ?: b"5432")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(16u64),
+    b""
+  )
+  db.exec(net, clock, b"SELECT 1", params())
+  val n0 = pgDiscards(db)
+  var q = queries()
+  q.add(b"SELECT 1", params())
+  q.add(b"DISCARD ALL", params())
+  db.pipeline(net, clock, q)
+  val n1 = pgDiscards(db)
+  db.finish(net, clock)
+  db.err()
+  var q2 = queries()
+  q2.add(b"SELECT 1", params())
+  q2.add(b"DEALLOCATE ALL", params())
+  db.batch(net, clock, q2)
+  val n2 = pgDiscards(db)
+  db.finish(net, clock)
+  db.err()
+  db.script(net, clock, b"DISCARD ALL")
+  val n3 = pgDiscards(db)
+  db.finish(net, clock)
+  db.err()
+  db.exec(net, clock, b"DISCARD ALL", params())
+  val n4 = pgDiscards(db)
+  db.exec(net, clock, b"SELECT 1", params())
+  val n5 = pgDiscards(db)
+  val good = n0 == 0u64 && n1 == 1u64 && n2 == 1u64 && n3 == 1u64 && n4 == 1u64 && n5 == 0u64
+  val verdict = if (good) { "ok" } else { "WRONG" }
+  out.println("notsleak discard: a DISCARD is noted in a pipeline ($n1), a batch ($n2), a script ($n3) and a single call ($n4), and no longer by the next call ($n5, before: $n0): $verdict")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// lossless() against a decoder made of String.fromUtf8 alone: the shortest valid character at each place, U+FFFD for a byte where none begins (a surrogate, an overlong form, a lead byte without its followers). Every string of one to three
+// bytes over an alphabet of the edges of UTF-8, and 60,000 random strings cut at random places
+fun llRef(b: &Bytes): Bytes {
+  var t = Bytes()
+  var i = 0u64
+  for (k in 0u64 until b.len) {
+    if (i >= b.len) { break }
+    var l = 0u64
+    for (n in 1u64 until 5u64) {
+      if (l == 0u64 && i + n <= b.len) {
+        if (String.fromUtf8(b.sub(i, n).toBuf()) != null) { l = n }
+      }
+    }
+    if (l == 0u64) {
+      t.push(239u8)
+      t.push(191u8)
+      t.push(189u8)
+      i = i + 1u64
+    } else {
+      for (j in 0u64 until l) { t.push(b[i + j]) }
+      i = i + l
+    }
+  }
+  t
+}
+
+fun llPick(s: &mut U64, n: U64): U64 {
+  s = s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (s >> 33u64) % n
+}
+
+fun llSame(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+partial fun losslessCase(out: &mut Out): U8 {
+  val al =
+    b"\x00\x41\x7f\x80\x8f\x90\x9f\xa0\xbf\xc0\xc1\xc2\xdf\xe0\xe1\xec\xed\xee\xef\xf0\xf1\xf3\xf4\xf5\xff"
+  var bad = 0u64
+  var n = 0u64
+  var tot = 1u64
+  for (len in 1u64 until 4u64) {
+    tot = tot * al.len
+    for (x in 0u64 until tot) {
+      var b = Bytes()
+      var y = x
+      for (j in 0u64 until len) {
+        b.push(al[y % al.len])
+        y = y / al.len
+      }
+      n = n + 1u64
+      if (!llSame(lossless(b, 0u64, b.len).utf8, llRef(b))) { bad = bad + 1u64 }
+    }
+  }
+  var s = 77u64
+  for (r in 0u64 until 60000u64) {
+    var b = Bytes()
+    val m = llPick(s, 40u64)
+    for (j in 0u64 until m + 8u64) {
+      b.push(if (llPick(s, 3u64) == 0u64) { llPick(s, 256u64).truncU8() } else { al[llPick(
+        s,
+        al.len
+      )] })
+    }
+    val at = llPick(s, 5u64)
+    val l = llPick(s, b.len - at + 1u64)
+    n = n + 1u64
+    if (!llSame(lossless(b, at, l).utf8, llRef(b.sub(at, l).toBuf()))) { bad = bad + 1u64 }
+  }
+  val verdict = if (bad == 0u64) { "ok" } else { "WRONG" }
+  out.println("notsleak lossless: $n byte strings (every one of 1 to 3 bytes over the edges of UTF-8, and random ones), wrong $bad: $verdict")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  if (mode == b"lossless") { return losslessCase(out) }
+  if (mode == b"hold") { return holdCase(out, rng, clock, net, args) }
+  if (mode == b"discard") { return discardCase(out, rng, clock, net, args) }
+  queueLen(out, rng, clock, net, args)
+}

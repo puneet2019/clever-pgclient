@@ -1,0 +1,9 @@
+[package]
+name = "notices"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "notices"
+entry = "main.clvr"

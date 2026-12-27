@@ -1,0 +1,410 @@
+package pgclient
+
+import pgwire.*
+
+// The time limit strikes a single flight (docs/DESIGN.md "The cancel"). Where the limit ends a call (`expired`, `pause`), `strike` decides: receive what is there and parse it, then count (is the flight over? may a cancel
+// go out?), send the cancel on a connection of its own, read the first connection to its end for at most the grace time, and give the outcome of `cancelOutcome` (rules.clvr). One call: the strike, the cancel and the reading
+// to the end happen inside it, and the flight is over when it returns.
+//
+// A SERIES (batch, pipeline, script) is struck by `strikeSeries` below: one cancel, no reading to the end here (the program's own calls read the results; nothing that it may still get is parsed in this file).
+
+// what the limit came to: the flight is over or the connection is lost (the caller lands what is held and settles), or the last look brought bytes (the caller parses them in its own loop, as always)
+internal const STRIKE_ENDED: U64 = 0u64
+internal const STRIKE_GOON: U64 = 1u64
+
+// the first pause before the cancel is sent again (50 ms), then doubled: 100, 200, 400 ..
+internal const RESEND_FIRST_MS: U64 = 50u64
+
+// what takeAll came to: the connection ended (lose() has said so), the socket was empty (a receive said netAgain), or the turns were used up with bytes perhaps still there
+internal const TA_LOST: U64 = 0u64
+internal const TA_AGAIN: U64 = 1u64
+internal const TA_MORE: U64 = 2u64
+
+// Parses what is in the buffer and receives what is in the socket without waiting, until nothing more comes or the flight is over; the rows are let go (once strike() has begun the grace time reads to the end and gives nothing out:
+// the call never says success then). A receive is made only when the buffer holds no row to drop (n == 0): rows are parsed on first, so that the ErrorResponse and the ReadyForQuery behind 64 rows or 2,000 are found without a wait.
+// 256 turns at most, so that the clock is looked at often, also against a server that sends without end: TA_MORE then (the caller looks at the time and comes back; it waits only after TA_AGAIN).
+fun Core.takeAll(&mut this, net: &mut Net): U64 {
+  for (k in 0u64 until 256u64) {
+    if (!this.open || this.dead) { return TA_AGAIN }
+    this.hold = false
+    this.n = 0u64
+    this.i = 0u64
+    this.parse(ROWS_MAX)
+    if (!this.open || this.dead) { return TA_AGAIN }
+    if (this.n == 0u64) {
+      val g = this.recvSome(net)
+      if (g == netAgain) { return TA_AGAIN }
+      if (g == NOROOM) {
+        this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+        return TA_LOST
+      }
+      if (g == 0u64 || g == fsFail) {
+        this.lose(net, Fail.Closed, "the connection ended")
+        return TA_LOST
+      }
+    }
+  }
+  TA_MORE
+}
+
+// Reads the flight to its end for as long as `limitAt` (nanoseconds of the clock) allows: false when the wall fired or the wait failed (the connection is gone). It waits for the socket only after a receive said that it is empty.
+fun Core.readUntil(&mut this, net: &mut Net, clock: &mut Clock, limitAt: U64): Bool {
+  for (k in 0u64 until FOREVER) {
+    val ta = this.takeAll(net)
+    if (ta == TA_LOST) { return false }
+    if (!this.open || this.dead) { return true }
+    val t = clock.now()
+    if (t >= limitAt) { return true }
+    if (ta == TA_AGAIN) {
+      val w = this.waitFor(net, clock, 1u64, limitAt - t)
+      if (w == WAIT_WALL) {
+        this.land()
+        this.settle(net)
+        return false
+      }
+      if (w == WAIT_LOST) {
+        this.lose(net, Fail.Closed, "waiting for the connection failed")
+        return false
+      }
+    }
+  }
+  false
+}
+
+// The address of the first connection ("1.2.3.4:5", "[::1]:5"): the host as text and the port; "" and 0 when it cannot be had.
+internal fun peerHost(net: &mut Net, h: U64): String {
+  var pa = Bytes.zeros(64u64)
+  val pn = net.peerAddr(h, pa)
+  if (pn == 0u64 || pn >= 64u64) { return "" }
+  var colon = pn
+  for (i in 0u64 until pn) { if (pa[i] == 58u8) { colon = i } }
+  if (colon >= pn) { return "" }
+  var from = 0u64
+  var to = colon
+  if (colon > 0u64 && pa[0u64] == 91u8) { from = 1u64 }
+  if (to > from && pa[to - 1u64] == 93u8) { to = to - 1u64 }
+  var hb = Buf<U8>()
+  for (i in from until to) { hb.push(pa[i]) }
+  String.fromUtf8(hb) ?: ""
+}
+internal fun peerPort(net: &mut Net, h: U64): U64 {
+  var pa = Bytes.zeros(64u64)
+  val pn = net.peerAddr(h, pa)
+  if (pn == 0u64 || pn >= 64u64) { return 0u64 }
+  var colon = pn
+  for (i in 0u64 until pn) { if (pa[i] == 58u8) { colon = i } }
+  if (colon >= pn) { return 0u64 }
+  var port = 0u64
+  for (i in colon + 1u64 until pn) {
+    if (pa[i] >= 48u8 && pa[i] <= 57u8 && port < 100000u64) { port = port * 10u64 + (pa[i] - 48u8).toU64() }
+  }
+  port
+}
+
+// One cancel request on a connection of its own, to the address the first connection has: connected, the 16 bytes sent whole, then read to the END. CR_CLEAN only for an orderly end (the server read the request and
+// closed) after everything was sent; a reset, a time that ran out (`limitAt`, never past the grace time) or an error is CR_UNCLEAN, and a connection that could not be made CR_NONE. Its handle and poller are closed on every path.
+// It loops at most NO_PROGRESS_MAX turns: each turn sends, receives, or waits for a time that ends at `limitAt`. Both the library's own cancel at the time limit and `PgCancel.cancel` use it.
+fun Core.cancelRun(&mut this, net: &mut Net, clock: &mut Clock, limitAt: U64): U64 {
+  if (this.cancel.port == 0u64) { return CR_NONE }
+  cancelOn(
+    net,
+    clock,
+    hostBytes(this.cancel.host, this.cancel.hostLen),
+    this.cancel.port,
+    this.cancel.pid,
+    this.cancel.key,
+    limitAt
+  )
+}
+
+internal fun cancelOn(
+  net: &mut Net,
+  clock: &mut Clock,
+  host: &Bytes,
+  port: U64,
+  pid: U64,
+  keyv: U64,
+  limitAt: U64
+): U64 {
+  var key = Bytes()
+  key.pushBe32(keyv.truncU32())
+  var req = Bytes.zeros(32u64)
+  val n = pgwire_put_cancel(req, 0u64, pid, key)
+  if (isErr(n)) { return CR_NONE }
+  val t0 = clock.now()
+  if (t0 >= limitAt) { return CR_NONE }
+  val ms0 = waitMs(limitAt - t0)
+  val h2 = net.connectTimeout(host, port, if (ms0 > MS_CAP) { MS_CAP } else { ms0 })
+  if (h2 == 0u64) { return CR_NONE }
+  // nothing has left yet: no poller, a first send that failed, or no time left for it is CR_NONE; from the first byte on, an end that is not orderly is CR_UNCLEAN
+  var res = CR_NONE
+  val p2 = net.poller()
+  if (p2 != 0u64 && net.watch(p2, h2, 2u64) != fsFail) {
+    var at = 0u64
+    var sending = true
+    var rb = Bytes.zeros(64u64)
+    var evs: Array<U8, 16> = [0; 16]
+    for (k in 0u64 until NO_PROGRESS_MAX) {
+      val t = clock.now()
+      if (t >= limitAt) { break }
+      if (sending) {
+        val r = net.send(h2, req.sub(at, n - at))
+        if (r == netAgain) {
+          net.wait(p2, evs, waitMs(limitAt - t))
+        } else if (r == 0u64 || r == fsFail) {
+          break
+        } else {
+          at = at + r
+          res = CR_UNCLEAN
+          if (at >= n) {
+            sending = false
+            net.watch(p2, h2, 1u64)
+          }
+        }
+      } else {
+        val r = net.recv(h2, rb.sub(0u64, 64u64))
+        if (r == netAgain) {
+          net.wait(p2, evs, waitMs(limitAt - t))
+        } else if (r == 0u64) {
+          res = CR_CLEAN
+          break
+        } else if (r == fsFail) {
+          break
+        }
+      }
+    }
+  }
+  if (p2 != 0u64) { net.close(p2) }
+  net.close(h2)
+  res
+}
+
+// The time limit is reached (called by expired and pause, which know the time is up). The LAST LOOK, one for each flight (`cancel.looked`, cleared by flight()): a receive without waiting, nothing parsed here: if bytes came, the caller's own
+// loop parses them as always (rows the program may still get are never parsed in this file), and the limit is looked at again when it asks for more. Nothing came, or the look is used up: strike(). With no grace time, in a series, in a
+// login, with no flight open or a flight that is still being sent: no look, the connection is closed as it always was. A result that never ends is still cut: the look is one.
+fun Core.atLimit(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  this.cancel.got = false
+  // a series is struck only while it runs and no rest of a piece waits; a grace time that is used up (the series was struck already) closes the connection as it always was
+  val serBad =
+    this.serOpen() && (this.ser.phase != PH_RUN || this.ser.restN > 0u64 || this.cancel.serSent)
+  val oneBad = !this.serOpen() && this.pushed < this.flight
+  if (this.cancel.grace == 0u64 || serBad || oneBad || this.logging || !this.open || this.dead || this.h == 0u64) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  if (!this.cancel.looked) {
+    this.cancel.looked = true
+    val r = this.recvSome(net)
+    if (r == 0u64 || r == fsFail) {
+      this.lose(net, Fail.Closed, "the connection ended")
+      return STRIKE_ENDED
+    }
+    if (r == NOROOM) {
+      this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+      return STRIKE_ENDED
+    }
+    if (r != netAgain) {
+      this.cancel.got = true
+      return STRIKE_GOON
+    }
+  }
+  if (this.serOpen()) { return this.strikeSeries(net, clock) }
+  this.strike(net, clock)
+}
+
+// The limit has struck a flight and the last look brought nothing (or was used up): the call NEVER says success from here on (rule 2): a ReadyForQuery without an ErrorResponse is OUT_FINISHED, whether a cancel was sent or not.
+// STRIKE_ENDED always: the flight is over or the connection is lost, and the caller lands the failure that is held and settles.
+fun Core.strike(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  // a 57014 that was held before the strike is the server's own (statement_timeout, a cancel of a PgCancel): ours is the one that comes after a cancel of ours was sent, whichever way the strike ends
+  val before = this.held57014()
+  this.cancel.sentNow = false
+  val r = this.strike0(net, clock)
+  if (ourCancelIsTimeout(this.cancel.sentNow, before, this.held57014())) { this.turnToTimeout() }
+  r
+}
+
+// Is an ErrorResponse 57014 held, where the parser put it: in `pend`, or in `failure` (a float that the server took as text is the client's failure first, and the server's error replaces it with the client's hint)?
+fun Core.held57014(&this): Bool =
+  (this.pend.kind == Fail.Server && this.pend.sqlstate == "57014") ||
+  (this.pend.kind == Fail.None && this.failure.kind == Fail.Server && this.failure.sqlstate == "57014")
+
+// Was an ErrorResponse read in this flight? (a call with one is never OUT_FINISHED)
+fun Core.errorRead(&this): Bool = this.pend.kind != Fail.None || this.failure.kind == Fail.Server
+
+// The kind of the one 57014 that came after our cancel: Timeout, the message begins with the time limit and keeps the server's words; sqlstate and mayHaveRun stay.
+fun Core.turnToTimeout(&mut this) {
+  if (this.pend.kind == Fail.Server) {
+    var e = this.pend.share()
+    val m = e.message.share()
+    e.kind = Fail.Timeout
+    e.message = "the time limit struck and the query was cancelled: $m"
+    this.pend = e
+  } else if (this.pend.kind == Fail.None && this.failure.kind == Fail.Server) {
+    var e = this.failure.share()
+    val m = e.message.share()
+    e.kind = Fail.Timeout
+    e.message = "the time limit struck and the query was cancelled: $m"
+    this.failure = e
+  }
+}
+
+fun Core.strike0(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  val endsTx = this.isCommit || this.endsText
+  val may = mayCancel(
+    this.cancel.grace,
+    this.cancel.known,
+    this.open,
+    restWaiting(this.pushed, this.flight, 0u64),
+    endsTx,
+    this.logging,
+    this.turns.load() == this.turn
+  )
+  if (!may) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
+  this.cache.rOk = false
+  this.hold = false
+  this.n = 0u64
+  this.i = 0u64
+  val gd = clock.now() + this.cancel.grace * NS_PER_MS
+  var sent = false
+  var clean = true
+  var more = true
+  var pauseMs = RESEND_FIRST_MS
+  // only the time ends the loop (the pauses are 1.6 s at most and cancelGrace is 600 s at most: 20,000 rounds cannot be reached)
+  for (round in 0u64 until 20000u64) {
+    // receive and parse before each cancel: the answer may be here, and nothing is sent after a message that says the flight is ending
+    if (this.takeAll(net) == TA_LOST) { return STRIKE_ENDED }
+    if (this.dead || !this.open) { break }
+    var limitAt = gd
+    if (this.pend.kind == Fail.None && clean && more) {
+      if (clock.now() >= gd) { break }
+      val c = this.cancelRun(net, clock, gd)
+      if (c == CR_NONE && !sent) { break }
+      if (c != CR_NONE) {
+        sent = true
+        this.cancel.sentNow = true
+      }
+      if (c == CR_NONE) {
+        // a cancel that is sent again and finds no connection: the first one ended cleanly, so the flight is read on until the grace time is over, and nothing more is sent
+        more = false
+      } else if (c != CR_CLEAN) {
+        // not an orderly end: nothing is sent again, the flight is read to its end for what the grace time has left, and the connection is closed behind it
+        clean = false
+      } else {
+        val t = clock.now()
+        if (t + pauseMs * NS_PER_MS < gd) { limitAt = t + pauseMs * NS_PER_MS }
+        if (pauseMs < 1600u64) { pauseMs = pauseMs * 2u64 }
+      }
+    }
+    if (!this.readUntil(net, clock, limitAt)) { return STRIKE_ENDED }
+    if (this.dead || !this.open || clock.now() >= gd) { break }
+  }
+  if (this.dead) { return STRIKE_ENDED }
+  val ready = !this.open
+  if (!ready) {
+    // no ReadyForQuery within the grace time (or the cancel could not be sent, or did not end cleanly): no proof, the connection is closed, mayHaveRun by the state of the flight
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  val out = cancelOutcome(
+    sent,
+    false,
+    true,
+    this.errorRead(),
+    this.held57014()
+  )
+  if (out == OUT_FINISHED) {
+    this.pend = failed(
+      Fail.Timeout,
+      "the time limit struck, but the server had finished the statement: it may have taken effect",
+      outcomeMayRun(out, false)
+    )
+  }
+  if (!staysOpen(out, usableAfter(0u64, true, 0u64, 0u64, 0u64, clean, ready))) {
+    // the cancel connection did not end cleanly: the connection is not trusted
+    this.dead = true
+    this.settle(net)
+  }
+  STRIKE_ENDED
+}
+
+// Does an outstanding statement of the series end a transaction? (COMMIT, END, PREPARE TRANSACTION, ROLLBACK: nothing of the kind is cancelled.) A script: its text has COMMIT, END or PREPARE as a word anywhere.
+fun Core.serEndsTx(&this): Bool {
+  if (this.ser.kind == 3u64) { return hasEndWord(this.ser.q.sqlOf(0u64)) }
+  var any = false
+  val last = if (this.ser.sent < this.ser.total) { this.ser.sent } else { this.ser.total }
+  for (i in this.ser.ends until last) {
+    if (endsTx(this.ser.q.sqlOf(i))) { any = true }
+  }
+  any
+}
+
+// The limit has struck a batch, a pipeline or a script and the last look brought nothing. ONE cancel, on a connection of its own, when mayCancel allows it (no rest of a piece waits, nothing outstanding ends a transaction); the call does
+// NOT read to the end here: rows and results that the program may still get are never parsed in this file. Then, by `usableAfter` (a batch: its Sync has left whole; a pipeline: every statement has left and exactly one is unanswered;
+// a script: always; every kind: the cancel connection ended cleanly), either the series is read on by the program's own calls under the grace time (`wall`, `deadline`; `total` never changes; at the end of the time `atLimit` closes
+// it as it always was), or the connection is closed now (`lose`: what had come is read, results are given, the loss is placed at the first statement without an answer). The 57014 of the statement that was the first unanswered is a
+// Timeout in both (serParse, `firstAt`).
+fun Core.strikeSeries(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  val may = mayCancel(
+    this.cancel.grace,
+    this.cancel.known,
+    this.open,
+    this.ser.restN > 0u64,
+    this.serEndsTx(),
+    this.logging,
+    this.turns.load() == this.turn
+  )
+  if (!may) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  this.cache.rOk = false
+  val t0 = clock.now()
+  val graceAt = t0 + this.cancel.grace * NS_PER_MS
+  this.cancel.firstAt = this.ser.ends
+  // whether the series can stay is known at the strike, whatever the cancel connection will do (it can only make the series unusable, not usable): when it cannot, the connection is closed in any case and the wait for the end
+  // of the cancel connection is the short one
+  val unanswered0 =
+    if (this.ser.sent >= this.ser.ends) { this.ser.sent - this.ser.ends } else { 0u64 }
+  val staysIfClean = usableAfter(
+    this.ser.kind,
+    this.ser.synced && this.ser.restN == 0u64,
+    this.ser.sent,
+    this.ser.total,
+    unanswered0,
+    true,
+    true
+  )
+  val waitAt =
+    if (staysIfClean) { graceAt } else { t0 + closeWaitMs(this.cancel.grace) * NS_PER_MS }
+  val c = this.cancelRun(net, clock, waitAt)
+  if (c == CR_NONE) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  this.cancel.serSent = true
+  this.cancel.seen57 = false
+  this.cancel.finAfter = false
+  val unanswered =
+    if (this.ser.sent >= this.ser.ends) { this.ser.sent - this.ser.ends } else { 0u64 }
+  val usable = usableAfter(
+    this.ser.kind,
+    this.ser.synced && this.ser.restN == 0u64,
+    this.ser.sent,
+    this.ser.total,
+    unanswered,
+    c == CR_CLEAN,
+    true
+  )
+  if (!usable) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  // the series goes on under the grace time: the program's own calls read it, `wall` makes the time the clock's
+  this.wall = true
+  this.deadline = graceAt
+  STRIKE_GOON
+}

@@ -116,6 +116,6 @@ partial fun main(io: Io): U8 {
   val e1 = db.err()
   val c = db.close(net)
   val e2 = db.err()
-  out.println("seriesclose $note; ${e1.describe()}; ran ${e1.mayHaveRun}; close $c ${e2.describe()}")
+  out.println("seriesclose $note; ${e1.describe()}; ran ${e1.mayHaveRun}; closeran ${e2.mayHaveRun}; close $c ${e2.describe()}")
   0u8
 }

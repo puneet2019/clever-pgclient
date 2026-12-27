@@ -33,8 +33,9 @@ fun nap(net: &mut Net, clock: &mut Clock, ms: U64): U64 {
   net.close(p)
   (clock.now() - t0) / 1000000u64
 }
+// the scripted servers of this suite are silent or deaf on purpose, and the program tests what the limit does to them: no cancel (cancelGrace(0)); the cancel has its own suite, tests/cancel
 fun opt(port: U64, u: String, ms: U64): PgOptions =
-  pgOptions(b"127.0.0.1", u.utf8).port(port).plaintext().trust().timeout(ms)
+  pgOptions(b"127.0.0.1", u.utf8).port(port).plaintext().trust().timeout(ms).cancelGrace(0u64)
 
 partial fun main(io: Io): U8 {
   val (out, _, _, _, clock, rng, net, args) = io

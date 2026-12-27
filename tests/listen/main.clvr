@@ -1,0 +1,826 @@
+package listen
+
+// LISTEN and NOTIFY (tests/listen): `listen MODE ..`. Mode `real`: against the real server (PGPORT): the quoting of 100 odd names, the room of 1 MiB and the number of the dropped, close() with a loss not reported, the order of
+// notification(ms), the waits, a copy made by share(), and a run in which another connection notifies while this one does every other kind of call (nothing is lost). Mode `script PORT KASE`: against tests/cancel/srv.pl: what
+// is refused is not sent, notifications that come with a 57014 (before the cancel, in the grace time, in a series) are kept, and the wait of notification() is no flight that a handle can cancel. Every line says ok or WRONG;
+// no bound is a number of milliseconds that a busy machine could miss, and no statement can end by itself before what the test wants of it.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+// the number that the text begins with
+fun leadNum(s: &String): U64 {
+  val b = s.utf8
+  var x = 0u64
+  for (c in b) {
+    if (c < 48u8 || c > 57u8) { break }
+    x = x * 10u64 + (c - 48u8).toU64()
+  }
+  x
+}
+fun mark(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+fun port(args: &Args): U64 = num(args.env(b"PGPORT") ?: b"5432")
+fun opts(p: U64, limitMs: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(p).plaintext().trust().timeout(limitMs).cancelGrace(800u64)
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+
+// one of a hundred odd names: quotes, spaces, backslashes, semicolons, comment marks, apostrophes, capitals, multi-byte characters, and a number that makes each different
+fun oddName(i: U64): String {
+  var b = Buf<U8>()
+  val k = i % 10u64
+  if (k == 0u64) { b.push(34u8) }
+  if (k == 1u64) { b.push(65u8) }
+  if (k == 2u64) {
+    b.push(97u8)
+    b.push(32u8)
+    b.push(98u8)
+  }
+  if (k == 3u64) {
+    b.push(97u8)
+    b.push(92u8)
+    b.push(98u8)
+  }
+  if (k == 4u64) {
+    b.push(120u8)
+    b.push(34u8)
+    b.push(59u8)
+    b.push(32u8)
+    b.push(68u8)
+    b.push(82u8)
+    b.push(79u8)
+    b.push(80u8)
+    b.push(32u8)
+    b.push(84u8)
+    b.push(65u8)
+    b.push(66u8)
+    b.push(76u8)
+    b.push(69u8)
+    b.push(32u8)
+    b.push(120u8)
+    b.push(59u8)
+    b.push(45u8)
+    b.push(45u8)
+  }
+  if (k == 5u64) {
+    b.push(39u8)
+    b.push(113u8)
+    b.push(39u8)
+  }
+  if (k == 6u64) {
+    b.push(0xC3u8)
+    b.push(0xA9u8)
+  }
+  if (k == 7u64) {
+    b.push(0xE5u8)
+    b.push(0x90u8)
+    b.push(0x8Du8)
+  }
+  if (k == 8u64) {
+    b.push(34u8)
+    b.push(34u8)
+  }
+  if (k == 9u64) {
+    b.push(84u8)
+    b.push(65u8)
+    b.push(66u8)
+  }
+  var n = i
+  for (z in 0u64 until 3u64) {
+    b.push(48u8 + (n % 10u64).truncU8())
+    n = n / 10u64
+  }
+  String.fromUtf8(b) ?: "bad"
+}
+
+// a name of `n` bytes
+fun nameOf(n: U64): String {
+  var b = Buf<U8>()
+  for (i in 0u64 until n) { b.push(97u8 + (i % 26u64).truncU8()) }
+  String.fromUtf8(b) ?: "bad"
+}
+
+// everything that is kept, taken with notification(0): how many, and whether the payloads are the numbers `first`, `first` + 1 .. in order. When the number of the dropped is reported (the call is null with err()), it is in `lost`
+partial fun takeAll(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  first: U64,
+  inOrder: &mut Bool,
+  lost: &mut U64,
+  lossOk: &mut Bool
+): U64 {
+  var n = 0u64
+  inOrder = true
+  lost = 0u64
+  lossOk = false
+  var want = first
+  for (z in 0u64 until 100000u64) {
+    val k = db.notification(net, clock, 0u64)
+    if (k == null) {
+      val e = db.err()
+      if (e.kind == Fail.TooLarge) {
+        lost = leadNum(e.message)
+        lossOk = !e.mayHaveRun
+      } else {
+        break
+      }
+    } else {
+      if (num(k.payload.utf8) != want) { inOrder = false }
+      want = want + 1u64
+      n = n + 1u64
+    }
+  }
+  n
+}
+
+// the 100 odd names: each listened to, notified by the connection itself with pg_notify (so the name goes as a value), given back by notification() with the same channel and the payload, and not given after unlisten()
+partial fun quoting(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var db = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  var good = 0u64
+  var bad = 0u64
+  for (i in 0u64 until 100u64) {
+    val name = oddName(i)
+    var okName = db.listen(net, clock, name) && db.notify(net, clock, name, "x")
+    if (okName) {
+      val k = db.notification(net, clock, 5000u64)
+      if (k == null) { okName = false } else { okName = k.channel == name && k.payload == "x" && k.pid > 0u32 }
+    }
+    if (okName) {
+      okName = db.unlisten(net, clock, name) && db.notify(net, clock, name, "y") &&
+        db.notification(net, clock, 0u64) == null && db.ok()
+    }
+    if (okName) { good = good + 1u64 } else {
+      bad = bad + 1u64
+      if (bad < 3u64) { out.println("listen: the name number $i failed: ${db.err().describe()}") }
+      db.err()
+    }
+  }
+  // 63 bytes go, 64 do not; an empty one and one with a zero byte do not either: Config, nothing is sent, the connection is usable
+  val l63 = db.listen(net, clock, nameOf(63u64))
+  val e63 = db.err()
+  val l64 = db.listen(net, clock, nameOf(64u64))
+  val e64 = db.err()
+  val lEmpty = db.listen(net, clock, "")
+  val eEmpty = db.err()
+  var z = Buf<U8>()
+  z.push(97u8)
+  z.push(0u8)
+  z.push(98u8)
+  val lNul = db.listen(net, clock, String.fromUtf8(z) ?: "")
+  val eNul = db.err()
+  val uEmpty = db.unlisten(net, clock, "")
+  val eU = db.err()
+  val edges =
+    l63 &&
+    !e63.failed() && !l64 && e64.kind == Fail.Config && !lEmpty && eEmpty.kind == Fail.Config &&
+    !lNul && eNul.kind == Fail.Config && !uEmpty && eU.kind == Fail.Config && db.alive()
+  val next = db.exec(net, clock, b"SELECT 1", params())
+  val g = good == 100u64 && bad == 0u64 && edges && next
+  out.println("listen: 100 odd names listened to, notified, given back and unlistened ($good ok); 63 bytes go ($l63), 64 bytes, an empty name and a name with a zero byte are Config ($edges), the next call is right ($next): ${mark(g)}")
+  db.close(net)
+  if (g) { 0u8 } else { 1u8 }
+}
+
+// the room of 1 MiB: 30,000 notifications of one statement while the program does other calls: the first ones are kept, in order, the rest is dropped and counted, the number is reported once (TooLarge, mayHaveRun false), nothing that
+// comes after a drop is kept behind the gap, and close() with a loss that was not reported is false
+partial fun room(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var bad = 0u64
+  var db = pgConnect(net, rng, clock, opts(p, 60000u64), b"")
+  db.listen(net, clock, "lc")
+  val sent = db.exec(
+    net,
+    clock,
+    b"SELECT pg_notify('lc', g::text) FROM generate_series(1, 30000) g",
+    params()
+  )
+  var inOrder = false
+  var lost = 0u64
+  var lossOk = false
+  val kept = takeAll(db, net, clock, 1u64, inOrder, lost, lossOk)
+  val lost1 = lost
+  val lossOk1 = lossOk
+  val inOrder1 = inOrder
+  val again = takeAll(db, net, clock, 1u64, inOrder, lost, lossOk)
+  val g1 = sent && kept > 8000u64 && kept <= 16384u64 && inOrder1 && kept + lost1 == 30000u64 &&
+    lossOk1 && again == 0u64
+  out.println("listen: 30000 notifications in one statement: $kept kept (about 16,000 at most, 1 MiB at 64 bytes each and more), in order $inOrder1, the dropped ones reported as $lost1 (the two together ${kept + lost1}), mayHaveRun false $lossOk1: ${mark(g1)}")
+  if (!g1) { bad = bad + 1u64 }
+  // after the number was reported the room is open again: a notification that comes now is kept
+  val after = db.notify(net, clock, "lc", "7")
+  val k7 = db.notification(net, clock, 0u64)
+  val g2 = after && k7 != null && k7.payload == "7"
+  out.println("listen: after the number was reported the next notification is kept ($after): ${mark(g2)}")
+  if (!g2) { bad = bad + 1u64 }
+  // a gap: the room is full again, ONE is taken out, then one more comes: it is dropped and counted, not given out behind the gap
+  db.exec(net, clock, b"SELECT pg_notify('lc', g::text) FROM generate_series(1, 30000) g", params())
+  val first = db.notification(net, clock, 0u64)
+  db.notify(net, clock, "lc", "late")
+  var inOrder2 = false
+  var lost2 = 0u64
+  var lossOk2 = false
+  val rest = takeAll(db, net, clock, 2u64, inOrder2, lost2, lossOk2)
+  val g3 = first != null && first.payload == "1" && inOrder2 && lossOk2 && rest > 8000u64 &&
+    1u64 + rest + lost2 == 30001u64
+  out.println("listen: the room is full, one is taken, then one comes: it is dropped and counted, never kept behind the gap (kept $rest after the first, dropped $lost2, together with the first ${1u64 + rest + lost2} of 30001, in order $inOrder2): ${mark(g3)}")
+  if (!g3) { bad = bad + 1u64 }
+  db.close(net)
+  // close() with a loss that was not reported is false and says State; after the number was read it is true
+  var d = pgConnect(net, rng, clock, opts(p, 60000u64), b"")
+  d.listen(net, clock, "lc")
+  d.exec(net, clock, b"SELECT pg_notify('lc', g::text) FROM generate_series(1, 30000) g", params())
+  val c1 = d.close(net)
+  val ce = d.err()
+  var inOrder4 = false
+  var lost4 = 0u64
+  var lossOk4 = false
+  val rest4 = takeAll(d, net, clock, 1u64, inOrder4, lost4, lossOk4)
+  val c2 = d.close(net)
+  val g4 = !c1 && ce.kind == Fail.State && rest4 > 0u64 && lossOk4 && c2
+  out.println("listen: close() with a loss not reported is false and says State ($c1, ${ce.describe()}); kept ones can still be read after it ($rest4), the number too, and close() is then true ($c2): ${mark(g4)}")
+  if (!g4) { bad = bad + 1u64 }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// the order of notification(ms): an unseen failure, a kept one (also when the session is over), the number, Busy, State, Closed with the SQLSTATE; and the waits
+partial fun order(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var bad = 0u64
+  // 1: an unseen failure first (it is the failure that notification() says, and then it is seen)
+  var a = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  a.listen(net, clock, "oc")
+  a.exec(net, clock, b"SELECT 1/0", params())
+  val n1 = a.notification(net, clock, 0u64)
+  val e1 = a.err()
+  val n1b = a.notification(net, clock, 0u64)
+  val g1 = n1 == null && e1.kind == Fail.Server && e1.sqlstate == "22012" && n1b == null && a.ok()
+  out.println("listen: the unseen failure of the call before is said first (${e1.describe()}), then the next call is clean ${a.ok()}: ${mark(g1)}")
+  if (!g1) { bad = bad + 1u64 }
+  // 2: a kept one before Busy: a result is open and a notification is kept: it is given; the next call says Busy
+  a.notify(net, clock, "oc", "k1")
+  a.query(net, clock, b"SELECT 1", params())
+  val kb = a.notification(net, clock, 0u64)
+  val nb = a.notification(net, clock, 0u64)
+  val eb = a.err()
+  while (a.next(net, clock)) {}
+  val g2 = kb != null && kb.payload == "k1" && nb == null && eb.kind == Fail.Busy
+  out.println("listen: a kept notification is given before Busy is said, then Busy (${eb.describe()}): ${mark(g2)}")
+  if (!g2) { bad = bad + 1u64 }
+  // 3: State in a transaction, and a wait that may go on after begin() alone
+  a.begin()
+  val nAlone = a.notification(net, clock, 20u64)
+  val eAlone = a.err()
+  a.exec(net, clock, b"SELECT 1", params())
+  val nTx = a.notification(net, clock, 0u64)
+  val eTx = a.err()
+  a.rollback(net, clock)
+  val g3 = nAlone == null && !eAlone.failed() && nTx == null && eTx.kind == Fail.State
+  out.println("listen: after begin() alone it may wait, in a transaction it says State (${eTx.describe()}): ${mark(g3)}")
+  if (!g3) { bad = bad + 1u64 }
+  // 4: the session ended by the server: the kept one comes first, then the FATAL's own failure, then Closed with its SQLSTATE
+  var k = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  k.listen(net, clock, "od")
+  k.one(net, clock, b"SELECT pg_backend_pid()", params())
+  val kpid = k.int8(0u64)
+  k.exec(net, clock, b"SELECT 1", params())
+  k.notify(net, clock, "od", "kept")
+  a.exec(net, clock, "SELECT pg_terminate_backend($kpid)".utf8, params())
+  nap(net, 300u64)
+  val dead = k.exec(net, clock, b"SELECT 1", params())
+  val eDead = k.err()
+  val kk = k.notification(net, clock, 0u64)
+  val nk = k.notification(net, clock, 0u64)
+  val ek = k.err()
+  val g4 = !dead && kk != null && kk.payload == "kept" && nk == null && ek.kind == Fail.Closed &&
+    ek.sqlstate == "57P01"
+  out.println("listen: the session was ended by the server: a kept notification comes first ($dead, ${eDead.describe()}), then Closed with the server's SQLSTATE (${ek.describe()}): ${mark(g4)}")
+  if (!g4) { bad = bad + 1u64 }
+  // 4b: the session ended while it was idle: notification() sends nothing, so it says mayHaveRun false, as exec() does
+  var z2 = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  z2.listen(net, clock, "oe")
+  z2.one(net, clock, b"SELECT pg_backend_pid()", params())
+  val zpid = z2.int8(0u64)
+  a.exec(net, clock, "SELECT pg_terminate_backend($zpid)".utf8, params())
+  nap(net, 300u64)
+  val nz = z2.notification(net, clock, 0u64)
+  val ez = z2.err()
+  val g4b = nz == null && ez.failed() && !ez.mayHaveRun
+  out.println("listen: the session ended while idle: notification() says ${ez.describe()}, mayHaveRun ${ez.mayHaveRun} (nothing was sent): ${mark(g4b)}")
+  if (!g4b) { bad = bad + 1u64 }
+  // 5: the waits. A wait of 300 ms that nothing ends is no failure and takes the 300 ms (not less); 0 does not wait; a login has no LISTEN
+  val t0 = clock.now()
+  val w = a.notification(net, clock, 300u64)
+  val tw = (clock.now() - t0) / 1000000u64
+  val t1 = clock.now()
+  val z = a.notification(net, clock, 0u64)
+  val tz = (clock.now() - t1) / 1000000u64
+  var fresh = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  a.notify(net, clock, "oc", "nobody listens")
+  val nf = fresh.notification(net, clock, 100u64)
+  val g5 = w == null && a.ok() && tw >= 250u64 && tw < 20000u64 && z == null && tz < 2000u64 &&
+    nf == null && fresh.ok()
+  out.println("listen: a wait of 300 ms with nothing coming takes at least 250 ms ($tw ms), no failure (alive ${a.alive()}, ${a.err().describe()}); 0 does not wait ($tz ms); a new login has no LISTEN (${fresh.err().describe()}): ${mark(g5)}")
+  if (!g5) { bad = bad + 1u64 }
+  // 6: one() keeps a large row; notification() lets go of it: thirty rounds of a 3 MB row and a look
+  var big = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  var rounds = 0u64
+  for (r in 0u64 until 30u64) {
+    val one = big.one(net, clock, b"SELECT repeat('x', 3000000)", params())
+    val nn = big.notification(net, clock, 0u64)
+    if (one && nn == null && big.ok()) { rounds = rounds + 1u64 }
+  }
+  val g6 = rounds == 30u64
+  out.println("listen: one() with a row of 3 MB and notification() after it, thirty times ($rounds): ${mark(g6)}")
+  if (!g6) { bad = bad + 1u64 }
+  a.close(net)
+  fresh.close(net)
+  big.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// the wake: a wait of up to 20 s is ended by a notification that another process sends a second and a half later (tests/listen.sh); and a copy made by share(): the copy gives the kept ones in order, the first copy is
+// stale and says Closed
+partial fun wake(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var bad = 0u64
+  var a = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  a.listen(net, clock, "wk")
+  // the notifier of tests/listen.sh starts when it sees this line
+  out.println("listening wk")
+  val t0 = clock.now()
+  val k = a.notification(net, clock, 20000u64)
+  val took = (clock.now() - t0) / 1000000u64
+  val g1 = k != null && k.channel == "wk" && k.payload == "woken" && took < 18000u64
+  out.println("listen: a wait of up to 20 s ends when a notification comes ($took ms): ${mark(g1)}")
+  if (!g1) { bad = bad + 1u64 }
+  a.notify(net, clock, "wk", "c1")
+  a.notify(net, clock, "wk", "c2")
+  a.exec(net, clock, b"SELECT 1", params())
+  var b = a.share()
+  val kb = b.notification(net, clock, 0u64)
+  val ka = a.notification(net, clock, 0u64)
+  val ea = a.err()
+  val kb2 = b.notification(net, clock, 0u64)
+  // the stale copy gives nothing, whichever call: what it had kept went with the refusal
+  val ka2 = a.notification(net, clock, 0u64)
+  val ka3 = a.notification(net, clock, 0u64)
+  val g2 = kb != null && kb.payload == "c1" && ka == null && ea.kind == Fail.Closed &&
+    kb2 != null && kb2.payload == "c2" && ka2 == null && ka3 == null
+  out.println("listen: a copy made by share() gives the kept ones in order, the first copy is stale (${ea.describe()}): ${mark(g2)}")
+  if (!g2) { bad = bad + 1u64 }
+  b.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// nothing is lost in silence while the program does every other kind of call: another process sends 300 notifications (tests/listen.sh: one every few milliseconds, then the word `end`) while this one runs statements, a
+// batch, a pipeline, a script, begin() and rollback(), and calls that the time limit strikes (they sleep 30 s, they cannot end by themselves); every one of the 300 is given out, once, in order
+partial fun stress(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var db = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  db.listen(net, clock, "st")
+  out.println("listening st")
+  var want = 1u64
+  var wrongOrder = 0u64
+  var finished = false
+  var rounds = 0u64
+  for (round in 0u64 until 200000u64) {
+    if (finished) { break }
+    rounds = round + 1u64
+    val kind = round % 6u64
+    if (kind == 0u64) {
+      db.exec(net, clock, b"SELECT count(*) FROM generate_series(1, 20000)", params())
+    } else if (kind == 1u64) {
+      var q = queries()
+      q.add(b"SELECT 1", params())
+      q.add(b"SELECT 2", params())
+      db.batch(net, clock, q)
+      readAll(db, net, clock)
+    } else if (kind == 2u64) {
+      var q = queries()
+      q.add(b"SELECT 1", params())
+      q.add(b"SELECT pg_sleep(0.002)", params())
+      db.pipeline(net, clock, q)
+      readAll(db, net, clock)
+    } else if (kind == 3u64) {
+      db.script(net, clock, b"SELECT 1; SELECT pg_sleep(0.002); SELECT 3")
+      readAll(db, net, clock)
+    } else if (kind == 4u64) {
+      db.begin()
+      db.exec(net, clock, b"SELECT 1", params())
+      db.rollback(net, clock)
+    } else {
+      db.timeoutOnce(30u64)
+      db.exec(net, clock, b"SELECT pg_sleep(30)", params())
+    }
+    db.err()
+    val k = db.notification(net, clock, 0u64)
+    if (k != null) {
+      if (k.payload == "end") { finished = true } else {
+        if (num(k.payload.utf8) != want) { wrongOrder = wrongOrder + 1u64 }
+        want = want + 1u64
+      }
+    }
+    db.err()
+  }
+  // the rest: wait in portions until the word comes
+  for (z in 0u64 until 1000u64) {
+    if (finished) { break }
+    val k = db.notification(net, clock, 700u64)
+    if (k != null) {
+      if (k.payload == "end") { finished = true } else {
+        if (num(k.payload.utf8) != want) { wrongOrder = wrongOrder + 1u64 }
+        want = want + 1u64
+      }
+    }
+  }
+  val got = want - 1u64
+  val g = got == 300u64 && wrongOrder == 0u64 && finished
+  out.println("listen: 300 notifications while the program runs statements, a batch, a pipeline, a script, transactions and struck calls ($rounds rounds): $got given out, out of order $wrongOrder, the end seen $finished: ${mark(g)}")
+  db.close(net)
+  if (g) { 0u8 } else { 1u8 }
+}
+
+// the results of a series are read to the end, then finish()
+partial fun readAll(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  for (z in 0u64 until 10u64) {
+    if (!db.nextResult(net, clock)) { break }
+    while (db.next(net, clock)) {}
+    db.endResult(net, clock)
+  }
+  db.finish(net, clock)
+}
+
+// A notification taken (and one refused with Busy) inside an open result or series touches nothing of it: every row comes, ok(), finish() and affected() are right. Four shapes of 3, 64, 65, 200 and 5,000 rows, a notification
+// taken after the first row and one after the last; a call refused with Busy in the middle
+partial fun openCases(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var bad = 0u64
+  var lines = 0u64
+  for (shape in 0u64 until 4u64) {
+    for (size in 0u64 until 5u64) {
+      val rows =
+        if (size == 0u64) { 3u64 } else if (size == 1u64) { 64u64 } else if (size == 2u64) { 65u64 } else if (size == 3u64) { 200u64 } else { 5000u64 }
+      var db = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+      db.listen(net, clock, "wo")
+      // two notifications are kept before the result is opened
+      db.notify(net, clock, "wo", "p1")
+      db.notify(net, clock, "wo", "p2")
+      val sql = "SELECT g::int8 FROM generate_series(1, $rows) g"
+      var name = "query()"
+      if (shape == 0u64) {
+        db.query(net, clock, sql.utf8, params())
+      } else {
+        var q = queries()
+        q.add(sql.utf8, params())
+        q.add(b"SELECT 77::int8", params())
+        if (shape == 1u64) { name = "batch()"; db.batch(net, clock, q) }
+        if (shape == 2u64) { name = "pipeline()"; db.pipeline(net, clock, q) }
+        if (shape == 3u64) {
+          name = "script()"
+          val sc = "$sql; SELECT 77::int8"
+          db.script(net, clock, sc.utf8)
+        }
+        db.nextResult(net, clock)
+      }
+      var n = 0u64
+      var sum = 0i64
+      var g1 = ""
+      var g2 = ""
+      var busy = false
+      for (z in 0u64 until 10000u64) {
+        if (!db.next(net, clock)) { break }
+        n = n + 1u64
+        sum = sum + (if (shape == 3u64) { num(db.bytes(0u64)).checkedI64() } else { db.int8(0u64) })
+        if (n == 1u64) {
+          val k = db.notification(net, clock, 0u64)
+          g1 = if (k == null) { db.err().describe() } else { k.payload.share() }
+        }
+        if (n == rows / 2u64 + 1u64) {
+          // the second kept one is given in the middle
+          val k = db.notification(net, clock, 0u64)
+          g2 = if (k == null) { db.err().describe() } else { k.payload.share() }
+        }
+        if (n == rows) {
+          // nothing is kept now: Busy, and the result goes on as if the call had not been made
+          val k = db.notification(net, clock, 0u64)
+          busy = k == null && db.err().kind == Fail.Busy
+        }
+      }
+      val okv = db.ok()
+      var ended = true
+      var aff = rows
+      var tail = true
+      if (shape >= 1u64) {
+        ended = db.endResult(net, clock)
+        aff = db.affected()
+        val more = db.nextResult(net, clock) && db.next(net, clock) &&
+          (if (shape == 3u64) { num(db.bytes(0u64)).checkedI64() } else { db.int8(0u64) }) == 77i64
+        tail = more && db.finish(net, clock) && !db.err().failed()
+      }
+      val want = (rows * (rows + 1u64) / 2u64).checkedI64()
+      val good = n == rows && sum == want && okv && ended && aff == rows && tail && g1 == "p1" &&
+        g2 == "p2" && busy
+      out.println("listen open: $name of $rows rows, a notification after the first row ($g1), one in the middle ($g2), a refused call after the last ($busy): $n rows, sum right ${sum == want}, ok $okv, affected $aff, the rest $tail: ${mark(good)}")
+      if (!good) { bad = bad + 1u64 }
+      lines = lines + 1u64
+      db.close(net)
+    }
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// The channel and the payload arrive byte for byte: every character of U+0001 to U+00FF, the direction marks, a character of 4 bytes, a payload of 7,999 bytes; a channel with a tab, a newline and a C1 control
+fun cpBytes(cp: U64): String {
+  var b = Buf<U8>()
+  if (cp < 128u64) {
+    b.push(cp.truncU8())
+  } else if (cp < 2048u64) {
+    b.push((192u64 + cp / 64u64).truncU8())
+    b.push((128u64 + cp % 64u64).truncU8())
+  } else if (cp < 65536u64) {
+    b.push((224u64 + cp / 4096u64).truncU8())
+    b.push((128u64 + (cp / 64u64) % 64u64).truncU8())
+    b.push((128u64 + cp % 64u64).truncU8())
+  } else {
+    b.push((240u64 + cp / 262144u64).truncU8())
+    b.push((128u64 + (cp / 4096u64) % 64u64).truncU8())
+    b.push((128u64 + (cp / 64u64) % 64u64).truncU8())
+    b.push((128u64 + cp % 64u64).truncU8())
+  }
+  String.fromUtf8(b) ?: "bad"
+}
+
+partial fun bytesCases(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var db = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  db.listen(net, clock, "wb")
+  var wrong = 0u64
+  var checked = 0u64
+  var first = ""
+  // every character of U+0001 to U+00FF, the direction marks, U+2028, a character of 4 bytes
+  var cps = Buf<U64>()
+  for (c in 1u64 until 256u64) { cps.push(c) }
+  cps.push(0x200Eu64)
+  cps.push(0x200Fu64)
+  for (c in 0x202Au64 until 0x202Fu64) { cps.push(c) }
+  for (c in 0x2066u64 until 0x206Au64) { cps.push(c) }
+  cps.push(0x2028u64)
+  cps.push(0x1F600u64)
+  for (i in 0u64 until cps.len) {
+    val cp = cps[i]
+    val text = cpBytes(cp)
+    val payload = "a${text}b"
+    db.notify(net, clock, "wb", payload)
+    val k = db.notification(net, clock, 0u64)
+    checked = checked + 1u64
+    if (k == null || k.payload != payload) {
+      wrong = wrong + 1u64
+      if (first == "") { first = "U+$cp" }
+    }
+  }
+  // 7,999 bytes
+  var big = Buf<U8>()
+  for (i in 0u64 until 7999u64) { big.push(97u8 + (i % 26u64).truncU8()) }
+  val bigS = String.fromUtf8(big) ?: ""
+  db.notify(net, clock, "wb", bigS)
+  val kb = db.notification(net, clock, 0u64)
+  val bigOk = kb != null && kb.payload == bigS
+  // channels with a tab, a newline, a C1 control, a direction mark
+  var chOk = true
+  for (j in 0u64 until 4u64) {
+    val cp =
+      if (j == 0u64) { 9u64 } else if (j == 1u64) { 10u64 } else if (j == 2u64) { 0x85u64 } else { 0x200Eu64 }
+    val ch = "c${cpBytes(cp)}d"
+    db.listen(net, clock, ch)
+    db.notify(net, clock, ch, "x")
+    val k = db.notification(net, clock, 0u64)
+    if (k == null || k.channel != ch || k.payload != "x") { chOk = false }
+  }
+  val good = wrong == 0u64 && bigOk && chOk
+  out.println("listen bytes: $checked characters (U+0001 to U+00FF, the direction marks, U+2028, 4 bytes) arrive byte for byte (wrong $wrong $first), 7,999 bytes $bigOk, channels with a tab, a newline, a C1 control and a direction mark $chOk: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// the room for the kept ones after the queue was moved to the front: 30,000 small notifications are kept (the number K), five rounds of 600 mixed ones (a few of 7,000 bytes, read out each round), 30,000 small ones again: the same number
+// is kept (the counts of the room follow the moved places: with wrong sizes the room goes below zero, or the number changes)
+partial fun movedCase(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
+  var d = pgConnect(net, rng, clock, opts(p, 60000u64), b"")
+  d.listen(net, clock, "mv")
+  val tiny = b"SELECT pg_notify('mv', g::text) FROM generate_series(10001, 40000) g"
+  d.exec(net, clock, tiny, params())
+  val a = drainCount(d, net, clock)
+  for (i in 0u64 until 5u64) {
+    d.exec(
+      net,
+      clock,
+      b"SELECT pg_notify('mv', g || repeat('p', CASE WHEN g % 200 < 30 THEN 7000 ELSE 1 END)) FROM generate_series(1, 600) g",
+      params()
+    )
+    drainCount(d, net, clock)
+  }
+  d.exec(net, clock, tiny, params())
+  val b = drainCount(d, net, clock)
+  val good = a > 8000u64 && a == b
+  out.println("listen moved: $a small ones kept at first, $b after five rounds of mixed ones: ${mark(good)}")
+  d.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+partial fun drainCount(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  var n = 0u64
+  for (i in 0u64 until 100000u64) {
+    if (db.notification(net, clock, 0u64) == null) { break }
+    n = n + 1u64
+  }
+  db.err()
+  n
+}
+
+// what the three notifications of the scripted server (mode not57) are: (c1, p1), (c1, p2), (c2, "")
+fun three(db: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  val a = db.notification(net, clock, 0u64)
+  val b = db.notification(net, clock, 0u64)
+  val c = db.notification(net, clock, 0u64)
+  val d = db.notification(net, clock, 0u64)
+  a != null && a.channel == "c1" && a.payload == "p1" && b != null && b.channel == "c1" &&
+    b.payload == "p2" && c != null && c.channel == "c2" && c.payload == "" && d == null && db.ok()
+}
+
+// the scripted cases (tests/cancel/srv.pl, the log says what arrived): `script PORT KASE`.
+//   pool        the login announced transaction or statement mode: listen() is Config and nothing is sent; unlisten() is sent
+//   refuse      an empty name, 64 bytes, a zero byte: Config, nothing is sent
+//   single      a flight that the limit strikes: the cancel is answered with three notifications and then 57014: Timeout, and the three are kept in order
+//   before      two notifications come before the cancel and are read by the last look of the strike (not57b), the strike's own reads keep them
+//   batch, pipe, script  the same in a series, read to its end
+partial fun scripted(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val p = num(args.bytes(1u64))
+  val kB = args.bytes(2u64)
+  val kase = String.fromUtf8(kB.toBuf()) ?: ""
+  var db = pgConnect(net, rng, clock, opts(p, 300u64), b"")
+  if (!db.ok()) {
+    out.println("listen script $kase: WRONG no login: ${db.err().describe()}")
+    return 1u8
+  }
+  var good = false
+  var what = ""
+  if (kase == "pool") {
+    val l = db.listen(net, clock, "ch")
+    val e = db.err()
+    val u = db.unlisten(net, clock, "ch")
+    good = !l && e.kind == Fail.Config && u && db.alive()
+    what =
+      "listen() through a pooler that announced transaction or statement mode: ${e.describe()}, unlisten() $u"
+  } else if (kase == "refuse") {
+    var z = Buf<U8>()
+    z.push(97u8)
+    z.push(0u8)
+    val l1 = db.listen(net, clock, "")
+    val e1 = db.err()
+    val l2 = db.listen(net, clock, nameOf(64u64))
+    val e2 = db.err()
+    val l3 = db.listen(net, clock, String.fromUtf8(z) ?: "")
+    val e3 = db.err()
+    val u = db.unlisten(net, clock, nameOf(64u64))
+    val e4 = db.err()
+    good = !l1 && !l2 && !l3 && !u && e1.kind == Fail.Config && e2.kind == Fail.Config &&
+      e3.kind == Fail.Config && e4.kind == Fail.Config && db.alive()
+    what = "an empty name, 64 bytes and a zero byte are Config and nothing is sent"
+  } else if (kase == "bad8") {
+    // a payload and a channel whose bytes are no valid UTF-8 (a database in SQL_ASCII): the notification is given, each byte that is no part of a valid sequence is U+FFFD, the rest is as it came
+    val done = db.exec(net, clock, b"SELECT 1", params())
+    val k = db.notification(net, clock, 0u64)
+    val wantP =
+      "a${cpBytes(0xFFFDu64)}b${cpBytes(0xFFFDu64)}${cpBytes(0x85u64)}${cpBytes(0xFFFDu64)}"
+    val wantC = "c${cpBytes(0xFFFDu64)}"
+    good = done && k != null && k.payload == wantP && k.channel == wantC && db.ok()
+    what =
+      "bytes that are no UTF-8 in the payload and the channel: given with U+FFFD for each, nothing else changed"
+  } else if (kase == "single" || kase == "before") {
+    val done = db.exec(net, clock, b"SELECT 1", params())
+    val e = db.err()
+    var ok3 = false
+    if (kase == "single") { ok3 = three(db, net, clock) } else {
+      val a = db.notification(net, clock, 0u64)
+      val b = db.notification(net, clock, 0u64)
+      val c = db.notification(net, clock, 0u64)
+      ok3 = a != null && a.payload == "q1" && b != null && b.payload == "q2" && c == null && db.ok()
+    }
+    good = !done && e.kind == Fail.Timeout && e.sqlstate == "57014" && ok3 && db.alive()
+    what =
+      "a flight that the limit strikes, notifications with the 57014 (${e.describe()}): all kept in order"
+  } else if (kase == "batch" || kase == "pipe" || kase == "script") {
+    if (kase == "script") {
+      db.script(net, clock, b"SELECT 1")
+    } else {
+      var q = queries()
+      q.add(b"SELECT 1", params())
+      if (kase == "batch") { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    }
+    var timeouts = 0u64
+    for (z in 0u64 until 5u64) {
+      if (!db.nextResult(net, clock)) { break }
+      while (db.next(net, clock)) {}
+      if (!db.endResult(net, clock)) {
+        if (db.err().kind == Fail.Timeout) { timeouts = timeouts + 1u64 }
+      }
+    }
+    db.finish(net, clock)
+    db.err()
+    good = timeouts >= 1u64 && three(db, net, clock)
+    what =
+      "a series that the limit strikes, notifications with the 57014 (timeouts $timeouts): all kept in order"
+  }
+  out.println("listen script $kase: $what: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// the wait is no flight: while notification() waits, the handle of the connection says false and sends nothing (the log of the server has no cancel), and the wait goes on to its end
+suspend fun handle(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, p: U64): U8 {
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  val (cn, r1) = cur.split()
+  val (cc, r2) = curC.split()
+  var db = pgConnect(mnet, rng, mclock, opts(p, 20000u64), b"")
+  val pc = db.canceller()
+  var said = true
+  var took = 0u64
+  var k = db.notification(mnet, mclock, 0u64)
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, 150u64)
+      pc.cancel(n1, c1, 2000u64)
+    }
+    val t0 = mclock.now()
+    k = db.notification(mnet, mclock, 700u64)
+    took = (mclock.now() - t0) / 1000000u64
+    said = t.await()
+  }
+  val good = !said && k == null && db.ok() && took >= 600u64 && db.alive()
+  out.println("listen script handle: a cancel() while notification() waits says $said and the wait takes its time ($took ms, no failure): ${mark(good)}")
+  db.close(mnet)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  val p = port(args)
+  if (mode == b"script") {
+    if (args.bytes(2u64) == b"handle") { return handle(
+      out,
+      clock,
+      rng,
+      net,
+      num(args.bytes(1u64))
+    ) }
+    var c = clock
+    var n = net
+    return scripted(out, c, rng, n, args)
+  }
+  var c = clock
+  var n = net
+  var r = rng
+  if (mode == b"moved") { return movedCase(out, r, c, n, p) }
+  if (mode == b"open") { return openCases(out, r, c, n, p) }
+  if (mode == b"bytes") { return bytesCases(out, r, c, n, p) }
+  if (mode == b"wake") { return wake(out, r, c, n, p) }
+  if (mode == b"stress") { return stress(out, r, c, n, p) }
+  if (mode == b"quoting") { return quoting(out, r, c, n, p) }
+  if (mode == b"room") { return room(out, r, c, n, p) }
+  order(out, r, c, n, p)
+}

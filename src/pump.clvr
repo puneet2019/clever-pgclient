@@ -2,7 +2,7 @@ package pgclient
 
 import pgwire.*
 
-// The loop (docs/DESIGN.md "The I/O loop"), and the only file that waits. The socket never
+// The loop (docs/DESIGN.md "Time"), and the only file that waits. The socket never
 // blocks: it is non-blocking from the start, and the one place that waits is `pause`, which waits
 // for the poller with a deadline. A send that would block reads what the server sends, so that it
 // can go on reading ours (a server with eight megabytes of notices to send does not read before it
@@ -49,41 +49,50 @@ fun Core.begin(&mut this, clock: &mut Clock) {
 fun Core.expired(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.charge(clock)
   if (this.timeLeft(this.mark) != 0u64) { return false }
-  this.lose(net, Fail.Timeout, "the server did not answer in time")
-  true
+  // the limit is reached: strike.clvr decides (a last look, a cancel, or close as before); a look that brought bytes is `cancel.got`, and the caller goes on
+  this.atLimit(net, clock) == STRIKE_ENDED
 }
 
-// Waits until the socket is readable (interest 1) or readable or writable (3), or the time is
+// Waits until the socket is readable (interest 1), writable (2) or readable or writable (3), or the time is
 // up: false then, and the connection is lost with Timeout.
 fun Core.pause(&mut this, net: &mut Net, clock: &mut Clock, interest: U64): Bool {
   this.charge(clock)
   val left = this.timeLeft(this.mark)
   if (left == 0u64) {
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return this.atLimit(net, clock) == STRIKE_GOON
+  }
+  val w = this.waitFor(net, clock, interest, left)
+  if (w == WAIT_WALL) {
+    // the wall fired: the connection is dead and its failure is set; this ends as lose() does: the failure lands, the socket is settled, the loop is told, and it does not go on waiting for bytes that may never come
+    this.land()
+    this.settle(net)
     return false
   }
+  this.charge(clock)
+  if (w == WAIT_LOST) {
+    this.lose(net, Fail.Closed, "waiting for the connection failed")
+    return false
+  }
+  true
+}
+
+// The one wait of the library, and it never closes anything because of the time: it waits at most `ns` nanoseconds (NO_LIMIT: for ever) for the socket to be readable (interest 1), writable (2: `sendOut` waits so) or readable or writable (3) and says what
+// came of it: WAIT_READY (an event), WAIT_TIME (the wait gave no event: it does not say that the time is up, for a wait is cut at 1,000,000,000 ms and an interrupted one gives nothing at once; the caller looks at the clock), WAIT_LOST (the wait itself failed: the caller decides), WAIT_WALL (the wall of the loops fired: the connection is dead, its failure is
+// set and not landed, the socket is not settled yet: the caller lands the failure and settles). A wait is work only when it really waited (the clock moved by a millisecond or more): one that returns at once and brings no
+// byte (the receive and the send count their own bytes) is no progress, so that a loop that spins through such waits reaches the wall.
+fun Core.waitFor(&mut this, net: &mut Net, clock: &mut Clock, interest: U64, ns: U64): U64 {
   if (this.watching != interest) {
     net.watch(this.poll, this.h, interest)
     this.watching = interest
   }
   var evs: Array<U8, 16> = [0; 16]
   val w0 = clock.now()
-  val r = net.wait(this.poll, evs, waitMs(left))
-  // a wait is work only when it really waited (the clock moved by a millisecond or more): a wait that returns at once and brings no byte (the receive and the send count their own bytes) is no
-  // progress, so that a loop that spins through such waits reaches the wall
+  val r = net.wait(this.poll, evs, waitMs(ns))
   if (waitCounts(clock.now() - w0)) { this.ticks = this.ticks + 1u64 }
-  // the loops that wait reach the wall HERE too (a wait that returns at once is no progress): a turn of a loop that waited and made no progress counts as idle
-  if (this.wallTurn()) {
-    // the wall fired (a wait that returns at once, so that nothing is ever waited for): the connection is dead and its failure is set; this ends as lose() does, the socket is settled, the loop is told, and it does not go on waiting for bytes that may never come
-    this.settle(net)
-    return false
-  }
-  this.charge(clock)
-  if (r == fsFail) {
-    this.lose(net, Fail.Closed, "waiting for the connection failed")
-    return false
-  }
-  true
+  // a turn of a loop that waited and made no progress counts as idle
+  if (this.wallTurn()) { return WAIT_WALL }
+  if (r == fsFail) { return WAIT_LOST }
+  if (r == 0u64) { WAIT_TIME } else { WAIT_READY }
 }
 
 // ---- ending ----------------------------------------------------------------------------------
@@ -94,6 +103,11 @@ fun Core.settle(&mut this, net: &mut Net) {
     net.close(this.poll)
     net.close(this.h)
     this.h = 0u64
+    // the key is of no use once the session is gone
+    this.cancel.known = false
+    this.cancel.key = 0u64
+    this.cancel.live.store(0u64)
+    this.cancel.running.store(0u64)
     this.poll = 0u64
     this.begun = false
   }
@@ -207,9 +221,18 @@ fun Core.fill(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     } else if (this.expired(net, clock)) {
       return false
     }
+    // the limit was reached and the last look brought bytes: the caller parses them
+    if (this.cancel.got) {
+      this.cancel.got = false
+      return true
+    }
     val r = this.recvSome(net)
     if (r == netAgain) {
       if (!this.pause(net, clock, want)) { return false }
+      if (this.cancel.got) {
+        this.cancel.got = false
+        return true
+      }
     } else if (r == NOROOM) {
       this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
       return false
@@ -332,6 +355,8 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val st = this.pend.step
   val is0A = this.pend.sqlstate == "0A000"
   val is26 = this.pend.sqlstate == "26000"
+  // a cancelled statement (57014: our cancel, or the server's own) says nothing of the entry, as the failed transaction (25P02) does
+  val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
   // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe)
   val ours = this.srvErr && this.n == 0u64 &&
     ((m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
@@ -343,13 +368,16 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   // (22P02, 22003, 42804 after a column changed its type, 0A000, 26000): it is forgotten, whether the repeat is allowed or not (a pinned one
   // leaves its mark); its Close is owed. 25P02 (the transaction had failed already) says nothing of it
   val ix = this.cache.findName(this.cache.fname)
-  if (ix != NONE && this.pend.sqlstate != "25P02") { this.cache.forget(ix) }
+  if (ix != NONE && says) { this.cache.forget(ix) }
   this.cache.mode = 0u64
   // the repeat stays for 0A000 and 26000 only, outside a transaction, once
-  val canRepeat = (is0A || is26) && this.cache.rOk && !this.cache.repeated
+  // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
+  this.charge(clock)
+  val timeLeft = this.timeLeft(this.mark) != 0u64
+  val canRepeat = (is0A || is26) && this.cache.rOk && !this.cache.repeated && timeLeft
   // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
   // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
-  if (m == 1u64 && st == 66u64 && !is0A && !is26 && this.pend.sqlstate != "25P02") {
+  if (m == 1u64 && st == 66u64 && !is0A && !is26 && says) {
     this.cache.last = this.cache.last + 1u64
     this.cache.cur = this.cache.last
   }
@@ -394,7 +422,7 @@ fun Core.idleLook(&mut this, net: &mut Net): Bool {
   if (this.at < this.end) {
     this.open = true
     this.parse(ROWS_MAX)
-    this.open = false
+    this.noFlight()
     if (this.dead) {
       this.land()
       this.settle(net)
@@ -424,8 +452,14 @@ fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Pa
   this.trim()
   this.flight = 0u64
   this.pushed = 0u64
-  this.open = false
+  this.noFlight()
   this.wall = false
+  // a new flight has its own last look at the limit
+  this.cancel.looked = false
+  this.cancel.serSent = false
+  this.cancel.seen57 = false
+  this.cancel.finAfter = false
+  this.cancel.got = false
   // the repeat of a cached statement has what is left of the caller's own limit, not a new one
   if (!this.cache.repeating) {
     this.spent = 0u64
@@ -433,9 +467,16 @@ fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Pa
     this.callOnce = 0u64
   }
   this.begin(clock)
+  // a DISCARD or DEALLOCATE before this call (it may have failed half way: the server dropped the prepared statements first): the entries are forgotten before anything is built; and this statement may be one
+  if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
+  this.cache.discards =
+    if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
   if (!this.idleLook(net)) { return false }
+  // no cancel of a PgCancel may be under way when the statement goes out
+  if (!this.cancelsQuiet(net, clock)) { return false }
   val n = this.build(sql, p)
   if (n == 0u64) { return false }
+  this.cancel.running.store(this.cancel.callNo)
   val ok = this.sendOut(net, clock, n)
   if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
   ok
@@ -629,6 +670,14 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
       this.ser.claim && this.kept != this.ser.kept0
     ))
   }
+  // notifications that were dropped and whose number was not reported: closing is not all well (the kept ones that were not read are not a debt: they can arrive at any moment before close(), its answer would depend on luck)
+  if (this.nots.lost > 0u64) {
+    this.fail(failed(
+      Fail.State,
+      "closed with notifications dropped that were not reported: read notification() first",
+      false
+    ))
+  }
   val unseen = this.blocked()
   if (this.h != 0u64) {
     var out = this.out.share()
@@ -642,7 +691,7 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
     this.endForGood(false, false)
     this.settle(net)
   }
-  this.open = false
+  this.noFlight()
   this.inside = false
   this.n = 0u64
   this.i = 0u64

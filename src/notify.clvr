@@ -1,0 +1,336 @@
+package pgclient
+
+import pgwire.*
+
+// Notices: what the server says that is no failure (RAISE NOTICE, a WARNING, "table does not exist, skipping" ..). A notice is never a failure and changes no result, wherever it arrives: between rows, in a series, while a
+// rest of a piece waits, while logging in. It is kept for the program to read, with bounds: at most NOTICES_MAX of them, each message cut at NOTICE_TEXT bytes (at a character); when the room is full the OLDEST is
+// dropped and counted, and `noticesLost()` says how many were. Nothing is called back: the program asks when it wants to (`notice()` is no call that starts something: it takes no claim and uses nothing up).
+
+// a notice: severity (the server's own word, in English: `V`, or the localized `S` when there is none), SQLSTATE, message
+data PgNotice(val severity: String, val sqlstate: String, val message: String)
+
+// the room for notices (64), the longest message that is kept (8 KiB, cut at a character), the longest severity (64 bytes) and the SQLSTATE (5 bytes, as the protocol has it)
+internal const NOTICES_MAX: U64 = 64u64
+internal const NOTICE_TEXT: U64 = 8192u64
+internal const NOTICE_SEVERITY: U64 = 64u64
+internal const NOTICE_CODE: U64 = 5u64
+
+// the ring: `items` holds NOTICES_MAX places once the first notice came, `head` is the oldest, `n` how many are kept, `lost` how many were dropped since the program last asked
+internal data Notes(val items: Buf<PgNotice>, val head: U64, val n: U64, val lost: U64)
+
+internal fun notesNew(): Notes = Notes(Buf<PgNotice>(), 0u64, 0u64, 0u64)
+
+private fun noPgNotice(): PgNotice = PgNotice("", "", "")
+
+// the length of a field that is kept: at most `cap`, and not inside a character (a byte of 10xxxxxx is the middle of one)
+internal fun noticeKept(b: &Bytes, at: U64, len: U64, cap: U64): U64 {
+  var k = if (len > cap) { cap } else { len }
+  if (k < len) {
+    for (z in 0u64 until 4u64) {
+      if (k > 0u64 && at + k < b.len && (b[at + k] & 0xC0u8) == 0x80u8) { k = k - 1u64 }
+    }
+  }
+  k
+}
+
+// the text of field `code` of the NoticeResponse at buf[at, at + n), cut as above
+private fun noticeField(buf: &Bytes, at: U64, n: U64, code: U64, cap: U64): String {
+  var v: Array<U64, 2> = [0; 2]
+  if (pgwire_error_field(buf, at, n, code, v) != 0u64) { return "" }
+  tame(buf, v[0], noticeKept(buf, v[0], v[1], cap))
+}
+
+// A NoticeResponse was read (the event's body is buf[at, at + n)): it goes into the ring.
+fun Core.noteNotice(&mut this, buf: &Bytes, at: U64, n: U64) {
+  var sev = noticeField(buf, at, n, 86u64, NOTICE_SEVERITY)
+  if (sev == "") { sev = noticeField(buf, at, n, 83u64, NOTICE_SEVERITY) }
+  val item = PgNotice(
+    sev,
+    noticeField(buf, at, n, 67u64, NOTICE_CODE),
+    noticeField(buf, at, n, 77u64, NOTICE_TEXT)
+  )
+  if (this.notes.items.len == 0u64) {
+    for (i in 0u64 until NOTICES_MAX) { this.notes.items.push(noPgNotice()) }
+  }
+  val slot = (this.notes.head + this.notes.n) % NOTICES_MAX
+  if (this.notes.n == NOTICES_MAX) {
+    // the room is full: the oldest goes
+    this.notes.head = (this.notes.head + 1u64) % NOTICES_MAX
+    this.notes.lost = this.notes.lost + 1u64
+  } else {
+    this.notes.n = this.notes.n + 1u64
+  }
+  this.notes.items[slot] = item
+}
+
+// the oldest notice that is kept, null when there is none
+fun Core.takeNotice(&mut this): PgNotice? {
+  if (this.notes.n == 0u64) { return null }
+  val item = this.notes.items[this.notes.head].share()
+  this.notes.items[this.notes.head] = noPgNotice()
+  this.notes.head = (this.notes.head + 1u64) % NOTICES_MAX
+  this.notes.n = this.notes.n - 1u64
+  item
+}
+
+// how many notices were dropped (the room was full) since the program last asked; asking sets it to 0
+fun Core.takeLost(&mut this): U64 {
+  val l = this.notes.lost
+  this.notes.lost = 0u64
+  l
+}
+
+// ---- notifications (LISTEN / NOTIFY) ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A notification that the server sent to a session that listens: the channel, the payload (the text that the notifier gave, "" when none) and the process of the session that notified.
+data PgNotification(val channel: String, val payload: String, val pid: U32)
+
+// the queue: `items` and `sizes` from `head` on are the kept ones, in the order of their arrival; `bytes` what they cost; `lost` how many were dropped since the loss was last reported; `dropping`: the room was full once, and
+// everything that comes is dropped and counted until the kept ones were given out and the number was reported (a notification that fits after a drop would be given out behind a gap that nobody has told of). `deadCode`: the
+// SQLSTATE of the FATAL that ended the session, "" for another end
+internal data Nots(
+  val items: Buf<PgNotification>,
+  val sizes: Buf<U64>,
+  val head: U64,
+  val bytes: U64,
+  val lost: U64,
+  val dropping: Bool,
+  val deadCode: String
+)
+
+internal fun notsNew(): Nots = Nots(Buf<PgNotification>(), Buf<U64>(), 0u64, 0u64, 0u64, false, "")
+
+// how many are kept
+fun Core.notsKept(&this): U64 = this.nots.items.len - this.nots.head
+
+// A NotificationResponse was read (the event: pid in EV_A, the payload in EV_B and EV_C, the body at EV_AT, the channel from its fifth byte to the zero byte before the payload): it is kept, or dropped and counted.
+fun Core.noteNotification(&mut this, buf: &Bytes, ev: &Array<U64, 12>) {
+  val at = ev[EV_AT]
+  val chAt = at + 4u64
+  val payAt = ev[EV_B]
+  val payLen = ev[EV_C]
+  val chLen = if (payAt > chAt + 1u64) { payAt - 1u64 - chAt } else { 0u64 }
+  val size = chLen + payLen + NOT_COST
+  if (!notFits(this.nots.bytes, size, this.nots.dropping)) {
+    this.nots.dropping = true
+    this.nots.lost = this.nots.lost + 1u64
+    return
+  }
+  this.nots.items.push(PgNotification(
+    lossless(buf, chAt, chLen),
+    lossless(buf, payAt, payLen),
+    ev[EV_A].truncU32()
+  ))
+  this.nots.sizes.push(size)
+  this.nots.bytes = this.nots.bytes + size
+}
+
+// the oldest kept notification, null when none is kept
+fun Core.takeNot(&mut this): PgNotification? {
+  if (this.notsKept() == 0u64) { return null }
+  val item = this.nots.items[this.nots.head].share()
+  this.nots.items[this.nots.head] = PgNotification("", "", 0u32)
+  this.nots.bytes = this.nots.bytes - this.nots.sizes[this.nots.head]
+  this.nots.head = this.nots.head + 1u64
+  if (this.nots.head == this.nots.items.len) {
+    // all given out: the room goes back to its start
+    this.nots.items = Buf<PgNotification>()
+    this.nots.sizes = Buf<U64>()
+    this.nots.head = 0u64
+  } else if (notsCompact(this.nots.head, this.nots.items.len)) {
+    // a program that reads as fast as they come, with one always left behind, never reaches the end: when the empty places in front are the larger half the kept ones move to the front (each moves once for every
+    // place that was emptied: the cost of a notification stays constant)
+    var items = Buf<PgNotification>()
+    var sizes = Buf<U64>()
+    for (i in this.nots.head until this.nots.items.len) {
+      items.push(this.nots.items[i].share())
+      sizes.push(this.nots.sizes[i])
+    }
+    this.nots.items = items
+    this.nots.sizes = sizes
+    this.nots.head = 0u64
+  }
+  item
+}
+
+// The channel as an identifier: in double quotes, a double quote doubled. Pure, and nothing the server could take for anything but the name.
+internal fun quoteIdent(name: &Bytes): Bytes {
+  var q = Bytes()
+  q.push(34u8)
+  for (c in name) {
+    if (c == 34u8) { q.push(34u8) }
+    q.push(c)
+  }
+  q.push(34u8)
+  q
+}
+
+// May this be the name of a channel? 1 to 63 bytes (the server cuts a longer one with only a notice), no zero byte (the server could not read it)
+internal fun channelOk(name: &Bytes): Bool {
+  if (name.len == 0u64 || name.len > CHANNEL_MAX) { return false }
+  for (c in name) { if (c == 0u8) { return false } }
+  true
+}
+
+// the statement LISTEN or UNLISTEN of a channel
+internal fun listenSql(verb: &Bytes, name: &Bytes): Bytes {
+  var s = Bytes()
+  s.append(verb)
+  s.push(32u8)
+  s.append(quoteIdent(name))
+  s
+}
+
+// The failure of the number that is missing: how many were dropped, and that it is reported once. The room is open again, and the loss is no debt any more.
+fun Core.notLoss(&mut this): PgError {
+  val n = this.nots.lost
+  this.nots.lost = 0u64
+  this.nots.dropping = false
+  failed(
+    Fail.TooLarge,
+    "$n notifications were dropped because 1 MiB of them was kept and not read: read notification() more often",
+    false
+  )
+}
+
+// notification(ms), in the order of the rules (README): an unseen failure; a kept notification (also when the connection is closed); the number that is missing; Busy (a result or a series is open); State (a
+// transaction is open at the server: it delivers none before its end; after begin() alone nothing was sent); Closed (with the SQLSTATE of the FATAL that ended the session); else wait. The wait is no flight: no number
+// is taken, `running` stays 0, so the handle of a canceller says false and sends nothing. It is no failure at its end (null, ok() true), and `ms` is its limit: a timeoutOnce() or uncached() said before it is used up.
+fun Core.waitNotification(&mut this, net: &mut Net, clock: &mut Clock, ms0: U64): PgNotification? {
+  val ms = if (ms0 > MS_CAP) { MS_CAP } else { ms0 }
+  this.callStart()
+  this.callOnce = 0u64
+  this.callUnc = false
+  if (this.ser.phase == PH_LOSS) { this.serEndNoIo() }
+  if (!this.serOpen()) {
+    if (this.serOwes()) { return null }
+    this.serOver()
+  }
+  if (this.blocked()) { return null }
+  if (!this.current()) { return null }
+  // a result or a series that is open is touched by NOTHING of this call: not its row, not its buffer, not `affected`, not its failure state: a kept notification is given, else the number that is missing, else Busy, and
+  // the result goes on as if the call had not been made
+  val open = this.inside || this.serOpen()
+  if (!open) {
+    this.failure = noError()
+    this.seen = false
+    this.affected = 0u64
+  }
+  val k = this.takeNot()
+  if (k != null) {
+    if (!open) { this.letGoOfRow() }
+    return k
+  }
+  if (this.nots.lost > 0u64) {
+    val lossE = this.notLoss()
+    this.fail(lossE)
+    return null
+  }
+  if (this.inside) {
+    this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    return null
+  }
+  if (this.serOpen()) {
+    this.fail(failed(
+      Fail.Busy,
+      "a batch, pipeline or script is open: read it with nextResult() or finish()",
+      false
+    ))
+    return null
+  }
+  if (this.beginFailed || (this.aliveNow() && this.txLive())) {
+    this.fail(failed(
+      Fail.State,
+      "in a transaction: the server delivers no notification before its end",
+      false
+    ))
+    return null
+  }
+  if (!this.aliveNow()) {
+    var e = failed(Fail.Closed, "the connection is closed", false)
+    e.sqlstate = this.nots.deadCode.share()
+    this.fail(e)
+    return null
+  }
+  this.letGoOfRow()
+  this.begin(clock)
+  this.trim()
+  var left = ms
+  val t0 = clock.now()
+  for (z in 0u64 until 1000000000u64) {
+    if (!this.idleLook(net)) {
+      this.nothingRan()
+      return null
+    }
+    if (this.notsKept() > 0u64 || ms == 0u64) { break }
+    val now = clock.now()
+    val used = if (now > t0) { (now - t0) / NS_PER_MS } else { 0u64 }
+    if (used >= ms) { break }
+    left = ms - used
+    val w = this.waitFor(net, clock, 1u64, left * NS_PER_MS)
+    if (w == WAIT_WALL) {
+      this.land()
+      this.settle(net)
+      return null
+    }
+    if (w == WAIT_LOST) {
+      this.lose(net, Fail.Closed, "waiting for the connection failed")
+      this.nothingRan()
+      return null
+    }
+  }
+  this.takeNot()
+}
+
+// the row that one() keeps is let go, so that the receive buffer is free to be used again (a large result would stay in it until the next call)
+fun Core.letGoOfRow(&mut this) {
+  rowNone(this.row)
+  this.n = 0u64
+  this.i = 0u64
+  this.hold = false
+  this.trim()
+}
+
+// LISTEN or UNLISTEN of a channel: the name is checked first (Config, nothing sent), then it goes as an identifier. Not through a pooler that announced transaction or statement mode: the LISTEN would be taken, and nothing would ever
+// be delivered (a Config failure, nothing sent). Not cached: a statement of this kind is never a cache entry.
+fun Core.listenCall(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  verb: &Bytes,
+  channel: &String,
+  listening: Bool
+): Bool {
+  this.cache.noCache = true
+  if (!this.guard()) { return false }
+  val name = channel.utf8
+  if (!channelOk(name)) {
+    this.failWith(
+      Fail.Config,
+      "a channel is 1 to 63 bytes with no zero byte: nothing was sent",
+      false
+    )
+    return false
+  }
+  if (listening && this.poolTx) {
+    this.failWith(
+      Fail.Config,
+      "listen() through a pooler in transaction or statement mode would never be delivered: nothing was sent",
+      false
+    )
+    return false
+  }
+  val sql = listenSql(verb, name)
+  if (!this.flight(net, clock, sql, params())) { return false }
+  this.drain(net, clock)
+  !this.blocked()
+}
+
+// notification() sends nothing: whatever failure it ends with (the session ended while idle, a message too long) says that nothing of it can have run, as exec() does for a session that was gone before it sent
+fun Core.nothingRan(&mut this) {
+  if (this.failure.kind != Fail.None && this.failure.mayHaveRun && !this.seen) {
+    var e = this.failure.share()
+    e.mayHaveRun = false
+    this.failure = e
+  }
+}

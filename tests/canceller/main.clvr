@@ -1,0 +1,663 @@
+package canceller
+
+// The handle with which another task cancels the call that is running (`Pg.canceller()`, `PgCancel.cancel`), and the race: `canceller MODE ..`.
+//   script CASE PORT      against tests/cancel/srv.pl (the case names the mode of the server)
+//   real                  against the real server (PGPORT): the call that the handle cancels, a handle with nothing running, a handle of another session, of a session that is over and of an earlier one, a handle at the
+//                         server's connection limit, the handle and the time limit meeting
+//   race ROUNDS INTX      ROUNDS statements A (CPU-bound, 1 to 6 ms) each with a cancel from a task of its own at a moment that moves, and right after A, at once, a statement B (CPU-bound, about 8 ms): B must never be
+//                         hit (57014), a call may end its own way. Against PGPORT, or the port named in RACEPORT (PgBouncer); INTX 1: every round in a transaction block.
+// Every line says ok or WRONG; exit 1 if any is WRONG. The key (0x89ABCDEF in the scripted server) appears in no line.
+import pgclient.*
+
+@limits(heap = 64 MiB)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun mark(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+fun port(args: &Args): U64 = num(args.env(b"PGPORT") ?: b"5432")
+fun opts(p: U64, limitMs: U64, graceMs: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(p).plaintext().trust().timeout(limitMs).cancelGrace(graceMs).statementCache(0u64)
+fun ms(a: U64, b: U64): U64 = (b - a) / 1000000u64
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) {
+      if (b[i + j] != w[j]) { all = false }
+    }
+    if (all) { return true }
+  }
+  false
+}
+
+// waits `us` microseconds by the clock (a spin: the wait of a poller is a millisecond at best)
+fun spin(clock: &mut Clock, us: U64) {
+  val t0 = clock.now()
+  for (k in 0u64 until 4000000000u64) {
+    if (clock.now() - t0 >= us * 1000u64) { break }
+  }
+}
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+// no figure of the key in what is printed (the scripted server's key is 0x89ABCDEF = 2309737967)
+fun keyFree(s: &String): Bool =
+  !has(s, b"2309737967") && !has(s, b"89abcdef") && !has(s, b"89ABCDEF")
+
+partial fun next42(db: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  db.timeoutOnce(10000u64)
+  db.one(net, clock, b"SELECT 42::int8", params()) && db.int8(0u64) == 42i64
+}
+
+// ---- the scripted server ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A flight that the server ends by itself after 400 ms, a cancel from a task that is started after `delayMs`; then B at once. Returns the failure of A, whether the cancel said true, and fills the facts of B.
+suspend fun scripted(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val caseB = args.bytes(1u64)
+  val kase = String.fromUtf8(caseB.toBuf()) ?: ""
+  val p = num(args.bytes(2u64))
+  var bad = 0u64
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  var db = pgConnect(
+    mnet,
+    rng,
+    mclock,
+    opts(p, if (kase == "gatelimit") { 300u64 } else { 10000u64 }, 800u64),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("canceller $kase: WRONG no login: ${db.err().describe()}")
+    return 1u8
+  }
+  val pc = db.canceller()
+  if (kase == "idle" || kase == "closed") {
+    // nothing is running: the handle does nothing, and the server sees no cancel
+    if (kase == "closed") { db.close(mnet) }
+    val t0 = mclock.now()
+    val (cn, r1) = cur.split()
+    cur = r1
+    val (cc, r2) = curC.split()
+    curC = r2
+    var r = true
+    scope {
+      var n1 = cn
+      var c1 = cc
+      val t = spawn { pc.cancel(n1, c1, 500u64) }
+      r = t.await()
+    }
+    var next = true
+    if (kase == "idle") { next = db.exec(mnet, mclock, b"SELECT 2", params()) }
+    val good = !r && next && keyFree(pc.describe())
+    val after = if (kase == "closed") { "after close()" } else { "" }
+    out.println("canceller $kase: the handle with nothing running $after: cancel said $r, the next call right $next, ${pc.describe()}: ${mark(good)}")
+    if (!good) { bad = bad + 1u64 }
+    if (kase == "idle") { db.close(mnet) }
+    return if (bad == 0u64) { 0u8 } else { 1u8 }
+  }
+  if (kase == "refused" || kase == "refusedpipe") {
+    // a call that is refused while a result or a series is open takes no number and leaves `running` as it is: when the result or the series is read to its end, nothing is running, and the handle sends nothing
+    var okOpen = false
+    if (kase == "refused") {
+      okOpen = db.query(mnet, mclock, b"SELECT 1", params())
+    } else {
+      var qr = queries()
+      qr.add(b"SELECT 1", params())
+      okOpen = db.pipeline(mnet, mclock, qr)
+    }
+    val refusedCall = db.exec(mnet, mclock, b"SELECT 2", params())
+    val eR = db.err()
+    for (k in 0u64 until 10u64) {
+      if (kase == "refused") {
+        if (!db.next(mnet, mclock)) { break }
+      } else {
+        if (!db.nextResult(mnet, mclock)) { break }
+        while (db.next(mnet, mclock)) {}
+        db.endResult(mnet, mclock)
+      }
+    }
+    if (kase == "refusedpipe") { db.finish(mnet, mclock) }
+    db.err()
+    val (cnr, rr1) = cur.split()
+    cur = rr1
+    val (ccr, rr2) = curC.split()
+    curC = rr2
+    var rcan = true
+    scope {
+      var n1 = cnr
+      var c1 = ccr
+      val t = spawn { pc.cancel(n1, c1, 500u64) }
+      rcan = t.await()
+    }
+    val goodR = okOpen && !refusedCall && eR.kind == Fail.Busy && !rcan
+    out.println("canceller $kase: a call refused while it is open, then read to its end, then the handle: refused ${!refusedCall} (${eR.describe()}), the cancel said $rcan: ${mark(goodR)}")
+    db.close(mnet)
+    return if (goodR) { 0u8 } else { 1u8 }
+  }
+  if (kase == "diemid") {
+    // the session is ended by the server in the middle of a flight: the handle then does nothing (live and running are 0), and the server sees no cancel
+    val doneD = db.exec(mnet, mclock, b"SELECT 1", params())
+    val eD = db.err()
+    val (cnd, rd1) = cur.split()
+    cur = rd1
+    val (ccd, rd2) = curC.split()
+    curC = rd2
+    var rd = true
+    scope {
+      var n1 = cnd
+      var c1 = ccd
+      val t = spawn { pc.cancel(n1, c1, 500u64) }
+      rd = t.await()
+    }
+    val goodD = !doneD && eD.kind == Fail.Closed && !rd && !db.alive()
+    out.println("canceller diemid: the session ends in the middle of a flight, then the handle: the call says ${eD.describe()}, the cancel said $rd, alive ${db.alive()}: ${mark(goodD)}")
+    return if (goodD) { 0u8 } else { 1u8 }
+  }
+  // the flight: the server answers it after 400 ms by itself; the cancel starts at 250 ms (gaveup: at 100 ms, with 300 ms for it)
+  val delayMs = if (kase == "gaveup" || kase == "nolisten") { 100u64 } else { 250u64 }
+  val forMs =
+    if (kase == "gaveup") { 300u64 } else if (kase == "gatelimit") { 1500u64 } else { 2000u64 }
+  val (cn, r1) = cur.split()
+  cur = r1
+  val (cc, r2) = curC.split()
+  curC = r2
+  var cancelSaid = false
+  var doneA = false
+  var doneB = false
+  var eA = db.err()
+  var eB = db.err()
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, delayMs)
+      pc.cancel(n1, c1, forMs)
+    }
+    if (kase == "gatelimit") { db.timeoutOnce(5000u64) }
+    doneA = db.exec(mnet, mclock, b"SELECT 1", params())
+    eA = db.err()
+    // B at once, while the cancel may be under way: it waits for it (waits, swallow, waitsbatch, waitspipe), a cancel that was given up closes the connection (gaveup), the limit may strike at the gate (gatelimit)
+    if (kase == "waitsbatch" || kase == "waitspipe") {
+      var qb = queries()
+      qb.add(b"SELECT 2", params())
+      doneB = if (kase == "waitsbatch") { db.batch(
+        mnet,
+        mclock,
+        qb
+      ) } else { db.pipeline(mnet, mclock, qb) }
+      for (k in 0u64 until 10u64) {
+        if (!db.nextResult(mnet, mclock)) { break }
+        while (db.next(mnet, mclock)) {}
+        db.endResult(mnet, mclock)
+      }
+      doneB = db.finish(mnet, mclock) && doneB
+    } else {
+      doneB = db.exec(mnet, mclock, b"SELECT 2", params())
+    }
+    eB = db.err()
+    cancelSaid = t.await()
+  }
+  var good = false
+  var what = ""
+  if (kase == "gaveup") {
+    what =
+      "a cancel given up (the server never ends its connection): the next call finds the connection closed, nothing sent"
+    good = doneA && !cancelSaid && !doneB && eB.kind == Fail.Closed && !eB.mayHaveRun && !db.alive()
+  } else if (kase == "gatelimit") {
+    what =
+      "the time limit strikes at the gate while a cancel of another task is under way: Timeout, nothing sent, closed"
+    good = doneA && !doneB && eB.kind == Fail.Timeout && !eB.mayHaveRun &&
+      has(eB.message, b"another task") && !db.alive()
+  } else if (kase == "nolisten") {
+    what = "nobody listens for the cancel: false, the call ends by itself"
+    good = doneA && !cancelSaid && doneB
+  } else {
+    what = "the next call waits until the cancel under way has ended"
+    good = doneA && cancelSaid && doneB && !eB.failed()
+  }
+  val all = "${eA.describe()} ${eB.describe()} ${pc.describe()}"
+  out.println("canceller $kase: $what: A $doneA, the cancel said $cancelSaid, B $doneB (${eB.describe()}): ${mark(good && keyFree(all))}")
+  if (!(good && keyFree(all))) { bad = bad + 1u64 }
+  db.close(mnet)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// ---- the time limit and the handle ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// The server swallows the first cancel of the time limit and answers the second (the pause before it is sent again): exactly two cancels, Timeout, usable
+partial fun swallow(
+  out: &mut Out,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  net: &mut Net,
+  args: &Args
+): U8 {
+  val p = num(args.bytes(2u64))
+  var db = pgConnect(net, rng, clock, opts(p, 300u64, 800u64), b"")
+  val t0 = clock.now()
+  val done = db.exec(net, clock, b"SELECT 1", params())
+  val took = ms(t0, clock.now())
+  val e = db.err()
+  val good = !done && e.kind == Fail.Timeout && db.alive() && has(e.message, b"finished") &&
+    took < 300u64 + 800u64 + 1500u64
+  out.println("canceller swallow: the first cancel is swallowed, the second is answered (the cancel is sent again): took $took ms, ${e.describe()}, alive ${db.alive()}: ${mark(good)}")
+  db.close(net)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// ---- the real server ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A cancel from a task after `delayMs`, while `sql` runs on db: the statement's failure, and what the cancel said
+suspend fun cancelled(
+  db: &mut Pg,
+  mnet: &mut Net,
+  mclock: &mut Clock,
+  cn: Net,
+  cc: Clock,
+  pc: &PgCancel,
+  sql: &Bytes,
+  delayMs: U64,
+  said: &mut Bool
+): Bool {
+  var done = false
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, delayMs)
+      pc.cancel(n1, c1, 3000u64)
+    }
+    done = db.exec(mnet, mclock, sql, params())
+    said = t.await()
+  }
+  done
+}
+
+// A batch (1), a pipeline (2) or a script (3) whose first statement is slow and whose second is quick; the handle cancels it after `delayMs`. st gets, for each result: 0 good, 1 failed with 57014 (Server), 2 failed otherwise; values the number (the quick statement's 5)
+suspend fun cancelledSeries(
+  db: &mut Pg,
+  mnet: &mut Net,
+  mclock: &mut Clock,
+  cn: Net,
+  cc: Clock,
+  pc: &PgCancel,
+  kind: U64,
+  delayMs: U64,
+  said: &mut Bool,
+  st: &mut Buf<U64>,
+  fives: &mut U64
+) {
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, delayMs)
+      pc.cancel(n1, c1, 3000u64)
+    }
+    var q = queries()
+    q.add(b"SELECT pg_sleep(30)", params())
+    q.add(b"SELECT 5::int8", params())
+    if (kind == 1u64) {
+      db.batch(mnet, mclock, q)
+    } else if (kind == 2u64) {
+      db.pipeline(mnet, mclock, q)
+    } else {
+      db.script(mnet, mclock, b"SELECT pg_sleep(30); SELECT 5")
+    }
+    for (k in 0u64 until 100u64) {
+      if (!db.nextResult(mnet, mclock)) { break }
+      while (db.next(mnet, mclock)) {
+        if (kind == 3u64) { fives = fives + 1u64 } else if (db.int8(0u64) == 5i64) { fives = fives + 1u64 }
+      }
+      if (db.endResult(mnet, mclock)) {
+        st.push(0u64)
+      } else {
+        val e = db.err()
+        if (e.kind == Fail.Server && e.isCanceled()) { st.push(1u64) } else { st.push(2u64) }
+      }
+    }
+    db.finish(mnet, mclock)
+    said = t.await()
+  }
+}
+
+// `stale ASK`: a copy made while a result is open (share()): the copy reads on; the first copy is asked too (ASK 1) and refuses (it is the stale one). Then the handle cancels the call that is running (the copy's): it says true and the copy's result ends with the server's 57014. A stale copy that is asked must not take the running call's number away
+suspend fun stale(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val p = port(args)
+  val ask = args.bytes(1u64) == b"1"
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  val (cn, r1) = cur.split()
+  val (cc, r2) = curC.split()
+  var a = pgConnect(mnet, rng, mclock, opts(p, 5000u64, 800u64), b"")
+  val pc = a.canceller()
+  // two rows at once, the third after 700 ms
+  a.query(
+    mnet,
+    mclock,
+    b"SELECT x, CASE WHEN x > 2 THEN pg_sleep(30) END, repeat('y', 9000) FROM generate_series(1, 3) x",
+    params()
+  )
+  var b = a.share()
+  val b1 = b.next(mnet, mclock)
+  val a1 = if (ask) { a.next(mnet, mclock) } else { false }
+  a.err()
+  var said = false
+  var more = true
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, 100u64)
+      pc.cancel(n1, c1, 2000u64)
+    }
+    more = b.next(mnet, mclock) && b.next(mnet, mclock)
+    said = t.await()
+  }
+  val eb = b.err()
+  val good = b1 && !a1 && said && !more && eb.isCanceled()
+  out.println("canceller stale $ask: a copy made while a result is open: the copy reads $b1, the first copy asked ($ask) says $a1, the cancel of the running call said $said, the copy's rows went on $more, ${eb.describe()}: ${mark(good)}")
+  b.close(mnet)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+// `ghost`: a copy of the connection made in the block of transaction() leaves a result open; transaction() closes the copy's socket. The handle then sends nothing and says false (no session is behind it)
+suspend fun ghost(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val p = port(args)
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  val (cn, r1) = cur.split()
+  val (cc, r2) = curC.split()
+  var a = pgConnect(mnet, rng, mclock, opts(p, 5000u64, 800u64), b"")
+  val pc = a.canceller()
+  val r = a.transaction(mnet, mclock) { t, n, c ->
+      var d = t.share()
+    d.query(n, c, b"SELECT g FROM generate_series(1, 1000000) g", params())
+    true
+  }
+  a.err()
+  var said = true
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn { pc.cancel(n1, c1, 2000u64) }
+    said = t.await()
+  }
+  val good = !said && !r
+  out.println("canceller ghost: transaction() whose block used a copy with a result open ($r): the socket of the copy is closed, the handle said $said: ${mark(good)}")
+  a.close(mnet)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+suspend fun real(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val p = port(args)
+  var bad = 0u64
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  var a = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  a.exec(mnet, mclock, b"DROP TABLE IF EXISTS canceller_t", params())
+  a.exec(mnet, mclock, b"CREATE TABLE canceller_t (x int8)", params())
+  // 1: the call that the handle cancels: the server's own failure 57014, usable, the data says nothing was kept
+  val pa = a.canceller()
+  val (cn1, r1) = cur.split()
+  cur = r1
+  val (cc1, r2) = curC.split()
+  curC = r2
+  var said1 = false
+  val t1 = mclock.now()
+  val done1 = cancelled(
+    a,
+    mnet,
+    mclock,
+    cn1,
+    cc1,
+    pa,
+    b"INSERT INTO canceller_t SELECT g FROM generate_series(1, 2000000000) g",
+    200u64,
+    said1
+  )
+  val took1 = ms(t1, mclock.now())
+  val e1 = a.err()
+  val rows1 = if (a.one(
+    mnet,
+    mclock,
+    b"SELECT count(*)::int8 FROM canceller_t",
+    params()
+  )) { a.int8(0u64) } else { -1i64 }
+  val good1 = !done1 && said1 && e1.kind == Fail.Server && e1.isCanceled() && !e1.mayHaveRun &&
+    rows1 == 0i64 && took1 < 3000u64 && next42(a, mnet, mclock)
+  out.println("canceller real: the call that the handle cancels: took $took1 ms, ${e1.describe()}, the cancel said $said1, the table has $rows1, the next query is right: ${mark(good1)}")
+  if (!good1) { bad = bad + 1u64 }
+  // 2: nothing running: no effect on the next statement (it runs to its end: 400 ms of sleep, the cancel came before)
+  val (cn2, r3) = cur.split()
+  cur = r3
+  val (cc2, r4) = curC.split()
+  curC = r4
+  var said2 = true
+  var n2 = cn2
+  var c2 = cc2
+  scope {
+    val t = spawn { pa.cancel(n2, c2, 1000u64) }
+    said2 = t.await()
+  }
+  val done2 = a.exec(mnet, mclock, b"SELECT pg_sleep(0.4)", params())
+  val good2 = !said2 && done2
+  out.println("canceller real: the handle with nothing running, then a statement of 400 ms: the cancel said $said2, the statement ended by itself $done2: ${mark(good2)}")
+  if (!good2) { bad = bad + 1u64 }
+  // 3: the handle of another session cancels that session only: b runs a statement of 600 ms meanwhile
+  var b = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  val pb = b.canceller()
+  val (cn3, r5) = cur.split()
+  cur = r5
+  val (cc3, r6) = curC.split()
+  curC = r6
+  var said3 = true
+  val t3 = mclock.now()
+  // a's handle is used while b runs: it must not touch b. b is the call that runs: cancelled() runs it on `b`, the handle is a's
+  val done3 = cancelled(b, mnet, mclock, cn3, cc3, pa, b"SELECT pg_sleep(0.6)", 150u64, said3)
+  val took3 = ms(t3, mclock.now())
+  val good3 = done3 && !said3 && took3 >= 550u64
+  out.println("canceller real: another session's handle while this one runs 600 ms: took $took3 ms, the statement ended by itself $done3, the cancel said $said3: ${mark(good3)}")
+  if (!good3) { bad = bad + 1u64 }
+  // 4: a handle of a session that is over, with a new session that runs a statement of 600 ms: the old handle does nothing
+  b.close(mnet)
+  var c = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  val (cn4, r7) = cur.split()
+  cur = r7
+  val (cc4, r8) = curC.split()
+  curC = r8
+  var said4 = true
+  val done4 = cancelled(c, mnet, mclock, cn4, cc4, pb, b"SELECT pg_sleep(0.6)", 150u64, said4)
+  val good4 = done4 && !said4
+  out.println("canceller real: the handle of a session that is over, a new session runs 600 ms: the cancel said $said4, the statement ended by itself $done4: ${mark(good4)}")
+  if (!good4) { bad = bad + 1u64 }
+  c.close(mnet)
+  // 5: the handle and the time limit meet: 40 statements of 30 s with a limit of 100 ms, the handle fires at 80 to 120 ms. Every call fails, says 57014, the connection is usable and the next query right
+  var meetFail = 0u64
+  var meetTimeout = 0u64
+  var meetServer = 0u64
+  var meetWrong = 0u64
+  var d = pgConnect(mnet, rng, mclock, opts(p, 100u64, 800u64), b"")
+  for (i in 0u64 until 40u64) {
+    val pd = d.canceller()
+    val (cn5, r9) = cur.split()
+    cur = r9
+    val (cc5, r10) = curC.split()
+    curC = r10
+    var said5 = false
+    val done5 = cancelled(d, mnet, mclock, cn5, cc5, pd, b"SELECT pg_sleep(30)", 80u64 + i, said5)
+    val e5 = d.err()
+    if (!done5) {
+      meetFail = meetFail + 1u64
+      if (e5.kind == Fail.Timeout) { meetTimeout = meetTimeout + 1u64 }
+      if (e5.kind == Fail.Server) { meetServer = meetServer + 1u64 }
+      if (!e5.isCanceled()) { meetWrong = meetWrong + 1u64 }
+    }
+    if (!d.alive()) {
+      meetWrong = meetWrong + 1u64
+      d = pgConnect(mnet, rng, mclock, opts(p, 100u64, 800u64), b"")
+    } else if (!next42(d, mnet, mclock)) {
+      meetWrong = meetWrong + 1u64
+    }
+  }
+  // the statement sleeps 30 s, so that nothing can end by itself on a busy machine: every one of the 40 fails with 57014
+  val good5 = meetWrong == 0u64 && meetFail == 40u64
+  out.println("canceller real: the handle and the time limit meet (40 statements): failed $meetFail (Server $meetServer, Timeout $meetTimeout), wrong $meetWrong: ${mark(good5)}")
+  if (!good5) { bad = bad + 1u64 }
+  d.close(mnet)
+  // 6: at the server's connection limit: no new connection can be made, and a cancel (which the postmaster takes without a process of its own) still works
+  var e6 = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  val pe = e6.canceller()
+  var fill = Buf<Pg>()
+  for (k in 0u64 until 150u64) {
+    var x = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+    if (!x.ok()) {
+      x.err()
+      break
+    }
+    fill.push(x)
+  }
+  val filled = fill.len
+  var refused = pgConnect(mnet, rng, mclock, opts(p, 5000u64, 800u64), b"")
+  val noRoom = !refused.ok()
+  refused.err()
+  val (cn6, r11) = cur.split()
+  cur = r11
+  val (cc6, r12) = curC.split()
+  curC = r12
+  var said6 = false
+  val done6 = cancelled(e6, mnet, mclock, cn6, cc6, pe, b"SELECT pg_sleep(30)", 200u64, said6)
+  val e6e = e6.err()
+  val good6 = noRoom && filled > 50u64 && !done6 && said6 && e6e.isCanceled()
+  out.println("canceller real: at the server's connection limit ($filled more connections were made, then none): the cancel said $said6, ${e6e.describe()}: ${mark(good6)}")
+  if (!good6) { bad = bad + 1u64 }
+  for (k in 0u64 until fill.len) { fill[k].close(mnet) }
+  e6.close(mnet)
+  // 7 to 9: the handle on a running batch, pipeline and script: the slow first statement is cancelled (the server's own failure, 57014), the connection stays, and what the series says about the quick second one is the server's
+  var g = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  for (kind in 1u64 until 4u64) {
+    val pg = g.canceller()
+    val (cn7, r13) = cur.split()
+    cur = r13
+    val (cc7, r14) = curC.split()
+    curC = r14
+    var said7 = false
+    var st = Buf<U64>()
+    var fives = 0u64
+    val t7 = mclock.now()
+    cancelledSeries(g, mnet, mclock, cn7, cc7, pg, kind, 200u64, said7, st, fives)
+    val took7 = ms(t7, mclock.now())
+    g.err()
+    var first = 9u64
+    if (st.len > 0u64) { first = st[0] }
+    // a pipeline: the second statement has its own Sync and is good (5); a batch: the failure of the first skips the rest; a script: the same
+    val want = if (kind == 2u64) { fives == 1u64 } else { fives == 0u64 }
+    val good7 =
+      said7 && first == 1u64 && want && took7 < 3000u64 && g.alive() && next42(g, mnet, mclock)
+    val kname =
+      if (kind == 1u64) { "batch" } else if (kind == 2u64) { "pipeline" } else { "script" }
+    out.println("canceller real: the handle on a running $kname: took $took7 ms, the first result failed with 57014 (Server) ${first == 1u64}, the quick statement behind gave 5 $fives time(s), the cancel said $said7, alive ${g.alive()}: ${mark(good7)}")
+    if (!good7) { bad = bad + 1u64 }
+  }
+  g.close(mnet)
+  a.exec(mnet, mclock, b"DROP TABLE IF EXISTS canceller_t", params())
+  a.close(mnet)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+// ---- the race ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// `handles N PORT`: N requests of the handle while one call runs (the server never answers it): every one reaches the server and ends cleanly (the process's descriptors are watched by canceller.sh)
+suspend fun handles(out: &mut Out, clock: Clock, rng: &mut Rng, net: Net, args: &Args): U8 {
+  val n = num(args.bytes(1u64))
+  val p = num(args.bytes(2u64))
+  var cur = net
+  var curC = clock
+  val (mn0, rest0) = cur.split()
+  val (mc0, restC0) = curC.split()
+  var mnet = mn0
+  var mclock = mc0
+  cur = rest0
+  curC = restC0
+  var db = pgConnect(mnet, rng, mclock, opts(p, 20000u64, 800u64), b"")
+  val pc = db.canceller()
+  val (cn, r1) = cur.split()
+  cur = r1
+  val (cc, r2) = curC.split()
+  curC = r2
+  var trues = 0u64
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, 100u64)
+      var k = 0u64
+      for (i in 0u64 until n) {
+        if (pc.cancel(n1, c1, 2000u64)) { k = k + 1u64 }
+      }
+      k
+    }
+    db.timeoutOnce(9000u64)
+    db.exec(mnet, mclock, b"SELECT 1", params())
+    trues = t.await()
+  }
+  val good = trues == n
+  out.println("canceller handles: $n requests of the handle while one call runs: $trues said true: ${mark(good)}")
+  db.close(mnet)
+  if (good) { 0u8 } else { 1u8 }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  if (mode == b"script") {
+    val kase = args.bytes(1u64)
+    if (kase == b"swallow") {
+      var n = net
+      var c = clock
+      return swallow(out, c, rng, n, args)
+    }
+    return scripted(out, clock, rng, net, args)
+  }
+  if (mode == b"ghost") { return ghost(out, clock, rng, net, args) }
+  if (mode == b"stale") { return stale(out, clock, rng, net, args) }
+  if (mode == b"handles") { return handles(out, clock, rng, net, args) }
+  real(out, clock, rng, net, args)
+}

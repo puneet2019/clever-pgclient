@@ -889,9 +889,209 @@ fun partsFixes(out: &mut Out, t: &mut Tally) {
   t.check(out, "serMake: a series of 5 statements has a ring of 5", cq.ser.ring == 5u64)
 }
 
+// the cancel: what is kept of BackendKeyData, the option, and the wait that never closes (the laws of the pure rules are in src/laws.clvr)
+fun partsCancel(out: &mut Out, t: &mut Tally, net: &mut Net, clock: &mut Clock) {
+  var c = coreNew(1048576u64, 30000u64)
+  c.keepKey(4242u64, 987654321u64)
+  t.check(
+    out,
+    "keepKey: the process and the key are kept",
+    c.cancel.pid == 4242u64 && c.cancel.key == 987654321u64
+  )
+  t.check(
+    out,
+    "keepKey: the key is known (a key of 0 is a key too)",
+    c.cancel.known && !(coreNew(1048576u64, 30000u64).cancel.known)
+  )
+  var c2 = coreNew(1048576u64, 30000u64)
+  c2.keepKey(4343u64, 0u64)
+  t.check(out, "keepKey: a key of 0 is known", c2.cancel.known && c2.cancel.key == 0u64)
+  c2.keepKey(4444u64, 7u64)
+  t.check(
+    out,
+    "keepKey: a second BackendKeyData replaces the first, the last one holds",
+    c2.cancel.pid == 4444u64 && c2.cancel.key == 7u64 && c2.cancel.known
+  )
+  t.check(
+    out,
+    "a new connection has had no last look at a limit and no bytes from one",
+    !c.cancel.looked && !c.cancel.got
+  )
+  t.check(
+    out,
+    "Cancel.show: the process, never the key",
+    has(c.cancel.show(), b"4242") && !has(c.cancel.show(), b"987654321")
+  )
+  t.check(
+    out,
+    "cancelGrace: 2,000 ms unless said",
+    optGrace(ok0()) == 2000u64 && optProblem(ok0()) == ""
+  )
+  t.check(
+    out,
+    "cancelGrace: 0 is allowed (no cancel), 600,000 too",
+    optGrace(ok0().cancelGrace(0u64)) == 0u64 && optProblem(ok0().cancelGrace(600000u64)) == ""
+  )
+  t.check(
+    out,
+    "cancelGrace: over 600,000 is refused",
+    optProblem(ok0().cancelGrace(600001u64)) != ""
+  )
+  // waitFor on a pair of connected sockets: nothing comes, the time is up and nothing is closed; then a byte comes
+  val pr = net.pair()
+  val a = pr >> 32u64
+  val b = pr & 0xFFFF_FFFFu64
+  var w = coreNew(1048576u64, 30000u64)
+  w.h = a
+  w.poll = net.poller()
+  val t0 = clock.now()
+  val r1 = w.waitFor(net, clock, 1u64, 30000000u64)
+  val ms1 = (clock.now() - t0) / 1000000u64
+  t.check(
+    out,
+    "waitFor: nothing comes: the time is up (WAIT_TIME) after the time asked, and the connection is not closed",
+    r1 == WAIT_TIME && ms1 >= 20u64 && ms1 < 1000u64 && w.h == a && !w.dead &&
+      w.pend.kind == Fail.None
+  )
+  net.send(b, b"x")
+  val r2 = w.waitFor(net, clock, 1u64, 5000000000u64)
+  t.check(
+    out,
+    "waitFor: a byte comes: WAIT_READY, at once",
+    r2 == WAIT_READY && w.h == a && !w.dead
+  )
+  net.close(w.poll)
+  net.close(a)
+  net.close(b)
+  // the wall in pause(): a wait that returns at once and brings no byte is no progress; at the wall the failure is landed (visible to the program) before the socket is settled
+  val pr2 = net.pair()
+  val a2 = pr2 >> 32u64
+  val b2 = pr2 & 0xFFFF_FFFFu64
+  var wl = coreNew(1048576u64, 30000u64)
+  wl.h = a2
+  wl.poll = net.poller()
+  net.send(b2, b"x")
+  wl.idle = NO_PROGRESS_MAX - 1u64
+  val up = wl.pause(net, clock, 1u64)
+  t.check(
+    out,
+    "pause: at the wall the call is told (false), the failure has landed (Protocol), nothing waits in pend, the socket is settled",
+    !up && wl.failure.kind == Fail.Protocol && wl.pend.kind == Fail.None && wl.h == 0u64 && wl.dead
+  )
+  net.close(b2)
+}
+
+// the notices that are kept: the room, the order, the count of what was dropped, the cut of a long message at a character
+fun noticeBody(sev: &Bytes, code: &Bytes, msg: &Bytes): Bytes {
+  var b = Bytes()
+  b.push(83u8)
+  b.append(sev)
+  b.push(0u8)
+  b.push(86u8)
+  b.append(sev)
+  b.push(0u8)
+  b.push(67u8)
+  b.append(code)
+  b.push(0u8)
+  b.push(77u8)
+  b.append(msg)
+  b.push(0u8)
+  b.push(0u8)
+  b
+}
+fun partsNotices(out: &mut Out, t: &mut Tally) {
+  var c = coreNew(1048576u64, 30000u64)
+  for (i in 0u64 until 100u64) {
+    val text = "n $i"
+    val body = noticeBody(b"NOTICE", b"00000", text.utf8)
+    c.noteNotice(body, 0u64, body.len)
+  }
+  t.check(
+    out,
+    "notices: 100 arrive, 64 are kept and 36 counted",
+    c.notes.n == 64u64 && c.notes.lost == 36u64
+  )
+  val first = c.takeNotice()
+  t.check(
+    out,
+    "notices: the oldest that is kept is the 37th, with severity and SQLSTATE",
+    first != null && first.message == "n 36" && first.severity == "NOTICE" &&
+      first.sqlstate == "00000"
+  )
+  t.check(
+    out,
+    "notices: asking for the count gives it once",
+    c.takeLost() == 36u64 && c.takeLost() == 0u64
+  )
+  var n = 0u64
+  for (k in 0u64 until 200u64) {
+    if (c.takeNotice() == null) { break }
+    n = n + 1u64
+  }
+  t.check(out, "notices: 63 more, then none", n == 63u64 && c.takeNotice() == null)
+  // 30,000 characters of 3 bytes: cut at 8 KiB, at a character
+  var long = Bytes()
+  for (i in 0u64 until 30000u64) {
+    long.push(0xE2u8)
+    long.push(0x82u8)
+    long.push(0xACu8)
+  }
+  val body = noticeBody(b"WARNING", b"01000", long)
+  c.noteNotice(body, 0u64, body.len)
+  val m = c.takeNotice()
+  t.check(
+    out,
+    "notices: a message of 90,000 bytes is cut at 8 KiB at a character",
+    m != null && m.message.utf8.len == 8190u64 && !has(m.message, b"?")
+  )
+  // a severity of 200 bytes and a SQLSTATE of 20: cut at 64 and at 5 (a hostile server gets no more room than the bounds say)
+  var sev = Bytes()
+  for (i in 0u64 until 200u64) { sev.push(88u8) }
+  var code = Bytes()
+  for (i in 0u64 until 20u64) { code.push(89u8) }
+  val body2 = noticeBody(sev, code, b"x")
+  c.noteNotice(body2, 0u64, body2.len)
+  val m2 = c.takeNotice()
+  t.check(
+    out,
+    "notices: a severity of 200 bytes is cut at 64",
+    m2 != null && m2.severity.utf8.len == 64u64
+  )
+  t.check(
+    out,
+    "notices: a SQLSTATE of 20 bytes is cut at 5",
+    m2 != null && m2.sqlstate.utf8.len == 5u64
+  )
+}
+
+// the words that make a script uncancellable: COMMIT, END, PREPARE as words, in any case, anywhere
+fun partsEndWord(out: &mut Out, t: &mut Tally) {
+  t.check(out, "hasEndWord: COMMIT", hasEndWord(b"SELECT 1; COMMIT"))
+  t.check(
+    out,
+    "hasEndWord: end in lower case behind a semicolon",
+    hasEndWord(b"begin; select 1;end")
+  )
+  t.check(out, "hasEndWord: PREPARE TRANSACTION", hasEndWord(b"prepare transaction 'x'"))
+  t.check(
+    out,
+    "hasEndWord: inside a string (a wrong hit only closes as before)",
+    hasEndWord(b"SELECT 'commit'")
+  )
+  t.check(
+    out,
+    "hasEndWord: not inside a longer word",
+    !hasEndWord(b"SELECT recommit, ending, legend, prepared_x FROM t")
+  )
+  t.check(out, "hasEndWord: nothing", !hasEndWord(b"SELECT 1; SELECT pg_sleep(30)"))
+}
+
 fun main(io: Io): U8 {
-  val (out, _, _, _, _, _, _, _) = io
+  val (out, _, _, _, clock, _, net, _) = io
   var t = Tally(0u64, 0u64)
+  partsCancel(out, t, net, clock)
+  partsNotices(out, t)
+  partsEndWord(out, t)
   partsOptions(out, t)
   partsParams(out, t)
   partsRules(out, t)

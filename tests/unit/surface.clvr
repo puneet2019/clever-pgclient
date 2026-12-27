@@ -9,7 +9,7 @@ import pgclient.*
 fun options(): PgOptions =
   pgOptions(b"h", b"u").port(5432u64).database(b"d").plaintext().scram().trust()
   .scramIterations(4096u64, 1000000u64).set(b"application_name", b"x").connectTimeout(NO_LIMIT)
-  .timeout(30000u64).maxMessage(1048576u64).statementCache(256u64).cacheHashMask(0xFFFFu64)
+  .timeout(30000u64).cancelGrace(2000u64).maxMessage(1048576u64).statementCache(256u64).cacheHashMask(0xFFFFu64)
 
 fun parameters(): Params =
   params().int4(1i32).int8(2i64).bool(true).float4(1.5f32).float8(2.5f64).text("a").textOrNull(null)
@@ -61,7 +61,15 @@ fun use(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   db.setTimeout(NO_LIMIT)
   db.timeoutOnce(1000u64)
   if (db.status() == Tx.Open || db.status() == Tx.Failed) { n = n + 1u64 }
+  val pc = db.canceller()
+  val pd = pc.describe()
+  n = n + pd.utf8.len
+  if (pc.cancel(net, clock, 100u64)) { n = n + 1u64 }
+  val note = db.notice()
+  if (note != null) { n = n + note.severity.utf8.len + note.sqlstate.utf8.len + note.message.utf8.len }
+  n = n + db.noticesLost()
   val e = db.err()
+  if (e.isCanceled()) { n = n + 1u64 }
   n = n + failure(e) + f + g.truncU32().toU64() + h.truncU64() + (if (i) { 1u64 } else { 0u64 }) +
     j.toBits().toU64() + k.toBits() + l.utf8.len + m.len
   if (db.close(net)) { n } else { n + 1u64 }

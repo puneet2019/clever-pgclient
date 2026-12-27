@@ -17,7 +17,7 @@ initdb -D "$D/pg" -U postgres -A trust -E UTF8 --locale=C --no-sync > "$D/initdb
   echo 'host all slow 127.0.0.1/32 scram-sha-256'
   cat "$D/pg/pg_hba.conf"; } > "$D/hba"
 cp "$D/hba" "$D/pg/pg_hba.conf"
-postgres -D "$D/pg" -p $port -h 127.0.0.1 -k "$D" -c fsync=off -c max_connections=100 -c max_prepared_transactions=5 -c log_min_messages=${PGLOGLEVEL:-warning} \
+postgres -D "$D/pg" -p $port -h "${PGLISTEN:-127.0.0.1}" -k "$D" -c fsync=off -c max_connections=100 -c max_prepared_transactions=5 -c log_min_messages=${PGLOGLEVEL:-warning} \
   > "$D/pg.log" 2>&1 &
 P=$!
 disown

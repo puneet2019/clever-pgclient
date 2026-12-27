@@ -4,22 +4,19 @@ A PostgreSQL client for CleverLang 0.4 (package `pgclient`) on [clever-pgwire](h
 (the protocol) and [clever-sasl](https://github.com/puneet2019/clever-sasl) (SCRAM-SHA-256, with
 [clever-kdf](https://github.com/puneet2019/clever-kdf) under it). It opens the socket, keeps the time and decides
 the policy: one flight for each query, rows read where they were received, a failure that stays until the program
-has looked at it, a time limit on every wait for the server (the look-up of a host name is the system's and has none: see "Failures").
+has looked at it, a time limit on every wait for the server (the look-up of a host name is the system's and has none), a statement
+that the limit strikes is cancelled and the connection stays, a handle that another task cancels with, notices, and LISTEN/NOTIFY.
 
 **What it cannot do yet**
 
 - **No encryption.** `pgConnect` refuses without `plaintext()`, and `db.encrypted()` is always false. SCRAM does not send the
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
-- **No cancel.** A call that reaches its time limit closes the connection (`Fail.Timeout`); the statement goes on in the server until it notices.
-- **No LISTEN.** Notices and notifications are read and dropped.
 - **No COPY.** A COPY statement ends the connection with `Fail.Protocol`.
 - **A small set of types.** Whole numbers, floats, booleans, text and bytea go in and out; `uuid`, `date`, `timestamp`, `timestamptz` and
   `numeric` are read as the server's text. No arrays, ranges, composites or enums as values (write `::text`).
 
-Version 0.1.0 is new code. Its tests and proofs are described below; nobody outside the project has audited it yet.
-
-Speed against libpq on one machine: see "Speed" below.
+Version 0.1.0 is new code. Its tests and proofs are described in [docs/DESIGN.md](docs/DESIGN.md); nobody outside the project has audited it yet.
 
 ## Use it
 
@@ -55,9 +52,7 @@ by `tests/programs.sh` against PostgreSQL 17, and what they print is what is wri
 
 ## Connect, read rows
 
-`pgWith` connects, runs the block and closes. The options say how: `plaintext()` (required, see above), `scram()` or `trust()`, `database(..)`,
-`port(..)`, `timeout(ms)` for each query (30 s unless told otherwise; the program's own time does not count), `connectTimeout(ms)` (10 s),
-`maxMessage(..)`, `set(name, value)` for a setting sent with the first message, and `statementCache(n)`. `client_encoding` is always UTF8. The host is an address or a name (see "Failures" for the name). The time limit of a connection can be changed with `db.setTimeout(ms)`, and for the next call that starts something only with `db.timeoutOnce(ms)`; the constant `NO_LIMIT` means none, and 0 is refused.
+`pgWith` connects, runs the block and closes. The options say how: `plaintext()` (required), `scram()` or `trust()`, `database(..)`, `port(..)`, `timeout(ms)` for each query (30 s unless told otherwise), `connectTimeout(ms)` (10 s), `cancelGrace(ms)`, `maxMessage(..)`, `set(name, value)` for a setting sent with the first message, and `statementCache(n)`. `client_encoding` is always UTF8. `db.setTimeout(ms)` changes the limit of the connection and `db.timeoutOnce(ms)` that of the next call that starts something; `NO_LIMIT` means none.
 
 A program that does not look at the result of `pgWith()` or `close()` ends without a word; nothing in the language makes a program ask.
 In the program, `row.ok()` is asked before a value leaves for the screen or a file.
@@ -154,6 +149,8 @@ column, a domain) fails with `Fail.Untyped` and names the cast: write `$1::float
 - **`mayHaveRun`** is false only when it is certain that the statement had no effect. It is true for a lost connection with the statement sent, and for a statement that the client does not know
   to be harmless (a `CALL` that commits and then fails). It speaks of what a rollback would have undone, rows and DDL; it does not speak of `nextval`, a session-level `SET`, `LISTEN`,
   `PREPARE`, advisory locks and the like. `isRetryable()` is true for a deadlock (40P01) and a serialization failure (40001) that certainly had no effect, and for nothing else.
+- **Memory.** A program that sends or reads large values needs a heap larger than the default: it says `@limits(heap = ..)` on `main`, and `maxMessage(..)` for the longest message it accepts (16 MiB by default; a longer one ends the call with `TooLarge`). A result left open (`query()` and no `next()` to its end) is a failure when the connection is closed.
+- **A copy of the connection** (`share()`) is noticed: the one used second is refused (`Closed`) and gives up, and it gives out nothing that it had kept.
 
 <!-- program: 3 -->
 ```clever
@@ -194,17 +191,158 @@ fun main(io: Io): U8 {
 already there, added, already there
 ```
 
-- **A time limit closes the connection** (`Fail.Timeout`). The limit counts the time the client spends on the query while it waits for the server, for the whole query: a healthy result that is
-  slower than the limit is cut, and a program that works for a minute between two rows is not. The statement goes on in the server until it notices, so set `.set(b"statement_timeout", b"5000")` as well.
-  Connecting and the login have a limit of their own, counted by the clock. The socket never blocks. **The look-up of a host name is the system's (`getaddrinfo`) and has no limit**: when that matters, give the host as an address (`b"127.0.0.1"`); a name is accepted too.
-- **The server must prove it knows the password**: SCRAM's signature is verified before the login counts, and the iteration count the server asks for is judged before the calculation, which nothing can
-  interrupt: fewer than 4,096, more than 1,000,000 or more than 250 for each millisecond left are refused with `Fail.Connect`.
-- **The password lives in one function**, `login` in `src/login.clvr`, as a `Secret`; the library's copies and the SCRAM keys are wiped on every way out. The caller's own copy of the password (the `Bytes` it passes,
-  an environment variable) is the caller's to wipe: the library only borrows it.
-- **A copy of the connection** (`share()`) is noticed: the one used second is refused and gives up. The count of getter misfits is shared, too.
-- **Memory.** A parameter or a row is copied a few times, so a program that sends or reads large values needs a heap larger than the default: it says `@limits(heap = ..)` on `main`, and `maxMessage(..)` for the longest message it accepts from the server (16 MiB by default;
-  a longer one ends the call with `TooLarge`).
-- **A result left open** (`query()` and no `next()` to its end) is a failure when the connection is closed: its outcome was not read.
+## A time limit that keeps the connection
+
+`timeout(ms)` is the time one call may spend waiting for the server (30 s unless told otherwise; the program's own time between two rows does not count). When it is reached the library does not just
+close the connection: it takes one last look at the socket (a result that has arrived is not lost), then **sends a cancel on a connection of its own**, reads on for the grace time (`cancelGrace(ms)`, default 2,000) and says
+`Fail.Timeout`. The connection stays usable. A call can take up to the limit plus the grace time. `cancelGrace(0)` closes the connection at the limit instead.
+
+<!-- program: 4 -->
+```clever
+package p4
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram().timeout(300u64)
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    val done = db.exec(n, c, b"SELECT pg_sleep(30)", params())
+    val why = db.err()
+    out.println("done $done, a timeout ${why.kind == Fail.Timeout}, ${why.sqlstate}, may have run ${why.mayHaveRun}")
+    if (db.one(n, c, b"SELECT 42::int8", params())) { out.println("the connection is there: ${db.int8(0u64)}") }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+done false, a timeout true, 57014, may have run false
+the connection is there: 42
+```
+
+The rules:
+
+- A statement that the server cancelled (57014) is a `Fail.Timeout`; `mayHaveRun` is as for any error that was read (false for a plain statement, true for a `CALL`, a `DO`, `CREATE INDEX CONCURRENTLY` ..). **A time limit now stops long work** such as `CREATE INDEX CONCURRENTLY`, which can leave an invalid index behind: give such a statement its own `timeoutOnce(NO_LIMIT)`.
+- **A call that the limit has struck never says success.** A statement that ended by itself in that moment is a `Fail.Timeout` with `mayHaveRun` true and the text "the server had finished the statement: it may have taken effect": the library cannot tell it from a commit whose wait for a standby was cut. The same holds for what a batch, a script or a pipeline had unanswered at the strike (see "Batches, pipelines and scripts"), and `finish()` is false after it.
+- In a transaction block a statement that was cancelled leaves the block Failed (`status()` says `Tx.Failed`): `rollback()` ends it, and `transaction()` rolls back and says false with the Timeout. A `Timeout` that ended without a cancel (a statement that finished) leaves the transaction open and good: a program that returns true commits it.
+- No cancel is sent, and the connection is closed at the limit, for a statement that ends a transaction (COMMIT, END, PREPARE TRANSACTION, ROLLBACK), a statement whose bytes have not all left, and a login. It is closed too when no proof of an end came within the grace time, when the cancel connection did not end cleanly, and when a FATAL or a malformed message was read. In a transaction block a connection that is closed this way takes the open transaction with it: `status()` is `Tx.None`, the next call says `Fail.Closed`.
+- A 57014 that nobody asked for (the session's `statement_timeout`) stays a `Server` failure. A limit reached while the statement waits in a pooler's queue closes the connection after the grace time, and the statement may still run later.
+- The look-up of a host name is the system's (`getaddrinfo`) and has no limit: give the host as an address (`b"127.0.0.1"`) when that matters. Connecting and the login have a limit of their own, `connectTimeout(ms)`.
+
+## Cancelling from another task
+
+`db.canceller()` gives a value (`PgCancel`) that can be copied and used from a task of its own, with its own `Net` and `Clock` (`net.split()`): `cancel(net, clock, ms)` cancels the call that is running on that connection.
+
+<!-- program: 5 -->
+```clever
+package p5
+
+import pgclient.*
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val (mn, rest) = net.split()
+  val (mc, restC) = clock.split()
+  val (cn, _) = rest.split()
+  val (cc, _) = restC.split()
+  var n = mn
+  var c = mc
+  val password = args.env(b"PGPASSWORD") ?: b""
+  var db = pgConnect(n, rng, c, pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram(), password)
+  val handle = db.canceller()
+  var said = false
+  var done = true
+  scope {
+    var n1 = cn
+    var c1 = cc
+    val t = spawn {
+      nap(n1, 150u64)
+      handle.cancel(n1, c1, 3000u64)
+    }
+    done = db.exec(n, c, b"SELECT pg_sleep(30)", params())
+    said = t.await()
+  }
+  val why = db.err()
+  out.println("done $done, the handle said $said, cancelled ${why.isCanceled()}, ${why.sqlstate}")
+  if (db.one(n, c, b"SELECT 42::int8", params())) { out.println("the connection is there: ${db.int8(0u64)}") }
+  db.close(n)
+  0u8
+}
+```
+
+```text
+done false, the handle said true, cancelled true, 57014
+the connection is there: 42
+```
+
+- **True says that the server took the request, not that something was cancelled**: it can be too late (the statement has ended) or too early (parameters still on their way, a call that waits in a pooler's queue): ask again if the call goes on. It is false when nothing was running, when the session is over (a handle of an earlier session never touches a later one), when no connection could be made, and when the request was given up (`ms` is the whole time for it; at most 600,000).
+- **What the cancelled call says** is the server's own failure: `Fail.Server`, SQLSTATE 57014, `isCanceled()` true, `mayHaveRun` as for any error that was read. When the time limit and the handle meet, the call fails with 57014 either way (`Server` or `Timeout`); `isCanceled()` says both.
+- **A request that is under way when the next call starts holds that call back** (up to its limit) until it has ended, so it cannot hit it; a request that was given up closes the connection at the next call. A request is sent only to the call that was running when it was entered. **No promise** is made for a proxy that closes the cancel connection before it has passed the cancel on, nor for a pool that shares one server connection between clients (a request can then hit another client's statement).
+- The key of the session is in no string, no failure and no log.
+
+## Notices and LISTEN
+
+What the server says that is no failure (`RAISE NOTICE`, a WARNING) is kept for you: `db.notice()` gives the oldest as a `PgNotice` (`severity`, `sqlstate`, `message`) or null, at any time; the newest 64 are kept, `noticesLost()` counts the ones that were dropped. A notice never makes `ok()` false.
+
+<!-- program: 6 -->
+```clever
+package p6
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"DO 'BEGIN RAISE NOTICE ''hello''; END'", params())
+    val note = db.notice()
+    if (note != null) { out.println("notice: ${note.message}") }
+    db.listen(n, c, "orders")
+    db.notify(n, c, "orders", "42")
+    val k = db.notification(n, c, 1000u64)
+    if (k != null) { out.println("${k.channel} ${k.payload}") }
+    val none = db.notification(n, c, 100u64)
+    out.println("then nothing: ${none == null && db.ok()}")
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+notice: hello
+orders 42
+then nothing: true
+```
+
+`listen()` and `unlisten()` take the channel as a name: 1 to 63 bytes (counted in the server's encoding: the server cuts a longer name with only a notice), no zero byte, any other character, a double quote too. An empty
+name, a longer one and one with a zero byte are `Config` and nothing is sent. `listen()` is also `Config`, nothing sent, when the pooler has announced transaction or statement mode (it would never be delivered);
+PgBouncer 1.24.1 announces nothing, so test it: listen, notify yourself, wait. `notify()` takes the channel and the payload as values.
+
+- **A new login has no LISTEN.** After a lost connection and a new `pgConnect` every `listen()` is to be said again.
+- **In a transaction** `listen()` and `unlisten()` hold from its COMMIT on, and the server delivers no notification to a session before its transaction ends: `notification()` in a transaction is `State`, after `begin()` alone (nothing was sent) it may wait. Listen first, then read the table.
+- **Two equal notifications in one transaction arrive once**; `notification()` may return a channel that was never asked for: check the name.
+- **The channel and the payload are data.** They arrive byte for byte: control characters, the C1 controls and the direction marks are not changed. In a database with the encoding SQL_ASCII the server ends the session that listens (FATAL 22021) when a channel or a payload is no valid UTF-8: one such `pg_notify` ends every listener of that channel. The call that finds it says so with that SQLSTATE, and a new login has to listen again.
+- **A notification is never lost in silence.** The ones that arrive during any other call (between rows, between the results of a series, in the grace time of a cancel, behind a 57014) are kept in order, each counted as its channel and payload plus 64 bytes, up to 1 MiB (at most about 16,000). From the first one that does not fit all later ones are dropped and counted, until `notification()` has given out the kept ones and reported the number: a `null` with `err()` of kind `TooLarge`, `mayHaveRun` false. Read often. The one exception is what a copy (`share()`) had kept when `transaction()` closed it: that is gone, and the failure is `Closed`. `close()` with such a loss not yet reported is false (`State`), also for a `LISTEN` that was said by `exec()`: with more than 1 MiB of notifications unread, `close()` and `pgWith()` say `State`. Kept notifications that were not read, below that, do not make it false.
+- **`notification(ms)`** goes in this order: an unseen failure; a kept notification (also when the session is over); the number that is missing; `Busy` (a result or a series is open); `State` (in a transaction); `Closed`; else it waits up to `ms` (0: what has arrived, no wait) and gives `null` with `ok()` true when none came. With a result or series open it touches nothing of it (a kept notification is given, else the number that is missing, else `Busy`, and the rows go on as if the call had not been made). It is **no flight**: no number is taken, the time limit of the connection does not apply, and the handle of `canceller()` finds nothing to cancel. It does not notice a peer that vanished while it waits: wait in portions with a small query between them.
+- A statement `LISTEN x` inside a batch or script is not tracked by the library (use `listen()`); its notifications are kept all the same.
 
 ## Transactions
 
@@ -213,13 +351,11 @@ transaction afterwards. A COMMIT of a failed transaction is `Fail.Aborted` (the 
 `mayHaveRun` true and `isRetryable()` false: it may have been taken.** A program that gets it must not run the transaction again; it looks for the effect (a new connection, a query for what the transaction was to write: a key,
 a marker row written in the same transaction) and decides from that.
 
-`transaction` begins, runs the block, and commits only when the block returned `true` and nothing is wrong: no failure or misfit nobody looked at, no result left open, and a block that did not end the transaction itself.
-Otherwise it rolls back and returns `false`; `err()` says why (or is `None` when the block itself said `false`: here, an account that does not exist). It always leaves the connection outside a transaction, or closed.
-`transaction()` inside `transaction()`, and `begin()` inside it, are `State`. The block is a plain function: a `while` loop in it is refused by the compiler, `each` is fine.
+`transaction` begins, runs the block, and commits only when the block returned `true` and nothing is wrong (no failure nobody looked at, no result left open, the block did not end the transaction itself). Otherwise it rolls back and returns `false`; `err()` says why (or is `None` when the block itself said `false`). It always leaves the connection outside a transaction, or closed. `transaction()` inside `transaction()`, and `begin()` inside it, are `State`. The block is a plain function: a `while` loop in it is refused by the compiler, `each` is fine.
 
-<!-- program: 4 -->
+<!-- program: 7 -->
 ```clever
-package p4
+package p7
 
 import pgclient.*
 
@@ -271,42 +407,6 @@ moved
 
 Inside the block the connection is `tx`.
 
-<!-- program: 5 -->
-```clever
-package p5
-
-import pgclient.*
-
-fun main(io: Io): U8 {
-  val (out, _, _, _, clock, rng, net, args) = io
-  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
-  val password = args.env(b"PGPASSWORD") ?: b""
-  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
-    val done = db.transaction(n, c) { tx, n2, c2 ->
-      var ids = Buf<I64>()
-      tx.each(n2, c2, b"SELECT id FROM jobs WHERE state = 'new' FOR UPDATE", params()) { row ->
-        val id = row.int8(0u64)
-        if (id % 2i64 == 0i64) { ids.push(id) }
-      }
-      for (id in ids) {
-        tx.exec(n2, c2, b"UPDATE jobs SET state = 'done' WHERE id = $1", params().int8(id))
-      }
-      true                                // a failure above keeps this from being committed
-    }
-    if (done) { out.println("done") }
-  }
-  if (e.failed()) {
-    out.println(e.describe())
-    return 1u8
-  }
-  0u8
-}
-```
-
-```text
-done
-```
-
 If the block ends the transaction itself (`commit()`, `rollback()`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, also with AND CHAIN) `transaction()` always fails, whatever the block returns, and its `mayHaveRun` is true unless it is known
 that nothing of the block was kept. `ROLLBACK TO SAVEPOINT` is not an end. `rollback()` leads out of every state, whatever is unseen, drops an open result, and is true when the connection is outside a transaction and alive.
 `close()` in a transaction is `State` (the server rolls it back), and so is `pgWith` that returns inside one. If a copy of the connection is used in the block, `transaction()` is `false` (`Closed`, `mayHaveRun` true) and closes the socket.
@@ -319,9 +419,9 @@ Make the list with `queries()` and `q.add(sql, params)`, send it with `db.batch(
 when `endResult()` is false (`err().query` is the statement, from 0), then `finish()` at the end. A `finish()` that is true says that every statement of a batch or script worked and the end was read; for a pipeline it says that all was read:
 a statement that failed was told at its own `endResult()` and is not told again, so check each `endResult()`.
 
-<!-- program: 6 -->
+<!-- program: 8 -->
 ```clever
-package p6
+package p8
 
 import pgclient.*
 
@@ -388,12 +488,14 @@ statement 2: 999
 | | false | `err()` says why, never empty |
 | `close()` with a series open | false | `State`; `mayHaveRun` true when anything was kept |
 
-Until the series is read no other call that starts something runs (`Busy`); `rollback()`, `close()` and the end of `transaction()` end it: nothing more is sent, what came is read, and the connection is left clean or closed.
-**`rollback()` undoes nothing that a batch, pipeline or script outside a transaction has done**: it ends the series, and `true` only means "outside a transaction and alive". Use `transaction()` or `begin()` when the statements must be undone together.
-**After an early `rollback()`, `close()` or a loss, up to 1,016 statements of a pipeline outside a transaction may have run beyond those whose results you read** (the window of statements that are out at one time; each of them commits by itself). A failure from `close()` or from a loss says so: its `mayHaveRun` is true when anything may have been kept, and `isRetryable()` is false. A `rollback()` that returns true has no failure and says nothing about them.
-`begin()` in front of a pipeline or a script costs one round trip more (its BEGIN goes out alone and is answered; if it fails nothing of the series is sent and the block stays failed until `rollback()`); in front of a batch it costs none.
-A batch answers `PREPARE TRANSACTION` outside a block with the tag ROLLBACK and commits what came before it. One time limit holds for the whole series. `mayHaveRun` is false only with positive evidence that nothing was kept; once a series is over,
-a failure of it speaks for the whole series, so `isRetryable()` is false when anything was kept. The rule for each statement, the server's tag table and the state table are in [docs/DESIGN.md](docs/DESIGN.md).
+- Until the series is read no other call that starts something runs (`Busy`); `rollback()`, `close()` and the end of `transaction()` end it: nothing more is sent, what came is read, and the connection is left clean or closed.
+- **`rollback()` undoes nothing that a batch, pipeline or script outside a transaction has done**: it ends the series, and `true` only means "outside a transaction and alive". Use `transaction()` or `begin()` when the statements must be undone together.
+- **After an early `rollback()`, `close()` or a loss, up to 1,016 statements of a pipeline outside a transaction may have run beyond those whose results you read** (each commits by itself): the failure says so (`mayHaveRun` true, `isRetryable()` false).
+- `begin()` in front of a pipeline or a script costs one round trip more (its BEGIN goes out alone and is answered; if it fails nothing of the series is sent and the block stays failed until `rollback()`); in front of a batch it costs none. A batch answers `PREPARE TRANSACTION` outside a block with the tag ROLLBACK and commits what came before it.
+- **The time limit.** One limit holds for the whole series, and at the limit the series is cancelled once, unless a piece waits to be sent or something outstanding ends a transaction (COMMIT, END, ROLLBACK, PREPARE TRANSACTION; in a script as a word anywhere): such a series is closed at the limit. The connection **stays** for a script, a batch whose Sync has gone out and a pipeline with every statement out and exactly one unanswered; otherwise it is closed after the cancel and the results that had come are given.
+- **What the strike says.** The 57014 of the statement that was running is a `Fail.Timeout`, and so is every 57014 from the first unanswered statement on. What ends without an error from there on (a pipeline statement before the first 57014, the end of a batch or a script) is a `Timeout` with `mayHaveRun` true: never a success, and `finish()` is false. `mayHaveRun` is false only with positive evidence that nothing was kept.
+
+The rule for each statement, the server's tag table and the state table are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## The statement cache, and poolers
 
@@ -402,17 +504,11 @@ is parsed under a name of the connection and then run without a Parse. The key i
 `uncached()` keeps the next query out of the cache; `prepare(net, clock, sql, params)` makes an entry at once that is not evicted and `queryPrepared(..)` runs it; `closePrepared(ps)` removes it.
 
 - **A hazard that no error shows.** A parameter of open type is fixed when the statement is parsed. If a column's type changes while a statement is cached (float4 to float8, timestamp to timestamptz), a later INSERT with a parameter whose type
-  the SQL leaves open is read in the old type and the value is stored changed, with no error; an open parameter compared with such a column is read in the old type too. This is how prepared statements work, directly and through PgBouncer alike
-  (`tests/cache` and the pooler suite show it). The remedies: name the type in the SQL (`$2::float8`, `$1::timestamptz`); or, after such a DDL, a new connection or `DISCARD ALL` on each open one; behind a pooler `DISCARD ALL` reaches only the
+  the SQL leaves open is read in the old type and the value is stored changed, with no error. The remedies: name the type in the SQL (`$2::float8`, `$1::timestamptz`); or, after such a DDL, a new connection or `DISCARD ALL` on each open one; behind a pooler `DISCARD ALL` reaches only the
   server connection that carried it, so renew the pooler's server connections (`RECONNECT` on PgBouncer's console). Giving the parameter its type in the client (`params().float8(..)`) is not a remedy.
-- **When the server says the entry is wrong** (0A000 after DDL, 26000 after a `DEALLOCATE` or another pooler session) the call is repeated once if nothing has run: the error came at Bind, the query was alone in its flight, and no transaction is open.
-  Inside a transaction the error aborts it and is reported; the entry is forgotten all the same.
-- **Behind PgBouncer** (`tests/pooler.sh`, PgBouncer 1.24.1 in front of PostgreSQL 17, transaction mode, the default `max_prepared_statements`, and session mode): the answers are the same with the cache on and off, no INSERT is doubled or lost,
-  and `transaction()` and `mayHaveRun` hold with the server sessions killed, the client side cut, and the pooler killed and started again. With `max_prepared_statements = 0` in transaction mode the cache does harm (the entry lives in one
-  server session and the next flight may go to another); leave the cache off behind such a pooler and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and
-  `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must (tested on a scripted server).
-- After a DDL that changes a cached statement's result type, the statement is parsed again under a new text (a line comment after the SQL) so that PgBouncer, which keeps its statements by the text, cannot find the stale one; a statement used only inside
-  transactions fails once after the DDL and then works. The details are in [docs/DESIGN.md](docs/DESIGN.md).
+- **When the server says the entry is wrong** (0A000 after DDL, 26000 after a `DEALLOCATE` or another pooler session) the call is repeated once if nothing has run and the call still has time: the error came at Bind, the query was alone in its flight, and no transaction is open. The entry is forgotten all the same, and so are all entries when a `DISCARD` or `DEALLOCATE` has failed. A 57014 at Bind (a cancel) says nothing of the entry, and nothing is sent again after the time limit has struck.
+- **Behind PgBouncer** (transaction mode with the default `max_prepared_statements`, and session mode) the answers are the same with the cache on and off. With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must.
+- After a DDL that changes a cached statement's result type the statement is parsed again under a new text, so that a pooler that keeps its statements by the text cannot find the stale one (see [docs/DESIGN.md](docs/DESIGN.md)).
 
 ## Build and test
 
@@ -425,57 +521,27 @@ tests/run.sh --full
 tests/run.sh --suite NAME
 ```
 
-`tests/run.sh` runs lanes side by side, each with its log and its exit code. It checks the sources (`clever check`, `clever fmt --check`), proves the laws of `src/laws.clvr` (or tests the ones `tests/tested_laws.txt` lists) and checks them for vacuity,
-compares the `declassify` sites, runs the programs of this README (`tests/programs.sh`), and runs the suites below. `--full` adds the `gate` (it proves the dependencies' laws again) and samples more. `tests/unit/clever.lock` pins the public surface
-and must be current.
+`tests/run.sh` runs lanes side by side and ends with the list of the suites that were red. It checks the sources (`clever check`, `clever fmt --check`), proves the laws of `src/laws.clvr` and checks them for vacuity, runs the programs of this README (`tests/programs.sh`), and runs the suites below. `--full` adds the `gate` and samples more (more cut points and seeds for `cancelkill` and `cancelmodel`). `tests/unit/clever.lock` pins the public surface and must be current.
 
 | suite | what it does |
 |---|---|
 | `parts`, `refused` | what needs no server; programs that the compiler must refuse |
-| `live`, `tx`, `getters`, `many` | against a real PostgreSQL 17: logins, encodings, values, the state table of every call in every state (the programs `table` and `second` that `live` builds and runs), transactions, every getter against every type, 100,000 queries on a heap of 8 MiB |
-| `faults`, `rows` | scripted servers that cut, drip, stall, go silent, flood (`faults` runs the program `fake`); rows read in several calls; time limits |
-| `model`, `seriesmodel` | random calls against a model of the state and of the data |
-| `kill` (with `txkill`), `serieskill`, `serieskept`, `seriesclose` | `mayHaveRun` against the table: the connection cut after every byte, or the server session killed, for statements, transactions and series |
+| `live`, `tx`, `getters`, `many` | against a real PostgreSQL 17: logins, encodings, values, the state table of every call in every state, transactions, every getter against every type, 100,000 queries on a heap of 8 MiB |
+| `faults`, `rows` | scripted servers that cut, drip, stall, go silent, flood; rows read in several calls; time limits |
+| `model`, `seriesmodel`, `cancelmodel` | random calls against a model of the state and of the data; `cancelmodel` adds limits, handles of other tasks, blocks, notifications, copies and the cache, judged by a second connection |
+| `kill`, `serieskill`, `serieskept`, `seriesclose`, `cancelkill` | `mayHaveRun` against the table: the connection cut after every byte, or the server session killed; `cancelkill` cuts the cancel connection and the first connection while the limit strikes |
 | `cache`, `cachekill`, `pooler` | the statement cache, with the cache on in the kill suites, and behind PgBouncer |
-| `series*` | batches, pipelines and scripts: sizes up to 100,000, large pieces that wait while the connection ends, failures at every place, the cache in a series, the claim of a series by the calls after it |
-| `seriespieces`, `seriesfail` | how many pieces and round trips a batch or a pipeline of 128 and 1,000 statements takes through a proxy with a delay; the client CPU of 20,000 failed statements against 20,000 that worked, as a ratio |
-| `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk` | the cutting, killing and walking suites again in a copy of the package whose window is 56 statements (`tests/seriessmall.sh`): the window of the build is 1,016, and a series of 60 to 166 statements crosses it only there |
-| `serieswk`, `serieswall` | random walks over the whole API, and the same walks with the wall of the loops raised so that a loop that spins without progress takes seconds |
+| `series*` | batches, pipelines and scripts: sizes up to 100,000, large pieces that wait while the connection ends, failures at every place, the cache in a series |
+| `cancel`, `canceller`, `cancelser`, `cancelkey`, `cancelrace`, `cancelgap` | the time limit with a cancel for a statement and for a series, the handle of another task and its race against the next call (exact by the number of the call), the key of the session |
+| `notices`, `listen`, `notsleak` | notices; LISTEN/NOTIFY (quoting, the room of 1 MiB, the order of `notification()`, bytes, a result open); the queue of notifications does not grow for good |
+| `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk`, `serieswk`, `serieswall` | the cutting, killing and walking suites again with a window of 56 statements (`tests/seriessmall.sh`); random walks over the whole API, also with the wall of the loops raised |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`) on Linux was tested, on ARM64 and on x86-64. Two suites run only by name: `speed` and `seriesidlew` (`seriesidle` in a build in which every wait returns at once, for a planted defect). Which parts of the behaviour are proven, tested or only assumed is in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`) on Linux was tested, on ARM64 and on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 
-`tests/run.sh --suite speed` (in no lane) runs the same work with this client and with a small C program on libpq (`tests/speed/libpq.c`, libpq 17 in pipeline mode, binary parameters and results, every value decoded and checked), and with `pgbench`. The statement is
-`SELECT v FROM kv WHERE k = $1` with random keys over a table of 100,000 rows. A batch has one Sync for the whole depth, a pipeline one for each statement. With the cache off this client sends the unnamed statement and libpq uses `PQsendQueryParams`; with
-the cache on (256 entries) both use a named statement. The figures are the medians of 7 paired rounds of 2 s, and each ratio is the median of the ratios of the rounds, the order of the three programs changing from round to round; CPU is the user and system time of the client process with the CPU of a run that does no work
-taken off; the server's CPU is not counted.
-
-The machine: ARM64, a Linux container, PostgreSQL 17 on the same machine over the loopback interface, nothing else running. The run is `tests/speed.sh` at the state of this version.
-
-| depth | calls | cache | statements/s ours | statements/s libpq | ratio | CPU us per statement ours | CPU us per statement libpq | ratio |
-|---|---|---|---|---|---|---|---|---|
-| 1 | batch | off | 29,023 | 29,755 | 0.98 | 8.46 | 7.71 | 1.1 |
-| 1 | batch | on | 35,653 | 36,990 | 0.97 | 8.48 | 7.58 | 1.1 |
-| 1 | pipeline | off | 28,992 | 29,606 | 0.98 | 8.48 | 7.63 | 1.1 |
-| 1 | pipeline | on | 36,064 | 37,176 | 0.97 | 8.47 | 7.51 | 1.1 |
-| 16 | batch | off | 111,208 | 115,512 | 0.96 | 1.14 | 0.85 | 1.3 |
-| 16 | batch | on | 258,744 | 279,624 | 0.93 | 0.91 | 0.63 | 1.4 |
-| 16 | pipeline | off | 77,112 | 80,000 | 0.97 | 4.10 | 3.50 | 1.1 |
-| 16 | pipeline | on | 159,032 | 160,448 | 0.99 | 2.61 | 2.25 | 1.1 |
-| 128 | batch | off | 142,144 | 143,424 | 0.99 | 0.56 | 0.36 | 1.5 |
-| 128 | batch | on | 404,992 | 455,424 | 0.89 | 0.50 | 0.26 | 2.0 |
-| 128 | pipeline | off | 79,296 | 77,593 | 1.02 | 4.00 | 3.72 | 1.1 |
-| 128 | pipeline | on | 180,928 | 181,120 | 0.99 | 2.41 | 2.04 | 1.2 |
-| 1000 | batch | off | 150,425 | 149,500 | 0.99 | 0.49 | 0.28 | 1.7 |
-| 1000 | batch | on | 496,252 | 531,500 | 0.93 | 0.46 | 0.22 | 2.1 |
-| 1000 | pipeline | off | 78,882 | 79,183 | 1.00 | 4.21 | 3.75 | 1.1 |
-| 1000 | pipeline | on | 179,231 | 177,500 | 1.01 | 2.49 | 2.15 | 1.2 |
-
-- At depth 128 and 1,000 in batches this client sends statements at 0.89 to 0.99 of the rate of libpq, and uses 1.5 to 2.1 times its CPU for each statement; the largest ratio is in the batches with the cache on, 2.1 times at depth 1,000. In pipelines and at depth 1 it uses 1.1 to 1.2 times the CPU and sends at 0.97 to 1.02 of its rate; in batches of 16, 1.3 to 1.4 times the CPU at 0.93 to 0.96.
-- This client has a time limit on every wait for the server, a bound on memory and `mayHaveRun`, which the C program has none of; the figures say what the checks cost on this machine, not what they are worth.
-- One machine without a network says little about yours. With a network between client and server the number of round trips decides at depth 128 and more: `tests/seriespieces.sh` counts them (a batch or a pipeline of 1,000 statements takes 2 turns through a proxy with 5 ms of delay in each direction).
+Against a small C program on libpq 17 (`tests/speed.sh`, one machine, the loopback interface, PostgreSQL 17): at depth 1,000 in batches this client sends 150,425 statements per second against 149,500 for libpq and uses 0.49 us of CPU for each against 0.28; with the statement cache on, 496,252 against 531,500 and 0.46 us against 0.22. At depth 1 it sends at 0.97 to 0.98 of libpq's rate with 1.1 times the CPU. This client has a time limit on every wait, a bound on memory and `mayHaveRun`, which the C program has none of. The table and the method are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## License
 
