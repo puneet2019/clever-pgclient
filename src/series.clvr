@@ -222,6 +222,10 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     this.failWith(Fail.Config, "a zero byte in a statement", false)
     return false
   }
+  if (q.hasBad()) {
+    this.failWith(Fail.Config, "an element of a list holds a zero byte: nothing was sent", false)
+    return false
+  }
   for (i in 0u64 until q.n) {
     if (kind != 3u64) {
       if (q.count(i) > 65535u64) {
@@ -615,6 +619,7 @@ fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U6
       }
       if (good) {
         this.cache.touch(ix)
+        this.cache.hits = this.cache.hits + 1u64
         name = this.cache.names[ix].share()
         hit = true
       }

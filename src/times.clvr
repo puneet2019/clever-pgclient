@@ -1,0 +1,144 @@
+package pgclient
+
+import std.*
+
+// date, timestamp and timestamptz as values: the number of the wire, and the calendar from the standard library's own DateTime (UTC, the proleptic Gregorian
+// calendar, a year that is astronomical: the year 0 is 1 BC, the server's text writes it `0001 BC`). A date is the number of days since 2000-01-01; a timestamp and a
+// timestamptz are the microseconds since 2000-01-01 00:00:00 (the one without a zone, the other in UTC: two types, so that a program cannot give the one for the
+// other). The two infinities are the extreme numbers of the wire. Nothing here is rounded in silence except what `pgTimestampOf` and `pgTimestamptzOf` say: the
+// nanoseconds of a DateTime are cut to microseconds, towards the past. docs/DESIGN.md "Dates".
+
+@derive(Eq, Ord)
+data PgDate(val days: I32)
+@derive(Eq, Ord)
+data PgTimestamp(val micros: I64)
+@derive(Eq, Ord)
+data PgTimestamptz(val micros: I64)
+
+// the server's range: from 4714-11-24 BC to 5874897-12-31 for a date (days -2,451,545 to 2,145,031,948), from 4714-11-24 00:00:00 BC to 294276-12-31
+// 23:59:59.999999 for a timestamp; both ends are measured on the server, and one step beyond each is refused by it
+internal const DATE_LOW: I64 = -2451545i64
+internal const DATE_HIGH: I64 = 2145031948i64
+internal const TS_LOW: I64 = -211813488000000000i64
+internal const TS_HIGH: I64 = 9223371331199999999i64
+internal const TS_PLUS: I64 = 9223372036854775807i64
+internal const TS_MINUS: I64 = -9223372036854775807i64 - 1i64
+internal const UNIX_2000: I64 = 946684800i64
+internal const DAYS_1970_TO_2000: I64 = 10957i64
+
+fun pgDateInfinity(): PgDate = PgDate(2147483647i32)
+fun pgDateMinusInfinity(): PgDate = PgDate(-2147483647i32 - 1i32)
+fun pgTimestampInfinity(): PgTimestamp = PgTimestamp(TS_PLUS)
+fun pgTimestampMinusInfinity(): PgTimestamp = PgTimestamp(TS_MINUS)
+fun pgTimestamptzInfinity(): PgTimestamptz = PgTimestamptz(TS_PLUS)
+fun pgTimestamptzMinusInfinity(): PgTimestamptz = PgTimestamptz(TS_MINUS)
+
+// ---- the readers of the wire: the getters and text() both use them -----------------------------------------------------------------------------------------
+
+internal fun dateAt(buf: &Bytes, at: U64, n: U64): PgDate? {
+  if (n != 4u64 || at > buf.len || 4u64 > buf.len - at) { return null }
+  val v = buf.loadBe32(at).truncI32()
+  val d = v.toI64()
+  if (d == 2147483647i64 || d == -2147483648i64) { return PgDate(v) }
+  if (d < DATE_LOW || d > DATE_HIGH) { return null }
+  PgDate(v)
+}
+
+// the microseconds of a timestamp or timestamptz, or null for a width that is not 8 or a value that the server would refuse
+internal fun microsAt(buf: &Bytes, at: U64, n: U64): I64? {
+  if (n != 8u64 || at > buf.len || 8u64 > buf.len - at) { return null }
+  val v = buf.loadBe64(at).truncI64()
+  if (v == TS_PLUS || v == TS_MINUS) { return v }
+  if (v < TS_LOW || v > TS_HIGH) { return null }
+  v
+}
+
+// ---- the calendar ---------------------------------------------------------------------------------------------------------------------------------------------
+
+// floor division and remainder by a positive number, for every dividend
+private fun floorDiv(a: I64, b: I64): I64 {
+  val q = a / b
+  if (a % b < 0i64) { return q - 1i64 }
+  q
+}
+private fun floorMod(a: I64, b: I64): I64 {
+  val r = a % b
+  if (r < 0i64) { return r + b }
+  r
+}
+
+private fun finite(d: I64): Bool = d != 2147483647i64 && d != -2147483648i64
+
+// the date `year`-`month`-`day` (astronomical year: 0 is 1 BC), or null when the day does not exist or lies outside what the server holds
+fun pgDate(year: I64, month: U8, day: U8): PgDate? {
+  if (month < 1u8 || month > 12u8 || day < 1u8) { return null }
+  if (year < -4713i64 || year > 5874897i64) { return null }
+  if (day > daysInMonth(year, month)) { return null }
+  val d = daysFromCivil(year, month, day) - DAYS_1970_TO_2000
+  if (d < DATE_LOW || d > DATE_HIGH) { return null }
+  PgDate(d.truncI32())
+}
+
+// the day at 00:00:00, or null for an infinity
+fun PgDate.dateTime(&this): DateTime? {
+  val d = this.days.toI64()
+  if (!finite(d)) { return null }
+  // a number outside what the server holds cannot come from the server (the reader refuses it); a value made by hand has no calendar time, as it has no text
+  if (d < DATE_LOW || d > DATE_HIGH) { return null }
+  dateTimeOfUnix((d + DAYS_1970_TO_2000) * 86400i64, 0u32)
+}
+
+private fun microsDateTime(us: I64): DateTime? {
+  if (us == TS_PLUS || us == TS_MINUS) { return null }
+  // as for a date: outside the server's range there is no calendar time (and no text)
+  if (us < TS_LOW || us > TS_HIGH) { return null }
+  val s = floorDiv(us, 1000000i64)
+  val f = floorMod(us, 1000000i64)
+  dateTimeOfUnix(s + UNIX_2000, (f * 1000i64).truncU32())
+}
+
+// the calendar time, or null for an infinity
+fun PgTimestamp.dateTime(&this): DateTime? = microsDateTime(this.micros)
+fun PgTimestamptz.dateTime(&this): DateTime? = microsDateTime(this.micros)
+
+// the microseconds of a calendar time (UTC), the nanoseconds cut to microseconds: the digits after the sixth of the fraction are dropped, which is towards the
+// past (the fraction of a DateTime is the part of its second after the start of the second, so that 1999-12-31 23:59:59.999999999 is 23:59:59.999999 and never
+// 2000-01-01 00:00:00); null when a field is not a calendar time (a month 13, a 30th of February, a second 60) or the instant is outside what the server holds
+private fun microsOf(dt: &DateTime): I64? {
+  if (dt.month < 1u8 || dt.month > 12u8 || dt.day < 1u8 || dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 || dt.nanos > 999999999u32) { return null }
+  if (dt.year < -4714i64 || dt.year > 294276i64) { return null }
+  if (dt.day > daysInMonth(dt.year, dt.month)) { return null }
+  val s = dt.toUnix() - UNIX_2000
+  // the seconds first: the product with 1,000,000 must not overflow
+  if (s < -211813488000i64 || s > 9223371331199i64) { return null }
+  val us = s * 1000000i64 + (dt.nanos.toI64() / 1000i64)
+  if (us < TS_LOW || us > TS_HIGH) { return null }
+  us
+}
+
+fun pgTimestampOf(dt: &DateTime): PgTimestamp? {
+  val us = microsOf(dt) ?: return null
+  PgTimestamp(us)
+}
+fun pgTimestamptzOf(dt: &DateTime): PgTimestamptz? {
+  val us = microsOf(dt) ?: return null
+  PgTimestamptz(us)
+}
+
+// ---- the text (the server's own, for ISO dates; years before 1 end in BC, a timestamptz in UTC as +00) -----------------------------------------------------
+
+fun PgDate.text(&this): String {
+  var t = Bytes()
+  t.pushBe32(this.days.truncU32())
+  String.fromUtf8(dateText(t, 0u64, 4u64) ?: Bytes()) ?: ""
+}
+fun PgTimestamp.text(&this): String {
+  var t = Bytes()
+  t.pushBe64(this.micros.truncU64())
+  String.fromUtf8(timestampText(t, 0u64, 8u64, false) ?: Bytes()) ?: ""
+}
+fun PgTimestamptz.text(&this): String {
+  var t = Bytes()
+  t.pushBe64(this.micros.truncU64())
+  String.fromUtf8(timestampText(t, 0u64, 8u64, true) ?: Bytes()) ?: ""
+}

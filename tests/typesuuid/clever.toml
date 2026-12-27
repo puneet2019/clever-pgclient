@@ -1,0 +1,9 @@
+[package]
+name = "typesuuid"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "typesuuid"
+entry = "main.clvr"

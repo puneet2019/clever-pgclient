@@ -35,6 +35,20 @@ partial fun main(io: Io): U8 {
   db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
   db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
   db.exec(net, clock, b"SELECT $1, $2", params().float8(0.5f64).int4(7i32))
+  // floats go as text with their type open: their bytes on the wire are those of the first build (what changed is what is checked of the type that comes back, not what is sent)
+  for (i in 0u64 until 3u64) {
+    db.exec(
+      net,
+      clock,
+      b"SELECT $1, $2, $3",
+      params().float4(0.1f32).float8(-0.0f64).float8(1000000.25f64)
+    )
+    db.err()
+  }
+  db.exec(net, clock, b"SELECT $1, $2", params().float8(null).float4(null))
+  db.err()
+  db.exec(net, clock, b"SELECT $1, $2", params().float4(16777216.0f32).float8(0.1f64))
+  db.err()
   db.exec(net, clock, b"SELECT $1", params().int8(null))
   db.exec(net, clock, b"SELECT $1", params().int8(null))
   if (db.query(net, clock, b"SELECT 2", params())) { while (db.next(net, clock)) {} }

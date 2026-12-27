@@ -1,0 +1,1120 @@
+package pgclient
+
+// lists of one dimension as values (int8Array, textArray, uuidArray, each with OrNull; the parameters of the same names). `typesarr real PORT`:
+// against PostgreSQL 17 (tests/pg.sh): the server is the oracle both ways (every value read is compared with what the server says it holds, every value written
+// is compared by the server), a NULL list and a NULL element, the empty list, one empty string, the characters that need quoting, a list of 100,000 ids in
+// `= ANY` and an empty one in `= ANY` and `<> ALL`, the cache (a list of another length is the same statement: a hit), a list stored in a text column (refused),
+// the count of a long list against the memory. `typesarr bad PORT`: the scripted server srv.pl sends malformed values (each count, each length, each
+// flag, each dimension, each bound): a failure that says what is wrong, never a trap. Exits 1 if a check fails.
+
+@limits(heap = 512 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(16u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port), b"")
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun say(db: &mut Pg): String {
+  val e = db.err()
+  "${e.kind == Fail.None} ${e.sqlstate} ${e.message}"
+}
+
+fun nullsS(l: &Buf<String?>): U64 {
+  var n = 0u64
+  for (i in 0u64 until l.len) { if (l[i].share() == null) { n = n + 1u64 } }
+  n
+}
+fun nullsU(l: &Buf<PgUuid?>): U64 {
+  var n = 0u64
+  for (i in 0u64 until l.len) { if (l[i].share() == null) { n = n + 1u64 } }
+  n
+}
+fun sameI(a: &Buf<I64>, b: &Buf<I64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+fun sameS(a: &Buf<String>, b: &Buf<String>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+fun listI(x: I64, y: I64, z: I64): Buf<I64> {
+  var l = Buf<I64>()
+  l.push(x)
+  l.push(y)
+  l.push(z)
+  l
+}
+
+fun ctl(b: &Bytes): String {
+  var c = Bytes()
+  c.append(b)
+  String.fromUtf8(c) ?: ""
+}
+fun list2(x: I64, y: I64): Buf<I64> {
+  var l = Buf<I64>()
+  l.push(x)
+  l.push(y)
+  l
+}
+
+// a small generator of strings over the characters that matter to an array literal
+fun pick(i: U64): String =
+  if (i == 0u64) { "a" } else if (i == 1u64) { ctl(b"\x22") } else if (i == 2u64) { ctl(b"\x5c") } else if (i == 3u64) { "{" } else if (i == 4u64) { "}" }
+else if (i == 5u64) { "," } else if (i == 6u64) { " " } else if (i == 7u64) { ctl(b"\x09") } else if (i == 8u64) { ctl(b"\x0a") } else if (i == 9u64) { ctl(b"\x0d") }
+else if (i == 10u64) { "NULL" } else if (i == 11u64) { ctl(b"\xc3\xa9") } else if (i == 12u64) { ctl(b"\x0b") } else if (i == 13u64) { ctl(b"\x0c") } else if (i == 14u64) { "'" }
+else if (i == 15u64) { "null" } else if (i == 16u64) { ctl(b"\xf0\x9f\x98\x80") } else { "z" }
+
+partial fun real(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TYPE mood AS ENUM ('sad', 'ok')", params())
+  db.exec(net, clock, b"CREATE DOMAIN dtext AS text", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE ta (id serial PRIMARY KEY, x int4[], m mood, u uuid, tx text, d dtext[], md mood[])",
+    params()
+  )
+
+  // 1. whole numbers from int2[], int4[] and int8[]; the empty list; NULL; a NULL element; the flag of the server for a list without a NULL
+  db.one(
+    net,
+    clock,
+    b"SELECT ARRAY[1,-2,3]::int2[], ARRAY[1,-2,3]::int4[], ARRAY[1,-2,3]::int8[], '{}'::int8[], ARRAY[9223372036854775807, -9223372036854775807 - 1]::int8[]",
+    params()
+  )
+  val a1 = db.int8Array(0u64)
+  val a2 = db.int8Array(1u64)
+  val a3 = db.int8Array(2u64)
+  val a4 = db.int8Array(3u64)
+  val a5 = db.int8Array(4u64)
+  t.want(
+    out,
+    "int8Array reads int2[], int4[], int8[], the empty list and the extremes",
+    sameI(
+      a1,
+      listI(1i64, -2i64, 3i64)
+    ) && sameI(
+      a2,
+      listI(1i64, -2i64, 3i64)
+    ) && sameI(
+      a3,
+      listI(1i64, -2i64, 3i64)
+    ) && a4.len == 0u64 && a5.len == 2u64 && a5[0] == 9223372036854775807i64 &&
+      a5[1] == -9223372036854775807i64 - 1i64 && db.err().kind == Fail.None,
+    say(db)
+  )
+  db.one(net, clock, b"SELECT ARRAY[1,NULL,3]::int8[], NULL::int8[], ARRAY[NULL]::int8[]", params())
+  val n1 = db.int8ArrayOrNull(0u64)
+  val n2 = db.int8ArrayOrNull(1u64)
+  val n3 = db.int8ArrayOrNull(2u64)
+  val n1l = n1.share() ?: Buf<I64?>()
+  val n3l = n3.share() ?: Buf<I64?>()
+  t.want(
+    out,
+    "int8ArrayOrNull: a NULL element is null in the list, a NULL list is null, [NULL] is one null",
+    n1 != null && n1l.len == 3u64 && (n1l[0] ?: 0i64) == 1i64 && n1l[1] == null &&
+      (n1l[2] ?: 0i64) == 3i64 &&
+      n2 == null && n3 != null && n3l.len == 1u64 && n3l[0] == null && db.err().kind == Fail.None,
+    say(db)
+  )
+  db.one(net, clock, b"SELECT ARRAY[1,NULL,3]::int8[]", params())
+  db.int8Array(0u64)
+  val e1 = db.err()
+  t.want(
+    out,
+    "int8Array of a list with a NULL element is Decode and names int8ArrayOrNull",
+    e1.kind == Fail.Decode && has(e1.message, b"int8ArrayOrNull"),
+    "${e1.message}"
+  )
+  db.one(net, clock, b"SELECT NULL::int8[]", params())
+  db.int8Array(0u64)
+  val e2 = db.err()
+  t.want(
+    out,
+    "int8Array of a NULL list is Decode and names int8ArrayOrNull",
+    e2.kind == Fail.Decode && has(e2.message, b"int8ArrayOrNull"),
+    "${e2.message}"
+  )
+
+  // 2. what the server sends that the reader must take: the flag 1 for a list without NULL (after UPDATE .. SET x[2]), a slice
+  db.exec(net, clock, b"INSERT INTO ta (x) VALUES ('{1,NULL}')", params())
+  db.exec(net, clock, b"UPDATE ta SET x[2] = 2", params())
+  db.one(net, clock, b"SELECT x, x[1:1], x[1:2] FROM ta", params())
+  val f1 = db.int8Array(0u64)
+  val f2 = db.int8Array(1u64)
+  val f3 = db.int8Array(2u64)
+  t.want(
+    out,
+    "the flag 1 of a list that has no NULL (after an UPDATE of an element), and a slice, are read",
+    sameI(f1, list2(1i64, 2i64)) && f2.len == 1u64 && f3.len == 2u64 && db.err().kind == Fail.None,
+    say(db)
+  )
+
+  // 3. what is refused by name: another lower bound, two dimensions
+  db.one(net, clock, b"SELECT '[0:2]={1,2,3}'::int4[]", params())
+  db.int8Array(0u64)
+  val e3 = db.err()
+  t.want(
+    out,
+    "a lower bound other than 1 is Decode and says so",
+    e3.kind == Fail.Decode && has(e3.message, b"lower bound 0"),
+    "${e3.message}"
+  )
+  db.one(net, clock, b"SELECT ARRAY[[1,2],[3,4]]::int4[]", params())
+  db.int8Array(0u64)
+  val e4 = db.err()
+  t.want(
+    out,
+    "two dimensions are Decode and say so",
+    e4.kind == Fail.Decode && has(e4.message, b"2 dimensions"),
+    "${e4.message}"
+  )
+
+  // 4. text from text[], varchar[], char[], name[]; every character that needs a thought; one empty string; NULL string
+  db.one(
+    net,
+    clock,
+    b"SELECT ARRAY['a','b']::text[], ARRAY['a','b']::varchar[], ARRAY['a','b']::char(3)[], ARRAY['a','b']::name[], ARRAY['']::text[], ARRAY['NULL', 'null', E'x\\ty']::text[]",
+    params()
+  )
+  val s1 = db.textArray(0u64)
+  val s2 = db.textArray(1u64)
+  val s3 = db.textArray(2u64)
+  val s4 = db.textArray(3u64)
+  val s5 = db.textArray(4u64)
+  val s6 = db.textArray(5u64)
+  t.want(
+    out,
+    "textArray reads text[], varchar[], char(3)[] (padded), name[], [''] (one empty string) and the strings NULL and null",
+    s1.len == 2u64 &&
+      s1[0] == "a" && s2[1] == "b" && s3[0] == "a  " && s4[0] == "a" && s5.len == 1u64 && s5[0] ==
+      "" && s6.len == 3u64 && s6[0] == "NULL" && s6[1] == "null" && db.err().kind == Fail.None,
+    say(db)
+  )
+  db.one(net, clock, b"SELECT ARRAY['a',NULL]::text[], NULL::text[]", params())
+  val so = db.textArrayOrNull(0u64)
+  val sn = db.textArrayOrNull(1u64)
+  val sol = so.share() ?: Buf<String?>()
+  t.want(
+    out,
+    "textArrayOrNull: a NULL element is null, a NULL list is null",
+    so != null && sol.len == 2u64 && (sol[0].share() ?: "") == "a" && nullsS(sol) == 1u64 &&
+      sn == null &&
+      db.err().kind == Fail.None,
+    say(db)
+  )
+
+  // 5. random lists of strings over the awkward characters go through params().textArray() and come back as they were (the server's cardinality agrees)
+  var seed = 12345u64
+  var bad5 = 0u64
+  var first5 = ""
+  var elems = 0u64
+  for (round in 0u64 until 400u64) {
+    var l = Buf<String>()
+    seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64
+    val cnt = (seed >> 33u64) % 9u64
+    for (j in 0u64 until cnt) {
+      seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64
+      var str = ""
+      val len = (seed >> 33u64) % 8u64
+      for (q in 0u64 until len) {
+        seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64
+        val piece = pick((seed >> 33u64) % 18u64)
+        str = "$str$piece"
+      }
+      l.push(str)
+      elems = elems + 1u64
+    }
+    val ok =
+      db.one(net, clock, b"SELECT $1::text[], cardinality($1::text[])", params().textArray(l))
+    var good = ok
+    if (ok) {
+      val back = db.textArray(0u64)
+      good = sameS(back, l) && db.int8(1u64) == cnt.checkedI64()
+    }
+    if (!good) {
+      bad5 = bad5 + 1u64
+      if (first5 == "") { first5 = say(db) }
+    }
+  }
+  t.want(
+    out,
+    "400 random lists ($elems strings over quote, backslash, braces, comma, space, tab, newline, CR, VT, FF, NULL, é, an emoji) written and read back",
+    bad5 == 0u64,
+    "$bad5 wrong $first5"
+  )
+
+  // 6. uuid lists both ways
+  var ul = Buf<PgUuid>()
+  ul.push(PgUuid(0u64, 0u64))
+  ul.push(PgUuid(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64))
+  ul.push(PgUuid(0x0123456789ABCDEFu64, 0xFEDCBA9876543210u64))
+  val okU = db.one(net, clock, b"SELECT $1, $1::text", params().uuidArray(ul))
+  val bu = db.uuidArray(0u64)
+  val tu = db.text(1u64)
+  t.want(
+    out,
+    "uuidArray written (declared uuid[]) and read back; the server's text of it",
+    okU &&
+      bu.len == 3u64 &&
+      bu[0] == ul[0] &&
+      bu[1] == ul[1] &&
+      bu[2] == ul[2] &&
+      tu ==
+      "{00000000-0000-0000-0000-000000000000,ffffffff-ffff-ffff-ffff-ffffffffffff,01234567-89ab-cdef-fedc-ba9876543210}",
+    "$tu ${say(db)}"
+  )
+  db.one(
+    net,
+    clock,
+    b"SELECT ARRAY['00000000-0000-0000-0000-000000000000', NULL]::uuid[]",
+    params()
+  )
+  val uo = db.uuidArrayOrNull(0u64)
+  val uol = uo.share() ?: Buf<PgUuid?>()
+  t.want(
+    out,
+    "uuidArrayOrNull: a NULL element is null",
+    uo != null && uol.len == 2u64 && (uol[0].share() ?: PgUuid(1u64, 1u64)) == PgUuid(0u64, 0u64) &&
+      nullsU(uol) == 1u64,
+    say(db)
+  )
+
+  // 7. = ANY and <> ALL: a list of 100,000 ids, an empty list, a list of one
+  var ids = Buf<I64>()
+  for (i in 0u64 until 100000u64) { ids.push((2u64 * i + 2u64).checkedI64()) }
+  val okA = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1::int8, 200000::int8) g WHERE g = ANY($1)",
+    params().int8Array(ids)
+  )
+  t.want(
+    out,
+    "a list of 100,000 ids in = ANY over an int8 column (the types are the same: the server hashes the list): 100,000 rows found",
+    okA && db.int8(0u64) == 100000i64,
+    say(db)
+  )
+  // over an int4 column the list of int8 is searched one by one (100,000 comparisons for each row); the cast makes the types equal and the server hashes it
+  val okA2 = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1, 200000) g WHERE g = ANY($1::int4[])",
+    params().int8Array(ids)
+  )
+  t.want(
+    out,
+    "the same list over an int4 column with the cast \$1::int4[]: 100,000 rows found",
+    okA2 && db.int8(0u64) == 100000i64,
+    say(db)
+  )
+  var none = Buf<I64>()
+  val okB = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1, 10) g WHERE g = ANY($1)",
+    params().int8Array(none)
+  )
+  val nB = db.int8(0u64)
+  val okC = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1, 10) g WHERE g <> ALL($1)",
+    params().int8Array(none)
+  )
+  val nC = db.int8(0u64)
+  t.want(
+    out,
+    "an empty list: = ANY finds none, <> ALL finds all",
+    okB && okC && nB == 0i64 && nC == 10i64,
+    "$nB $nC ${say(db)}"
+  )
+  var emptyS = Buf<String>()
+  val okD = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1, 10) g WHERE g::text = ANY($1)",
+    params().textArray(emptyS)
+  )
+  val nD = db.int8(0u64)
+  var oneEmpty = Buf<String>()
+  oneEmpty.push("")
+  val okE = db.one(
+    net,
+    clock,
+    b"SELECT count(*), coalesce(sum(cardinality($1::text[])), 0) FROM generate_series(1, 3) g WHERE '' = ANY($1)",
+    params().textArray(oneEmpty)
+  )
+  val nE = db.int8(0u64)
+  t.want(
+    out,
+    "a text list: empty finds none; a list of one empty string finds the empty string, as one element",
+    okD && okE && nD == 0i64 && nE == 3i64,
+    "$nD $nE ${say(db)}"
+  )
+
+  // 8. the cache: lists of other lengths are the same statement, a hit
+  var d9 = open(net, rng, clock, port)
+  var hits0 = 0u64
+  var good8 = true
+  var seen8 = ""
+  for (k in 0u64 until 8u64) {
+    var l = Buf<I64>()
+    for (i in 0u64 until k + 1u64) { l.push((i + 1u64).checkedI64()) }
+    if (k == 1u64) { hits0 = pgHits(d9) }
+    val ok = d9.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM generate_series(1, 10) g WHERE g = ANY($1)",
+      params().int8Array(l)
+    )
+    if (!(ok && d9.int8(0u64) == (k + 1u64).checkedI64())) { good8 = false }
+    d9.err()
+  }
+  val hits1 = pgHits(d9)
+  t.want(
+    out,
+    "a list of another length is the same statement: the calls 2 to 8 of different lengths are hits",
+    good8 && hits1 - hits0 >= 5u64,
+    "hits $hits0 to $hits1"
+  )
+  var d10 = open(net, rng, clock, port)
+  var hitsA = 0u64
+  var good8b = true
+  for (k in 0u64 until 8u64) {
+    var l = Buf<String>()
+    for (i in 0u64 until k + 1u64) { l.push("$i") }
+    if (k == 1u64) { hitsA = pgHits(d10) }
+    val ok = d10.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM generate_series(1, 10) g WHERE g::text = ANY($1)",
+      params().textArray(l)
+    )
+    if (!(ok && d10.int8(0u64) == k.checkedI64())) { good8b = false }
+    d10.err()
+  }
+  t.want(
+    out,
+    "the same for text lists: a hit with lists of other lengths",
+    good8b && pgHits(d10) - hitsA >= 5u64,
+    "hits $hitsA to ${pgHits(d10)}"
+  )
+  d9.close(net)
+  d10.close(net)
+
+  // 9. what a list is for, and what it is not for (the described type is checked: a list given to a place that is no list is Untyped, nothing hidden)
+  val okF = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM generate_series(1, 3) g WHERE g::text = $1",
+    params().textArray(oneEmpty)
+  )
+  val eF = db.err()
+  t.want(
+    out,
+    "a list for g::text = \$1 (ANY forgotten) is Untyped",
+    !okF && eF.kind == Fail.Untyped,
+    "${eF.kind == Fail.Untyped} ${eF.message}"
+  )
+  db.exec(net, clock, b"INSERT INTO ta (tx) VALUES ('x')", params())
+  val okG = db.exec(net, clock, b"UPDATE ta SET tx = $1", params().textArray(oneEmpty))
+  val eG = db.err()
+  t.want(
+    out,
+    "a list for UPDATE .. SET tx = \$1 (a text column) is Untyped",
+    !okG && eG.kind == Fail.Untyped,
+    "${eG.kind == Fail.Untyped}"
+  )
+  val okH = db.one(net, clock, b"SELECT cardinality($1::text[])", params().textArray(oneEmpty))
+  t.want(out, "\$1::text[] makes any place right", okH && db.int8(0u64) == 1i64, say(db))
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO ta (m, u) VALUES ('ok', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+    params()
+  )
+  var le = Buf<String>()
+  le.push("ok")
+  var lu = Buf<String>()
+  lu.push("A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11")
+  val okI = db.one(net, clock, b"SELECT count(*) FROM ta WHERE m = ANY($1)", params().textArray(le))
+  val nI = db.int8(0u64)
+  val okJ = db.one(net, clock, b"SELECT count(*) FROM ta WHERE u = ANY($1)", params().textArray(lu))
+  val nJ = db.int8(0u64)
+  t.want(
+    out,
+    "a text list in = ANY against an enum column and a uuid column: the server types it from its place",
+    okI && okJ && nI == 1i64 && nJ == 1i64,
+    "$nI $nJ ${say(db)}"
+  )
+
+  // 10. a zero byte in an element: Config, nothing sent
+  var z = Buf<String>()
+  z.push("a")
+  z.push(ctl(b"b\x00c"))
+  val okZ = db.one(net, clock, b"SELECT 1", params().textArray(z))
+  val eZ = db.err()
+  t.want(
+    out,
+    "an element with a zero byte: Config, nothing sent",
+    !okZ && eZ.kind == Fail.Config && !eZ.mayHaveRun,
+    "${eZ.kind == Fail.Config} ${eZ.message}"
+  )
+  var qz = queries()
+  qz.add(b"SELECT $1::text[]", params().textArray(z))
+  val bz = db.batch(net, clock, qz)
+  val eZ2 = db.err()
+  t.want(
+    out,
+    "the same in a batch: Config, nothing sent",
+    !bz && eZ2.kind == Fail.Config,
+    "${eZ2.kind == Fail.Config}"
+  )
+
+  // 11. a getter on a type that is no such list: Decode with the type and the cast
+  var bad11 = 0u64
+  var say11 = ""
+  for (k in 0u64 until 8u64) {
+    var d = open(net, rng, clock, port)
+    d.one(
+      net,
+      clock,
+      b"SELECT ARRAY['ok']::mood[], ARRAY['a']::dtext[], ARRAY[1]::int4[], ARRAY['a']::text[], ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11']::uuid[]",
+      params()
+    )
+    if (k == 0u64) { d.textArray(0u64) }
+    if (k == 1u64) { d.textArray(1u64) }
+    if (k == 2u64) { d.textArray(2u64) }
+    if (k == 3u64) { d.int8Array(3u64) }
+    if (k == 4u64) { d.uuidArray(3u64) }
+    if (k == 5u64) { d.uuidArray(2u64) }
+    if (k == 6u64) { d.int8Array(4u64) }
+    if (k == 7u64) { d.textArrayOrNull(0u64) }
+    val e = d.err()
+    val expect =
+      if (k <= 2u64 || k == 7u64) { "::text[]" } else if (k == 3u64 || k == 6u64) { "::int8[]" } else { "::uuid[]" }
+    if (!(e.kind == Fail.Decode && has(e.message, expect.utf8))) {
+      bad11 = bad11 + 1u64
+      say11 = "$say11 $k:${e.message}"
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "textArray of an enum list and of a domain list, int8Array of text[] or uuid[], uuidArray of text[] or int4[]: Decode naming the cast",
+    bad11 == 0u64,
+    "$bad11 wrong$say11"
+  )
+
+  // 11b. the OrNull of a list on a NULL of another type is Decode, not null
+  var bad11b = 0u64
+  for (k in 0u64 until 3u64) {
+    var d = open(net, rng, clock, port)
+    d.one(net, clock, b"SELECT NULL::int4", params())
+    var isn = false
+    if (k == 0u64) { isn = d.int8ArrayOrNull(0u64) == null } else if (k == 1u64) { isn = d.textArrayOrNull(0u64) == null } else { isn = d.uuidArrayOrNull(0u64) == null }
+    val e = d.err()
+    if (!(isn && e.kind == Fail.Decode)) { bad11b = bad11b + 1u64 }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "int8ArrayOrNull, textArrayOrNull and uuidArrayOrNull of a NULL int4 are Decode (the type is looked at before the NULL)",
+    bad11b == 0u64,
+    "$bad11b wrong"
+  )
+
+  // 12. the memory of a long list: 3,000,000 empty strings, the longest list that 16 MiB of messages allow, read with the heap of this program (512 MiB)
+  var big = open(net, rng, clock, port)
+  big.one(net, clock, b"SELECT array_fill(''::text, ARRAY[3000000])", params())
+  val bl = big.textArray(0u64)
+  t.want(
+    out,
+    "a list of 3,000,000 empty strings (a 12 MB message) is read on a heap of 512 MiB",
+    bl.len == 3000000u64 && big.err().kind == Fail.None,
+    "${bl.len} elements"
+  )
+  big.close(net)
+  db.close(net)
+}
+
+// ---- the scripted server -------------------------------------------------------------------------------------------------------------------------------
+
+fun hx(b: &Bytes): String {
+  var s = Bytes()
+  for (c in b) {
+    val h = c.toU64() / 16u64
+    val l = c.toU64() % 16u64
+    s.push((if (h < 10u64) { 48u64 + h } else { 87u64 + h }).truncU8())
+    s.push((if (l < 10u64) { 48u64 + l } else { 87u64 + l }).truncU8())
+  }
+  String.fromUtf8(s) ?: ""
+}
+fun p32(b: &mut Buf<U8>, x: U64) { b.pushBe32(x.truncU32()) }
+
+// the head of a list: the number of dimensions, the flags, the oid of the elements, and when `dims` there is one dimension: its count and its lower bound
+fun head(ndim: U64, flags: U64, elem: U64, count: U64, lb: U64): Bytes {
+  var b = Bytes()
+  p32(b, ndim)
+  p32(b, flags)
+  p32(b, elem)
+  if (ndim != 0u64) {
+    p32(b, count)
+    p32(b, lb)
+  }
+  b
+}
+fun elem(b: &mut Buf<U8>, len: U64, fill: U8) {
+  p32(b, len)
+  if (len < 0x8000_0000u64) { for (i in 0u64 until len) { b.push(fill) } }
+}
+
+// what is read from the result of one case: failed (a Decode), the number of elements, the number of NULL elements
+data R(val failed: Bool, val n: U64, val nulls: U64, val other: Bool)
+
+// the column of the type `oid` with the bytes `v` (empty `v` and `isnull`: NULL), read by the getter of kind `k` (0 whole numbers, 1 text, 2 uuid), plain or OrNull
+partial fun probe(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  oid: U64,
+  v: &Bytes,
+  k: U64,
+  orn: Bool
+): R {
+  val user = "A:$oid:${hx(v)}"
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      user.utf8
+    ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+    b""
+  )
+  db.one(net, clock, b"SELECT 1", params())
+  var n = 0u64
+  var nulls = 0u64
+  if (!orn) {
+    if (k == 0u64) { n = db.int8Array(0u64).len } else if (k == 1u64) { n = db.textArray(0u64).len } else { n = db.uuidArray(0u64).len }
+  } else {
+    if (k == 0u64) {
+      val x = db.int8ArrayOrNull(0u64) ?: Buf<I64?>()
+      n = x.len
+      for (i in 0u64 until x.len) { if (x[i].share() == null) { nulls = nulls + 1u64 } }
+    } else if (k == 1u64) {
+      val x = db.textArrayOrNull(0u64) ?: Buf<String?>()
+      n = x.len
+      for (i in 0u64 until x.len) { if (x[i].share() == null) { nulls = nulls + 1u64 } }
+    } else {
+      val x = db.uuidArrayOrNull(0u64) ?: Buf<PgUuid?>()
+      n = x.len
+      for (i in 0u64 until x.len) { if (x[i].share() == null) { nulls = nulls + 1u64 } }
+    }
+  }
+  val e = db.err()
+  val r = R(e.kind == Fail.Decode, n, nulls, e.kind != Fail.Decode && e.kind != Fail.None)
+  db.close(net)
+  r
+}
+
+// one case: the expected answer: 0 Decode by both getters; 1 a list of one element by both; 2 a list with one NULL element: Decode by the plain getter, one null by OrNull;
+// 3 the empty list by both
+partial fun cases(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  name: String,
+  oid: U64,
+  v: &Bytes,
+  k: U64,
+  expect: U64
+) {
+  val p = probe(net, rng, clock, port, oid, v, k, false)
+  val o = probe(net, rng, clock, port, oid, v, k, true)
+  var good = !p.other && !o.other
+  if (expect == 0u64) { good = good && p.failed && o.failed && p.n == 0u64 && o.n == 0u64 }
+  if (expect == 1u64) { good = good && !p.failed && !o.failed && p.n == 1u64 && o.n == 1u64 && o.nulls == 0u64 }
+  if (expect == 2u64) { good = good && p.failed && !o.failed && o.n == 1u64 && o.nulls == 1u64 }
+  if (expect == 4u64) { good = good && p.failed && !o.failed && o.n == 0u64 }
+  if (expect == 3u64) { good = good && !p.failed && !o.failed && p.n == 0u64 && o.n == 0u64 }
+  t.want(
+    out,
+    name,
+    good,
+    "plain: failed ${p.failed} n ${p.n}; OrNull: failed ${o.failed} n ${o.n} nulls ${o.nulls}"
+  )
+}
+
+partial fun bad(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  // whole numbers: int4[] (oid 1007, elements 23)
+  var ok1 = head(1u64, 0u64, 23u64, 1u64, 1u64)
+  elem(ok1, 4u64, 7u8)
+  cases(out, t, net, rng, clock, port, "int4[]: one element", 1007u64, ok1, 0u64, 1u64)
+  var ok1f = head(1u64, 1u64, 23u64, 1u64, 1u64)
+  elem(ok1f, 4u64, 7u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the flag 1 with no NULL inside",
+    1007u64,
+    ok1f,
+    0u64,
+    1u64
+  )
+  var okn = head(1u64, 1u64, 23u64, 1u64, 1u64)
+  p32(okn, 0xFFFFFFFFu64)
+  cases(out, t, net, rng, clock, port, "int4[]: one NULL element", 1007u64, okn, 0u64, 2u64)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the empty list (no dimension)",
+    1007u64,
+    head(0u64, 0u64, 23u64, 0u64, 0u64),
+    0u64,
+    3u64
+  )
+  var fl = head(0u64, 0u64, 23u64, 0u64, 0u64)
+  fl.push(0u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the empty list with a byte after it",
+    1007u64,
+    fl,
+    0u64,
+    0u64
+  )
+  // every prefix of the head of 0 to 11 bytes
+  for (n in 1u64 until 12u64) {
+    var h = head(0u64, 0u64, 23u64, 0u64, 0u64)
+    h.resize(n, 0u8)
+    cases(
+      out,
+      t,
+      net,
+      rng,
+      clock,
+      port,
+      "int4[]: cut at $n bytes of the head",
+      1007u64,
+      h,
+      0u64,
+      0u64
+    )
+  }
+  for (n in 12u64 until 20u64) {
+    var h = head(1u64, 0u64, 23u64, 0u64, 1u64)
+    h.resize(n, 0u8)
+    cases(
+      out,
+      t,
+      net,
+      rng,
+      clock,
+      port,
+      "int4[]: a dimension cut at $n bytes",
+      1007u64,
+      h,
+      0u64,
+      0u64
+    )
+  }
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the flags 2",
+    1007u64,
+    head(0u64, 2u64, 23u64, 0u64, 0u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the flags 0xFFFFFFFF",
+    1007u64,
+    head(0u64, 0xFFFFFFFFu64, 23u64, 0u64, 0u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the elements of another type (25)",
+    1007u64,
+    head(0u64, 0u64, 25u64, 0u64, 0u64),
+    0u64,
+    0u64
+  )
+  for (nd in 2u64 until 9u64) {
+    var h = head(nd, 0u64, 23u64, 1u64, 1u64)
+    cases(out, t, net, rng, clock, port, "int4[]: $nd dimensions", 1007u64, h, 0u64, 0u64)
+  }
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: -1 dimensions",
+    1007u64,
+    head(0xFFFFFFFFu64, 0u64, 23u64, 1u64, 1u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: 2^31-1 dimensions",
+    1007u64,
+    head(0x7FFFFFFFu64, 0u64, 23u64, 1u64, 1u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count -1",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0xFFFFFFFFu64, 1u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count 2^31-1 and no data",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0x7FFFFFFFu64, 1u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count 1 and no element",
+    1007u64,
+    head(1u64, 0u64, 23u64, 1u64, 1u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count 0 with a dimension is an empty list",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0u64, 1u64),
+    0u64,
+    3u64
+  )
+  var c0x = head(1u64, 0u64, 23u64, 0u64, 1u64)
+  c0x.push(0u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count 0 and a byte after it",
+    1007u64,
+    c0x,
+    0u64,
+    0u64
+  )
+  var c5 = head(1u64, 0u64, 23u64, 5u64, 1u64)
+  for (i in 0u64 until 4u64) { elem(c5, 0u64, 0u8) }
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the count 5 for 4 elements",
+    1007u64,
+    c5,
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the lower bound 0",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0u64, 0u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the lower bound 2",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0u64, 2u64),
+    0u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: the lower bound -2^31",
+    1007u64,
+    head(1u64, 0u64, 23u64, 0u64, 0x80000000u64),
+    0u64,
+    0u64
+  )
+  for (w in 0u64 until 10u64) {
+    var h = head(1u64, 0u64, 23u64, 1u64, 1u64)
+    elem(h, w, 7u8)
+    if (w != 4u64) { cases(
+      out,
+      t,
+      net,
+      rng,
+      clock,
+      port,
+      "int4[]: an element of $w bytes",
+      1007u64,
+      h,
+      0u64,
+      0u64
+    ) }
+  }
+  var h2 = head(1u64, 0u64, 23u64, 1u64, 1u64)
+  p32(h2, 0xFFFFFFFEu64)
+  cases(out, t, net, rng, clock, port, "int4[]: the element length -2", 1007u64, h2, 0u64, 0u64)
+  var h3 = head(1u64, 0u64, 23u64, 1u64, 1u64)
+  p32(h3, 0x7FFFFFFFu64)
+  cases(out, t, net, rng, clock, port, "int4[]: the element length 2^31-1", 1007u64, h3, 0u64, 0u64)
+  var h4 = head(1u64, 0u64, 23u64, 1u64, 1u64)
+  elem(h4, 4u64, 7u8)
+  h4.push(1u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: a byte after the last element",
+    1007u64,
+    h4,
+    0u64,
+    0u64
+  )
+  var h5 = head(1u64, 0u64, 21u64, 1u64, 1u64)
+  elem(h5, 4u64, 7u8)
+  cases(out, t, net, rng, clock, port, "int2[]: an element of 4 bytes", 1005u64, h5, 0u64, 0u64)
+  var h6 = head(1u64, 0u64, 20u64, 1u64, 1u64)
+  elem(h6, 8u64, 7u8)
+  cases(out, t, net, rng, clock, port, "int8[]: one element", 1016u64, h6, 0u64, 1u64)
+  var h7 = head(1u64, 0u64, 20u64, 1u64, 1u64)
+  elem(h7, 4u64, 7u8)
+  cases(out, t, net, rng, clock, port, "int8[]: an element of 4 bytes", 1016u64, h7, 0u64, 0u64)
+  // a NULL array
+  val nothing = Bytes()
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "int4[]: a NULL list is Decode by the plain getter and null by OrNull",
+    1007u64,
+    nothing,
+    0u64,
+    4u64
+  )
+  // text
+  var s1 = head(1u64, 0u64, 25u64, 1u64, 1u64)
+  elem(s1, 1u64, 97u8)
+  cases(out, t, net, rng, clock, port, "text[]: one element", 1009u64, s1, 1u64, 1u64)
+  var s2 = head(1u64, 0u64, 25u64, 1u64, 1u64)
+  elem(s2, 1u64, 255u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "text[]: an element that is not UTF-8",
+    1009u64,
+    s2,
+    1u64,
+    0u64
+  )
+  var s3 = head(1u64, 1u64, 25u64, 1u64, 1u64)
+  p32(s3, 0xFFFFFFFFu64)
+  cases(out, t, net, rng, clock, port, "text[]: one NULL element", 1009u64, s3, 1u64, 2u64)
+  var s4 = head(1u64, 0u64, 1043u64, 1u64, 1u64)
+  elem(s4, 0u64, 0u8)
+  cases(out, t, net, rng, clock, port, "varchar[]: one empty element", 1015u64, s4, 1u64, 1u64)
+  var s5 = head(1u64, 0u64, 25u64, 1u64, 1u64)
+  elem(s5, 1u64, 97u8)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "text[] with the elements of varchar (1043)",
+    1009u64,
+    head(0u64, 0u64, 1043u64, 0u64, 0u64),
+    1u64,
+    0u64
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "an array of an enum (16385) is no list for textArray",
+    16386u64,
+    s5,
+    1u64,
+    0u64
+  )
+  // uuid
+  var u1 = head(1u64, 0u64, 2950u64, 1u64, 1u64)
+  elem(u1, 16u64, 7u8)
+  cases(out, t, net, rng, clock, port, "uuid[]: one element", 2951u64, u1, 2u64, 1u64)
+  var u2 = head(1u64, 0u64, 2950u64, 1u64, 1u64)
+  elem(u2, 15u64, 7u8)
+  cases(out, t, net, rng, clock, port, "uuid[]: an element of 15 bytes", 2951u64, u2, 2u64, 0u64)
+  var u3 = head(1u64, 0u64, 2950u64, 1u64, 1u64)
+  elem(u3, 17u64, 7u8)
+  cases(out, t, net, rng, clock, port, "uuid[]: an element of 17 bytes", 2951u64, u3, 2u64, 0u64)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    real(out, t, net, rng, clock, port)
+  } else if (mode == b"bad") {
+    bad(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("typesarr: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

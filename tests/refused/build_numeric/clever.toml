@@ -1,0 +1,9 @@
+[package]
+name = "build_numeric"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "build_numeric"
+entry = "main.clvr"

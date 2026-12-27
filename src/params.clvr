@@ -20,17 +20,22 @@ internal const OID_FLOAT4: U32 = 700u32
 internal const OID_FLOAT8: U32 = 701u32
 internal const OID_NUMERIC: U32 = 1700u32
 
-// What the connection checks of the type that the server describes for a parameter (rules.clvr `checkFits`): a value that is sent as text with its type left open and whose
-// meaning would change with the type of its place. 0 none, 1 a float, 6 the NULL of a float (it is not checked, but for an array type: a NULL for `x = x || $1` would append
-// nothing where a NULL element was meant).
+// What the connection checks of the type the server describes for a parameter (rules.clvr `checkFits`): a value that is sent as text with its type
+// left open, and whose meaning would change with the type of its place. 0 none, 1 a float, 2 a timestamp, 3 a timestamptz, 4 a list of text (5 below).
 internal const CK_NONE: U8 = 0u8
 internal const CK_FLOAT: U8 = 1u8
+internal const CK_TIMESTAMP: U8 = 2u8
+internal const CK_TIMESTAMPTZ: U8 = 3u8
+internal const CK_LIST: U8 = 4u8
+// a list with an element that cannot be sent (a zero byte): refused as Config, nothing is sent
+internal const CK_BAD: U8 = 5u8
+// the NULL of a float: not checked, but for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing)
 internal const CK_FLOATNULL: U8 = 6u8
 
 fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<U8>())
 
 // one value of `oid`, in format 0 (text) or 1 (binary); check: what is demanded of the described type (CK_*)
-private fun addValue(p: Params, oid: U32, format: U16, check: U8, v: &Bytes): Params {
+internal fun addValue(p: Params, oid: U32, format: U16, check: U8, v: &Bytes): Params {
   var q = p
   q.types.push(oid)
   q.formats.push(format)
@@ -87,6 +92,35 @@ fun Params.float8(this, v: F64?): Params {
   val s = floatText(bits, (bits >> 52u64) & 0x7FFu64, 64u64, v.toStr())
   addValue(this, 0u32, 0u16, CK_FLOAT, s.utf8)
 }
+// a uuid, in binary with its type declared: the program's own type fixes it (a text or varchar parameter against a uuid column is an error of the server,
+// and a uuid against a text column too: the type of the place is the program's to know)
+fun Params.uuid(this, v: PgUuid?): Params {
+  if (v == null) { return addNull(this, OID_UUID, CK_NONE) }
+  var b = Bytes()
+  b.pushBe64(v.hi)
+  b.pushBe64(v.lo)
+  addValue(this, OID_UUID, 1u16, CK_NONE, b)
+}
+// a date, in binary with its type declared (midnight in the session's zone is what SQL means by a date against a timestamp)
+fun Params.date(this, v: PgDate?): Params {
+  if (v == null) { return addNull(this, OID_DATE, CK_NONE) }
+  var b = Bytes()
+  b.pushBe32(v.days.truncU32())
+  addValue(this, OID_DATE, 1u16, CK_NONE, b)
+}
+// a timestamp and a timestamptz go as the server's own ISO text with their type left open, and the type that the server describes is checked (rules.clvr
+// checkFits): a timestamp for a timestamptz column, a timestamptz for a timestamp or a date column, is Fail.Untyped. The text has the year in four digits or
+// more, " BC" for years before 1, and for a timestamptz "+00".
+fun Params.timestamp(this, v: PgTimestamp?): Params {
+  if (v == null) { return addNull(this, 0u32, CK_TIMESTAMP) }
+  val w = v
+  addValue(this, 0u32, 0u16, CK_TIMESTAMP, w.text().utf8)
+}
+fun Params.timestamptz(this, v: PgTimestamptz?): Params {
+  if (v == null) { return addNull(this, 0u32, CK_TIMESTAMPTZ) }
+  val w = v
+  addValue(this, 0u32, 0u16, CK_TIMESTAMPTZ, w.text().utf8)
+}
 fun Params.text(this, v: &String): Params = addValue(this, 0u32, 0u16, CK_NONE, v.utf8)
 fun Params.textOrNull(this, v: &String?): Params {
   val o = v.share()
@@ -124,6 +158,16 @@ internal fun parTypes(p: &Params): Buf<U32> = p.types.share()
 internal fun parFormats(p: &Params): Buf<U16> = p.formats.share()
 internal fun parValues(p: &Params): Bytes = p.values.share()
 internal fun parChecks(p: &Params): Buf<U8> = p.checks.share()
+internal fun parHasBad(p: &Params): Bool {
+  val ck = p.checks.share()
+  for (k in ck) {
+    if (k == CK_BAD) { return true }
+  }
+  false
+}
+// a value of the kind `check`, as the text of the server's own input, with its type left open (for the tests, until the parameters of those types are public)
+internal fun parChecked(p: Params, check: U8, v: &String): Params =
+  addValue(p, 0u32, 0u16, check, v.utf8)
 
 // ---- a list of statements in a compact form (batch, pipeline) --------------------------------------------------------------------------
 // The SQL of all statements in one buffer, the values and the types of all parameters in others, and for each statement where it begins: about 12
@@ -177,6 +221,14 @@ fun Qa.paramsOf(&this, i: U64): Params {
     fl.push(this.checks[k])
   }
   Params(v, t, f, fl)
+}
+// does any parameter of the list hold what cannot be sent (CK_BAD)?
+fun Qa.hasBad(&this): Bool {
+  val ck = this.checks.share()
+  for (k in ck) {
+    if (k == CK_BAD) { return true }
+  }
+  false
 }
 // does any byte of the SQL of the list hold a zero?
 fun Qa.hasNul(&this): Bool {

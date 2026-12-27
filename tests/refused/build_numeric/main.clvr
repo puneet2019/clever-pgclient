@@ -1,0 +1,9 @@
+package build_numeric
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  // a numeric that the server would never send cannot be made by hand: its fields are private to the package's own file
+  val n = PgNumeric(0u8, false, 0i32, 0u32, Buf<U16>())
+  0u8
+}

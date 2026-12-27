@@ -1,0 +1,239 @@
+package pgclient
+
+// numeric as a value: the digits of the wire (base 10000, the weight of the first, the scale), kept exactly, so that a value keeps its scale (`12.30` stays `12.30`).
+// There is no arithmetic and no conversion to a float (it would round in silence); `units(scale)` is the whole number of 10^-scale (12.30 at scale 2 is 1230) when
+// that is exact and fits, else null, and `pgNumeric(units, scale)` makes the value back. NaN and the two infinities are values of their own. There is no `==` on
+// a PgNumeric: the server says 1.0 = 1.00 and a derived equality of digits and scale would not. The getter and `text()` read the wire by the same reader, which
+// refuses what the server never sends (a digit over 9999, a zero digit first or last, a zero that is not the plain zero, a scale over 16383, a width that does not
+// fit the digits) and, for the three specials, ignores the weight and the scale that the server sends with them. docs/DESIGN.md "Numeric".
+
+data PgNumeric(
+  private val kind: U8,
+  private val neg: Bool,
+  private val weight: I32,
+  private val dscale: U32,
+  // the digits as the wire has them: two bytes each, big-endian
+  private val raw: Bytes
+)
+
+// the kinds: 0 a number, 1 NaN, 2 Infinity, 3 -Infinity
+fun PgNumeric.isNaN(&this): Bool = this.kind == 1u8
+fun PgNumeric.isInfinite(&this): Bool = this.kind == 2u8 || this.kind == 3u8
+fun PgNumeric.isNegative(&this): Bool = this.kind == 3u8 || (this.kind == 0u8 && this.neg)
+// the number of digits after the point that the value was made with (0 for NaN and the infinities)
+fun PgNumeric.scale(&this): U32 = this.dscale
+
+internal fun pgNumericZero(): PgNumeric = PgNumeric(0u8, false, 0i32, 0u32, Bytes())
+
+// ---- the reader of the wire ---------------------------------------------------------------------------------------------------------------------------
+
+// Is the value at buf[at, at + n) one that the server sends? The one validation of the getter and of text(): it reads the head and every digit and builds nothing.
+internal fun numValid(buf: &Bytes, at: U64, n: U64): Bool {
+  if (n < 8u64 || at > buf.len || n > buf.len - at) { return false }
+  val nd = buf.loadBe16(at).toU64()
+  val wraw = buf.loadBe16(at + 2u64).toU64()
+  val sign = buf.loadBe16(at + 4u64).toU64()
+  val ds = buf.loadBe16(at + 6u64).toU64()
+  if (n != 8u64 + 2u64 * nd) { return false }
+  // NaN, Infinity, -Infinity: no digits; the weight and the scale that come with them are of no meaning
+  if (sign == 0xC000u64 || sign == 0xD000u64 || sign == 0xF000u64) { return nd == 0u64 }
+  if (sign != 0u64 && sign != 0x4000u64) { return false }
+  if (ds > 16383u64) { return false }
+  // the plain zero, which is what the server sends: positive, weight 0, with its scale
+  if (nd == 0u64) { return sign == 0u64 && wraw == 0u64 }
+  for (k in 0u64 until nd) {
+    if (buf.loadBe16(at + 8u64 + 2u64 * k).toU64() > 9999u64) { return false }
+  }
+  // no zero digit in front, none behind
+  buf.loadBe16(at + 8u64) != 0u16 && buf.loadBe16(at + 6u64 + 2u64 * nd) != 0u16
+}
+
+// the weight of the head: a signed 16-bit number
+private fun numWeight(wraw: U64): I64 =
+  if (wraw >= 0x8000u64) { (wraw -% 0x10000u64).truncI64() } else { wraw.truncI64() }
+
+internal fun numAt(buf: &Bytes, at: U64, n: U64): PgNumeric? {
+  if (!numValid(buf, at, n)) { return null }
+  val nd = buf.loadBe16(at).toU64()
+  val wraw = buf.loadBe16(at + 2u64).toU64()
+  val sign = buf.loadBe16(at + 4u64).toU64()
+  val ds = buf.loadBe16(at + 6u64).toU64()
+  if (sign == 0xC000u64) { return PgNumeric(1u8, false, 0i32, 0u32, Bytes()) }
+  if (sign == 0xD000u64) { return PgNumeric(2u8, false, 0i32, 0u32, Bytes()) }
+  if (sign == 0xF000u64) { return PgNumeric(3u8, false, 0i32, 0u32, Bytes()) }
+  PgNumeric(
+    0u8,
+    sign == 0x4000u64,
+    numWeight(wraw).truncI32(),
+    ds.truncU32(),
+    buf.sub(at + 8u64, 2u64 * nd).toBuf()
+  )
+}
+
+// ---- the text (the server's own) ----------------------------------------------------------------------------------------------------------------------
+
+// the text of a number whose nd digits are at buf[dAt ..) (two bytes each)
+private fun numFmt(buf: &Bytes, dAt: U64, nd: U64, kind: U8, neg: Bool, w: I64, ds: U64): Bytes {
+  var b = Bytes()
+  if (kind == 1u8) { b.append(b"NaN") }
+  if (kind == 2u8) { b.append(b"Infinity") }
+  if (kind == 3u8) { b.append(b"-Infinity") }
+  if (kind != 0u8) { return b }
+  if (neg) { b.push(45u8) }
+  if (w < 0i64) {
+    b.push(48u8)
+  } else {
+    var first = true
+    for (k in 0u64 until (w + 1i64).truncU64()) {
+      val g = if (k < nd) { buf.loadBe16(dAt + 2u64 * k).toU64() } else { 0u64 }
+      putNum(b, g, if (first) { 1u64 } else { 4u64 })
+      first = false
+    }
+  }
+  if (ds > 0u64) {
+    b.push(46u8)
+    var left = ds
+    // the group of weight p sits at index w - p; the fraction begins at the group of weight -1, index w + 1
+    for (k in 0u64 until 4200u64) {
+      if (left == 0u64) { break }
+      val idx = w + 1i64 + k.checkedI64()
+      val g =
+        if (idx >= 0i64 && idx.truncU64() < nd) { buf.loadBe16(dAt + 2u64 * idx.truncU64()).toU64() } else { 0u64 }
+      var four = Bytes()
+      putNum(four, g, 4u64)
+      for (i in 0u64 until 4u64) {
+        if (left > 0u64) {
+          b.push(four[i])
+          left = left - 1u64
+        }
+      }
+    }
+  }
+  b
+}
+
+internal fun numTextBytes(v: &PgNumeric): Bytes =
+  numFmt(v.raw, 0u64, v.raw.len / 2u64, v.kind, v.neg, v.weight.toI64(), v.dscale.toU64())
+
+// the text of the binary value at buf[at, at + n), or null when the reader refuses it: text() calls this, and builds no PgNumeric
+internal fun numericText(buf: &Bytes, at: U64, n: U64): Bytes? {
+  if (!numValid(buf, at, n)) { return null }
+  val nd = buf.loadBe16(at).toU64()
+  val wraw = buf.loadBe16(at + 2u64).toU64()
+  val sign = buf.loadBe16(at + 4u64).toU64()
+  val ds = buf.loadBe16(at + 6u64).toU64()
+  val kind =
+    if (sign == 0xC000u64) { 1u8 } else if (sign == 0xD000u64) { 2u8 } else if (sign == 0xF000u64) { 3u8 } else { 0u8 }
+  numFmt(buf, at + 8u64, nd, kind, sign == 0x4000u64, numWeight(wraw), ds)
+}
+
+fun PgNumeric.text(&this): String = String.fromUtf8(numTextBytes(this)) ?: ""
+
+// ---- whole numbers of 10^-scale -----------------------------------------------------------------------------------------------------------------------
+
+private fun pow10u(e: U64): U64 {
+  var p = 1u64
+  for (i in 0u64 until e) { p = p * 10u64 }
+  p
+}
+
+// The value times 10^scale as an I64, when that is a whole number that fits: 12.30 at 2 is 1230, 12.3 at 2 is 1230, 12.34 at 1 is null (a digit would be lost), 1200 at -2
+// is 12, 1250 at -2 is null; the I64 ends are values (-9223372036854775808 at 0), one beyond is null; NaN and the infinities are null; zero is 0 at any scale.
+fun PgNumeric.units(&this, scale: I64): I64? {
+  if (this.kind != 0u8) { return null }
+  if (this.raw.len == 0u64) { return 0i64 }
+  // a nonzero value is between 10^-65532 and 10^524288: no scale beyond a million gives a whole number in an I64
+  if (scale < -1000000i64 || scale > 1000000i64) { return null }
+  var acc = 0u64
+  val nd = this.raw.len / 2u64
+  val w = this.weight.toI64()
+  for (i in 0u64 until nd) {
+    val g = this.raw.loadBe16(2u64 * i).toU64()
+    if (g != 0u64) {
+      // this digit is g * 10^e
+      val e = 4i64 * (w - i.checkedI64()) + scale
+      var c = 0u64
+      if (e >= 0i64) {
+        if (e > 19i64) { return null }
+        val p = pow10u(e.truncU64())
+        if (p > 0xFFFF_FFFF_FFFF_FFFFu64 / g) { return null }
+        c = g * p
+      } else {
+        // g is below 10^4: a digit g * 10^e is whole only down to e = -3, and only when g divides
+        if (e < -3i64) { return null }
+        val p = pow10u((0i64 - e).truncU64())
+        if (g % p != 0u64) { return null }
+        c = g / p
+      }
+      if (acc > 0xFFFF_FFFF_FFFF_FFFFu64 - c) { return null }
+      acc = acc + c
+    }
+  }
+  if (this.neg) {
+    if (acc > 9223372036854775808u64) { return null }
+    return (0u64 -% acc).truncI64()
+  }
+  if (acc > 9223372036854775807u64) { return null }
+  acc.truncI64()
+}
+
+// The value `units` * 10^-scale, with that scale: pgNumeric(1230, 2) is 12.30, pgNumeric(12, 5) is 0.00012, pgNumeric(0, 3) is 0.000. Null for a scale below 0 or over 16383
+// (the server's largest); write the zeros of a negative scale in the units.
+fun pgNumeric(units: I64, scale: I64): PgNumeric? {
+  if (scale < 0i64 || scale > 16383i64) { return null }
+  val neg = units < 0i64
+  var mag = if (neg) { 0u64 -% units.truncU64() } else { units.truncU64() }
+  val s = scale.truncU64()
+  if (mag == 0u64) { return PgNumeric(0u8, false, 0i32, s.truncU32(), Bytes()) }
+  // the decimal digits of the magnitude, most significant first
+  var rev = Bytes()
+  for (i in 0u64 until 20u64) {
+    if (mag == 0u64) { break }
+    rev.push((48u64 + mag % 10u64).truncU8())
+    mag = mag / 10u64
+  }
+  val len = rev.len
+  var d = Bytes()
+  for (i in 0u64 until len) { d.push(rev[len - 1u64 - i]) }
+  // the digits of the whole part and the s digits of the fraction (padded with zeros in front when there are fewer digits than the scale)
+  var ip = Bytes()
+  var fp = Bytes()
+  if (len > s) {
+    for (i in 0u64 until len - s) { ip.push(d[i]) }
+    for (i in len - s until len) { fp.push(d[i]) }
+  } else {
+    for (i in 0u64 until s - len) { fp.push(48u8) }
+    for (i in 0u64 until len) { fp.push(d[i]) }
+  }
+  // the whole part in groups of four from the right, the fraction in groups of four from the left (zeros behind)
+  var groups = Buf<U16>()
+  val ipad = (4u64 - ip.len % 4u64) % 4u64
+  var padded = Bytes()
+  for (i in 0u64 until ipad) { padded.push(48u8) }
+  padded.append(ip)
+  val intGroups = padded.len / 4u64
+  var fpad = Bytes()
+  fpad.append(fp)
+  for (i in 0u64 until (4u64 - fp.len % 4u64) % 4u64) { fpad.push(48u8) }
+  padded.append(fpad)
+  for (gi in 0u64 until padded.len / 4u64) {
+    var g = 0u64
+    for (j in 0u64 until 4u64) { g = g * 10u64 + (padded[gi * 4u64 + j] - 48u8).toU64() }
+    groups.push(g.truncU16())
+  }
+  var weight = intGroups.checkedI64() - 1i64
+  var from = 0u64
+  var to = groups.len
+  for (i in 0u64 until groups.len) {
+    if (from == i && groups[i] == 0u16) {
+      from = from + 1u64
+      weight = weight - 1i64
+    }
+  }
+  for (i in 0u64 until groups.len) {
+    if (to > from && groups[to - 1u64] == 0u16) { to = to - 1u64 }
+  }
+  var raw = Bytes()
+  for (i in from until to) { raw.pushBe16(groups[i]) }
+  PgNumeric(0u8, neg, weight.truncI32(), s.truncU32(), raw)
+}

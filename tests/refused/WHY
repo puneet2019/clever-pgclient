@@ -16,3 +16,4 @@ net_in_tx `net` is passed as `&mut`
 begin_net too many arguments for `pgclient::Pg$begin`
 db_in_tx `db` is passed as `&mut`
 prepared_private is private
+build_numeric cannot build, copy or destructure `pgclient::PgNumeric`

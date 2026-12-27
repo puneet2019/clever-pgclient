@@ -86,6 +86,14 @@ private fun whatOf(k: U64): String {
   if (k == 4u64) { return "float4" }
   if (k == 5u64) { return "float8" }
   if (k == 6u64) { return "text" }
+  if (k == 8u64) { return "uuid" }
+  if (k == 9u64) { return "int8Array" }
+  if (k == 10u64) { return "textArray" }
+  if (k == 11u64) { return "uuidArray" }
+  if (k == 12u64) { return "date" }
+  if (k == 13u64) { return "timestamp" }
+  if (k == 14u64) { return "timestamptz" }
+  if (k == 15u64) { return "numeric" }
   "bytes"
 }
 
@@ -306,6 +314,26 @@ fun Row.text(&mut this, c: U64): String {
   }
   r
 }
+// a uuid: the column must be of the type uuid (a text column that holds a uuid is read by text() and pgUuid())
+fun Row.uuid(&mut this, c: U64): PgUuid {
+  val s = need(this, c, 8u64)
+  if (s == NONE) { return PgUuid(0u64, 0u64) }
+  if (this.types[c] != OID_UUID) {
+    wrongType(
+      this,
+      c,
+      "uuid",
+      "uuid; write ::uuid in the SQL for a text column, or read it with text()"
+    )
+    return PgUuid(0u64, 0u64)
+  }
+  val u = uuidAt(this.buf, colAt(this, s), colLen(this, s))
+  if (u == null) {
+    miss(this, c, "uuid: column $c is not 16 bytes")
+    return PgUuid(0u64, 0u64)
+  }
+  u
+}
 // a copy of the value's bytes as the server sent them, of any type
 fun Row.bytes(&mut this, c: U64): Bytes {
   val s = need(this, c, 7u64)
@@ -358,6 +386,12 @@ fun Row.float8OrNull(&mut this, c: U64): F64? {
 fun Row.textOrNull(&mut this, c: U64): String? {
   if (isNull(this, c) && (textLike(this.types[c]) || binaryText(this.types[c]))) { return null }
   val v = this.text(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.uuidOrNull(&mut this, c: U64): PgUuid? {
+  if (isNull(this, c) && this.types[c] == OID_UUID) { return null }
+  val v = this.uuid(c)
   if (this.bad != 0u64) { return null }
   v
 }
@@ -486,4 +520,292 @@ internal fun rowField(r: &Row, at: U64, n: U64, code: U64): String {
   var v: Array<U64, 2> = [0; 2]
   if (pgwire_error_field(r.buf, at, n, code, v) != 0u64) { return "" }
   tame(r.buf, v[0], v[1])
+}
+
+// ---- lists of one dimension (arrays.clvr has the reader of the head and of an element) ---------------------------------------------------------------------
+
+// the oid of the elements that a column of the type t may have for the list kind k (0 whole numbers, 1 text, 2 uuid), or 0 when the type is no list of it
+private fun listElem(t: U32, k: U64): U64 {
+  if (k == 0u64) {
+    if (t == OID_INT2A) { return 21u64 }
+    if (t == OID_INT4A) { return 23u64 }
+    if (t == OID_INT8A) { return 20u64 }
+  } else if (k == 1u64) {
+    if (t == OID_TEXTA) { return 25u64 }
+    if (t == OID_VARCHARA) { return 1043u64 }
+    if (t == OID_BPCHARA) { return 1042u64 }
+    if (t == OID_NAMEA) { return 19u64 }
+  } else {
+    if (t == OID_UUIDA) { return 2950u64 }
+  }
+  0u64
+}
+
+// the elements as read: numbers, texts or uuids, and which of them were NULL (a NULL element is 0, "" or the zero uuid there)
+private data ArrOut(
+  val i: Buf<I64>,
+  val s: Buf<String>,
+  val u: Buf<PgUuid>,
+  val nul: Buf<Bool>,
+  val nulls: U64
+)
+
+private fun arrEmpty(): ArrOut = ArrOut(Buf<I64>(), Buf<String>(), Buf<PgUuid>(), Buf<Bool>(), 0u64)
+
+// column c as a list of the kind k; a failure is marked on the row and the list is empty
+private fun readList(r: &mut Row, c: U64, k: U64): ArrOut {
+  val what = if (k == 0u64) { "int8Array" } else if (k == 1u64) { "textArray" } else { "uuidArray" }
+  val s = need(r, c, 9u64 + k)
+  if (s == NONE) { return arrEmpty() }
+  val t = r.types[c]
+  val elem = listElem(t, k)
+  if (elem == 0u64) {
+    val reads =
+      if (k == 0u64) { "int2[], int4[] and int8[]; write ::int8[] in the SQL" } else if (k == 1u64) {
+        "text[], varchar[], char[] and name[]; write ::text[] in the SQL for a list of an enum, a domain or any other type"
+      } else { "uuid[]; write ::uuid[] in the SQL" }
+    wrongType(r, c, what, reads)
+    return arrEmpty()
+  }
+  val at = colAt(r, s)
+  val n = colLen(r, s)
+  val head = arrHead(r.buf, at, n, elem)
+  if (head.why != "") {
+    miss(r, c, "$what: column $c ${head.why}")
+    return arrEmpty()
+  }
+  var o = arrEmpty()
+  var off = head.first
+  val end = at + n
+  for (i in 0u64 until head.count) {
+    val e = arrEl(r.buf, off, end)
+    if (e.len == -2i64) {
+      miss(r, c, "$what: column $c is cut or has a wrong length at its element $i")
+      return arrEmpty()
+    }
+    off = e.next
+    if (e.len == -1i64) {
+      o.nul.push(true)
+      o.nulls = o.nulls + 1u64
+      if (k == 0u64) { o.i.push(0i64) } else if (k == 1u64) { o.s.push("") } else { o.u.push(PgUuid(
+        0u64,
+        0u64
+      )) }
+    } else {
+      o.nul.push(false)
+      val w = e.len.truncU64()
+      if (k == 0u64) {
+        if (w != 2u64 && w != 4u64 && w != 8u64 || w != (if (elem == 21u64) { 2u64 } else if (elem == 23u64) { 4u64 } else { 8u64 })) {
+          miss(r, c, "$what: element $i of column $c has $w bytes")
+          return arrEmpty()
+        }
+        if (w == 8u64) { o.i.push(r.buf.loadBe64(e.at).truncI64()) } else if (w == 4u64) { o.i.push(signed(
+          r.buf.loadBe32(e.at).toU64(),
+          2u8
+        )) } else { o.i.push(signed(r.buf.loadBe16(e.at).toU64(), 1u8)) }
+      } else if (k == 1u64) {
+        val str = String.fromUtf8(r.buf.sub(e.at, w).toBuf())
+        if (str == null) {
+          miss(r, c, "$what: element $i of column $c is not valid UTF-8")
+          return arrEmpty()
+        }
+        o.s.push(str ?: "")
+      } else {
+        if (w != 16u64) {
+          miss(r, c, "$what: element $i of column $c has $w bytes, not 16")
+          return arrEmpty()
+        }
+        o.u.push(PgUuid(r.buf.loadBe64(e.at), r.buf.loadBe64(e.at + 8u64)))
+      }
+    }
+  }
+  if (off != end) {
+    miss(r, c, "$what: column $c has bytes after its last element")
+    return arrEmpty()
+  }
+  o
+}
+
+// a list of whole numbers from int2[], int4[] or int8[]: no NULL element (use int8ArrayOrNull), one dimension with the lower bound 1
+fun Row.int8Array(&mut this, c: U64): Buf<I64> {
+  val o = readList(this, c, 0u64)
+  if (this.bad != 0u64) { return Buf<I64>() }
+  if (o.nulls > 0u64) {
+    miss(
+      this,
+      c,
+      "int8Array: column $c has a NULL element; use int8ArrayOrNull for a list that may have one"
+    )
+    return Buf<I64>()
+  }
+  o.i.share()
+}
+// a list of text from text[], varchar[], char[] and name[]
+fun Row.textArray(&mut this, c: U64): Buf<String> {
+  val o = readList(this, c, 1u64)
+  if (this.bad != 0u64) { return Buf<String>() }
+  if (o.nulls > 0u64) {
+    miss(
+      this,
+      c,
+      "textArray: column $c has a NULL element; use textArrayOrNull for a list that may have one"
+    )
+    return Buf<String>()
+  }
+  o.s.share()
+}
+fun Row.uuidArray(&mut this, c: U64): Buf<PgUuid> {
+  val o = readList(this, c, 2u64)
+  if (this.bad != 0u64) { return Buf<PgUuid>() }
+  if (o.nulls > 0u64) {
+    miss(
+      this,
+      c,
+      "uuidArray: column $c has a NULL element; use uuidArrayOrNull for a list that may have one"
+    )
+    return Buf<PgUuid>()
+  }
+  o.u.share()
+}
+// null for a NULL list; a NULL element is a null in the list
+fun Row.int8ArrayOrNull(&mut this, c: U64): Buf<I64?>? {
+  if (isNull(this, c) && listElem(this.types[c], 0u64) != 0u64) { return null }
+  val o = readList(this, c, 0u64)
+  if (this.bad != 0u64) { return null }
+  var r = Buf<I64?>()
+  for (i in 0u64 until o.i.len) { if (o.nul[i]) { r.push(null) } else { r.push(o.i[i]) } }
+  r
+}
+fun Row.textArrayOrNull(&mut this, c: U64): Buf<String?>? {
+  if (isNull(this, c) && listElem(this.types[c], 1u64) != 0u64) { return null }
+  val o = readList(this, c, 1u64)
+  if (this.bad != 0u64) { return null }
+  var r = Buf<String?>()
+  for (i in 0u64 until o.s.len) { if (o.nul[i]) { r.push(null) } else { r.push(o.s[i].share()) } }
+  r
+}
+fun Row.uuidArrayOrNull(&mut this, c: U64): Buf<PgUuid?>? {
+  if (isNull(this, c) && listElem(this.types[c], 2u64) != 0u64) { return null }
+  val o = readList(this, c, 2u64)
+  if (this.bad != 0u64) { return null }
+  var r = Buf<PgUuid?>()
+  for (i in 0u64 until o.u.len) { if (o.nul[i]) { r.push(null) } else { r.push(o.u[i]) } }
+  r
+}
+
+// ---- date, timestamp, timestamptz (times.clvr): each reads its own type only; a timestamp and a timestamptz are never taken for each other --------------------
+
+// a date: the column must be of the type date
+fun Row.date(&mut this, c: U64): PgDate {
+  val s = need(this, c, 12u64)
+  if (s == NONE) { return PgDate(0i32) }
+  if (this.types[c] != OID_DATE) {
+    wrongType(
+      this,
+      c,
+      "date",
+      "date; write ::date in the SQL for another type, or read it with text()"
+    )
+    return PgDate(0i32)
+  }
+  val d = dateAt(this.buf, colAt(this, s), colLen(this, s))
+  if (d == null) {
+    miss(
+      this,
+      c,
+      "date: column $c is not a date the server holds (4 bytes, -2451545 to 2145031948 days from 2000-01-01, or an infinity)"
+    )
+    return PgDate(0i32)
+  }
+  d ?: PgDate(0i32)
+}
+fun Row.dateOrNull(&mut this, c: U64): PgDate? {
+  if (isNull(this, c) && this.types[c] == OID_DATE) { return null }
+  val v = this.date(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+// a timestamp (without a time zone): a timestamptz column is refused, whose getter is timestamptz()
+fun Row.timestamp(&mut this, c: U64): PgTimestamp {
+  val s = need(this, c, 13u64)
+  if (s == NONE) { return PgTimestamp(0i64) }
+  if (this.types[c] != OID_TIMESTAMP) {
+    val other =
+      if (this.types[c] == OID_TIMESTAMPTZ) { "; this column is a timestamptz: read it with timestamptz(), or write ::timestamp in the SQL" } else { "; write ::timestamp in the SQL for another type" }
+    wrongType(this, c, "timestamp", "timestamp$other")
+    return PgTimestamp(0i64)
+  }
+  val m = microsAt(this.buf, colAt(this, s), colLen(this, s))
+  if (m == null) {
+    miss(
+      this,
+      c,
+      "timestamp: column $c is not a timestamp the server holds (8 bytes, microseconds from 2000-01-01, 4714 BC to 294276, or an infinity)"
+    )
+    return PgTimestamp(0i64)
+  }
+  PgTimestamp(m ?: 0i64)
+}
+fun Row.timestampOrNull(&mut this, c: U64): PgTimestamp? {
+  if (isNull(this, c) && this.types[c] == OID_TIMESTAMP) { return null }
+  val v = this.timestamp(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+fun Row.timestamptz(&mut this, c: U64): PgTimestamptz {
+  val s = need(this, c, 14u64)
+  if (s == NONE) { return PgTimestamptz(0i64) }
+  if (this.types[c] != OID_TIMESTAMPTZ) {
+    val other =
+      if (this.types[c] == OID_TIMESTAMP) { "; this column is a timestamp without a time zone: read it with timestamp(), or write ::timestamptz in the SQL" } else { "; write ::timestamptz in the SQL for another type" }
+    wrongType(this, c, "timestamptz", "timestamptz$other")
+    return PgTimestamptz(0i64)
+  }
+  val m = microsAt(this.buf, colAt(this, s), colLen(this, s))
+  if (m == null) {
+    miss(
+      this,
+      c,
+      "timestamptz: column $c is not a timestamptz the server holds (8 bytes, microseconds from 2000-01-01, 4714 BC to 294276, or an infinity)"
+    )
+    return PgTimestamptz(0i64)
+  }
+  PgTimestamptz(m ?: 0i64)
+}
+fun Row.timestamptzOrNull(&mut this, c: U64): PgTimestamptz? {
+  if (isNull(this, c) && this.types[c] == OID_TIMESTAMPTZ) { return null }
+  val v = this.timestamptz(c)
+  if (this.bad != 0u64) { return null }
+  v
+}
+
+// numeric: the column must be of the type numeric; see numeric.clvr for what is refused
+fun Row.numeric(&mut this, c: U64): PgNumeric {
+  val s = need(this, c, 15u64)
+  if (s == NONE) { return pgNumericZero() }
+  if (this.types[c] != OID_NUMERIC_T) {
+    wrongType(
+      this,
+      c,
+      "numeric",
+      "numeric; write ::numeric in the SQL for another type, or read it with text()"
+    )
+    return pgNumericZero()
+  }
+  val v = numAt(this.buf, colAt(this, s), colLen(this, s))
+  if (v == null) {
+    miss(
+      this,
+      c,
+      "numeric: column $c is not a numeric that the server sends (a digit over 9999, a zero digit first or last, a scale over 16383, a width that does not fit its digits ..): write ::text in the SQL"
+    )
+    return pgNumericZero()
+  }
+  v ?: pgNumericZero()
+}
+fun Row.numericOrNull(&mut this, c: U64): PgNumeric? {
+  if (isNull(this, c) && this.types[c] == OID_NUMERIC_T) { return null }
+  val v = this.numeric(c)
+  if (this.bad != 0u64) { return null }
+  v
 }

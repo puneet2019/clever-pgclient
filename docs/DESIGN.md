@@ -557,3 +557,98 @@ other call that starts something runs: it is `Busy`; `close()` before that says 
   `begin`, `commit`, `transaction`, ..), and the end of `transaction()`, ends the claim of the last series: the three are false with `State` afterwards, `mayHaveRun` as it stood for that series.
   `finish()` twice in a row with nothing between stays true.
 
+
+## The check of the described type of a parameter (parameters sent as text with their type open)
+
+A value whose meaning changes with the type of its place goes as text with its type left open, and the type that the server describes for the parameter is
+checked: `Params` keeps a kind for each parameter (`CK_*` in params.clvr; `checkFits` in rules.clvr is the rule, `untypedText` in error.clvr the message). The kinds:
+a float (a number type: float4, float8, numeric and the whole numbers; the bytes sent are those of the first build, `tests/bytes` compares them with a reference
+build), a timestamp (only `timestamp`), a timestamptz (only `timestamptz`; never the other, never a date, a time or text) and a list of text (an array type: a
+built-in one by its number, `builtinArray`, whose list `tests/typespar` compares with `pg_type`; a type made in the database, oid 16384 on, is let through, as the
+client does not know it). Anything else is `Fail.Untyped`, naming the type found and the cast. The check is made where the description arrives: before anything is
+sent on a hit of the statement cache (`mayHaveRun` false), at the ParameterDescription on a miss (the statement has run when the program hears of it:
+`mayHaveRun` true; in a block nothing is committed), and in a batch or pipeline at the statement's own place. `tests/typespar` runs each case in all those ways in a
+session whose time zone is not UTC (under UTC the mistakes of a timestamp parameter are invisible) and looks at what the table holds.
+
+## Lists (arrays.clvr)
+
+The binary form of an array is read by one head reader (`arrHead`: number of dimensions, flags, element oid, count and lower bound; `arrEl`: one element) that the three getters share. Only the
+empty list (no dimension) and one dimension with the lower bound 1 are read. The flags word is 0 or 1 and nothing else (the server sends 1 for a list that has no NULL after an UPDATE of an element, so
+the flag is not a promise); the element oid must be the one of the column's type; the count is checked against `(bytes - 20) / 4` (each element has at least its length word) before anything is
+allocated, which bounds the work by the message and not by the number in it; every element's length is checked against what is left, the elements of a whole number against 2, 4 or 8 bytes by the
+element type, a uuid against 16; bytes after the last element are refused. Memory is by the elements (see README, Lists). A text list as a parameter goes as the array literal with every element in
+double quotes and only the backslash and the double quote escaped (100,000 random strings over the characters that matter came back unchanged in the test that found the rule); a zero byte in an
+element marks the parameter `CK_BAD`, which `build` (and the series start) refuses as `Fail.Config` before anything is sent. The three list parameters differ in their type: whole numbers and uuids are
+declared `int8[]` and `uuid[]` (the server compares `int4 = ANY(int8[])` and inserts into `int4[]` from it), text is open and checked (kind `CK_LIST`).
+
+## Dates (times.clvr)
+
+`PgDate` (days) and `PgTimestamp` / `PgTimestamptz` (microseconds) hold the wire's number: the server's range is measured (a date -2,451,545 to 2,145,031,948 days, a timestamp -211,813,488,000,000,000 to
+9,223,371,331,199,999,999 microseconds; one step beyond each is refused by the server, and by `dateAt` and `microsAt`, which the getters and `text()` share). The calendar is the standard library's
+`daysFromCivil` and `dateTimeOfUnix`; this package does not repeat it. A day number to year, month and day and back, every day of the server's range, is tested by `tests/typestime days` (a window of the years
+-4800 to 10000 always; the whole range with `--full`); a proof by the prover was tried and is in the notes of the build. The sub-microsecond part of a `DateTime` is cut towards the past: a `DateTime` is a calendar time
+whose fraction is the part of its second after the start of the second, so dropping digits is a floor of the instant and never moves it into the next second; cutting towards zero of the number of microseconds
+since 2000 would be the same thing after 2000 and move 1999-12-31 23:59:59.999999999 to 2000-01-01 00:00:00 before it.
+
+## The NULL of a parameter
+
+A NULL goes exactly as its value goes: the same declared type, or open. A float and a timestamp (and a timestamptz) go open, so their NULL does too (`params().float8(null)` is not a `float8` on the wire):
+`UPDATE t SET n = coalesce($1, n)` would otherwise take the declared type for the whole expression and round a numeric column to a double, or shift a timestamp column by the zone, with no error.
+The check of the described type is not made for the NULL of a float, which has no value that a type could change, with one exception: a place that is a built-in array type (`af = af || $1` would take the NULL for a
+NULL list and append nothing, where the cast `$1::float8` appends a NULL element) is `Fail.Untyped` (kind `CK_FLOATNULL`, rule `checkFits(6, oid) = !builtinArray(oid)`). A NULL timestamp or timestamptz has the full check of the value. A
+value and a NULL of one statement are one entry of the cache, each with its own check. `floatFits` takes float4, float8 and numeric only: a float written `2` would be an integer in an int2, int4 or int8 place
+(`count(*) / $1` gives 3 for 7 rows with 2.0, and 22P02 with 2.5), so the integers are refused as `Untyped` with the cast in the message; with 2.5 at a miss the server's own 22P02 comes at Bind, before it describes the
+statement. `tests/nullpar` runs every parameter function over neighbouring column types in five ways and compares the table before and after.
+
+## Numeric (numeric.clvr)
+
+`PgNumeric` keeps the digits of the wire (base 10000, the weight of the first, the scale) in private fields, so that no program can make a value that the server would not send; `pgNumeric(units, scale)` is the one constructor.
+`numValid` is the one validation of the getter (`numAt`) and of `text()` (`numericText`), and it builds nothing: the width must be 8 plus 2 for each digit, a digit is at most 9999, the scale at most 16383, a number has no zero digit first or last, a zero is the plain zero
+(positive, weight 0: the server always sends it so, measured over 230,000 values of a dozen computations), and NaN, Infinity and -Infinity have no digits and their weight and scale (the server sends the scale 32 with the two
+infinities) are not read. A value that the server would accept in a lax form (leading zero digits) is refused here: the first wrong form is `Fail.Decode` with `::text` as the remedy, never a repair.
+`units(scale)` goes digit by digit from the most significant, each digit g at the power 10^e, e = 4 (weight - i) + scale: a digit with e < 0 must divide by 10^-e (at most three places: a digit is below 10^4), a digit with e > 19
+is an overflow (null), the sum is kept in a U64 with a check before every product and sum, and the sign is applied at the end (the magnitude 2^63 only for the negative end). There is no `Eq` on a PgNumeric (1.0 = 1.00 for
+the server) and no conversion to a float. `tests/typesnum` has the server as the oracle for the text, the scale and the whole numbers at four scales over 3,000 values, and the edges by hand; the scripted server sends every
+malformed form and the getter and `text()` must agree.
+
+## Planted defects of the types (steps 1 to 6 of the types)
+
+One line each: what was planted, which suite is red.
+
+| the defect | red in |
+|---|---|
+| a timestamp is taken for a timestamptz (or a timestamptz for a timestamp, or the NULL of one unchecked); a list taken for any type; a hit, a miss, the pending failure of a series or the gate of a series hit checks floats only | `typespar`, `typestime`, `nullpar` |
+| the NULL of a float checked as a float, or declared; a float taken for an integer; the NULL of a float for an array place not refused (hit, miss, batch, pipeline) | `nullpar` |
+| numeric: a zero digit first or last accepted, NaN or an infinity with a digit, the scale limit moved, the infinity refused for its scale 32, the I64 minimum refused, a digit lost in `units()`, a zero with a sign or a weight, the text of NaN, the weight of the fraction off by one, a getter that takes any type | `typesnum` |
+| uuid halves swapped, width not checked, upper case digits, declared as text, any type taken, `uuidOrNull` null for any NULL, length 37 accepted | `typesuuid`, `getters` |
+| a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |
+| only the first of two checked parameters looked at (hit, miss, series gate, series pending failure); the message always naming $1; a timestamptz taken for a date place; a failure text that names the bare cast for a timestamp or date place; a number outside the range with a calendar time | `typestime` |
+| dates: no check of the day of the month, rounding up, no floor correction, the BC suffix dropped, a timestamptz taken as a timestamp, the parameter unchecked, no range check of the wire | `typestime`, `getters` |
+
+## What the failure text names (error.clvr untypedText)
+
+A timestamp and a timestamptz are one instant only when the zone says so; a bare cast between the two converts by the session's time zone, so the text for these two kinds depends on the type that was found. A timestamptz at a
+timestamp place: give a timestamp (`params().timestamp`) or write `$1::timestamptz AT TIME ZONE 'UTC'`; at a date place: `params().date` or the same; a timestamp at a timestamptz place: `params().timestamptz` or
+`$1::timestamp AT TIME ZONE 'UTC'`; at a date place: `params().date` or `$1::timestamp`; any other place (text, unknown, a type of the program's own, a domain): the bare cast, which is right there. `tests/typestime` runs every one
+of these in a session in New York and looks at the stored value, and shows that the bare cast would have stored another (12:00+00 as 07:00, the 1st of July as the 30th of June). A number that is outside the server's
+range (a `PgTimestamp` made by hand) has no calendar time, as it has no text: `dateTime()` is null, since the reader refuses such a number and it cannot come from the server.
+
+The second of two checked parameters has its own tests (`typestime` "two checked parameters"): a single call, a hit (`mayHaveRun` false: nothing was sent), a block, a batch, a pipeline, a series that meets the entry, `prepare()` (which
+runs nothing, so its Untyped says `mayHaveRun` false); the message names `$2`.
+
+## A list in `= ANY`: the types (measured)
+
+`col = ANY($1)` is hashed by the server when the column and the list are of one type, and searched one by one otherwise (measured on a table of a million rows, no index, `EXPLAIN ANALYZE`):
+int4 against `int4[]` 38 ms for 1,000 ids and 54 ms for 100,000; int8 against `int8[]` 42 and 42 ms; int4 against `int8[]` 1,842 ms and 176,054 ms; int8 against `int4[]` 2,093 ms and 204,694 ms. With an index on the
+column the three agree (0.2 ms for 1,000, 16 to 21 ms for 100,000). `int8Array` is declared `int8[]` (so that it fits an int4 column, an int8 column and an index of either), which is right for the answer and costs on a full
+read of an int4 column: README says `$1::int4[]`, and `tests/typesarr` runs 100,000 ids over an int8 column and, with the cast, over an int4 column (the case that struck the limit of 30 s before).
+
+The failure text for a place of a type of your own (an oid from 16384 on: a domain over timestamp, date, time or timestamptz, which the client cannot tell apart) gives both casts with their condition, for a `time` place it names the cast that is right there, and it never names the bare cast alone where it
+stores a shifted value in a session whose zone is not UTC: a bare `$1::timestamptz` into a domain over timestamp, date or time, or into `time`, stores the zone's value, and a bare `$1::timestamp` into a domain over timestamptz stores the
+wall clock as the zone's instant. The bare cast alone is named for text, varchar, unknown, a timestamp for `time` and a timestamptz for `timetz` (shown right). `tests/typestime` "the advice .. followed as INSERT and as SET" runs
+the advice for each of these places and looks at the stored value.
+
+For a `date` place both texts name `params().date` first and then the cast followed by `::date` (`($n::timestamp)::date`, `($n::timestamptz AT TIME ZONE 'UTC')::date`): right in INSERT, SET and a comparison, where the time of day counts and a cast alone
+finds nothing at 02:00. The texts say "a bare cast would convert by the session's time zone", not one of the two casts, since a user is as likely to write the other. The tests of the text: `tests/typestime` "the advice .. followed as INSERT and as SET" (every place:
+domains over the four types, time, timetz, text, varchar), "a date column in a comparison", "two checked parameters"; a timestamptz at a `time` place is refused (its plant, a timestamptz that fits a time, is red there); `units()` has the neighbours of 2^64 (the sum in
+a U64 is checked before it adds); `numericOrNull` of a NULL int4 is Decode.

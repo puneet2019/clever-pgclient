@@ -17,7 +17,7 @@ internal fun binaryText(t: U32): Bool =
 private fun hexDigit(x: U64): U8 = (if (x < 10u64) { 48u64 + x } else { 87u64 + x }).truncU8()
 
 // a number, in decimal, padded with zeros to `width` digits
-private fun putNum(b: &mut Buf<U8>, v: U64, width: U64) {
+internal fun putNum(b: &mut Buf<U8>, v: U64, width: U64) {
   var digits = Bytes()
   var x = v
   if (x == 0u64) { digits.push(48u8) }
@@ -62,21 +62,15 @@ private fun be(buf: &Bytes, at: U64, n: U64): U64 {
 }
 
 // uuid: 16 bytes
+// (the reader and the text are those of the getter: uuid.clvr)
 private fun uuidText(buf: &Bytes, at: U64, n: U64): Bytes? {
-  if (n != 16u64) { return null }
-  var b = Bytes()
-  for (i in 0u64 until 16u64) {
-    if (i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64) { b.push(45u8) }
-    val v = buf[at + i].toU64()
-    b.push(hexDigit(v / 16u64))
-    b.push(hexDigit(v % 16u64))
-  }
-  b
+  val u = uuidAt(buf, at, n) ?: return null
+  uuidTextBytes(u)
 }
 
 // date: 4 bytes, the days since 2000-01-01
-private fun dateText(buf: &Bytes, at: U64, n: U64): Bytes? {
-  if (n != 4u64) { return null }
+internal fun dateText(buf: &Bytes, at: U64, n: U64): Bytes? {
+  if (dateAt(buf, at, n) == null) { return null }
   val v = be(buf, at, 4u64)
   var b = Bytes()
   if (v == 0x7FFF_FFFFu64) {
@@ -91,8 +85,8 @@ private fun dateText(buf: &Bytes, at: U64, n: U64): Bytes? {
 }
 
 // timestamp and timestamptz: 8 bytes, the microseconds since 2000-01-01 00:00:00
-private fun timestampText(buf: &Bytes, at: U64, n: U64, zone: Bool): Bytes? {
-  if (n != 8u64) { return null }
+internal fun timestampText(buf: &Bytes, at: U64, n: U64, zone: Bool): Bytes? {
+  if (microsAt(buf, at, n) == null) { return null }
   val v = be(buf, at, 8u64)
   var b = Bytes()
   if (v == 0x7FFF_FFFF_FFFF_FFFFu64) {
@@ -134,69 +128,7 @@ private fun timestampText(buf: &Bytes, at: U64, n: U64, zone: Bool): Bytes? {
   b
 }
 
-// numeric: ndigits (2), weight (2), sign (2), dscale (2), then ndigits digits of base 10000 (2 each)
-private fun numericText(buf: &Bytes, at: U64, n: U64): Bytes? {
-  if (n < 8u64) { return null }
-  val nd = be(buf, at, 2u64)
-  val weight = be(buf, at + 2u64, 2u64)
-  val sign = be(buf, at + 4u64, 2u64)
-  val dscale = be(buf, at + 6u64, 2u64)
-  if (n != 8u64 + 2u64 * nd) { return null }
-  var b = Bytes()
-  if (sign == 0xC000u64) {
-    b.append(b"NaN")
-    return b
-  }
-  if (sign == 0xD000u64) {
-    b.append(b"Infinity")
-    return b
-  }
-  if (sign == 0xF000u64) {
-    b.append(b"-Infinity")
-    return b
-  }
-  if (sign != 0u64 && sign != 0x4000u64) { return null }
-  if (dscale > 16383u64) { return null }
-  val w = if (weight >= 0x8000u64) { (weight -% 0x10000u64).truncI64() } else { weight.truncI64() }
-  if (sign == 0x4000u64) { b.push(45u8) }
-  // the whole part: the groups of weight w down to 0, the first without leading zeros; "0" when there is none
-  if (w < 0i64) {
-    b.push(48u8)
-  } else {
-    var first = true
-    for (k in 0u64 until (w + 1i64).truncU64()) {
-      val idx = k
-      val g = if (idx < nd) { be(buf, at + 8u64 + 2u64 * idx, 2u64) } else { 0u64 }
-      if (g > 9999u64) { return null }
-      putNum(b, g, if (first) { 1u64 } else { 4u64 })
-      first = false
-    }
-  }
-  if (dscale > 0u64) {
-    b.push(46u8)
-    // the fraction: the groups at weight -1, -2 ..: the group of weight p sits at index w - p
-    var left = dscale
-    for (k in 0u64 until 4200u64) {
-      if (left == 0u64) { break }
-      val idx = w + 1i64 + k.checkedI64()
-      val g = if (idx >= 0i64 && idx.truncU64() < nd) { be(
-        buf,
-        at + 8u64 + 2u64 * idx.truncU64(),
-        2u64
-      ) } else { 0u64 }
-      if (g > 9999u64) { return null }
-      var four = Bytes()
-      putNum(four, g, 4u64)
-      for (i in 0u64 until 4u64) {
-        if (left > 0u64) {
-          b.push(four[i])
-          left = left - 1u64
-        }
-      }
-    }
-  }
-  b
-}
+// numeric: numeric.clvr (the reader and the text are those of the getter)
 
 // the text of the binary value at buf[at, at + n) of type t, or null when its width or content is wrong
 internal fun binaryTextOf(buf: &Bytes, at: U64, n: U64, t: U32): Bytes? {

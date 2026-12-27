@@ -1,0 +1,9 @@
+[package]
+name = "typestime"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "typestime"
+entry = "main.clvr"

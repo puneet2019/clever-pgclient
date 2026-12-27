@@ -1,0 +1,484 @@
+package typesuuid
+
+// the uuid as a value. `typesuuid real PORT`: against PostgreSQL 17 (tests/pg.sh), the server is the oracle both ways: a value of the
+// server's read by uuid() is compared with the server's own text of it, and a value written by params().uuid() is compared by the server with its text; also
+// the order, the text of either case, NULL, every getter that is not a uuid, every way a row is read (query, one, maybe, batch, pipeline) and what pgUuid refuses.
+// `typesuuid bad PORT`: against the scripted server srv.pl: widths 0 to 20 and NULL of a uuid column, and 16 bytes of other types: a failure that says
+// what is wrong, never a trap. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).statementCache(16u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port), b"")
+
+fun say(db: &mut Pg): String {
+  val e = db.err()
+  "${e.kind == Fail.None} ${e.sqlstate} ${e.message}"
+}
+
+fun uu(s: &String): PgUuid = pgUuid(s) ?: PgUuid(0u64, 0u64)
+fun isUu(s: &String): Bool = pgUuid(s) != null
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+// the uuids the program writes by hand: the edges
+fun edge(i: U64): String =
+  if (i == 0u64) { "00000000-0000-0000-0000-000000000000" }
+else if (i == 1u64) { "ffffffff-ffff-ffff-ffff-ffffffffffff" }
+else if (i == 2u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" }
+else if (i == 3u64) { "00000000-0000-0000-0000-000000000001" }
+else if (i == 4u64) { "80000000-0000-0000-0000-000000000000" }
+else if (i == 5u64) { "00000000-0000-0000-8000-000000000000" }
+else if (i == 6u64) { "0123456789abcdef-0123456789abcdef" }
+else { "FEDCBA98-7654-3210-fedc-BA9876543210" }
+
+// the server's view of a value we wrote: its text, and whether it is equal to what the server parses from the text
+partial fun real(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE tu (id serial PRIMARY KEY, u uuid)", params())
+
+  // 1. read: 2,000 random values and the edges; the text of the server is the oracle, and so is the text of upper case
+  var n1 = 0u64
+  var wrong1 = 0u64
+  var first = ""
+  var prev = PgUuid(0u64, 0u64)
+  var order = true
+  if (db.query(
+    net,
+    clock,
+    b"SELECT u, u::text, upper(u::text) FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, 2000) UNION ALL SELECT '00000000-0000-0000-0000-000000000000' UNION ALL SELECT 'ffffffff-ffff-ffff-ffff-ffffffffffff' UNION ALL SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11') s ORDER BY s.u",
+    params()
+  )) {
+    while (db.next(net, clock)) {
+      val v = db.uuid(0u64)
+      val s = db.text(1u64)
+      val up = db.text(2u64)
+      val viaText = db.text(0u64)
+      val back = uu(s)
+      val backUp = uu(up)
+      val good = isUu(s) && isUu(up) && v.text() == s && viaText == s && back == v && backUp == v
+      if (!good) {
+        wrong1 = wrong1 + 1u64
+        if (first == "") { first = s }
+      }
+      if (n1 > 0u64 && v < prev) { order = false }
+      prev = v
+      n1 = n1 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "uuid() of 2,003 values: the text is the server's, text() agrees, pgUuid() of either case reads it back",
+    n1 == 2003u64 && wrong1 == 0u64 && db.err().kind == Fail.None,
+    "$n1 rows, $wrong1 wrong, first $first"
+  )
+  t.want(out, "the order of PgUuid is the server's order", order, "$order")
+
+  // 2. write: the server parses the text of our value, compares it with the value it was sent in binary, and says its own text of it
+  var w2 = 0u64
+  var first2 = ""
+  for (i in 0u64 until 8u64) {
+    val s = edge(i)
+    val v = uu(s)
+    if (!isUu(s)) {
+      if (i != 6u64) { w2 = w2 + 1u64 }
+    } else {
+      val ok = db.one(net, clock, b"SELECT $1::text, $1 = $2::uuid", params().uuid(v).text(s))
+      if (!(ok && db.text(0u64) == v.text() && db.bool(1u64))) {
+        w2 = w2 + 1u64
+        first2 = "$s ${say(db)}"
+      }
+    }
+  }
+  t.want(
+    out,
+    "params().uuid(): the server's text of the value is ours and it equals what it parses from the text (edges, both cases)",
+    w2 == 0u64,
+    "$w2 wrong, first $first2"
+  )
+
+  // 500 values of the server's, written back
+  var w3 = 0u64
+  var n3 = 0u64
+  if (db.query(
+    net,
+    clock,
+    b"SELECT u FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, 500)) s",
+    params()
+  )) {
+    var all = Buf<PgUuid>()
+    while (db.next(net, clock)) { all.push(db.uuid(0u64)) }
+    for (v in all) {
+      n3 = n3 + 1u64
+      if (!db.one(
+        net,
+        clock,
+        b"SELECT $1::text",
+        params().uuid(v)
+      ) || db.text(0u64) != v.text()) { w3 = w3 + 1u64 }
+      db.exec(net, clock, b"INSERT INTO tu (u) VALUES ($1)", params().uuid(v))
+    }
+    var found = 0u64
+    for (v in all) {
+      if (db.one(
+        net,
+        clock,
+        b"SELECT count(*) FROM tu WHERE u = $1",
+        params().uuid(v)
+      ) && db.int8(0u64) == 1i64) { found = found + 1u64 }
+    }
+    t.want(
+      out,
+      "500 values of the server's written back: the same text, stored and found by u = \$1",
+      w3 == 0u64 && found == 500u64 && n3 == 500u64,
+      "$w3 wrong, $found found"
+    )
+  }
+
+  // 3. NULL
+  val okn = db.one(net, clock, b"SELECT $1::text IS NULL, $1 IS NULL", params().uuid(null))
+  t.want(
+    out,
+    "params().uuid(null) is SQL NULL of the type uuid",
+    okn && db.bool(0u64) && db.bool(1u64),
+    "ok $okn"
+  )
+  db.one(net, clock, b"SELECT NULL::uuid, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid", params())
+  val nu = db.uuidOrNull(0u64)
+  val nn = db.uuidOrNull(1u64)
+  t.want(
+    out,
+    "uuidOrNull(): null for NULL, a value for a value, no failure",
+    nu == null && nn != null && db.err().kind == Fail.None,
+    "ok"
+  )
+  db.one(net, clock, b"SELECT NULL::uuid", params())
+  db.uuid(0u64)
+  val e4 = db.err()
+  t.want(
+    out,
+    "uuid() of NULL is Decode and names uuidOrNull",
+    e4.kind == Fail.Decode && has(e4.message, b"uuidOrNull"),
+    "${e4.kind == Fail.Decode}: ${e4.message}"
+  )
+  db.close(net)
+
+  // 4. every getter that is not a uuid: Decode, with the type's name and the remedy
+  var bad4 = 0u64
+  var say4 = ""
+  for (k in 0u64 until 7u64) {
+    var d = open(net, rng, clock, port)
+    val sql =
+      if (k == 0u64) { b"SELECT 1::int4" } else if (k == 1u64) { b"SELECT 1::int8" } else if (k == 2u64) { b"SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text" }
+    else if (k == 3u64) { b"SELECT decode('001122334455667788', 'hex')" } else if (k == 4u64) { b"SELECT current_date" }
+    else if (k == 5u64) { b"SELECT 1.5::float8" } else { b"SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::varchar" }
+    d.one(net, clock, sql, params())
+    val z = d.uuid(0u64)
+    val ee = d.err()
+    if (!(ee.kind == Fail.Decode && has(
+      ee.message,
+      b"uuid"
+    ) && has(ee.message, b"::uuid") && z == PgUuid(0u64, 0u64))) {
+      bad4 = bad4 + 1u64
+      say4 = "$say4 $k:${ee.message}"
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "uuid() of int4, int8, text, bytea, date, float8, varchar: Decode naming the type and ::uuid",
+    bad4 == 0u64,
+    "$bad4 wrong$say4"
+  )
+  var d5 = open(net, rng, clock, port)
+  d5.one(net, clock, b"SELECT 1::int4", params())
+  val on = d5.uuidOrNull(0u64)
+  t.want(
+    out,
+    "uuidOrNull() of an int4 is Decode, not null",
+    on == null && d5.err().kind == Fail.Decode,
+    "${d5.err().kind == Fail.Decode}"
+  )
+  d5.close(net)
+  var d5b = open(net, rng, clock, port)
+  d5b.one(net, clock, b"SELECT NULL::int4", params())
+  val onb = d5b.uuidOrNull(0u64)
+  t.want(
+    out,
+    "uuidOrNull() of a NULL int4 is Decode, not null: the type is looked at first",
+    onb == null && d5b.err().kind == Fail.Decode,
+    "${d5b.err().kind == Fail.Decode}"
+  )
+  d5b.close(net)
+
+  // 5. every way a row is read
+  var d6 = open(net, rng, clock, port)
+  val s6 = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+  val want = uu(s6)
+  val ok1 = d6.one(net, clock, b"SELECT $1::uuid", params().text(s6))
+  val g1 = d6.uuid(0u64)
+  val okm = d6.maybe(net, clock, b"SELECT $1::uuid", params().uuid(want))
+  val g2 = d6.uuid(0u64)
+  var bt = queries()
+  bt.add(b"SELECT $1::uuid", params().uuid(want))
+  bt.add(b"SELECT NULL::uuid", params())
+  bt.add(b"SELECT $1::uuid", params().text(s6))
+  var gb = Buf<PgUuid>()
+  var nulls = 0u64
+  if (d6.batch(net, clock, bt)) {
+    while (d6.nextResult(net, clock)) {
+      while (d6.next(net, clock)) {
+        val z = d6.uuidOrNull(0u64)
+        if (z == null) { nulls = nulls + 1u64 } else { gb.push(z ?: PgUuid(0u64, 0u64)) }
+      }
+      d6.endResult(net, clock)
+    }
+  }
+  var gp = Buf<PgUuid>()
+  var nullsp = 0u64
+  if (d6.pipeline(net, clock, bt)) {
+    while (d6.nextResult(net, clock)) {
+      while (d6.next(net, clock)) {
+        val z = d6.uuidOrNull(0u64)
+        if (z == null) { nullsp = nullsp + 1u64 } else { gp.push(z ?: PgUuid(0u64, 0u64)) }
+      }
+      d6.endResult(net, clock)
+    }
+  }
+  t.want(
+    out,
+    "one(), maybe(), batch and pipeline give the same value",
+    isUu(s6) &&
+      ok1 &&
+      okm &&
+      g1 == want &&
+      g2 == want && gb.len == 2u64 && gb[0] == want && gb[1] == want && nulls == 1u64 && gp.len ==
+      2u64 && gp[0] == want && gp[1] == want && nullsp == 1u64 && d6.err().kind == Fail.None,
+    "${gb.len} values, $nulls null; ${gp.len} values, $nullsp null"
+  )
+  d6.close(net)
+
+  // 6. what the declared type means: a uuid against a text column is the server's error, as the README says
+  var d7 = open(net, rng, clock, port)
+  val bu = d7.one(net, clock, b"SELECT 'a'::text = $1", params().uuid(want))
+  val e7 = d7.err()
+  t.want(
+    out,
+    "a uuid parameter against a text value: the server's error 42883 (the type is declared), nothing hidden",
+    !bu && e7.kind == Fail.Server && e7.sqlstate == "42883",
+    "${e7.sqlstate}"
+  )
+  d7.close(net)
+  var d8 = open(net, rng, clock, port)
+  val bo = d8.one(
+    net,
+    clock,
+    b"SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text = $1::text, $1 IS DISTINCT FROM NULL",
+    params().uuid(want)
+  )
+  t.want(
+    out,
+    "a uuid parameter cast to text: the text is lower case, hyphenated",
+    bo && d8.bool(0u64) && d8.bool(1u64),
+    "ok $bo"
+  )
+  d8.close(net)
+
+  // 7. what pgUuid refuses
+  var r7 = 0u64
+  var first7 = ""
+  for (i in 0u64 until 14u64) {
+    val s =
+      if (i == 0u64) { "" } else if (i == 1u64) { "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}" } else if (i == 2u64) { "a0eebc999c0b4ef8bb6d6bb9bd380a11" }
+    else if (i == 3u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1" } else if (i == 4u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111" }
+    else if (i == 5u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1g" } else if (i == 6u64) { " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" }
+    else if (i == 7u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 " } else if (i == 8u64) { "a0eebc9-99c0b-4ef8-bb6d-6bb9bd380a11" }
+    else if (i == 9u64) { "a0eebc99_9c0b_4ef8_bb6d_6bb9bd380a11" } else if (i == 10u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1é" }
+    else if (i == 11u64) { "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" } else if (i == 12u64) { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1-" } else { "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1+" }
+    if (pgUuid(s) != null) {
+      r7 = r7 + 1u64
+      first7 = s
+    }
+  }
+  t.want(
+    out,
+    "pgUuid() refuses braces, no hyphens, a wrong length, a non-hex digit, spaces, multi-byte characters, urn:, a NUL",
+    r7 == 0u64,
+    "$r7 accepted, first $first7"
+  )
+  val up = uu("FEDCBA98-7654-3210-fedc-BA9876543210")
+  t.want(
+    out,
+    "text() of a value read from upper case is lower case",
+    isUu("FEDCBA98-7654-3210-fedc-BA9876543210") &&
+      up.text() == "fedcba98-7654-3210-fedc-ba9876543210",
+    "ok"
+  )
+}
+
+// the value that srv.pl sends at width 16
+fun expected(): PgUuid {
+  var hi = 0u64
+  var lo = 0u64
+  for (i in 0u64 until 16u64) {
+    val b = ((i * 17u64 + 3u64) % 256u64)
+    if (i < 8u64) { hi = (hi << 8u64) | b } else { lo = (lo << 8u64) | b }
+  }
+  PgUuid(hi, lo)
+}
+
+partial fun bad(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  // widths 0 to 20 of a uuid column, and NULL (255)
+  var wrongs = 0u64
+  var say = ""
+  for (k in 0u64 until 22u64) {
+    val w = if (k == 21u64) { 255u64 } else { k }
+    val user = "U:$w:2950"
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        user.utf8
+      ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+      b""
+    )
+    val okq = db.one(net, clock, b"SELECT 1", params())
+    val v = db.uuid(0u64)
+    val e = db.err()
+    var good = false
+    if (w == 16u64) {
+      good = okq && v == expected() && e.kind == Fail.None
+    } else if (w == 255u64) {
+      good = e.kind == Fail.Decode && has(e.message, b"uuidOrNull")
+    } else {
+      good = e.kind == Fail.Decode && has(e.message, b"16 bytes") && v == PgUuid(0u64, 0u64)
+    }
+    // text() reads the same bytes by the same reader: it agrees on what a uuid is
+    var db2 = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        user.utf8
+      ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+      b""
+    )
+    db2.one(net, clock, b"SELECT 1", params())
+    val tx = db2.text(0u64)
+    val et = db2.err()
+    if (w == 16u64) {
+      good = good && et.kind == Fail.None && tx == expected().text()
+    } else if (w != 255u64) {
+      good = good && et.kind == Fail.Decode
+    }
+    if (!good) {
+      wrongs = wrongs + 1u64
+      say = "$say $w:${e.message}"
+    }
+    db.close(net)
+    db2.close(net)
+  }
+  t.want(
+    out,
+    "a uuid column of width 0 to 20 and NULL: 16 reads, every other width is Decode (uuid() and text() alike), no trap",
+    wrongs == 0u64,
+    "$wrongs wrong$say"
+  )
+  // 16 bytes of other types
+  var wrongo = 0u64
+  var sayo = ""
+  for (k in 0u64 until 6u64) {
+    val oid =
+      if (k == 0u64) { 25u64 } else if (k == 1u64) { 17u64 } else if (k == 2u64) { 23u64 } else if (k == 3u64) { 20u64 } else if (k == 4u64) { 1700u64 } else { 1043u64 }
+    val user = "U:16:$oid"
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        user.utf8
+      ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+      b""
+    )
+    db.one(net, clock, b"SELECT 1", params())
+    db.uuid(0u64)
+    val e = db.err()
+    if (!(e.kind == Fail.Decode && has(e.message, b"uuid") && has(e.message, b"::uuid"))) {
+      wrongo = wrongo + 1u64
+      sayo = "$sayo $oid:${e.message}"
+    }
+    db.close(net)
+  }
+  t.want(
+    out,
+    "16 bytes of text, bytea, int4, int8, numeric, varchar are no uuid: Decode",
+    wrongo == 0u64,
+    "$wrongo wrong$sayo"
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    real(out, t, net, rng, clock, port)
+  } else if (mode == b"bad") {
+    bad(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("typesuuid: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

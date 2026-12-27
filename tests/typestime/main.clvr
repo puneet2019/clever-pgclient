@@ -1,0 +1,1199 @@
+package typestime
+
+// date, timestamp and timestamptz as values, and the calendar of the standard library both ways. `typestime real PORT` against PostgreSQL 17
+// (tests/pg.sh): the server is the oracle both ways and for the numbers: a value of the server's is read and compared with the server's own pieces
+// (year, month, day, hour, minute, second, microseconds) and with its own text; a value written by us is read back by the server and compared as the number the
+// server made of our text (so that the text we send for years over 9999 and before 1 is judged by the server's parser), under several TimeZone and DateStyle
+// settings; the infinities; the edges of the server's range; what DateTime does with nanoseconds before 2000; every day of the leap years and the centuries
+// that count; the types that are refused. `typestime days [FULL]`: every day of the window (years -4800 to 10000), or with `FULL PART OF` (PART from 0) that part of every day of the server's range,
+// there and back through DateTime. Exits 1 if a check fails.
+import pgclient.*
+import std.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(16u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port), b"")
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun say(db: &mut Pg): String {
+  val e = db.err()
+  "${e.kind == Fail.None} ${e.sqlstate} ${e.message}"
+}
+
+// the calendar time as one text of numbers, the way the server's pieces are put together in `pieces`
+fun shownDt(dt: &DateTime): String =
+  "${dt.year} ${dt.month} ${dt.day} ${dt.hour} ${dt.minute} ${dt.second} ${dt.nanos / 1000u32}"
+
+// the pieces of a timestamp (an SQL expression `e`, of the type timestamp) in the same form: the year astronomical, the microseconds of the second
+fun pieces(e: &String): String =
+  "(CASE WHEN extract(year FROM $e) < 0 THEN extract(year FROM $e) + 1 ELSE extract(year FROM $e) END)::int8 || ' ' || extract(month FROM $e)::int8 || ' ' || extract(day FROM $e)::int8 || ' ' || extract(hour FROM $e)::int8 || ' ' || extract(minute FROM $e)::int8 || ' ' || floor(extract(second FROM $e))::int8 || ' ' || (extract(microseconds FROM $e)::int8 % 1000000)"
+
+// the pieces of a date (an SQL expression of the type date): the same form, the time of day 0
+fun dpieces(e: &String): String =
+  "(CASE WHEN extract(year FROM $e) < 0 THEN extract(year FROM $e) + 1 ELSE extract(year FROM $e) END)::int8 || ' ' || extract(month FROM $e)::int8 || ' ' || extract(day FROM $e)::int8 || ' 0 0 0 0'"
+
+data Lcg(val s: U64)
+fun Lcg.next(&mut this): U64 {
+  this.s = this.s *% 6364136223846793005u64 +% 1442695040888963407u64
+  this.s >> 33u64
+}
+fun Lcg.wide(&mut this): U64 {
+  val a = this.next()
+  val b = this.next()
+  (a << 31u64) | b
+}
+
+// ---- dates ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+fun dateEdge(i: U64): String =
+  if (i == 0u64) { "4714-11-24 BC" } else if (i == 1u64) { "0001-12-31 BC" } else if (i == 2u64) { "0001-01-01 BC" } else if (i == 3u64) { "0001-01-01" }
+else if (i == 4u64) { "1899-12-31" } else if (i == 5u64) { "1900-02-28" } else if (i == 6u64) { "1900-03-01" } else if (i == 7u64) { "1999-12-31" }
+else if (i == 8u64) { "2000-01-01" } else if (i == 9u64) { "2000-02-29" } else if (i == 10u64) { "2000-03-01" } else if (i == 11u64) { "2100-02-28" }
+else if (i == 12u64) { "2100-03-01" } else if (i == 13u64) { "9999-12-31" } else if (i == 14u64) { "10000-01-01" } else if (i == 15u64) { "5874897-12-31" }
+else if (i == 16u64) { "0005-02-29 BC" } else if (i == 17u64) { "0100-02-28 BC" } else if (i == 18u64) { "0100-03-01 BC" } else if (i == 19u64) { "0401-02-29 BC" }
+else if (i == 20u64) { "1970-01-01" } else if (i == 21u64) { "1969-12-31" } else if (i == 22u64) { "2024-02-29" } else { "0400-02-29" }
+
+partial fun dates(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  var g = Lcg(777u64)
+  // 1. read: the edges and 3,000 days over the whole range; the server's days, its text and its pieces
+  var edges = ""
+  for (i in 0u64 until 24u64) {
+    val e = dateEdge(i)
+    val sep = if (i == 0u64) { "" } else { "," }
+    edges = "$edges$sep('$e'::date)"
+  }
+  var wrong1 = 0u64
+  var first1 = ""
+  var n1 = 0u64
+  val pc1 = dpieces("d")
+  val sql1 =
+    "SELECT d, d::text, (d - '2000-01-01'::date)::int8, $pc1 FROM (SELECT d FROM (VALUES $edges) AS e(d) UNION ALL SELECT '2000-01-01'::date + (floor(random() * 2147483493.0) - 2451545)::int FROM generate_series(1, 3000)) s"
+  if (db.query(net, clock, sql1.utf8, params())) {
+    while (db.next(net, clock)) {
+      val d = db.date(0u64)
+      val txt = db.text(1u64)
+      val days = db.int8(2u64)
+      val piece = db.text(3u64)
+      val dt = d.dateTime()
+      var good = d.days.toI64() == days && d.text() == txt && db.text(0u64) == txt
+      if (dt == null) { good = false } else { good = good && shownDt(dt ?: DateTime(
+        0i64,
+        1u8,
+        1u8,
+        0u8,
+        0u8,
+        0u8,
+        0u32
+      )) == piece }
+      if (!good) {
+        wrong1 = wrong1 + 1u64
+        if (first1 == "") { first1 = "$txt days $days ${d.days} pieces $piece" }
+      }
+      n1 = n1 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "date: 3,024 days over the server's range read; the days, the text and the calendar are the server's",
+    n1 == 3024u64 && wrong1 == 0u64,
+    "$n1 rows, $wrong1 wrong, first $first1 ${say(db)}"
+  )
+
+  // 2. the infinities and NULL
+  db.one(net, clock, b"SELECT 'infinity'::date, '-infinity'::date, NULL::date", params())
+  val i1 = db.date(0u64)
+  val i2 = db.date(1u64)
+  val i3 = db.dateOrNull(2u64)
+  t.want(
+    out,
+    "date: the infinities are values (the extreme numbers), have no calendar time, and write as the server writes them",
+    i1 == pgDateInfinity() && i2 == pgDateMinusInfinity() && i1.dateTime() == null &&
+      i2.dateTime() == null && i1.text() == "infinity" && i2.text() == "-infinity" && i3 == null,
+    say(db)
+  )
+
+  // 3. write: our days, read back by the server as the number it made of them
+  var wrong3 = 0u64
+  var first3 = ""
+  g = Lcg(4242u64)
+  for (k in 0u64 until 700u64) {
+    val raw = g.wide()
+    val dd = (raw % 2147483493u64).checkedI64() - 2451545i64
+    val v = PgDate(dd.truncI32())
+    val ok =
+      db.one(net, clock, b"SELECT $1::text, ($1 - '2000-01-01'::date)::int8, $1", params().date(v))
+    if (!(ok && db.text(0u64) == v.text() && db.int8(1u64) == dd && db.date(2u64) == v)) {
+      wrong3 = wrong3 + 1u64
+      if (first3 == "") { first3 = "$dd ${say(db)}" }
+    }
+  }
+  val okI = db.one(
+    net,
+    clock,
+    b"SELECT $1::text, $2::text",
+    params().date(pgDateInfinity()).date(pgDateMinusInfinity())
+  )
+  t.want(
+    out,
+    "date: 700 days written (declared date): the server's number of days is ours, its text is ours; the infinities",
+    wrong3 == 0u64 && okI && db.text(0u64) == "infinity" && db.text(1u64) == "-infinity",
+    "$wrong3 wrong $first3"
+  )
+
+  // 4. pgDate against the server's calendar: every day around the leap years and the centuries, valid or not
+  var wrong4 = 0u64
+  var first4 = ""
+  var n4 = 0u64
+  for (yi in 0u64 until 26u64) {
+    val y =
+      if (yi == 0u64) { -4713i64 } else if (yi == 1u64) { -4714i64 } else if (yi == 2u64) { -401i64 } else if (yi == 3u64) { -400i64 } else if (yi == 4u64) { -101i64 } else if (yi == 5u64) { -100i64 }
+    else if (yi == 6u64) { -4i64 } else if (yi == 7u64) { -1i64 } else if (yi == 8u64) { 0i64 } else if (yi == 9u64) { 1i64 } else if (yi == 10u64) { 4i64 } else if (yi == 11u64) { 100i64 }
+    else if (yi == 12u64) { 400i64 } else if (yi == 13u64) { 1899i64 } else if (yi == 14u64) { 1900i64 } else if (yi == 15u64) { 1901i64 } else if (yi == 16u64) { 1999i64 }
+    else if (yi == 17u64) { 2000i64 } else if (yi == 18u64) { 2001i64 } else if (yi == 19u64) { 2100i64 } else if (yi == 20u64) { 9999i64 } else if (yi == 21u64) { 10000i64 }
+    else if (yi == 22u64) { 5874897i64 } else if (yi == 23u64) { 5874898i64 } else if (yi == 24u64) { 2024i64 } else { 1700i64 }
+    for (mo in 1u64 until 13u64) {
+      for (dd in 28u64 until 33u64) {
+        val shown = if (y >= 1i64) { y } else { 1i64 - y }
+        val mm = mo
+        val d2 = dd
+        val bc = if (y >= 1i64) { "" } else { " BC" }
+        val ps = pad4(shown)
+        val pm = pad2(mm)
+        val pd = pad2(d2)
+        val s = "$ps-$pm-$pd$bc"
+        val ok =
+          db.one(net, clock, b"SELECT ($1::date - '2000-01-01'::date)::int8", params().text(s))
+        val mine = pgDate(y, mo.truncU8(), dd.truncU8())
+        var good = false
+        if (ok) {
+          good = mine != null && mine.days.toI64() == db.int8(0u64)
+        } else {
+          good = mine == null
+          db.err()
+        }
+        n4 = n4 + 1u64
+        if (!good) {
+          wrong4 = wrong4 + 1u64
+          if (first4 == "") { first4 = "$s server ok $ok" }
+        }
+      }
+    }
+  }
+  t.want(
+    out,
+    "pgDate: $n4 days (28th to 32nd of every month of the years around the leap years and centuries, 4714 BC, 5874897) judged as the server judges them",
+    wrong4 == 0u64,
+    "$wrong4 wrong, first $first4"
+  )
+  db.close(net)
+}
+
+fun pad2(x: U64): String = if (x < 10u64) { "0$x" } else { "$x" }
+fun pad4(x: I64): String =
+  if (x < 10i64) { "000$x" } else if (x < 100i64) { "00$x" } else if (x < 1000i64) { "0$x" } else { "$x" }
+
+// ---- timestamps -----------------------------------------------------------------------------------------------------------------------------------------
+
+fun tsEdge(i: U64): String =
+  if (i == 0u64) { "4714-11-24 00:00:00 BC" } else if (i == 1u64) { "0001-12-31 23:59:59.999999 BC" } else if (i == 2u64) { "0001-01-01 00:00:00 BC" }
+else if (i == 3u64) { "0001-01-01 00:00:00" } else if (i == 4u64) { "1999-12-31 23:59:59.999999" } else if (i == 5u64) { "2000-01-01 00:00:00" }
+else if (i == 6u64) { "2000-01-01 00:00:00.000001" } else if (i == 7u64) { "2024-02-29 12:34:56.789012" } else if (i == 8u64) { "9999-12-31 23:59:59.999999" }
+else if (i == 9u64) { "10000-01-01 00:00:00" } else if (i == 10u64) { "99999-06-15 01:02:03.4" } else if (i == 11u64) { "294276-12-31 23:59:59.999999" }
+else if (i == 12u64) { "1970-01-01 00:00:00" } else if (i == 13u64) { "1969-12-31 23:59:59.999999" } else if (i == 14u64) { "0401-02-29 00:00:00.5 BC" }
+else { "1900-02-28 23:59:59" }
+
+// the server's timestamp random over the range, as one SQL expression
+fun tsRandom(): String =
+  "'2000-01-01'::timestamp + (floor(random() * 107500000.0) - 2450000)::int * interval '1 day' + (floor(random() * 86400000000.0))::int8 * interval '1 microsecond'"
+
+partial fun stamps(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  var edges = ""
+  for (i in 0u64 until 16u64) {
+    val e = tsEdge(i)
+    val sep = if (i == 0u64) { "" } else { "," }
+    edges = "$edges$sep('$e'::timestamp)"
+  }
+  // 1. timestamp read: the server's text, its pieces, and its own conversion to timestamptz at UTC
+  var wrong1 = 0u64
+  var first1 = ""
+  var n1 = 0u64
+  val pc2 = pieces("ts")
+  val rnd = tsRandom()
+  val sql1 =
+    "SELECT ts, ts::text, $pc2, ts AT TIME ZONE 'UTC' FROM (SELECT ts FROM (VALUES $edges) AS e(ts) UNION ALL SELECT $rnd FROM generate_series(1, 3000)) s"
+  if (db.query(net, clock, sql1.utf8, params())) {
+    while (db.next(net, clock)) {
+      val v = db.timestamp(0u64)
+      val txt = db.text(1u64)
+      val piece = db.text(2u64)
+      val z = db.timestamptz(3u64)
+      val dt = v.dateTime() ?: DateTime(0i64, 1u8, 1u8, 0u8, 0u8, 0u8, 0u32)
+      val good = v.text() == txt && db.text(0u64) == txt && shownDt(dt) == piece &&
+        v.micros == z.micros && v.dateTime() != null
+      if (!good) {
+        wrong1 = wrong1 + 1u64
+        if (first1 == "") { first1 = "$txt pieces $piece ${shownDt(dt)}" }
+      }
+      n1 = n1 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "timestamp: 3,016 values over the server's range read (a New York session): text, calendar and the server's own timestamptz are ours",
+    n1 == 3016u64 && wrong1 == 0u64,
+    "$n1 rows, $wrong1 wrong, first $first1 ${say(db)}"
+  )
+
+  // 2. timestamptz read: the same instants, the server's conversion to timestamp at UTC is the number
+  var wrong2 = 0u64
+  var first2 = ""
+  var n2 = 0u64
+  val sql2 =
+    "SELECT z, z AT TIME ZONE 'UTC' FROM (SELECT (ts AT TIME ZONE 'UTC') AS z FROM (SELECT ts FROM (VALUES $edges) AS e(ts) UNION ALL SELECT $rnd FROM generate_series(1, 2000)) s) q"
+  if (db.query(net, clock, sql2.utf8, params())) {
+    while (db.next(net, clock)) {
+      val z = db.timestamptz(0u64)
+      val u = db.timestamp(1u64)
+      val good = z.micros == u.micros && z.dateTime() != null
+      if (!good) {
+        wrong2 = wrong2 + 1u64
+        if (first2 == "") { first2 = "${z.micros} ${u.micros}" }
+      }
+      n2 = n2 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "timestamptz: 2,016 instants read; the number is the server's own conversion at UTC",
+    n2 == 2016u64 && wrong2 == 0u64,
+    "$n2 rows, $wrong2 wrong, first $first2 ${say(db)}"
+  )
+  db.one(net, clock, b"SELECT '2024-02-29 12:00:00+00'::timestamptz::text", params())
+  val tzText = db.text(0u64)
+  t.want(
+    out,
+    "the session zone changes the server's text of a timestamptz and nothing of its number (the session is in New York)",
+    tzText == "2024-02-29 07:00:00-05",
+    tzText
+  )
+  db.close(net)
+
+  // 3. write, under four settings: the server reads our text, and the number it makes is ours (also for the years before 1 and over 9999)
+  var wrong3 = 0u64
+  var first3 = ""
+  var n3 = 0u64
+  var g = Lcg(99u64)
+  for (si in 0u64 until 4u64) {
+    var d = open(net, rng, clock, port)
+    val zone =
+      if (si == 0u64) { "UTC" } else if (si == 1u64) { "America/New_York" } else if (si == 2u64) { "Asia/Kolkata" } else { "Europe/London" }
+    val style =
+      if (si == 0u64) { "ISO, MDY" } else if (si == 1u64) { "German, DMY" } else if (si == 2u64) { "SQL, DMY" } else { "Postgres, MDY" }
+    d.exec(net, clock, "SET TimeZone = '$zone'".utf8, params())
+    d.exec(net, clock, "SET DateStyle = '$style'".utf8, params())
+    for (k in 0u64 until 250u64) {
+      var us = TS_EDGE_LOW
+      if (k >= 16u64) {
+        val hi = g.wide()
+        us = ((hi % 9223371331199u64).checkedI64() - 211813488000i64) * 1000000i64 +
+          (g.next() % 1000000u64).checkedI64()
+      } else if (k == 1u64) { us = -1i64 } else if (k == 2u64) { us = 0i64 } else if (k == 3u64) { us = 1i64 } else if (k == 4u64) { us = 9223371331199999999i64 } else if (k == 5u64) { us = -211813487999999999i64 }
+      else if (k == 6u64) { us = -63113904000000000i64 } else if (k == 7u64) { us = 252455615999999999i64 } else if (k == 8u64) { us = 252455616000000000i64 } else if (k == 9u64) { us = -63113904000000001i64 }
+      else if (k == 10u64) { us = 4102444800000000i64 } else if (k == 11u64) { us = -86400000001i64 }
+      val v = PgTimestamp(us)
+      val z = PgTimestamptz(us)
+      val ok = d.one(
+        net,
+        clock,
+        b"SELECT $1::timestamp, $2::timestamptz, ($2::timestamptz AT TIME ZONE 'UTC')",
+        params().timestamp(v).timestamptz(z)
+      )
+      n3 = n3 + 1u64
+      if (!(ok && d.timestamp(0u64) == v && d.timestamptz(1u64) == z && d.timestamp(2u64).micros == us)) {
+        wrong3 = wrong3 + 1u64
+        if (first3 == "") { first3 = "$us under $zone, $style: ${v.text()} ${say(d)}" }
+      }
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "timestamp and timestamptz written, under TimeZone UTC, New York, Kolkata, London and DateStyle ISO, German, SQL, Postgres: the server makes our number of our text",
+    wrong3 == 0u64,
+    "$n3 values, $wrong3 wrong, first $first3"
+  )
+
+  // 4. the infinities and NULL
+  var d4 = open(net, rng, clock, port)
+  d4.one(
+    net,
+    clock,
+    b"SELECT 'infinity'::timestamp, '-infinity'::timestamp, 'infinity'::timestamptz, '-infinity'::timestamptz, NULL::timestamp, NULL::timestamptz",
+    params()
+  )
+  val a = d4.timestamp(0u64)
+  val b = d4.timestamp(1u64)
+  val c = d4.timestamptz(2u64)
+  val e = d4.timestamptz(3u64)
+  t.want(
+    out,
+    "the infinities of a timestamp and a timestamptz are values with no calendar time",
+    a == pgTimestampInfinity() &&
+      b == pgTimestampMinusInfinity() &&
+      c == pgTimestamptzInfinity() &&
+      e == pgTimestamptzMinusInfinity() &&
+      a.dateTime() == null && e.dateTime() == null && d4.timestampOrNull(4u64) == null &&
+      d4.timestamptzOrNull(5u64) == null && a.text() == "infinity" && e.text() == "-infinity",
+    say(d4)
+  )
+  val okInf = d4.one(
+    net,
+    clock,
+    b"SELECT $1::timestamp::text, $2::timestamptz::text, $3::timestamptz::text",
+    params().timestamp(pgTimestampInfinity()).timestamptz(pgTimestamptzMinusInfinity()).timestamptz(pgTimestamptzInfinity())
+  )
+  t.want(
+    out,
+    "the infinities written: the server reads infinity and -infinity",
+    okInf && d4.text(0u64) == "infinity" && d4.text(1u64) == "-infinity" &&
+      d4.text(2u64) == "infinity",
+    say(d4)
+  )
+  d4.close(net)
+
+  // 5. the one is never read for the other
+  var d5 = open(net, rng, clock, port)
+  d5.one(net, clock, b"SELECT now()::timestamp, now(), current_date, 1::int4", params())
+  d5.timestamp(1u64)
+  val e1 = d5.err()
+  d5.one(net, clock, b"SELECT now()::timestamp, now(), current_date, 1::int4", params())
+  d5.timestamptz(0u64)
+  val e2 = d5.err()
+  d5.one(net, clock, b"SELECT now()::timestamp, now(), current_date, 1::int4", params())
+  d5.timestamp(2u64)
+  val e3 = d5.err()
+  d5.one(net, clock, b"SELECT now()::timestamp, now(), current_date, 1::int4", params())
+  d5.date(0u64)
+  val e4 = d5.err()
+  d5.one(net, clock, b"SELECT now()::timestamp, now(), current_date, 1::int4", params())
+  d5.date(3u64)
+  val e5 = d5.err()
+  t.want(
+    out,
+    "timestamp() of a timestamptz, timestamptz() of a timestamp, timestamp() of a date, date() of a timestamp and of an int4 are Decode and name the right getter",
+    e1.kind == Fail.Decode && has(
+      e1.message,
+      b"timestamptz()"
+    ) && e2.kind == Fail.Decode && has(e2.message, b"timestamp()") && e3.kind == Fail.Decode &&
+      e4.kind == Fail.Decode && e5.kind == Fail.Decode && has(e5.message, b"::date"),
+    "${e1.message} | ${e2.message}"
+  )
+  d5.close(net)
+
+  // 6. the check of the described type with the public parameters: in a zone that is not UTC every one of these changes the value
+  var d6 = open(net, rng, clock, port)
+  d6.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  d6.exec(net, clock, b"CREATE TABLE tt (ts timestamp, tz timestamptz, d date)", params())
+  val noon = PgTimestamptz(775656000000000i64)
+  val r1 = d6.exec(net, clock, b"INSERT INTO tt (ts) VALUES ($1)", params().timestamptz(noon))
+  val u1 = d6.err()
+  val r2 = d6.exec(
+    net,
+    clock,
+    b"INSERT INTO tt (tz) VALUES ($1)",
+    params().timestamp(PgTimestamp(775656000000000i64))
+  )
+  val u2 = d6.err()
+  val r3 = d6.exec(
+    net,
+    clock,
+    b"INSERT INTO tt (d) VALUES ($1)",
+    params().timestamp(PgTimestamp(775656000000000i64))
+  )
+  val u3 = d6.err()
+  val r8 = d6.exec(net, clock, b"INSERT INTO tt (d) VALUES ($1)", params().timestamptz(noon))
+  val u8 = d6.err()
+  val r4 = d6.exec(
+    net,
+    clock,
+    b"INSERT INTO tt (ts, tz, d) VALUES ($1, $2, $3)",
+    params().timestamp(PgTimestamp(775656000000000i64)).timestamptz(noon).date(PgDate(9000i32))
+  )
+  val u4 = d6.err()
+  t.want(
+    out,
+    "a timestamptz for a timestamp column, a timestamp for a timestamptz column, a timestamp for a date column: Untyped; each place with its own type: stored",
+    !r1 && u1.kind == Fail.Untyped && !r2 && u2.kind == Fail.Untyped && !r3 &&
+      u3.kind == Fail.Untyped && !r8 && u8.kind == Fail.Untyped && r4 && u4.kind == Fail.None,
+    "${u1.kind == Fail.Untyped} ${u2.kind == Fail.Untyped} ${u3.kind == Fail.Untyped} ${say(d6)}"
+  )
+  // the NULL of a timestamp goes open as its value goes and has the same check
+  val r5 = d6.exec(net, clock, b"INSERT INTO tt (ts) VALUES ($1)", params().timestamptz(null))
+  val u5 = d6.err()
+  val r6 = d6.exec(net, clock, b"INSERT INTO tt (ts) VALUES ($1)", params().timestamp(null))
+  val u6 = d6.err()
+  val r7 = d6.exec(net, clock, b"UPDATE tt SET ts = coalesce($1, ts)", params().timestamptz(null))
+  val u7 = d6.err()
+  t.want(
+    out,
+    "the NULL of a timestamptz for a timestamp column is Untyped (the same check as its value), the NULL of a timestamp for it goes",
+    !r5 && u5.kind == Fail.Untyped && r6 && u6.kind == Fail.None && !r7 && u7.kind == Fail.Untyped,
+    "${u5.kind == Fail.Untyped} ${u6.kind == Fail.None} ${u7.kind == Fail.Untyped}"
+  )
+  d6.close(net)
+}
+
+// ---- what the failure text says, run as SQL; the second of two checked parameters --------------------------------------------------------------------------------
+
+fun dtv(y: I64, mo: U8, d: U8, h: U8): DateTime = DateTime(y, mo, d, h, 0u8, 0u8, 0u32)
+fun tzv(dt: &DateTime): PgTimestamptz = pgTimestamptzOf(dt) ?: PgTimestamptz(0i64)
+fun tsv(dt: &DateTime): PgTimestamp = pgTimestampOf(dt) ?: PgTimestamp(0i64)
+
+// the statement with the parameters: "" when it worked, else what failed: Untyped or not, and the message
+partial fun tryIns(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: Params): String {
+  val ok = db.exec(net, clock, sql, p)
+  val e = db.err()
+  if (ok && e.kind == Fail.None) { return "" }
+  val u = e.kind == Fail.Untyped
+  "$u|${e.message}"
+}
+
+fun stored(db: &mut Pg, net: &mut Net, clock: &mut Clock, col: &String): String {
+  val sql = "SELECT $col::text FROM tv"
+  if (db.one(net, clock, sql.utf8, params())) { db.text(0u64) } else { "?" }
+}
+
+fun storedAt(db: &mut Pg, net: &mut Net, clock: &mut Clock, want: &String, absent: Bool): Bool {
+  val sql = "SELECT tz = '$want'::timestamptz FROM tv"
+  if (db.one(net, clock, sql.utf8, params())) { db.bool(0u64) } else { absent }
+}
+
+// Each advice that the failure text gives is run, in a session whose zone is not UTC, and the stored value is looked at: the value that the check prevented is what the advice
+// stores, and the bare cast (which the text does not name for these places) is shown to store another
+partial fun advice(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  db.exec(net, clock, b"CREATE TABLE tv (ts timestamp, tz timestamptz, d date, tx text)", params())
+  val noonDt = dtv(2024i64, 2u8, 29u8, 12u8)
+  val julyDt = dtv(2024i64, 7u8, 1u8, 0u8)
+  val noonTz = tzv(noonDt)
+  val noonTs = tsv(noonDt)
+  val julyTz = tzv(julyDt)
+  val noonStr = "2024-02-29 12:00:00+00"
+  // a timestamptz at a timestamp place
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m1 = tryIns(db, net, clock, b"INSERT INTO tv (ts) VALUES ($1)", params().timestamptz(noonTz))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a1 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (ts) VALUES ($1::timestamptz AT TIME ZONE 'UTC')",
+    params().timestamptz(noonTz)
+  )
+  val s1 = stored(db, net, clock, "ts")
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a1b = tryIns(db, net, clock, b"INSERT INTO tv (ts) VALUES ($1)", params().timestamp(noonTs))
+  val s1b = stored(db, net, clock, "ts")
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val bare1 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (ts) VALUES ($1::timestamptz)",
+    params().timestamptz(noonTz)
+  )
+  val sb1 = stored(db, net, clock, "ts")
+  t.want(
+    out,
+    "a timestamptz for a timestamp column: the text names params().timestamp and AT TIME ZONE 'UTC', and both store 12:00; the bare cast would store another value",
+    has(
+      m1,
+      b"params().timestamp"
+    ) && has(m1, b"AT TIME ZONE 'UTC'") && a1 == "" && s1 == "2024-02-29 12:00:00" && a1b == "" &&
+      s1b == "2024-02-29 12:00:00" && bare1 == "" && sb1 != "2024-02-29 12:00:00",
+    "$m1 | $s1 $s1b bare $sb1"
+  )
+  // a timestamptz at a date place: the day of 2024-07-01 00:00+00 is the 1st
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m2 = tryIns(db, net, clock, b"INSERT INTO tv (d) VALUES ($1)", params().timestamptz(julyTz))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a2 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (d) VALUES (($1::timestamptz AT TIME ZONE 'UTC')::date)",
+    params().timestamptz(julyTz)
+  )
+  val s2 = stored(db, net, clock, "d")
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a2b = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (d) VALUES ($1)",
+    params().date(pgDate(2024i64, 7u8, 1u8))
+  )
+  val s2b = stored(db, net, clock, "d")
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (d) VALUES ($1::timestamptz)",
+    params().timestamptz(julyTz)
+  )
+  val sb2 = stored(db, net, clock, "d")
+  t.want(
+    out,
+    "a timestamptz for a date column: the text names params().date and AT TIME ZONE 'UTC', and both store the 1st of July; the bare cast stores the 30th of June",
+    has(m2, b"params().date") && has(m2, b"AT TIME ZONE 'UTC')::date") && a2 == "" &&
+      s2 == "2024-07-01" &&
+      a2b == "" && s2b == "2024-07-01" && sb2 == "2024-06-30",
+    "$m2 | $s2 $s2b bare $sb2"
+  )
+  // a timestamp at a timestamptz place
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m3 = tryIns(db, net, clock, b"INSERT INTO tv (tz) VALUES ($1)", params().timestamp(noonTs))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a3 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (tz) VALUES ($1::timestamp AT TIME ZONE 'UTC')",
+    params().timestamp(noonTs)
+  )
+  val s3 = storedAt(db, net, clock, noonStr, false)
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a3b = tryIns(db, net, clock, b"INSERT INTO tv (tz) VALUES ($1)", params().timestamptz(noonTz))
+  val s3b = storedAt(db, net, clock, noonStr, false)
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  tryIns(db, net, clock, b"INSERT INTO tv (tz) VALUES ($1::timestamp)", params().timestamp(noonTs))
+  val sb3 = storedAt(db, net, clock, noonStr, true)
+  t.want(
+    out,
+    "a timestamp for a timestamptz column: the text names params().timestamptz and AT TIME ZONE 'UTC', and both store 12:00+00; the bare cast stores 12:00 of New York",
+    has(m3, b"params().timestamptz") && has(m3, b"AT TIME ZONE 'UTC'") && a3 == "" && s3 &&
+      a3b == "" && s3b && !sb3,
+    "$m3 | $s3 $s3b bare $sb3"
+  )
+  // a timestamp at a date place
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m4 = tryIns(db, net, clock, b"INSERT INTO tv (d) VALUES ($1)", params().timestamp(noonTs))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a4 =
+    tryIns(
+      db,
+      net,
+      clock,
+      b"INSERT INTO tv (d) VALUES (($1::timestamp)::date)",
+      params().timestamp(noonTs)
+    )
+  val s4 = stored(db, net, clock, "d")
+  t.want(
+    out,
+    "a timestamp for a date column: the text names params().date and \$1::timestamp, which stores the day",
+    has(m4, b"params().date") && has(m4, b"($1::timestamp)::date") && a4 == "" &&
+      s4 == "2024-02-29",
+    "$m4 | $s4"
+  )
+  // in a comparison with a date column the time of day counts: the casts of the text, followed by ::date, find the day; the casts without it (the old advice) do not at 02:00
+  val twoTz = tzv(dtv(2024i64, 7u8, 1u8, 2u8))
+  val twoTs = tsv(dtv(2024i64, 7u8, 1u8, 2u8))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  db.exec(net, clock, b"INSERT INTO tv (d) VALUES ('2024-07-01')", params())
+  var cmp = 0u64
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM tv WHERE d = ($1::timestamptz AT TIME ZONE 'UTC')::date",
+    params().timestamptz(twoTz)
+  ) && db.int8(0u64) == 1i64) { cmp = cmp + 1u64 }
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM tv WHERE d = ($1::timestamp)::date",
+    params().timestamp(twoTs)
+  ) && db.int8(0u64) == 1i64) { cmp = cmp + 1u64 }
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM tv WHERE d = $1::timestamp",
+    params().timestamp(twoTs)
+  ) && db.int8(0u64) == 0i64) { cmp = cmp + 1u64 }
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM tv WHERE d = $1::timestamptz AT TIME ZONE 'UTC'",
+    params().timestamptz(twoTz)
+  ) && db.int8(0u64) == 0i64) { cmp = cmp + 1u64 }
+  t.want(
+    out,
+    "a date column in a comparison: the advice of the text with ::date finds the day at 02:00, the same casts without it find nothing (the time of day counts)",
+    cmp == 4u64,
+    "$cmp of 4"
+  )
+  // any other place: the bare cast is right there
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m5 = tryIns(db, net, clock, b"INSERT INTO tv (tx) VALUES ($1)", params().timestamp(noonTs))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a5 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (tx) VALUES ($1::timestamp)",
+    params().timestamp(noonTs)
+  )
+  val s5 = stored(db, net, clock, "tx")
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val m6 = tryIns(db, net, clock, b"INSERT INTO tv (tx) VALUES ($1)", params().timestamptz(noonTz))
+  db.exec(net, clock, b"TRUNCATE tv", params())
+  val a6 = tryIns(
+    db,
+    net,
+    clock,
+    b"INSERT INTO tv (tx) VALUES ($1::timestamptz)",
+    params().timestamptz(noonTz)
+  )
+  val s6 = stored(db, net, clock, "tx")
+  t.want(
+    out,
+    "a timestamp or a timestamptz for a text column: the bare cast is named, and stores the text of the value (a timestamptz in the session's zone)",
+    has(
+      m5,
+      b"write $1::timestamp"
+    ) && !has(
+      m5,
+      b"AT TIME ZONE"
+    ) && a5 == "" && s5 == "2024-02-29 12:00:00" && has(m6, b"write $1::timestamptz") &&
+      !has(m6, b"AT TIME ZONE") && a6 == "" && s6 == "2024-02-29 07:00:00-05",
+    "$m5 | $s5 | $m6 | $s6"
+  )
+  db.close(net)
+}
+
+// ---- every advice of the failure text for the places of a type of your own, time and timetz, text and varchar, followed as INSERT and as SET -----------------------------------------------
+
+// the places: 0 to 6 take a timestamp (a domain over timestamp, date, timestamptz, time; time; text; varchar), 7 to 14 take a timestamptz (a domain over timestamp, date, timestamptz, time; time; timetz; text; varchar)
+fun plNames(i: U64): String =
+  if (i == 0u64) { "a" } else if (i == 1u64) { "b" } else if (i == 2u64) { "c" } else if (i == 3u64) { "d" } else if (i == 4u64) { "e" } else if (i == 5u64) { "g" } else if (i == 6u64) { "h" }
+else if (i == 7u64) { "a" } else if (i == 8u64) { "b" } else if (i == 9u64) { "c" } else if (i == 10u64) { "d" } else if (i == 11u64) { "e" } else if (i == 12u64) { "f" } else if (i == 13u64) { "g" } else { "h" }
+fun plExpr(i: U64): String =
+  if (i == 2u64) { "\$1::timestamp AT TIME ZONE 'UTC'" } else if (i < 7u64) { "\$1::timestamp" } else if (i == 9u64 || i == 12u64 || i == 13u64 || i == 14u64) { "\$1::timestamptz" } else { "\$1::timestamptz AT TIME ZONE 'UTC'" }
+fun plPhrase(i: U64): String =
+  if (i == 0u64 || i == 1u64 || i == 3u64) { "::timestamp when it is over timestamp, date, time or text" } else if (i == 2u64) { "AT TIME ZONE 'UTC' when it is over timestamptz" } else if (i == 4u64) { "as time, not as timestamp" }
+else if (i == 5u64 || i == 6u64) { "write \$1::timestamp" } else if (i == 7u64 || i == 8u64 || i == 10u64) { "AT TIME ZONE 'UTC' when it is over timestamp, date or time" }
+else if (i == 9u64) { "::timestamptz when it is over timestamptz or text" } else if (i == 11u64) { "AT TIME ZONE 'UTC' for the time of day in UTC" } else { "write \$1::timestamptz" }
+fun plWant(i: U64): String =
+  if (i == 0u64) { "2024-02-29 12:00:00" } else if (i == 1u64) { "2024-02-29" } else if (i == 2u64) { "2024-02-29 07:00:00-05" } else if (i == 3u64 || i == 4u64) { "12:00:00" } else if (i == 5u64 || i == 6u64) { "2024-02-29 12:00:00" }
+else if (i == 7u64) { "2024-02-29 12:00:00" } else if (i == 8u64) { "2024-07-01" } else if (i == 9u64) { "2024-02-29 07:00:00-05" } else if (i == 10u64 || i == 11u64) { "12:00:00" } else if (i == 12u64) { "07:00:00-05" } else { "2024-02-29 07:00:00-05" }
+
+partial fun advice2(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  db.exec(net, clock, b"CREATE DOMAIN dts AS timestamp", params())
+  db.exec(net, clock, b"CREATE DOMAIN dd AS date", params())
+  db.exec(net, clock, b"CREATE DOMAIN dtz AS timestamptz", params())
+  db.exec(net, clock, b"CREATE DOMAIN dtm AS time", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE tw (a dts, b dd, c dtz, d dtm, e time, f timetz, g text, h varchar(40))",
+    params()
+  )
+  val noonDt = dtv(2024i64, 2u8, 29u8, 12u8)
+  val julyDt = dtv(2024i64, 7u8, 1u8, 0u8)
+  val noonTs = tsv(noonDt)
+  val noonTz = tzv(noonDt)
+  val julyTz = tzv(julyDt)
+  var bad = 0u64
+  var say = ""
+  for (i in 0u64 until 15u64) {
+    val col = plNames(i)
+    val expr = plExpr(i)
+    val phrase = plPhrase(i)
+    val want = plWant(i)
+    val isTs = i < 7u64
+    val tzv2 = if (i == 8u64) { julyTz } else { noonTz }
+    // the refusal and its text
+    db.exec(net, clock, "TRUNCATE tw".utf8, params())
+    val sqlBad = "INSERT INTO tw ($col) VALUES (\$1)"
+    val m = if (isTs) { tryIns(
+      db,
+      net,
+      clock,
+      sqlBad.utf8,
+      params().timestamp(noonTs)
+    ) } else { tryIns(db, net, clock, sqlBad.utf8, params().timestamptz(tzv2)) }
+    // as INSERT
+    db.exec(net, clock, "TRUNCATE tw".utf8, params())
+    val sqlIns = "INSERT INTO tw ($col) VALUES ($expr)"
+    val a = if (isTs) { tryIns(
+      db,
+      net,
+      clock,
+      sqlIns.utf8,
+      params().timestamp(noonTs)
+    ) } else { tryIns(db, net, clock, sqlIns.utf8, params().timestamptz(tzv2)) }
+    val sIns = if (db.one(
+      net,
+      clock,
+      "SELECT $col::text FROM tw".utf8,
+      params()
+    )) { db.text(0u64) } else { "?" }
+    // as SET
+    db.exec(net, clock, "TRUNCATE tw".utf8, params())
+    db.exec(net, clock, b"INSERT INTO tw DEFAULT VALUES", params())
+    val sqlSet = "UPDATE tw SET $col = $expr"
+    val b = if (isTs) { tryIns(
+      db,
+      net,
+      clock,
+      sqlSet.utf8,
+      params().timestamp(noonTs)
+    ) } else { tryIns(db, net, clock, sqlSet.utf8, params().timestamptz(tzv2)) }
+    val sSet = if (db.one(
+      net,
+      clock,
+      "SELECT $col::text FROM tw".utf8,
+      params()
+    )) { db.text(0u64) } else { "?" }
+    if (!(has(
+      m,
+      phrase.utf8
+    ) && has(m, b"true|") && a == "" && b == "" && sIns == want && sSet == want)) {
+      bad = bad + 1u64
+      say = "$say $i($col): [$m] $a $b $sIns $sSet want $want"
+    }
+  }
+  t.want(
+    out,
+    "the advice of the failure text for a domain over timestamp, date, timestamptz and time, for time, timetz, text and varchar, followed as INSERT and as SET in a New York session: the text names the condition and the stored value is the value",
+    bad == 0u64,
+    "$bad wrong$say"
+  )
+  db.close(net)
+}
+
+// two checked parameters, the first right and the second wrong: found, and named $2, in every way of calling
+partial fun second(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(net, clock, b"CREATE TABLE t2 (ts timestamp, tz timestamptz)", params())
+  val noonTs = tsv(dtv(2024i64, 2u8, 29u8, 12u8))
+  val sql = b"INSERT INTO t2 (ts, tz) VALUES ($1, $2)"
+  var bad = 0u64
+  var say = ""
+  for (m in 0u64 until 7u64) {
+    var db = open(net, rng, clock, port)
+    var r = ""
+    var ran = false
+    if (m == 0u64) {
+      r = tryIns(db, net, clock, sql, params().timestamp(noonTs).timestamp(noonTs))
+    } else if (m == 1u64) {
+      for (k in 0u64 until 3u64) { tryIns(
+        db,
+        net,
+        clock,
+        sql,
+        params().timestamp(noonTs).timestamp(noonTs)
+      ) }
+      db.exec(net, clock, sql, params().timestamp(noonTs).timestamp(noonTs))
+      val e = db.err()
+      ran = e.mayHaveRun
+      r = "${e.kind == Fail.Untyped}|${e.message}"
+    } else if (m == 2u64) {
+      val ok = db.transaction(net, clock) { tx, n, c -> tx.exec(
+        n,
+        c,
+        sql,
+        params().timestamp(noonTs).timestamp(noonTs)
+      ) }
+      val e = db.err()
+      r = if (ok) { "" } else { "${e.kind == Fail.Untyped}|${e.message}" }
+    } else if (m == 6u64) {
+      val pr = db.prepare(net, clock, sql, params().timestamp(noonTs).timestamp(noonTs))
+      val e = db.err()
+      ran = e.mayHaveRun
+      r = if (pr == null) { "${e.kind == Fail.Untyped}|${e.message}" } else { "" }
+    } else {
+      if (m >= 5u64) {
+        for (k in 0u64 until 3u64) { tryIns(
+          db,
+          net,
+          clock,
+          sql,
+          params().timestamp(noonTs).timestamp(noonTs)
+        ) }
+      }
+      var q = queries()
+      q.add(sql, params().timestamp(noonTs).timestamp(noonTs))
+      q.add(b"SELECT 1", params())
+      val started =
+        if (m == 3u64 || m == 5u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      val fin = db.finish(net, clock)
+      val e = db.err()
+      r = if (started && fin) { "" } else { "${e.kind == Fail.Untyped}|${e.message}" }
+    }
+    // Untyped, and the message says $2 (and not $1)
+    if (!(has(r, b"true|") && has(r, b"for $2 as timestamptz") && !has(r, b"for $1"))) {
+      bad = bad + 1u64
+      say = "$say $m: $r"
+    }
+    if ((m == 1u64 || m == 6u64) && ran) {
+      bad = bad + 1u64
+      say = "$say $m: mayHaveRun"
+    }
+    db.close(net)
+  }
+  t.want(
+    out,
+    "two checked parameters, the second wrong: Untyped naming \$2 as a single call, a hit (nothing sent), in a block, in a batch, in a pipeline, in a batch that meets the entry, and prepare() (nothing run)",
+    bad == 0u64,
+    "$bad wrong$say"
+  )
+  adm.close(net)
+}
+
+// the lowest timestamp of the server, in microseconds
+const TS_EDGE_LOW: I64 = -211813488000000000i64
+
+// ---- DateTime both ways ----------------------------------------------------------------------------------------------------------------------------------
+
+fun dtOf(y: I64, mo: U8, d: U8, h: U8, mi: U8, s: U8, ns: U32): DateTime =
+  DateTime(y, mo, d, h, mi, s, ns)
+
+// the edges of what a DateTime may be turned into, and what is no calendar time at all
+partial fun calendarEdges(out: &mut Out, t: &mut T) {
+  val low = pgTimestampOf(dtOf(-4713i64, 11u8, 24u8, 0u8, 0u8, 0u8, 0u32))
+  val belowLow = pgTimestampOf(dtOf(-4713i64, 11u8, 23u8, 23u8, 59u8, 59u8, 999999999u32))
+  val high = pgTimestamptzOf(dtOf(294276i64, 12u8, 31u8, 23u8, 59u8, 59u8, 999999999u32))
+  val aboveHigh = pgTimestamptzOf(dtOf(294277i64, 1u8, 1u8, 0u8, 0u8, 0u8, 0u32))
+  val m13 = pgTimestampOf(dtOf(2000i64, 13u8, 1u8, 0u8, 0u8, 0u8, 0u32))
+  val feb30 = pgTimestampOf(dtOf(2000i64, 2u8, 30u8, 0u8, 0u8, 0u8, 0u32))
+  val feb29 = pgTimestampOf(dtOf(1900i64, 2u8, 29u8, 0u8, 0u8, 0u8, 0u32))
+  val leap = pgTimestampOf(dtOf(2000i64, 2u8, 29u8, 0u8, 0u8, 0u8, 0u32))
+  val sec60 = pgTimestampOf(dtOf(2000i64, 1u8, 1u8, 0u8, 0u8, 60u8, 0u32))
+  val ns = pgTimestampOf(dtOf(2000i64, 1u8, 1u8, 0u8, 0u8, 0u8, 1000000000u32))
+  val h24 = pgTimestampOf(dtOf(2000i64, 1u8, 1u8, 24u8, 0u8, 0u8, 0u32))
+  val year0 = pgTimestampOf(dtOf(0i64, 1u8, 1u8, 0u8, 0u8, 0u8, 0u32))
+  val d1 = pgDate(5874897i64, 12u8, 31u8)
+  val d2 = pgDate(5874898i64, 1u8, 1u8)
+  val d3 = pgDate(-4713i64, 11u8, 24u8)
+  val d4 = pgDate(-4713i64, 11u8, 23u8)
+  t.want(
+    out,
+    "DateTime to a timestamp: the first and the last instant of the server's range, one step beyond each, a month 13, a 30th of February, a 29th of February 1900, a second 60, a nanosecond 10^9, an hour 24; pgDate at both ends",
+    (low ?: PgTimestamp(7i64)).micros == -211813488000000000i64 &&
+      belowLow == null &&
+      (high ?: PgTimestamptz(7i64)).micros == 9223371331199999999i64 &&
+      aboveHigh == null &&
+      m13 == null && feb30 == null && feb29 == null && leap != null && sec60 == null && ns ==
+      null && h24 == null && year0 != null && d1 != null && d2 == null && d3 != null && d4 == null,
+    "ok"
+  )
+}
+
+// a number outside the server's range, made by hand, has no calendar time (and no text): it cannot come from the server
+partial fun outside(out: &mut Out, t: &mut T) {
+  val hiTs = PgTimestamp(9223371331200000000i64)
+  val loTs = PgTimestamp(-211813488000000001i64)
+  val hiTz = PgTimestamptz(9223371331200000000i64)
+  val hiD = PgDate(2145031949i32)
+  val loD = PgDate(-2451546i32)
+  val okTs = PgTimestamp(9223371331199999999i64)
+  val okD = PgDate(2145031948i32)
+  t.want(
+    out,
+    "a PgTimestamp, PgTimestamptz or PgDate outside the server's range has no calendar time and no text; the ends of the range have both",
+    hiTs.dateTime() == null &&
+      loTs.dateTime() == null &&
+      hiTz.dateTime() == null &&
+      hiD.dateTime() == null && loD.dateTime() == null && hiTs.text() == "" && hiD.text() == "" &&
+      okTs.dateTime() != null && okD.dateTime() != null && okTs.text() != "",
+    "ok"
+  )
+}
+
+partial fun calendar(out: &mut Out, t: &mut T) {
+  // the nanoseconds are cut towards the past: the digits after the sixth of the fraction are dropped
+  val before = dtOf(1999i64, 12u8, 31u8, 23u8, 59u8, 59u8, 999999999u32)
+  val p1 = pgTimestampOf(before)
+  val p2 = pgTimestamptzOf(dtOf(2000i64, 1u8, 1u8, 0u8, 0u8, 0u8, 1u32))
+  val p3 = pgTimestampOf(dtOf(1969i64, 12u8, 31u8, 23u8, 59u8, 59u8, 999999000u32))
+  val p4 = pgTimestampOf(dtOf(1999i64, 12u8, 31u8, 23u8, 59u8, 59u8, 1999u32))
+  t.want(
+    out,
+    "DateTime with nanoseconds before 2000: the fraction digits after the sixth are dropped (towards the past), never rounded up into the next second",
+    (p1 ?: PgTimestamp(0i64)).micros == -1i64 &&
+      p1 != null &&
+      (p2 ?: PgTimestamptz(7i64)).micros == 0i64 && (p3 ?: PgTimestamp(0i64)).micros ==
+      -946684800000001i64 && (p4 ?: PgTimestamp(0i64)).micros == -999999i64,
+    "${(p1 ?: PgTimestamp(5i64)).micros} ${(p2 ?: PgTimestamptz(5i64)).micros} ${(p3 ?: PgTimestamp(5i64)).micros} ${(p4 ?: PgTimestamp(5i64)).micros}"
+  )
+}
+
+// every day of a window or of the server's whole range: the calendar time of the day number, its day number back, pgDate, and the step from one day to the next
+// the whole range is run in `of` parts side by side; part `part` (from 0) takes one day more in front, so that no pair of days is left out between two parts
+partial fun days(out: &mut Out, t: &mut T, full: Bool, part: U64, of: U64) {
+  val low = if (full) { -2451545i64 } else { daysFromCivil(-4800i64, 1u8, 1u8) - 10957i64 }
+  val high = if (full) { 2145031948i64 } else { daysFromCivil(10000i64, 12u8, 31u8) - 10957i64 }
+  val all = (high - low + 1i64).checkedU64()
+  val from = all * part / of
+  val lo = low + from.checkedI64() - (if (part > 0u64) { 1i64 } else { 0i64 })
+  val hi = low + (all * (part + 1u64) / of).checkedI64() - 1i64
+  var bad = 0u64
+  var first = ""
+  var py = 0i64
+  var pm = 0u8
+  var pd = 0u8
+  val n = (hi - lo + 1i64).checkedU64()
+  for (k in 0u64 until n) {
+    val d = lo + k.checkedI64()
+    val dt = dateTimeOfUnix((d + 10957i64) * 86400i64, 0u32)
+    var good = dt.month >= 1u8 && dt.month <= 12u8 && dt.day >= 1u8 &&
+      dt.day <= daysInMonth(dt.year, dt.month) && dt.hour == 0u8 && dt.nanos == 0u32
+    good = good && daysFromCivil(dt.year, dt.month, dt.day) - 10957i64 == d
+    if (k > 0u64) {
+      val sameMonth = dt.year == py && dt.month == pm && dt.day == pd + 1u8
+      val nextMonth = dt.day == 1u8 && pd == daysInMonth(
+        py,
+        pm
+      ) &&
+        ((dt.year == py && dt.month == pm + 1u8) || (dt.year == py + 1i64 && dt.month == 1u8 && pm == 12u8))
+      good = good && (sameMonth || nextMonth)
+    }
+    // pgDate takes the same calendar day and gives the same number (a step of 997 days, to keep the run short)
+    if (k % 997u64 == 0u64 && d >= -2451545i64 && d <= 2145031948i64) { good = good && pgDate(
+      dt.year,
+      dt.month,
+      dt.day
+    ) == PgDate(d.truncI32()) }
+    if (!good) {
+      bad = bad + 1u64
+      if (first == "") { first = "day $d: ${dt.year}-${dt.month}-${dt.day}" }
+    }
+    py = dt.year
+    pm = dt.month
+    pd = dt.day
+  }
+  val what =
+    if (full) { "the whole range of the server (-2,451,545 to 2,145,031,948)" } else { "the window of the years -4800 to 10000" }
+  t.want(
+    out,
+    "days: part ${part + 1u64} of $of: every day of $what is a calendar day, comes back as the same number, and follows the day before it",
+    bad == 0u64,
+    "$n days ($lo to $hi), $bad wrong, first $first"
+  )
+}
+
+// ---- a date, a timestamp and a timestamptz of every width, against the scripted server tests/typesarr/srv.pl --------------------------------------------------------
+
+fun hexOf(w: U64, fill: U8): String {
+  var s = Bytes()
+  for (i in 0u64 until w) {
+    val h = fill.toU64() / 16u64
+    val l = fill.toU64() % 16u64
+    s.push((if (h < 10u64) { 48u64 + h } else { 87u64 + h }).truncU8())
+    s.push((if (l < 10u64) { 48u64 + l } else { 87u64 + l }).truncU8())
+  }
+  String.fromUtf8(s) ?: ""
+}
+
+// the getter of the type `oid` (1082 a date, 1114 a timestamp, 1184 a timestamptz) on a value of `hex`: 0 refused, 1 read; and what text() says
+partial fun widthCase(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  oid: U64,
+  hex: &String
+): String {
+  val user = "A:$oid:$hex"
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      user.utf8
+    ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+    b""
+  )
+  db.one(net, clock, b"SELECT 1", params())
+  var g = "read"
+  if (oid == 1082u64) { db.date(0u64) } else if (oid == 1114u64) { db.timestamp(0u64) } else { db.timestamptz(0u64) }
+  if (db.err().kind != Fail.None) { g = "refused" }
+  db.text(0u64)
+  var tx = "read"
+  if (db.err().kind != Fail.None) { tx = "refused" }
+  db.close(net)
+  "$g/$tx"
+}
+
+partial fun bad(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  for (k in 0u64 until 3u64) {
+    val oid = if (k == 0u64) { 1082u64 } else if (k == 1u64) { 1114u64 } else { 1184u64 }
+    val right = if (k == 0u64) { 4u64 } else { 8u64 }
+    val nm = if (k == 0u64) { "date" } else if (k == 1u64) { "timestamp" } else { "timestamptz" }
+    var wrong = 0u64
+    var say = ""
+    // every width from 1 to 20 bytes of a value that is a good one at the right width (the same two bytes repeated: 0x0101.. is a day in the range, a time in the range)
+    for (w in 1u64 until 21u64) {
+      val hex = hexOf(w, 1u8)
+      val got = widthCase(net, rng, clock, port, oid, hex)
+      val want = if (w == right) { "read/read" } else { "refused/refused" }
+      if (got != want) {
+        wrong = wrong + 1u64
+        say = "$say $w:$got"
+      }
+    }
+    // the values at the right width that the server never sends: refused by both
+    var edge = 0u64
+    var sayE = ""
+    for (j in 0u64 until 4u64) {
+      var hex = ""
+      if (k == 0u64) {
+        hex =
+          if (j == 0u64) { "7ffffffe" } else if (j == 1u64) { "80000001" } else if (j == 2u64) { "7fda970d" } else { "ffda97a6" }
+      } else {
+        hex =
+          if (j == 0u64) { "7ffffffffffffffe" } else if (j == 1u64) { "8000000000000001" } else if (j == 2u64) { "7fffff5bb3b2a000" } else { "fd0f7cc1411f9fff" }
+      }
+      val got = widthCase(net, rng, clock, port, oid, hex)
+      if (got != "refused/refused") {
+        edge = edge + 1u64
+        sayE = "$sayE $j:$got"
+      }
+    }
+    // the infinities and the first and last values are read
+    var ok = 0u64
+    for (j in 0u64 until 4u64) {
+      var hex = ""
+      if (k == 0u64) {
+        hex =
+          if (j == 0u64) { "7fffffff" } else if (j == 1u64) { "80000000" } else if (j == 2u64) { "7fda970c" } else { "ffda97a7" }
+      } else {
+        hex =
+          if (j == 0u64) { "7fffffffffffffff" } else if (j == 1u64) { "8000000000000000" } else if (j == 2u64) { "7fffff5bb3b29fff" } else { "fd0f7cc1411fa000" }
+      }
+      val got = widthCase(net, rng, clock, port, oid, hex)
+      if (got == "read/read") { ok = ok + 1u64 }
+    }
+    t.want(
+      out,
+      "$nm: a column of every width from 1 to 20 bytes: only $right is read (by the getter and by text() alike); the values beyond the server's range are refused; the infinities and the ends of the range are read",
+      wrong == 0u64 && edge == 0u64 && ok == 4u64,
+      "$wrong wrong widths$say, $edge wrong edges$sayE, $ok of 4 ends read"
+    )
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    dates(out, t, net, rng, clock, port)
+    stamps(out, t, net, rng, clock, port)
+    advice(out, t, net, rng, clock, port)
+    advice2(out, t, net, rng, clock, port)
+    second(out, t, net, rng, clock, port)
+    calendar(out, t)
+    calendarEdges(out, t)
+    outside(out, t)
+  } else if (mode == b"bad") {
+    bad(out, t, net, rng, clock, port)
+  } else if (mode == b"days") {
+    val full = args.bytes(1u64) == b"FULL"
+    if (full) { days(
+      out,
+      t,
+      true,
+      num(args.bytes(2u64)),
+      num(args.bytes(3u64))
+    ) } else { days(out, t, false, 0u64, 1u64) }
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("typestime: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

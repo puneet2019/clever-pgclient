@@ -218,9 +218,42 @@ law numbers_take_a_float(oid: U64): !(oid == 700u64 || oid == 701u64 || oid == 1
   floatFits(oid)
   proof by bv
 
+// a float is checked as before the other checks existed
+law the_check_of_a_float_is_the_rule_of_a_float(oid: U64): checkFits(1u8, oid) == floatFits(oid)
+  proof by bv
+
 // a float written `2` is never taken for an integer: int2, int4, int8 and oid refuse it
 law a_float_is_never_taken_for_an_integer(oid: U64): !(oid == 21u64 || oid == 23u64 || oid == 20u64 || oid == 26u64) ||
   !floatFits(oid)
+  proof by bv
+
+// the NULL of a float is refused for an array type and for nothing else
+law a_float_null_is_refused_for_an_array_only(oid: U64): checkFits(6u8, oid) == !builtinArray(oid)
+  proof by bv
+
+// a timestamp is taken for a timestamp only, a timestamptz for a timestamptz only: never one for the other, for a date, a time or text
+law a_timestamp_is_taken_for_a_timestamp_only(oid: U64): checkFits(2u8, oid) == (oid == 1114u64)
+  proof by bv
+
+law a_timestamptz_is_taken_for_a_timestamptz_only(oid: U64): checkFits(3u8, oid) == (oid == 1184u64)
+  proof by bv
+
+// a list of text is never taken for text, a name, bytea, a number or an unknown type; it is taken for an array
+law a_list_is_never_taken_for_a_scalar(oid: U64):
+  !(oid == 25u64 || oid == 17u64 || oid == 19u64 || oid == 1043u64 || oid == 1042u64 || oid == 705u64 || oid == 23u64 || oid == 20u64 ||
+      oid == 1700u64 || oid == 2950u64 || oid == 1114u64 || oid == 1184u64 || oid == 1082u64) ||
+  !checkFits(4u8, oid)
+  proof by bv
+
+law arrays_take_a_list(oid: U64): !(oid == 1007u64 || oid == 1009u64 || oid == 1016u64 || oid == 2951u64 || oid == 1015u64) ||
+  checkFits(
+    4u8,
+    oid
+  )
+  proof by bv
+
+// an unknown kind of check demands nothing
+law no_check_demands_nothing(oid: U64): checkFits(0u8, oid)
   proof by bv
 
 law one_never_waits_for_a_row_that_has_no_room(w: U64): rowsHeld(w) >= 2u64 && rowsHeld(w) <= 64u64

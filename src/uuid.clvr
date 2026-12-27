@@ -1,0 +1,59 @@
+package pgclient
+
+// A uuid as a value: the 16 bytes of the wire as two numbers, the first eight (hi) and the last eight (lo), each big-endian. Equality and order are those of the
+// bytes, which is the order the server gives uuids. There is no arithmetic. The text is the server's own: lower case, five groups of 8-4-4-4-12.
+@derive(Eq, Ord)
+data PgUuid(val hi: U64, val lo: U64)
+
+private fun uuidDigit(x: U64): U8 = (if (x < 10u64) { 48u64 + x } else { 87u64 + x }).truncU8()
+
+// 16 = not a hex digit
+private fun uuidNibble(c: U8): U64 {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toU64() }
+  if (c >= 97u8 && c <= 102u8) { return (c - 87u8).toU64() }
+  if (c >= 65u8 && c <= 70u8) { return (c - 55u8).toU64() }
+  16u64
+}
+
+// The value of the text `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (36 characters, hex digits of either case, hyphens at 8, 13, 18 and 23), or null for anything
+// else: no braces, no missing hyphens, no spaces.
+fun pgUuid(text: &String): PgUuid? {
+  val b = text.utf8
+  if (b.len != 36u64) { return null }
+  var hi = 0u64
+  var lo = 0u64
+  var seen = 0u64
+  for (i in 0u64 until 36u64) {
+    val c = b[i]
+    if (i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64) {
+      if (c != 45u8) { return null }
+    } else {
+      val d = uuidNibble(c)
+      if (d > 15u64) { return null }
+      if (seen < 16u64) { hi = (hi << 4u64) | d } else { lo = (lo << 4u64) | d }
+      seen = seen + 1u64
+    }
+  }
+  PgUuid(hi, lo)
+}
+
+// the 36 bytes of the text
+internal fun uuidTextBytes(u: &PgUuid): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until 16u64) {
+    if (i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64) { b.push(45u8) }
+    val w = if (i < 8u64) { u.hi } else { u.lo }
+    val v = (w >> ((7u64 - i % 8u64) * 8u64)) & 0xFFu64
+    b.push(uuidDigit(v / 16u64))
+    b.push(uuidDigit(v % 16u64))
+  }
+  b
+}
+
+fun PgUuid.text(&this): String = String.fromUtf8(uuidTextBytes(this)) ?: ""
+
+// the one reader of the 16 bytes of the wire: the getter and text() both use it. Null for any other width.
+internal fun uuidAt(buf: &Bytes, at: U64, n: U64): PgUuid? {
+  if (n != 16u64 || at > buf.len || 16u64 > buf.len - at) { return null }
+  PgUuid(buf.loadBe64(at), buf.loadBe64(at + 8u64))
+}

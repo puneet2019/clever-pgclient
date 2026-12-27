@@ -324,10 +324,13 @@ internal fun rowsHeld(width: U64): U64 = if (rowsCap(width) < 2u64) { 2u64 } els
 internal fun floatFits(oid: U64): Bool =
   oid == 700u64 || oid == 701u64 || oid == 1700u64
 
-// Is the oid of a built-in type an array type? (below 16384 are the server's own; the arrays of the catalogue's row types, 10000 on, are not listed)
+// Is the oid of a built-in type an array type (oids below 16384 are made by the server itself)? The list is the server's own: tests/typespar checks it
+// against pg_type (typcategory 'A') of the server it runs against. The arrays of the catalogue's own row types (10000 on, one for each table of pg_catalog) are
+// not in it: no parameter is described as one of them.
 internal fun builtinArray(o: U64): Bool =
   o == 22u64 || o == 30u64 || o == 143u64 || o == 199u64 || o == 271u64 || o == 629u64 ||
-  o == 651u64 || o == 719u64 || o == 775u64 || o == 791u64 || o == 1000u64 ||
+  o == 651u64 || o == 719u64 ||
+  o == 775u64 || o == 791u64 || o == 1000u64 ||
   o == 1001u64 || o == 1002u64 || o == 1003u64 || o == 1005u64 || o == 1006u64 || o == 1007u64 ||
   o == 1008u64 || o == 1009u64 || o == 1010u64 ||
   o == 1011u64 || o == 1012u64 || o == 1013u64 || o == 1014u64 || o == 1015u64 || o == 1016u64 ||
@@ -345,11 +348,15 @@ internal fun builtinArray(o: U64): Bool =
   o == 6155u64 || o == 6157u64 || o == 210u64 || o == 270u64 || o == 272u64 || o == 273u64 ||
   o == 2949u64 || o == 4192u64 || o == 5039u64
 
-// What is demanded of the type that the server describes for a parameter that went as text with its type open (params.clvr CK_*): a float: a number (floatFits); the NULL of a
-// float: anything but an array type (floatFits would refuse a NULL for a text column, where it has always worked).
+// What is demanded of the type the server describes for a parameter that went as text with its type open (params.clvr CK_*): a float: a number
+// (floatFits); a timestamp: timestamp, a timestamptz: timestamptz (never the other, never a date, never text); a list of text: an array type, a
+// built-in one by its number, one made in the database (16384 on) let through (the connection does not know it).
 internal fun checkFits(check: U8, oid: U64): Bool =
   if (check == 1u8) { floatFits(oid) }
 else if (check == 6u8) { !builtinArray(oid) }
+else if (check == 2u8) { oid == 1114u64 }
+else if (check == 3u8) { oid == 1184u64 }
+else if (check == 4u8) { builtinArray(oid) || oid >= 16384u64 }
 else { true }
 
 // Is the statement a ROLLBACK or an ABORT? Those are the statements whose tag may say ROLLBACK and be

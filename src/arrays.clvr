@@ -1,0 +1,140 @@
+package pgclient
+
+// Lists of one dimension: the reader of the binary form of an array (the getters of row.clvr call it) and the parameters. The binary form is: the number of
+// dimensions (4 bytes), a flags word (0 or 1: 1 says that a NULL may be inside, and the server sends it also for a list that has none), the oid of the elements,
+// then for each dimension its count and its lower bound, then the elements, each a length (4 bytes, -1 for NULL) and its bytes. The count in the message is the
+// server's word: it is checked against the bytes that are there before anything is made. docs/DESIGN.md "Lists".
+
+internal const OID_INT2A: U32 = 1005u32
+internal const OID_INT4A: U32 = 1007u32
+internal const OID_INT8A: U32 = 1016u32
+internal const OID_TEXTA: U32 = 1009u32
+internal const OID_VARCHARA: U32 = 1015u32
+internal const OID_BPCHARA: U32 = 1014u32
+internal const OID_NAMEA: U32 = 1003u32
+internal const OID_UUIDA: U32 = 2951u32
+
+// the head of an array value: `why` is empty when it is good; else what is wrong, to follow "column 3 "
+internal data ArrHead(val why: String, val count: U64, val first: U64)
+
+// buf[at, at + n) is the value; `elem` the oid that its elements must have. Only one dimension with the lower bound 1 is read (and the empty list: no
+// dimension).
+internal fun arrHead(buf: &Bytes, at: U64, n: U64, elem: U64): ArrHead {
+  if (at > buf.len || n > buf.len - at || n < 12u64) { return ArrHead(
+    "is not the binary form of an array (it has $n bytes)",
+    0u64,
+    0u64
+  ) }
+  val ndim = buf.loadBe32(at).truncI32()
+  val flags = buf.loadBe32(at + 4u64).toU64()
+  val eo = buf.loadBe32(at + 8u64).toU64()
+  if (flags > 1u64) { return ArrHead("has the flags $flags: only 0 and 1 exist", 0u64, 0u64) }
+  if (eo != elem) { return ArrHead("has elements of the type with oid $eo, not $elem", 0u64, 0u64) }
+  if (ndim == 0i32) {
+    if (n != 12u64) { return ArrHead(
+      "is an empty array with more bytes after its head",
+      0u64,
+      0u64
+    ) }
+    return ArrHead("", 0u64, at + 12u64)
+  }
+  if (ndim != 1i32) {
+    return ArrHead(
+      "has $ndim dimensions: only one is read; write unnest(..) or ::text in the SQL",
+      0u64,
+      0u64
+    )
+  }
+  if (n < 20u64) { return ArrHead("is cut inside its head", 0u64, 0u64) }
+  val c = buf.loadBe32(at + 12u64).truncI32()
+  val lb = buf.loadBe32(at + 16u64).truncI32()
+  if (c < 0i32) { return ArrHead("has the count $c", 0u64, 0u64) }
+  if (lb != 1i32) { return ArrHead(
+    "has the lower bound $lb: only 1 is read; write a slice a[1:n] or ::text in the SQL",
+    0u64,
+    0u64
+  ) }
+  val count = c.toI64().truncU64()
+  // each element is at least its length word of 4 bytes: a count over what the bytes can hold is the server's word and not true
+  if (count > (n - 20u64) / 4u64) { return ArrHead(
+    "has the count $count, more than its $n bytes can hold",
+    0u64,
+    0u64
+  ) }
+  ArrHead("", count, at + 20u64)
+}
+
+// one element at buf[off ..) before `end`: its length (-1 for NULL, -2 when it is wrong), where its bytes are and where the next element begins
+internal data ArrEl(val len: I64, val at: U64, val next: U64)
+internal fun arrEl(buf: &Bytes, off: U64, end: U64): ArrEl {
+  if (off > end || end - off < 4u64) { return ArrEl(-2i64, 0u64, off) }
+  val l = buf.loadBe32(off).truncI32().toI64()
+  if (l == -1i64) { return ArrEl(-1i64, off + 4u64, off + 4u64) }
+  if (l < 0i64) { return ArrEl(-2i64, 0u64, off) }
+  val d = off + 4u64
+  val u = l.truncU64()
+  if (u > end - d) { return ArrEl(-2i64, 0u64, off) }
+  ArrEl(l, d, d + u)
+}
+
+// ---- parameters --------------------------------------------------------------------------------------------------------------------------------------------
+
+// the head of a list of `count` elements of the type `elem`: no dimension for none
+private fun arrPut(b: &mut Buf<U8>, count: U64, elem: U32) {
+  b.pushBe32(if (count == 0u64) { 0u32 } else { 1u32 })
+  b.pushBe32(0u32)
+  b.pushBe32(elem)
+  if (count > 0u64) {
+    b.pushBe32(count.truncU32())
+    b.pushBe32(1u32)
+  }
+}
+
+// whole numbers: a list of int8, declared int8[] (the server compares `int4 = ANY($1)` and inserts into int4[] from it as it does from any bigint list)
+fun Params.int8Array(this, v: &Buf<I64>): Params {
+  var b = Bytes()
+  arrPut(b, v.len, 20u32)
+  for (x in v) {
+    b.pushBe32(8u32)
+    b.pushBe64(x.truncU64())
+  }
+  addValue(this, OID_INT8A, 1u16, CK_NONE, b)
+}
+
+// uuids: declared uuid[]
+fun Params.uuidArray(this, v: &Buf<PgUuid>): Params {
+  var b = Bytes()
+  arrPut(b, v.len, 2950u32)
+  for (x in v) {
+    b.pushBe32(16u32)
+    b.pushBe64(x.hi)
+    b.pushBe64(x.lo)
+  }
+  addValue(this, OID_UUIDA, 1u16, CK_NONE, b)
+}
+
+// text: the array literal of the server's own input, with its type left open (an array of text against an enum, a citext or a uuid is an error of the
+// server when it is declared text[]); every element in double quotes, with only the backslash and the double quote escaped, so that no character needs
+// a thought. The type that the server describes is checked: a list against a place that is no array fails with Untyped. A place of a type of your own
+// that is over text (a domain, citext) is not noticed, in `= $1` as in INSERT and SET: its oid is from 16384 on and is let through (docs/DESIGN.md "The check of
+// the described type"). An element with a zero byte is refused, nothing is sent (Config).
+fun Params.textArray(this, v: &Buf<String>): Params {
+  var b = Bytes()
+  b.push(123u8)
+  var bad = false
+  var first = true
+  for (s in v) {
+    if (!first) { b.push(44u8) }
+    first = false
+    b.push(34u8)
+    val sb = s.utf8
+    for (c in sb) {
+      if (c == 0u8) { bad = true }
+      if (c == 34u8 || c == 92u8) { b.push(92u8) }
+      b.push(c)
+    }
+    b.push(34u8)
+  }
+  b.push(125u8)
+  addValue(this, 0u32, 0u16, if (bad) { CK_BAD } else { CK_LIST }, b)
+}

@@ -44,7 +44,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   out, flight     the bytes of the flight, and its length; pushed: how many have left
 //   done            statements of the flight that completed
 //   plain, block    the statement's first word is a plain one; a transaction was open
-//   floats          the check of the type that the server describes for each parameter (params.clvr CK_*)
+//   floats          the check of the type that the server describes for each parameter (params.clvr CK_*: 0 none, 1 a float, 2 a timestamp, 3 a timestamptz, 4 a list of text, 6 the NULL of a float)
 //   maxMsg          the longest message taken
 //   watching        the interest the poller has for the socket
 //   short           the last receive took less than there was room for: the socket was empty then
@@ -463,6 +463,10 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
     )
     return 0u64
   }
+  if (parHasBad(p)) {
+    this.failWith(Fail.Config, "an element of a list holds a zero byte: nothing was sent", false)
+    return 0u64
+  }
   val need = 700u64 + sql.len + parSize(p) + 8u64 * parCount(p)
   var out = this.out.share()
   this.out = Bytes()
@@ -500,6 +504,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
         }
       }
       this.cache.touch(ix)
+      this.cache.hits = this.cache.hits + 1u64
       name = this.cache.names[ix].share()
       mode = 1u64
       // an entry whose first Bind failed never heard the server's ParameterDescription: this hit asks for it (Describe of the statement)
@@ -891,7 +896,12 @@ fun Core.parse0(&mut this, most: U64) {
           val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
           if (!checkFits(this.floats[j], t)) {
             // at once, before the first row is given out: the rows would be computed on text
-            this.fail(failed(Fail.Untyped, untypedText(this.floats[j], t, j + 1u64), true))
+            // the statement has run unless it was only prepared (Parse and Describe: nothing is run)
+            this.fail(failed(
+              Fail.Untyped,
+              untypedText(this.floats[j], t, j + 1u64),
+              this.cache.mode != 3u64
+            ))
           }
         }
       }

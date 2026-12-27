@@ -11,7 +11,7 @@ enum Fail {
   Connect,     // no connection, or the login was refused
   Server,      // an ErrorResponse: sqlstate and what follows
   Decode,      // a getter that does not fit the column, NULL where none was expected, or bad UTF-8
-  Untyped,     // the server took a float parameter (or the NULL of one) for another type: write the cast, $1::float8
+  Untyped,     // the server took a parameter that went as text with its type open (a float, a timestamp, a list) for another type: write the cast
   Count,       // one() found no row or more than one, maybe() more than one
   Busy,        // a result is open: read it to its end or skip() it; nothing was sent
   State,       // begin() in a transaction, commit() outside one, next() without a result, close() in one
@@ -80,10 +80,59 @@ fun PgError.describe(&this): String {
   "${this.sqlstate} ${this.message}$at"
 }
 
-// the failure text of a parameter whose described type does not fit (rules.clvr checkFits): the cast that cures it
+// the name of a type by its number, for the text of Untyped (a type made in the database has none here: its number)
+internal fun typeNameOf(oid: U64): String =
+  if (oid == 16u64) { "boolean" } else if (oid == 17u64) { "bytea" } else if (oid == 20u64) { "bigint" } else if (oid == 21u64) { "smallint" }
+else if (oid == 23u64) { "integer" } else if (oid == 25u64) { "text" } else if (oid == 114u64) { "json" } else if (oid == 700u64) { "real" }
+else if (oid == 701u64) { "double precision" } else if (oid == 705u64) { "unknown" } else if (oid == 1042u64) { "character" }
+else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "date" } else if (oid == 1083u64) { "time" }
+else if (oid == 1114u64) { "timestamp" } else if (oid == 1184u64) { "timestamptz" } else if (oid == 1186u64) { "interval" }
+else if (oid == 1700u64) { "numeric" } else if (oid == 2950u64) { "uuid" } else if (oid == 3802u64) { "jsonb" }
+else if (oid == 1007u64) { "integer[]" } else if (oid == 1009u64) { "text[]" } else if (oid == 1016u64) { "bigint[]" }
+else { "the type with oid $oid" }
+
+// The failure text of a parameter whose described type does not fit (rules.clvr checkFits): the type found and the cast that cures it.
 internal fun untypedText(check: U8, oid: U64, num: U64): String {
+  val found = typeNameOf(oid)
+  // A timestamp and a timestamptz are one instant only when the zone says so: a bare cast between the two converts by the session's time zone and stores another value, so the text
+  // names the way that does not (the right parameter, or the zone said in the SQL) by the type that was found. Where the place is a type of the program's own (an oid from 16384 on:
+  // a domain, whose base type the client cannot know) both forms are given with their condition. The bare cast alone is named only where it was shown to be right: text, varchar, unknown,
+  // a timestamp for a time, a timestamptz for a timetz. For a date the cast is followed by ::date, which is right in INSERT, SET and a comparison.
+  if (check == 2u8) {
+    if (oid == 1184u64) {
+      return "the server took the timestamp for \$${num} as timestamptz, not as timestamp (a bare cast would convert by the session's time zone and store another value): give a timestamptz (params().timestamptz), or write \$${num}::timestamp AT TIME ZONE 'UTC'"
+    }
+    if (oid == 1082u64) {
+      return "the server took the timestamp for \$${num} as date, not as timestamp: give a date (params().date), or write (\$${num}::timestamp)::date (the day of the value; right in INSERT, SET and a comparison)"
+    }
+    if (oid == 1083u64) {
+      return "the server took the timestamp for \$${num} as time, not as timestamp: write \$${num}::timestamp (the time of day of the value)"
+    }
+    if (oid >= 16384u64) {
+      return "the server took the timestamp for \$${num} as a type of your own (oid $oid), whose base type the client cannot know: write \$${num}::timestamp when it is over timestamp, date, time or text, and \$${num}::timestamp AT TIME ZONE 'UTC' when it is over timestamptz (a bare cast would convert by the session's time zone)"
+    }
+    return "the server took the timestamp for \$${num} as $found, not as timestamp: write \$${num}::timestamp"
+  }
+  if (check == 3u8) {
+    if (oid == 1114u64) {
+      return "the server took the timestamptz for \$${num} as timestamp, not as timestamptz (a bare cast would convert by the session's time zone and store another value): give a timestamp (params().timestamp), or write \$${num}::timestamptz AT TIME ZONE 'UTC'"
+    }
+    if (oid == 1082u64) {
+      return "the server took the timestamptz for \$${num} as date, not as timestamptz (a bare cast would convert by the session's time zone, and the day could be another): give a date (params().date), or write (\$${num}::timestamptz AT TIME ZONE 'UTC')::date (right in INSERT, SET and a comparison)"
+    }
+    if (oid == 1083u64) {
+      return "the server took the timestamptz for \$${num} as time, not as timestamptz: write \$${num}::timestamptz AT TIME ZONE 'UTC' for the time of day in UTC (a bare cast gives the time of day of the session's time zone)"
+    }
+    if (oid >= 16384u64) {
+      return "the server took the timestamptz for \$${num} as a type of your own (oid $oid), whose base type the client cannot know: write \$${num}::timestamptz when it is over timestamptz or text, and \$${num}::timestamptz AT TIME ZONE 'UTC' when it is over timestamp, date or time (a bare cast would convert by the session's time zone)"
+    }
+    return "the server took the timestamptz for \$${num} as $found, not as timestamptz: write \$${num}::timestamptz"
+  }
+  if (check == 4u8) {
+    return "the server took the list for \$${num} as $found, which is not an array: use it as = ANY(\$${num}) or write \$${num}::text[] (stored in a text column it would be the text of the list)"
+  }
   if (check == 6u8) {
-    return "the server took the NULL float for \$${num} as an array type (the type with oid $oid): a NULL here would be taken for a NULL list; write \$${num}::float8 or \$${num}::float4"
+    return "the server took the NULL float for \$${num} as an array type ($found): a NULL here would be taken for a NULL list; write \$${num}::float8 or \$${num}::float4"
   }
   "the server took the float for \$${num} as a type that is not float4, float8 or numeric (an integer, a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4"
 }

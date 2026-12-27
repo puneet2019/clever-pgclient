@@ -1,0 +1,295 @@
+package pgclient
+
+// a parameter that goes as text with its type open (a timestamp, a timestamptz, a list of text) is checked against the type the server
+// describes for its place, as a float is. tests/typespar.sh builds this program into a copy of the package (it calls internal functions) and runs it
+// against a PostgreSQL 17 server, with the session in a time zone that is not UTC (under UTC every mistake of this kind is invisible).
+// Each case runs as a single call (a miss), as a hit (the same statement again, once its entry exists), in a block, in a batch and in a pipeline,
+// and the table is looked at before and after: what is stored is what the check must prevent where it can (a hit, a block) and must report where it
+// cannot (a miss outside a block: the statement has run, mayHaveRun true). The controls are the places that fit: nothing is refused there.
+// `typespar all`. Exits 1 if a check fails.
+@limits(heap = 64 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// MKLINE: the parameter of the check `k` (2 a timestamp, 3 a timestamptz, 4 a list) and its text
+fun mk(k: U8, v: &String): Params = parChecked(params(), k, v)
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(10000u64).statementCache(16u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg {
+  var db = pgConnect(net, rng, clock, opts(port), b"")
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  db
+}
+
+// the whole table as one text, in the zone of the session
+fun state(db: &mut Pg, net: &mut Net, clock: &mut Clock): String {
+  if (db.one(
+    net,
+    clock,
+    b"SELECT count(*)::text || ':' || coalesce(string_agg(coalesce(ts::text, '-') || '|' || coalesce(tz::text, '-') || '|' || coalesce(d::text, '-') || '|' || coalesce(tx, '-') || '|' || coalesce(n::text, '-'), ';' ORDER BY id), '') FROM ty",
+    params()
+  )) { db.text(0u64) } else { "?" }
+}
+
+fun reset(adm: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  adm.exec(net, clock, b"TRUNCATE ty RESTART IDENTITY", params())
+  adm.exec(
+    net,
+    clock,
+    b"INSERT INTO ty (ts, tz, d, tx, n) VALUES ('2024-02-29 12:00:00', '2024-02-29 12:00:00-05', '2024-02-29', 'x', 1)",
+    params()
+  )
+}
+
+fun sqlOf(i: U64): Bytes =
+  if (i == 0u64) { b"INSERT INTO ty (ts) VALUES ($1)" }
+else if (i == 1u64) { b"SELECT count(*) FROM ty WHERE ts = $1" }
+else if (i == 2u64) { b"SELECT count(*) FROM ty WHERE d >= $1" }
+else if (i == 3u64) { b"SELECT count(*) FROM ty WHERE tx = $1" }
+else if (i == 4u64) { b"UPDATE ty SET tx = $1" }
+else if (i == 5u64) { b"INSERT INTO ty (tz) VALUES ($1)" }
+else if (i == 6u64) { b"INSERT INTO ty (tz) VALUES ($1)" }
+else if (i == 7u64) { b"SELECT count(*) FROM ty WHERE ts = $1" }
+else if (i == 8u64) { b"SELECT count(*) FROM ty WHERE tx = ANY($1)" }
+else if (i == 9u64) { b"SELECT count(*) FROM ty WHERE n = ANY($1)" }
+else { b"INSERT INTO ty (ts) VALUES ($1)" }
+fun kindOf(i: U64): U8 =
+  if (i == 0u64 || i == 1u64) { 3u8 } else if (i == 2u64 || i == 5u64) { 2u8 } else if (i == 3u64 || i == 4u64) { 4u8 }
+else if (i == 6u64) { 3u8 } else if (i == 7u64 || i == 10u64) { 2u8 } else { 4u8 }
+fun valOf(i: U64): String =
+  if (i == 0u64 || i == 1u64 || i == 6u64) { "2024-02-29 12:00:00+00" }
+else if (i == 2u64 || i == 5u64 || i == 7u64 || i == 10u64) { "2024-02-29 12:00:00" }
+else if (i == 8u64) { "{x,y}" }
+else if (i == 9u64) { "{1,2}" }
+else { "{a,b}" }
+fun nameOf(i: U64): String =
+  if (i == 0u64) { "a timestamptz into a timestamp column" }
+else if (i == 1u64) { "ts = a timestamptz" }
+else if (i == 2u64) { "d >= a timestamp" }
+else if (i == 3u64) { "tx = a list" }
+else if (i == 4u64) { "UPDATE tx = a list" }
+else if (i == 5u64) { "a timestamp into a timestamptz column" }
+else if (i == 6u64) { "control: a timestamptz into a timestamptz column" }
+else if (i == 7u64) { "control: ts = a timestamp" }
+else if (i == 8u64) { "control: tx = ANY(a list)" }
+else if (i == 9u64) { "control: n = ANY(a list)" }
+else { "control: a timestamp into a timestamp column" }
+
+fun say(e: &PgError): String = "${e.kind == Fail.Untyped} mayHaveRun ${e.mayHaveRun}"
+
+// a case through every way; `refused` says whether the place does not fit (cases 0 to 5)
+fun one(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  adm: &mut Pg,
+  i: U64
+) {
+  val refused = i <= 5u64
+  val nm = nameOf(i)
+  val sql = sqlOf(i)
+  val k = kindOf(i)
+  val v = valOf(i)
+
+  // single call, a miss
+  reset(adm, net, clock)
+  val s0 = state(adm, net, clock)
+  var db = open(net, rng, clock, port)
+  val r1 = db.exec(net, clock, sql, mk(k, v))
+  val e1 = db.err()
+  val s1 = state(adm, net, clock)
+  if (refused) {
+    t.want(
+      out,
+      "$nm: single call",
+      !r1 && e1.kind == Fail.Untyped && (s1 == s0 || e1.mayHaveRun),
+      "${say(e1)}, stored ${s1 != s0}: $s1"
+    )
+  } else {
+    t.want(out, "$nm: single call", r1 && e1.kind == Fail.None, "ran ${r1}, ${say(e1)}: $s1")
+  }
+
+  // a hit: the entry is made at the second call; the fourth is a hit, and nothing of it is sent
+  var ran = ""
+  for (j in 0u64 until 4u64) {
+    db.exec(net, clock, sql, mk(k, v))
+    val ej = db.err()
+    ran = "$ran ${ej.mayHaveRun}"
+  }
+  val s2 = state(adm, net, clock)
+  val h0 = pgHits(db)
+  val r4 = db.exec(net, clock, sql, mk(k, v))
+  val h1 = pgHits(db)
+  val e4 = db.err()
+  val s3 = state(adm, net, clock)
+  if (refused) {
+    t.want(
+      out,
+      "$nm: a hit",
+      !r4 && e4.kind == Fail.Untyped && !e4.mayHaveRun && s3 == s2,
+      "${say(e4)}, stored ${s3 != s2}, mayHaveRun of the earlier calls:$ran"
+    )
+  } else {
+    t.want(
+      out,
+      "$nm: a hit",
+      r4 && e4.kind == Fail.None && h1 == h0 + 1u64,
+      "ran ${r4}, ${say(e4)}, hits $h0 to $h1"
+    )
+  }
+  db.close(net)
+
+  // in a block
+  reset(adm, net, clock)
+  val b0 = state(adm, net, clock)
+  var db2 = open(net, rng, clock, port)
+  val rb = db2.transaction(net, clock) { tx, n, c -> tx.exec(n, c, sql, mk(k, v)) }
+  val eb = db2.err()
+  val b1 = state(adm, net, clock)
+  if (refused) {
+    t.want(
+      out,
+      "$nm: in a block",
+      !rb && eb.kind == Fail.Untyped && b1 == b0 && db2.status() == Tx.None,
+      "${say(eb)}, stored ${b1 != b0}"
+    )
+  } else {
+    t.want(out, "$nm: in a block", rb && eb.kind == Fail.None, "ran ${rb}, ${say(eb)}")
+  }
+  db2.close(net)
+
+  // batch and pipeline: [the statement, SELECT 1]
+  // (w 2 and 3: the statement is known to the cache of the connection, as it is when a program repeats a series)
+  for (w in 0u64 until 4u64) {
+    var db3 = open(net, rng, clock, port)
+    if (w >= 2u64) {
+      // single calls make the entry (a failing series would drop it); the series that follows meets an entry that it may take as a hit, when the type fits
+      // (err() after each: a failure that is not seen stops the next call)
+      for (j in 0u64 until 3u64) {
+        db3.exec(net, clock, sql, mk(k, v))
+        db3.err()
+      }
+    }
+    reset(adm, net, clock)
+    val c0 = state(adm, net, clock)
+    var q = queries()
+    q.add(sql, mk(k, v))
+    q.add(b"SELECT 1", params())
+    val sh0 = pgHits(db3)
+    val started =
+      if (w % 2u64 == 0u64) { db3.batch(net, clock, q) } else { db3.pipeline(net, clock, q) }
+    val fin = db3.finish(net, clock)
+    val ef = db3.err()
+    val sh1 = pgHits(db3)
+    val c1 = state(adm, net, clock)
+    val way =
+      if (w == 0u64) { "batch" } else if (w == 1u64) { "pipeline" } else if (w == 2u64) { "batch, the statement known" } else { "pipeline, the statement known" }
+    if (refused) {
+      t.want(
+        out,
+        "$nm: $way",
+        started && !fin && ef.kind == Fail.Untyped && (c1 == c0 || ef.mayHaveRun) && sh1 == sh0,
+        "${say(ef)}, hits $sh0 to $sh1, stored ${c1 != c0}: $c1"
+      )
+    } else {
+      t.want(
+        out,
+        "$nm: $way",
+        started && fin && ef.kind == Fail.None && (w < 2u64 || sh1 > sh0),
+        "finish ${fin}, ${say(ef)}, hits $sh0 to $sh1"
+      )
+    }
+    db3.close(net)
+  }
+}
+
+partial fun all(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(
+    net,
+    clock,
+    b"CREATE TABLE ty (id serial PRIMARY KEY, ts timestamp, tz timestamptz, d date, tx text, n int4)",
+    params()
+  )
+  for (i in 0u64 until 11u64) { one(out, t, net, rng, clock, port, adm, i) }
+  adm.close(net)
+}
+
+// the rule of the built-in array types against the server's own catalogue
+partial fun arrays(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  var theirs = Buf<U64>()
+  if (db.query(
+    net,
+    clock,
+    b"SELECT oid::int8 FROM pg_type WHERE typcategory = 'A' AND oid < 10000 ORDER BY oid",
+    params()
+  )) {
+    while (db.next(net, clock)) { theirs.push(db.int8(0u64).truncU64()) }
+  }
+  var missing = ""
+  var extra = ""
+  for (o in theirs) {
+    if (!builtinArray(o)) { missing = "$missing $o" }
+  }
+  for (o in 0u64 until 10000u64) {
+    if (builtinArray(o)) {
+      var found = false
+      for (x in theirs) { if (x == o) { found = true } }
+      if (!found) { extra = "$extra $o" }
+    }
+  }
+  val n = theirs.len
+  t.want(
+    out,
+    "the built-in arrays of the rule are the server's ($n of them)",
+    n > 50u64 && missing == "" && extra == "",
+    "the server has, the rule lacks:$missing; the rule has, the server lacks:$extra"
+  )
+  db.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  all(out, t, net, rng, clock, port)
+  arrays(out, t, net, rng, clock, port)
+  out.println("typespar: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

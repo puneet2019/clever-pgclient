@@ -263,19 +263,24 @@ partial fun wire(
   } else if (name == b"extreme") {
     var db = open(net, rng, clock, port, 0u64)
     var ok = db.query(net, clock, s1, params()) && db.next(net, clock)
-    val a = db.text(0u64)
-    val b = db.text(1u64)
-    val c = db.text(2u64)
-    val d = db.text(3u64)
-    val e = db.text(4u64)
-    val f = db.text(5u64)
-    val st = db.err()
-    ok = ok && a.utf8.len > 3u64 && b.utf8.len > 3u64 && c.utf8.len > 3u64 && f.utf8.len > 3u64
-    ok = ok && d.utf8.len == 131069u64 && e.utf8.len == 16385u64
     // a scale and a digit that are right, exactly; a scale over 16383 and a digit over 9999 are refused, not shown
     val g = db.text(6u64)
     val h = db.text(7u64)
     ok = ok && g == "12345.678" && h == "-0.0001" && !db.err().failed()
+    // a timestamp, a timestamptz and a date beyond what the server holds (and the last number below the infinity of a timestamp) are refused, each as a failure of its own
+    val a = db.text(0u64)
+    val ea = db.err()
+    val b = db.text(1u64)
+    val eb = db.err()
+    val c = db.text(2u64)
+    val ec = db.err()
+    val d = db.text(3u64)
+    val e = db.text(4u64)
+    val f = db.text(5u64)
+    val st = db.err()
+    ok = ok && a == "" && b == "" && c == "" && f == "" && ea.kind == Fail.Decode &&
+      eb.kind == Fail.Decode && ec.kind == Fail.Decode && st.kind == Fail.Decode
+    ok = ok && d.utf8.len == 131069u64 && e.utf8.len == 16385u64
     val g2 = db.text(8u64)
     val e8 = db.err()
     val h2 = db.text(9u64)
@@ -288,9 +293,9 @@ partial fun wire(
     while (db.next(net, clock)) {}
     t.want(
       out,
-      "extreme: the extremes of timestamp, date and numeric from the server are text, and trap nothing",
-      ok && !st.failed(),
-      "${a.utf8.len} ${b.utf8.len} ${c.utf8.len} ${d.utf8.len} ${e.utf8.len} ${f.utf8.len} ${say(st)}"
+      "extreme: a timestamp, a timestamptz and a date beyond the server's range are refused, the extremes of numeric are text, and nothing traps",
+      ok,
+      "${a.utf8.len} ${b.utf8.len} ${c.utf8.len} ${d.utf8.len} ${e.utf8.len} ${f.utf8.len} ${ea.kind == Fail.Decode} ${eb.kind == Fail.Decode} ${ec.kind == Fail.Decode} ${st.kind == Fail.Decode} ${say(st)}"
     )
     db.close(net)
   } else if (name == b"tx25") {

@@ -1,0 +1,658 @@
+package typesnum
+
+// numeric as a value (PgNumeric). `typesnum real PORT`: against PostgreSQL 17 (tests/pg.sh), the server is the oracle both ways. A value of the server's
+// (3,000 over casts of floats, divisions, sqrt, ln, exp, power, round and trunc with negative and positive scales, exponents up to 350) is read and compared with the
+// server's own text and scale and with the whole numbers that the server makes of it at four scales; NaN and the infinities; the zeros; the ends of I64 on both sides; a negative
+// scale; a scale above the value's own; a value made by pgNumeric() goes to the server as its text and comes back the same, and the server multiplies it by 10^scale and finds the units. `typesnum bad PORT`: the scripted server tests/typesarr/srv.pl sends every malformed form: the getter and text() agree on each. Exits 1 if
+// a check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(16u64)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
+  pgConnect(net, rng, clock, opts(port), b"")
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun say(db: &mut Pg): String {
+  val e = db.err()
+  "${e.kind == Fail.None} ${e.sqlstate} ${e.message}"
+}
+
+data Lcg(val s: U64)
+fun Lcg.next(&mut this): U64 {
+  this.s = this.s *% 6364136223846793005u64 +% 1442695040888963407u64
+  this.s >> 33u64
+}
+fun Lcg.wide(&mut this): U64 {
+  val a = this.next()
+  val b = this.next()
+  (a << 31u64) | b
+}
+
+// the value that the server makes of a text
+fun viaServer(db: &mut Pg, net: &mut Net, clock: &mut Clock, text: &String): PgNumeric {
+  db.one(net, clock, b"SELECT $1::numeric", params().numeric(text))
+  db.numeric(0u64)
+}
+
+// units(scale) as a text: the number or null
+fun unitsText(v: &PgNumeric, scale: I64): String {
+  val u = v.units(scale)
+  val isn = u == null
+  val x = u ?: 0i64
+  if (isn) { "null" } else { "$x" }
+}
+
+// the server's whole numbers of a column x at 10^k, or NULL, as an SQL expression
+fun unitsSql(k: I64): String =
+  "CASE WHEN x * power(10::numeric, $k) = trunc(x * power(10::numeric, $k)) AND abs(x * power(10::numeric, $k)) < 9223372036854775807 THEN (x * power(10::numeric, $k))::int8 END"
+
+fun gen(i: U64): String =
+  if (i == 0u64) { "(random() * power(10::float8, floor(random() * 40) - 20))::numeric" }
+else if (i == 1u64) { "(random() * 1000)::numeric / ((random() * 1000)::numeric + 1)" }
+else if (i == 2u64) { "sqrt((random() * 1000000)::numeric)" }
+else if (i == 3u64) { "ln((random() * 1000000 + 1)::numeric)" }
+else if (i == 4u64) { "exp((random() * 20)::numeric)" }
+else if (i == 5u64) { "power(1.5::numeric, floor(random() * 300)::numeric)" }
+else if (i == 6u64) { "round((random() * 1e9)::numeric, -floor(random() * 8)::int)" }
+else if (i == 7u64) { "trunc((random() * 1000)::numeric, floor(random() * 10)::int)" }
+else if (i == 8u64) { "floor(random() * 20000)::int8::numeric / power(10::numeric, floor(random() * 25)::int)" }
+else { "power(10::numeric, floor(random() * 350)::int) + floor(random() * 1000)::numeric / 1000" }
+
+partial fun real(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+
+  // 1. 3,000 values of the server's, read
+  var q = ""
+  for (i in 0u64 until 10u64) {
+    val e = gen(i)
+    val sep = if (i == 0u64) { "" } else { " UNION ALL " }
+    q =
+      "$q$sep SELECT (CASE WHEN random() < 0.5 THEN -1 ELSE 1 END) * ($e) AS x FROM generate_series(1, 300)"
+  }
+  val u0 = unitsSql(0i64)
+  val u2 = unitsSql(2i64)
+  val u6 = unitsSql(6i64)
+  val um = unitsSql(-2i64)
+  val sql = "SELECT x, x::text, scale(x)::int8, $u0, $u2, $u6, $um FROM ($q) s"
+  var n1 = 0u64
+  var wrong1 = 0u64
+  var first1 = ""
+  if (db.query(net, clock, sql.utf8, params())) {
+    while (db.next(net, clock)) {
+      val v = db.numeric(0u64)
+      val txt = db.text(1u64)
+      val sc = db.int8(2u64)
+      var good = v.text() == txt && db.text(0u64) == txt && v.scale().toI64() == sc && !v.isNaN() &&
+        !v.isInfinite()
+      for (j in 0u64 until 4u64) {
+        val k =
+          if (j == 0u64) { 0i64 } else if (j == 1u64) { 2i64 } else if (j == 2u64) { 6i64 } else { -2i64 }
+        val want = db.int8OrNull(3u64 + j)
+        val wn = want == null
+        val wx = want ?: 0i64
+        val wt = if (wn) { "null" } else { "$wx" }
+        if (unitsText(v, k) != wt) {
+          good = false
+          if (first1 == "") { first1 = "$txt at $k: ours ${unitsText(v, k)} server $wt" }
+        }
+      }
+      if (!good) {
+        wrong1 = wrong1 + 1u64
+        if (first1 == "") { first1 = txt }
+      }
+      n1 = n1 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "numeric: 3,000 values of the server's over ten kinds of computation: text, scale and whole numbers at the scales 0, 2, 6 and -2 are the server's",
+    n1 == 3000u64 && wrong1 == 0u64,
+    "$n1 rows, $wrong1 wrong, first $first1 ${say(db)}"
+  )
+
+  // 2. NaN, the infinities, the zeros, NULL
+  db.one(
+    net,
+    clock,
+    b"SELECT 'NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric, 0::numeric, 0.00::numeric, '-0'::numeric, 0::numeric(10,3), NULL::numeric",
+    params()
+  )
+  val nan = db.numeric(0u64)
+  val inf = db.numeric(1u64)
+  val ninf = db.numeric(2u64)
+  val z0 = db.numeric(3u64)
+  val z2 = db.numeric(4u64)
+  val zn = db.numeric(5u64)
+  val z3 = db.numeric(6u64)
+  val nul = db.numericOrNull(7u64)
+  t.want(
+    out,
+    "numeric: NaN, Infinity, -Infinity (the server sends the scale 32 with the infinities), the zeros with their scales, NULL",
+    nan.isNaN() &&
+      nan.text() == "NaN" &&
+      !nan.isInfinite() &&
+      inf.isInfinite() &&
+      !inf.isNegative() &&
+      inf.text() == "Infinity" &&
+      ninf.isInfinite() &&
+      ninf.isNegative() &&
+      ninf.text() == "-Infinity" && z0.text() == "0" && z2.text() == "0.00" && z2.scale() == 2u32 &&
+      zn.text() == "0" && z3.text() == "0.000" && nul == null && db.err().kind == Fail.None,
+    say(db)
+  )
+  val ok2 = unitsText(
+    nan,
+    0i64
+  ) == "null" && unitsText(inf, 0i64) == "null" && unitsText(ninf, 5i64) == "null" &&
+    unitsText(z2, 0i64) == "0" && unitsText(z2, 7i64) == "0" && unitsText(
+      z2,
+      -9i64
+    ) == "0" && unitsText(z0, 9223372036854775807i64) == "0"
+  t.want(
+    out,
+    "units: NaN and the infinities are null, a zero is 0 at any scale",
+    ok2,
+    "${unitsText(nan, 0i64)} ${unitsText(z2, 7i64)}"
+  )
+
+  // 3. the ends of I64, a negative scale, a scale above the value's own, a digit that would be lost
+  var bad3 = 0u64
+  var first3 = ""
+  for (i in 0u64 until 40u64) {
+    var tx = ""
+    var sc = 0i64
+    var want = ""
+    if (i == 0u64) { tx = "9223372036854775807" } else if (i == 1u64) { tx = "-9223372036854775808" } else if (i == 2u64) { tx = "9223372036854775808" } else if (i == 3u64) { tx = "-9223372036854775809" }
+    else if (i == 4u64) { tx = "922337203685477580.7"; sc = 1i64 } else if (i == 5u64) { tx = "-922337203685477580.8"; sc = 1i64 } else if (i == 6u64) { tx = "922337203685477580.8"; sc = 1i64 }
+    else if (i == 7u64) { tx = "12.3"; sc = 2i64 } else if (i == 8u64) { tx = "12.30"; sc = 2i64 } else if (i == 9u64) { tx = "12.30"; sc = 1i64 } else if (i == 10u64) { tx = "12.34"; sc = 1i64 }
+    else if (i == 11u64) { tx = "12.34"; sc = 2i64 } else if (i == 12u64) { tx = "12.34"; sc = 3i64 } else if (i == 13u64) { tx = "1200"; sc = -2i64 } else if (i == 14u64) { tx = "1250"; sc = -2i64 }
+    else if (i == 15u64) { tx = "1200"; sc = -3i64 } else if (i == 16u64) { tx = "1000"; sc = -3i64 } else if (i == 17u64) { tx = "0.0000000000000000001"; sc = 19i64 } else if (i == 18u64) { tx = "1000000000000000000" }
+    else if (i == 19u64) { tx = "10000000000000000000" } else if (i == 20u64) { tx = "-0.5" } else if (i == 21u64) { tx = "0.5"; sc = 1i64 } else if (i == 22u64) { tx = "5"; sc = 9223372036854775807i64 }
+    else if (i == 23u64) { tx = "5"; sc = -9223372036854775807i64 - 1i64 } else if (i == 24u64) { tx = "10000"; sc = -4i64 } else if (i == 25u64) { tx = "10001"; sc = -4i64 }
+    else if (i == 26u64) { tx = "100000000000000000000000"; sc = -5i64 } else if (i == 27u64) { tx = "-1230000"; sc = -4i64 } else if (i == 28u64) { tx = "-1235000"; sc = -3i64 }
+    else if (i == 29u64) { tx = "9223372036854775807.5"; sc = 0i64 } else if (i == 30u64) { tx = "0.1"; sc = 20i64 } else if (i == 31u64) { tx = "0.00000000001"; sc = 11i64 }
+    else if (i == 32u64) { tx = "100000000000000000000"; sc = -2i64 } else if (i == 33u64) { tx = "10000000000000000000000000000"; sc = -20i64 } else if (i == 34u64) { tx = "18446744073709551615" } else if (i == 35u64) { tx = "18446744073709551616" } else if (i == 36u64) { tx = "18446744073709551617" } else if (i == 37u64) { tx = "-18446744073709551616" } else if (i == 38u64) { tx = "36893488147419103232" } else { tx = "9223372036854775808" }
+    want =
+      if (i == 0u64) { "9223372036854775807" } else if (i == 1u64) { "-9223372036854775808" } else if (i == 2u64 || i == 3u64) { "null" } else if (i == 4u64) { "9223372036854775807" } else if (i == 5u64) { "-9223372036854775808" }
+    else if (i == 6u64) { "null" } else if (i == 7u64 || i == 8u64) { "1230" } else if (i == 9u64) { "123" } else if (i == 10u64) { "null" } else if (i == 11u64) { "1234" } else if (i == 12u64) { "12340" }
+    else if (i == 13u64) { "12" } else if (i == 14u64) { "null" } else if (i == 15u64) { "null" } else if (i == 16u64) { "1" } else if (i == 17u64) { "1" } else if (i == 18u64) { "1000000000000000000" }
+    else if (i == 19u64) { "null" } else if (i == 20u64) { "null" } else if (i == 21u64) { "5" } else if (i == 22u64 || i == 23u64) { "null" } else if (i == 24u64) { "1" } else if (i == 25u64) { "null" }
+    else if (i == 26u64) { "1000000000000000000" } else if (i == 27u64) { "-123" } else if (i == 28u64) { "-1235" } else if (i == 29u64) { "null" } else if (i == 30u64) { "null" } else if (i == 31u64) { "1" }
+    else if (i == 32u64) { "1000000000000000000" } else if (i == 33u64) { "100000000" } else { "null" }
+    val v = viaServer(db, net, clock, tx)
+    val got = unitsText(v, sc)
+    if (got != want || v.text() != tx) {
+      bad3 = bad3 + 1u64
+      if (first3 == "") { first3 = "$tx at $sc: ours $got wanted $want (text ${v.text()})" }
+    }
+  }
+  t.want(
+    out,
+    "units: the ends of I64 both sides, a negative scale, a scale above the value's own (12.3 at 2 is 1230), a digit that would be lost, scales of -2^63 and 2^63-1",
+    bad3 == 0u64,
+    "$bad3 wrong $first3 ${say(db)}"
+  )
+
+  // 4. pgNumeric() and back: made here, written as text, read back, and multiplied back by the server
+  var g = Lcg(31337u64)
+  var bad4 = 0u64
+  var first4 = ""
+  var n4 = 0u64
+  for (k in 0u64 until 600u64) {
+    var u = 0i64
+    var s = 0i64
+    if (k == 0u64) { u = 9223372036854775807i64 } else if (k == 1u64) { u = -9223372036854775807i64 - 1i64 } else if (k == 2u64) { u = 0i64; s = 5i64 } else if (k == 3u64) { u = 1i64; s = 16383i64 }
+    else if (k == 4u64) { u = -7i64; s = 16383i64 } else if (k == 5u64) { u = 9223372036854775807i64; s = 19i64 } else if (k == 6u64) { u = -9223372036854775807i64 - 1i64; s = 20i64 }
+    else if (k == 7u64) { u = 12i64; s = 5i64 } else if (k == 8u64) { u = 1230i64; s = 2i64 } else if (k == 9u64) { u = 10000i64; s = 4i64 } else if (k == 10u64) { u = 100000000i64; s = 0i64 }
+    else if (k == 11u64) { u = 1i64; s = 4i64 } else if (k == 12u64) { u = 9999i64; s = 8i64 } else {
+      u = (g.wide() >> (g.next() % 40u64)).truncI64()
+      if (g.next() % 2u64 == 0u64) { u = 0i64 - u }
+      s = (g.next() % 41u64).checkedI64()
+    }
+    val v = pgNumeric(u, s)
+    if (v == null) {
+      bad4 = bad4 + 1u64
+      if (first4 == "") { first4 = "null for $u at $s" }
+    } else {
+      val nv = v
+      val tx = nv.text()
+      n4 = n4 + 1u64
+      val ok = db.one(
+        net,
+        clock,
+        b"SELECT $1::numeric, $1::numeric::text, $1::numeric * power(10::numeric, $3::int) = ($2::int8)::numeric",
+        params().numeric(tx).int8(u).int4(s.truncI32())
+      )
+      var good = ok
+      if (ok) {
+        val back = db.numeric(0u64)
+        good = back.text() == tx && db.text(1u64) == tx && db.bool(2u64) &&
+          unitsText(back, s) == "$u" && nv.scale().toI64() == s && unitsText(nv, s) == "$u"
+      }
+      if (!good) {
+        bad4 = bad4 + 1u64
+        if (first4 == "") { first4 = "$u at $s: $tx ${say(db)}" }
+      }
+    }
+  }
+  val e1 = pgNumeric(1i64, 16384i64)
+  val e2 = pgNumeric(1i64, -1i64)
+  t.want(
+    out,
+    "pgNumeric(units, scale): $n4 values made, written as text, read back, multiplied back by the server: the same text, the same number, units() gives the units back; a scale over 16383 or below 0 is null",
+    bad4 == 0u64 && e1 == null && e2 == null,
+    "$bad4 wrong $first4"
+  )
+
+  // 5. the getter on other types, NULL
+  var bad5 = 0u64
+  var say5 = ""
+  for (k in 0u64 until 4u64) {
+    var d = open(net, rng, clock, port)
+    val sqlk =
+      if (k == 0u64) { b"SELECT 1::int4" } else if (k == 1u64) { b"SELECT 1.5::float8" } else if (k == 2u64) { b"SELECT '1.5'::text" } else { b"SELECT 1::int8" }
+    d.one(net, clock, sqlk, params())
+    d.numeric(0u64)
+    val e = d.err()
+    if (!(e.kind == Fail.Decode && has(e.message, b"::numeric"))) {
+      bad5 = bad5 + 1u64
+      say5 = "$say5 $k:${e.message}"
+    }
+    d.close(net)
+  }
+  var d6 = open(net, rng, clock, port)
+  d6.one(net, clock, b"SELECT NULL::numeric", params())
+  d6.numeric(0u64)
+  val e6 = d6.err()
+  t.want(
+    out,
+    "numeric() of int4, float8, text and int8 is Decode naming ::numeric; of NULL it names numericOrNull",
+    bad5 == 0u64 && e6.kind == Fail.Decode && has(e6.message, b"numericOrNull"),
+    "$bad5 wrong$say5 ${e6.message}"
+  )
+  d6.close(net)
+  var d7 = open(net, rng, clock, port)
+  d7.one(net, clock, b"SELECT NULL::int4", params())
+  val on = d7.numericOrNull(0u64)
+  val e7 = d7.err()
+  t.want(
+    out,
+    "numericOrNull() of a NULL int4 is Decode, not null (the type is looked at before the NULL)",
+    on == null && e7.kind == Fail.Decode,
+    "${e7.kind == Fail.Decode}"
+  )
+  d7.close(net)
+  db.close(net)
+}
+
+// ---- the scripted server -------------------------------------------------------------------------------------------------------------------------------
+
+fun hx(b: &Bytes): String {
+  var s = Bytes()
+  for (c in b) {
+    val h = c.toU64() / 16u64
+    val l = c.toU64() % 16u64
+    s.push((if (h < 10u64) { 48u64 + h } else { 87u64 + h }).truncU8())
+    s.push((if (l < 10u64) { 48u64 + l } else { 87u64 + l }).truncU8())
+  }
+  String.fromUtf8(s) ?: ""
+}
+fun p16(b: &mut Buf<U8>, x: U64) { b.pushBe16(x.truncU16()) }
+
+// the head of a numeric: the number of digits, the weight, the sign, the scale
+fun nhead(nd: U64, weight: U64, sign: U64, ds: U64): Bytes {
+  var b = Bytes()
+  p16(b, nd)
+  p16(b, weight)
+  p16(b, sign)
+  p16(b, ds)
+  b
+}
+
+// the getter and text() of the bytes: the getter's text when it reads, "" and a failure when it does not
+partial fun both(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, v: &Bytes): String {
+  val user = "A:1700:${hx(v)}"
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      user.utf8
+    ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+    b""
+  )
+  db.one(net, clock, b"SELECT 1", params())
+  val x = db.numeric(0u64)
+  val e1 = db.err()
+  val tx = db.text(0u64)
+  val e2 = db.err()
+  val g = if (e1.kind == Fail.None) { x.text() } else { "REFUSED" }
+  val t = if (e2.kind == Fail.None) { tx } else { "REFUSED" }
+  db.close(net)
+  if (g == t) { g } else { "DISAGREE getter $g text() $t" }
+}
+
+partial fun cases(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  name: String,
+  v: &Bytes,
+  want: String
+) {
+  val got = both(net, rng, clock, port, v)
+  val show = if (got.utf8.len > 60u64) { "a text of ${got.utf8.len} bytes" } else { got.share() }
+  t.want(out, name, got == want, "$show")
+}
+
+fun zeros(n: U64): String {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(48u8) }
+  String.fromUtf8(b) ?: ""
+}
+
+partial fun bad(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var one = nhead(1u64, 0u64, 0u64, 0u64)
+  p16(one, 1u64)
+  cases(out, t, net, rng, clock, port, "1", one, "1")
+  var n12345 = nhead(3u64, 1u64, 0u64, 3u64)
+  p16(n12345, 1u64)
+  p16(n12345, 2345u64)
+  p16(n12345, 6780u64)
+  cases(out, t, net, rng, clock, port, "12345.678", n12345, "12345.678")
+  var small = nhead(1u64, 0xFFFFu64, 0x4000u64, 4u64)
+  p16(small, 1u64)
+  cases(out, t, net, rng, clock, port, "-0.0001", small, "-0.0001")
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "0.00 (no digits, weight 0, the scale 2)",
+    nhead(0u64, 0u64, 0u64, 2u64),
+    "0.00"
+  )
+  cases(out, t, net, rng, clock, port, "NaN", nhead(0u64, 0u64, 0xC000u64, 0u64), "NaN")
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "NaN with a weight and a scale of no meaning",
+    nhead(0u64, 5u64, 0xC000u64, 7u64),
+    "NaN"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "Infinity with the scale 32, as the server sends it",
+    nhead(0u64, 0u64, 0xD000u64, 32u64),
+    "Infinity"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "-Infinity with the scale 32",
+    nhead(0u64, 0u64, 0xF000u64, 32u64),
+    "-Infinity"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "Infinity with the largest weight and scale",
+    nhead(0u64, 0x7FFFu64, 0xD000u64, 0x3FFFu64),
+    "Infinity"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "-Infinity with a scale over 16383",
+    nhead(0u64, 0x8000u64, 0xF000u64, 0xFFFFu64),
+    "-Infinity"
+  )
+  var nand = nhead(1u64, 0u64, 0xC000u64, 0u64)
+  p16(nand, 1u64)
+  cases(out, t, net, rng, clock, port, "NaN with a digit", nand, "REFUSED")
+  var infd = nhead(1u64, 0u64, 0xD000u64, 0u64)
+  p16(infd, 1u64)
+  cases(out, t, net, rng, clock, port, "Infinity with a digit", infd, "REFUSED")
+  for (si in 0u64 until 9u64) {
+    val sg =
+      if (si == 0u64) { 0x1234u64 } else if (si == 1u64) { 0x8000u64 } else if (si == 2u64) { 0xC001u64 } else if (si == 3u64) { 0xD001u64 } else if (si == 4u64) { 0xF001u64 }
+    else if (si == 5u64) { 1u64 } else if (si == 6u64) { 0x4001u64 } else if (si == 7u64) { 0xFFFFu64 } else { 0xE000u64 }
+    var h = nhead(1u64, 0u64, sg, 0u64)
+    p16(h, 1u64)
+    cases(out, t, net, rng, clock, port, "the sign $sg", h, "REFUSED")
+  }
+  var s16383 = nhead(0u64, 0u64, 0u64, 16383u64)
+  val z16383 = zeros(16383u64)
+  cases(out, t, net, rng, clock, port, "the scale 16383 is read", s16383, "0.$z16383")
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "the scale 16384 is refused",
+    nhead(0u64, 0u64, 0u64, 16384u64),
+    "REFUSED"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "the scale 65535 is refused",
+    nhead(0u64, 0u64, 0u64, 65535u64),
+    "REFUSED"
+  )
+  for (di in 0u64 until 3u64) {
+    val dg = if (di == 0u64) { 10000u64 } else if (di == 1u64) { 0xFFFFu64 } else { 20000u64 }
+    var h = nhead(1u64, 0u64, 0u64, 0u64)
+    p16(h, dg)
+    cases(out, t, net, rng, clock, port, "the digit $dg", h, "REFUSED")
+  }
+  var lead = nhead(2u64, 0u64, 0u64, 0u64)
+  p16(lead, 0u64)
+  p16(lead, 1u64)
+  cases(out, t, net, rng, clock, port, "a zero digit in front", lead, "REFUSED")
+  var trail = nhead(2u64, 0u64, 0u64, 0u64)
+  p16(trail, 1u64)
+  p16(trail, 0u64)
+  cases(out, t, net, rng, clock, port, "a zero digit behind", trail, "REFUSED")
+  var onlyZero = nhead(1u64, 0u64, 0u64, 0u64)
+  p16(onlyZero, 0u64)
+  cases(out, t, net, rng, clock, port, "one digit that is zero", onlyZero, "REFUSED")
+  var mid = nhead(3u64, 2u64, 0u64, 0u64)
+  p16(mid, 1u64)
+  p16(mid, 0u64)
+  p16(mid, 5u64)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "a zero digit between two others is a value",
+    mid,
+    "100000005"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "a zero with the sign of a negative number",
+    nhead(0u64, 0u64, 0x4000u64, 0u64),
+    "REFUSED"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "a zero with a weight of 1",
+    nhead(0u64, 1u64, 0u64, 0u64),
+    "REFUSED"
+  )
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "a zero with a weight of -1",
+    nhead(0u64, 0xFFFFu64, 0u64, 3u64),
+    "REFUSED"
+  )
+  for (n in 1u64 until 8u64) {
+    var h = nhead(0u64, 0u64, 0u64, 0u64)
+    h.resize(n, 0u8)
+    cases(out, t, net, rng, clock, port, "a head cut at $n bytes", h, "REFUSED")
+  }
+  var extra = nhead(1u64, 0u64, 0u64, 0u64)
+  p16(extra, 1u64)
+  extra.push(0u8)
+  cases(out, t, net, rng, clock, port, "a byte after the last digit", extra, "REFUSED")
+  var shortd = nhead(2u64, 0u64, 0u64, 0u64)
+  p16(shortd, 1u64)
+  cases(out, t, net, rng, clock, port, "two digits announced, one there", shortd, "REFUSED")
+  var longd = nhead(1u64, 0u64, 0u64, 0u64)
+  p16(longd, 1u64)
+  p16(longd, 2u64)
+  cases(out, t, net, rng, clock, port, "one digit announced, two there", longd, "REFUSED")
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "65535 digits announced, none there",
+    nhead(0xFFFFu64, 0u64, 0u64, 0u64),
+    "REFUSED"
+  )
+  var big = nhead(1u64, 0x7FFFu64, 0u64, 0u64)
+  p16(big, 1u64)
+  val zeros131068 = zeros(131068u64)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "the largest weight is read: 1 and 131068 zeros",
+    big,
+    "1$zeros131068"
+  )
+  var tiny = nhead(1u64, 0x8000u64, 0u64, 0u64)
+  p16(tiny, 1u64)
+  cases(
+    out,
+    t,
+    net,
+    rng,
+    clock,
+    port,
+    "the smallest weight at the scale 0 is a value that shows as 0",
+    tiny,
+    "0"
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    real(out, t, net, rng, clock, port)
+  } else if (mode == b"bad") {
+    bad(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("typesnum: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

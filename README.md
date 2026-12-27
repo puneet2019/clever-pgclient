@@ -13,8 +13,8 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
 - **No COPY.** A COPY statement ends the connection with `Fail.Protocol`.
-- **A small set of types.** Whole numbers, floats, booleans, text and bytea go in and out; `uuid`, `date`, `timestamp`, `timestamptz` and
-  `numeric` are read as the server's text. No arrays, ranges, composites or enums as values (write `::text`).
+- **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `timestamp` and `timestamptz` go in and out as values, and lists of
+  one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
 
 Version 0.1.0 is new code. Its tests and proofs are described in [docs/DESIGN.md](docs/DESIGN.md); nobody outside the project has audited it yet.
 
@@ -133,7 +133,7 @@ account 7 has 100
 
 **Values.** `int4()` reads int2 and int4; `int8()` reads int2, int4, int8 and **oid** (0 to 4,294,967,295). `int8(c)` is for a value that must be
 there (NULL is `Fail.Decode`), `int8OrNull(c)` for one that may be NULL; the other getters have the same two forms. `text()` takes text, varchar, char,
-name, json, jsonb and xml, and also `uuid`, `date`, `timestamp`, `timestamptz` (written in UTC, as `+00`) and `numeric` from their binary forms; any other type
+name, json, jsonb and xml, and also `uuid`, `date`, `timestamp`, `timestamptz` (written in UTC, as `+00`) and `numeric` from their binary forms (a value outside the server's range is `Fail.Decode`); any other type
 is refused and the message proposes `::text`. In parameters, whole numbers go in binary with their type; text and floats go as text with the type left open (a float
 as the shortest digits that read back to the same bits). The type that the server describes for a float must be `float4`, `float8` or `numeric`: a float for a place that the server
 leaves open (`$1 < $2` with two floats), for a `bytea`, `name` or `text` column, a domain, and for an integer place (`int2`, `int4`, `int8`: `count(*) / $1` with 2.0 would be a division of
@@ -142,6 +142,127 @@ is refused for the same reason (as one of 3.5 always was): give a whole number p
 is `Fail.Untyped` for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing; write `$1::float8`, which appends a NULL element). What a float NULL does,
 its value always did: `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)` and the like need the cast `$1::float8`, and `coalesce($1, 1) / 2` is a division of whole numbers.
 A float beside a `real` column is compared as `real` (its type is left open and takes the column's): write `$1::float8` to compare as double precision. A number given with `text()` takes the type of its place in the same way: use `int8()` or `numeric()` for a number.
+
+**uuid.** `uuid(c)` and `uuidOrNull(c)` give a `PgUuid` (two numbers, the first and the last eight bytes; `==` and `<` are those of the bytes, which is the order the
+server gives uuids) from a column of the type `uuid` and from nothing else: a text column that holds a uuid is read by `text()`, and `pgUuid(text)` makes the value
+(`null` unless the text is exactly 36 characters, hex digits of either case and hyphens after 8, 12, 16 and 20 digits: no braces, no spaces). `value.text()` is the
+server's own text, in lower case. `params().uuid(v)` sends the value in binary with its type declared (`uuid(null)` is NULL of that type). The type is declared because
+the program's value has it: `uuid = $1` is right, and a uuid against a `text` or `varchar` value is the server's own error (`operator does not exist: text = uuid`);
+write `$1::text` there. A text parameter against a uuid column still works as before (its type is left open).
+
+**Lists.** `int8Array(c)`, `textArray(c)` and `uuidArray(c)` give a `Buf<I64>`, `Buf<String>` or `Buf<PgUuid>`: `int8Array` reads `int2[]`, `int4[]` and `int8[]`,
+`textArray` reads `text[]`, `varchar[]`, `char[]` and `name[]`. A NULL list and a NULL element are `Fail.Decode` (the message names the `OrNull` form); `int8ArrayOrNull(c)`,
+`textArrayOrNull(c)` and `uuidArrayOrNull(c)` give `Buf<I64?>?`, `Buf<String?>?` and `Buf<PgUuid?>?`: null for a NULL list, a null in the list for a NULL element. Only one
+dimension with the lower bound 1 is read (the empty list too); another dimension count or lower bound is `Fail.Decode` and says so, as does the array of an enum or a
+domain (write `::text[]` in the SQL) or of any other type. The count in the message is the server's word: it is checked against the bytes before anything is made.
+
+In parameters, `params().int8Array(list)` and `params().uuidArray(list)` go in binary with their type declared (`int8[]`, `uuid[]`): `id = ANY($1)` and `id <> ALL($1)` work
+against `int4`, `int8` and `uuid` columns, an empty list finds nothing in `= ANY` and everything in `<> ALL`. A NULL list and a list with a NULL element can be read but not sent as a parameter:
+write them in the SQL (`NULL::text[]`, `ARRAY['a', NULL]`), or send a NULL list with `textOrNull(null)`. `params().textArray(list)` goes as the array literal with its type left open,
+every element in double quotes (the server's own text is the oracle: strings of quotes, backslashes, braces, commas, spaces, NULL and control characters come back unchanged), so that
+`= ANY($1)` works against text, enum, citext and uuid columns alike; an element with a zero byte is `Fail.Config`, nothing is sent. The statement is the same for a list of any length, so
+the statement cache hits.
+
+For an `int4` column that is read without an index write `= ANY($1::int4[])`, or keep the ids in `int8`: the server hashes a list only when the column and the list have the same type. `int8Array`
+against an `int4` column is searched one by one for each row, which is no cost where an index serves the column and a great one where the table is read whole: over a table of a million rows without an
+index, a list of 1,000 ids took 1.8 s against an `int4` column and 38 ms against an `int8` column or with the cast, and a list of 100,000 took 176 s against 54 ms (measured on PostgreSQL 17.12,
+`EXPLAIN ANALYZE`); with an index there is no difference (0.2 ms and 16 ms).
+
+A list is checked against the type that the server describes for its place: a list for a place that is no array (`tx = $1` with `ANY` forgotten, `SET tx = $1`) is
+`Fail.Untyped`. Write `unnest($1::text[])` and `cardinality($1::text[])`, since the server cannot guess the type of a bare `$1` there. A list for a place of a type of your own that is over text
+(a domain, `citext`) is not noticed, in `= $1` as in INSERT and SET: it is stored as the text of the list; write `= ANY($1)`, and a column of such a type is better read and written with its own cast.
+
+Memory: a list takes heap by its elements, not by the bytes of the message: measured, 3,000,000 empty strings (a 12 MB message) need a heap between 64 and 128 MiB (about 40 bytes each),
+1,000,000 ids fit 64 MiB and not 32 MiB; give `main` `@limits(heap = ..)` for the longest list it reads. `maxMessage` bounds the message, 16 MiB by default.
+
+**Dates.** `date(c)`, `timestamp(c)` and `timestamptz(c)` (and `OrNull`) give a `PgDate`, a `PgTimestamp` and a `PgTimestamptz`: the number of the wire (days, or microseconds, since 2000-01-01;
+a timestamptz is in UTC) and the calendar of the standard library: `value.dateTime()` is a `DateTime` (UTC, an astronomical year: the year 0 is 1 BC, which the server writes `0001 BC`) or
+null for an infinity, `pgDate(year, month, day)` is null for a day that does not exist or that the server does not hold (4714-11-24 BC to 5874897-12-31), and `pgTimestampOf(dateTime)` and
+`pgTimestamptzOf(dateTime)` make the values, null outside the server's range (4714 BC to 294276) or for a field that is no calendar time. The nanoseconds of a `DateTime` are cut to microseconds,
+**towards the past**: the digits of the fraction after the sixth are dropped (`1999-12-31 23:59:59.999999999` is `23:59:59.999999`, never `2000-01-01 00:00:00`). `pgDateInfinity()`,
+`pgDateMinusInfinity()` and the same for the two timestamps are the infinities; `value.text()` is the server's own text of the value (years before 1 end in ` BC`, a timestamptz is in UTC as `+00`).
+A timestamp and a timestamptz are never taken for each other: `timestamp()` of a timestamptz column is `Fail.Decode` and names `timestamptz()`, and the reverse. A number outside the server's range, made by hand, has no calendar time (`dateTime()` is null) and no text; the server never sends one.
+
+**As parameters.** `params().date(v)` goes in binary with its type declared. `params().timestamp(v)` and `params().timestamptz(v)` go as text with their type left open, and the type that the server describes for the place is checked, for a NULL as for a value (the NULL goes open too, so that `coalesce($1, ts)` does not shift the column by the zone). Any place but the value's own type is `Fail.Untyped`, because a bare cast converts by the session's time zone and stores another value in silence. Give the parameter that the column has, or say the zone; the message names the way by the type found:
+
+- a timestamptz for a `timestamp` or `time` column, or a domain over timestamp, date or time: `$1::timestamptz AT TIME ZONE 'UTC'`;
+- a timestamp for a `timestamptz` column, or a domain over it: `$1::timestamp AT TIME ZONE 'UTC'`;
+- for a `date` column, in INSERT, SET and a comparison alike: `params().date(v)`, or `($1::timestamp)::date` and `($1::timestamptz AT TIME ZONE 'UTC')::date` (the time of day counts in a comparison, so the cast alone is not enough there);
+- a type of your own (a domain: the client cannot know what it is over): the message gives both casts with their condition;
+- the value's own type in a domain over it, or a `text`, `varchar`, `time` (for a timestamp) or `timetz` (for a timestamptz) column: the bare cast, `$1::timestamp` or `$1::timestamptz`.
+
+Where the server leaves the type open (`SELECT $1`, `$1 + interval '1 day'`, `date_trunc('day', $1)`, `extract(.. FROM $1)`) write the value's own type: `$1::timestamp` for a timestamp, `$1::timestamptz` for a timestamptz. A `date` against a timestamptz means midnight in the session's zone.
+
+**numeric.** `numeric(c)` and `numericOrNull(c)` give a `PgNumeric`: the digits of the wire, kept exactly, so that a value keeps its scale (`12.30` stays `12.30`). `value.text()` is the server's own text,
+`scale()` the number of digits after the point, `isNaN()`, `isInfinite()` and `isNegative()` say what the server says of NaN and the infinities. There is no arithmetic, no conversion to a float (it would round
+in silence) and no `==`: the server says `1.0 = 1.00`, and equality of digits and scale would not. What a program does with an amount is `units(scale)`, the whole number of 10^-scale (`12.30` at scale 2 is
+1230, `12.3` at scale 2 too; a digit that would be lost, a value outside the I64 and NaN or an infinity give null; a negative scale counts tens (-1), hundreds (-2) and so on: `1200` at -2 is 12), and `pgNumeric(units, scale)`, which makes
+the value back (null for a scale below 0 or over 16383). To write a numeric, `params().numeric(value.text())` is exact and declared `numeric`. The reader and `text()` are one: a value that the server never sends
+(a digit over 9999, a zero digit first or last, a scale over 16383, a width that does not fit its digits) is `Fail.Decode`, with `::text` as the remedy; for NaN and the infinities the weight and the scale that
+come with them are of no meaning.
+
+**A program with all of them** (`pgTimestamptzOf` and `pgDate` make the values, a `DateTime` of the standard library is the calendar):
+
+<!-- program: 9 -->
+```clever
+package p9
+
+import pgclient.*
+import std.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    val id = pgUuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11") ?: PgUuid(0u64, 0u64)
+    val noon = pgTimestamptzOf(DateTime(2024i64, 2u8, 29u8, 12u8, 0u8, 0u8, 0u32))
+    val day = pgDate(2024i64, 2u8, 29u8)
+    if (db.one(n, c, b"SELECT $1::uuid, $2::timestamptz, $3::date, 12.30::numeric", params().uuid(id).timestamptz(noon).date(day))) {
+      val u = db.uuid(0u64)
+      val at = db.timestamptz(1u64)
+      val d = db.date(2u64)
+      val price = db.numeric(3u64)
+      out.println("${u.text()} ${at.text()} ${d.text()}")
+      val cents = price.units(2i64) ?: -1i64
+      out.println("${price.text()} is $cents cents")
+    }
+    var ids = Buf<I64>()
+    ids.push(1i64)
+    ids.push(2i64)
+    ids.push(3i64)
+    ids.push(99i64)
+    if (db.one(n, c, b"SELECT count(*) FROM accounts WHERE id = ANY($1)", params().int8Array(ids))) {
+      val found = db.int8(0u64)
+      out.println("$found of 4 accounts found")
+    }
+    if (db.one(n, c, b"SELECT ARRAY['a b', 'c']::text[]", params())) {
+      val words = db.textArray(0u64)
+      out.println("${words.len} words, the first is ${words[0u64]}")
+    }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2024-02-29 12:00:00+00 2024-02-29
+12.30 is 1230 cents
+3 of 4 accounts found
+2 words, the first is a b
+```
+
+**Casts.** A value that goes with its type open (a float, a timestamp, a timestamptz, a list of text) takes the type of its place: where the server leaves the place open it has none, and the expression
+needs a cast: `$1 + interval '1 day'`, `date_trunc('day', $1)`, `extract(.. FROM $1)`, `unnest($1)`, `cardinality($1)`, `SELECT $1`, `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)`
+are written with the value's own type: `$1::timestamp`, `$1::timestamptz`, `$1::float8`, and `$1::text[]` for `unnest` and `cardinality`. A list for a place of a type of your own over text (`citext`, a domain) is not noticed, in a comparison, an INSERT or a SET: see Lists.
+
+**`Fail.Untyped` can come after the statement has run**, and `mayHaveRun` says so. Outside a transaction an INSERT that is refused in this way has stored its row, with what the server made of the value.
+Look at the table before you correct the call and repeat it, or run such statements in `transaction()`, which then commits nothing. Without the statement cache (the default) this is so at every use; with the cache a single
+call sends nothing once the statement is an entry (from the third use), while a batch and a pipeline still do. A program that writes the cast in the SQL from the start never meets it.
 
 ## Failures
 
@@ -154,7 +275,7 @@ A float beside a `real` column is compared as `real` (its type is left open and 
 - **`mayHaveRun`** is false only when it is certain that the statement had no effect. It is true for a lost connection with the statement sent, and for a statement that the client does not know
   to be harmless (a `CALL` that commits and then fails). It speaks of what a rollback would have undone, rows and DDL; it does not speak of `nextval`, a session-level `SET`, `LISTEN`,
   `PREPARE`, advisory locks and the like. `isRetryable()` is true for a deadlock (40P01) and a serialization failure (40001) that certainly had no effect, and for nothing else.
-- **Memory.** A program that sends or reads large values needs a heap larger than the default: it says `@limits(heap = ..)` on `main`, and `maxMessage(..)` for the longest message it accepts (16 MiB by default; a longer one ends the call with `TooLarge`). A result left open (`query()` and no `next()` to its end) is a failure when the connection is closed.
+- **Memory.** A program that sends or reads large values needs a heap larger than the default: it says `@limits(heap = ..)` on `main`, and `maxMessage(..)` for the longest message it accepts (a list of N text elements needs about 40 bytes of heap for each, see Lists) (16 MiB by default; a longer one ends the call with `TooLarge`). A result left open (`query()` and no `next()` to its end) is a failure when the connection is closed.
 - **A copy of the connection** (`share()`) is noticed: the one used second is refused (`Closed`) and gives up, and it gives out nothing that it had kept.
 
 <!-- program: 3 -->
@@ -525,6 +646,8 @@ tests/run.sh
 tests/run.sh --full
 tests/run.sh --suite NAME
 ```
+
+`--full` needs 6 GB of memory: the gate, which proves the dependencies' laws again, peaks at about 5.5 GB, and runs alone at the end.
 
 `tests/run.sh` runs lanes side by side and ends with the list of the suites that were red. It checks the sources (`clever check`, `clever fmt --check`), proves the laws of `src/laws.clvr` and checks them for vacuity, runs the programs of this README (`tests/programs.sh`), and runs the suites below. `--full` adds the `gate` and samples more (more cut points and seeds for `cancelkill` and `cancelmodel`). `tests/unit/clever.lock` pins the public surface and must be current.
 
