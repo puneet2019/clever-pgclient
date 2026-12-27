@@ -10,7 +10,7 @@ import std.*
 // reaches the connection except through the internal functions at the end.
 
 data Params(private val values: Bytes, private val types: Buf<U32>, private val formats: Buf<U16>,
-  private val floats: Buf<Bool>)
+  private val checks: Buf<U8>)
 
 internal const OID_BOOL: U32 = 16u32
 internal const OID_BYTEA: U32 = 17u32
@@ -20,43 +20,50 @@ internal const OID_FLOAT4: U32 = 700u32
 internal const OID_FLOAT8: U32 = 701u32
 internal const OID_NUMERIC: U32 = 1700u32
 
-fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<Bool>())
+// What the connection checks of the type that the server describes for a parameter (rules.clvr `checkFits`): a value that is sent as text with its type left open and whose
+// meaning would change with the type of its place. 0 none, 1 a float, 6 the NULL of a float (it is not checked, but for an array type: a NULL for `x = x || $1` would append
+// nothing where a NULL element was meant).
+internal const CK_NONE: U8 = 0u8
+internal const CK_FLOAT: U8 = 1u8
+internal const CK_FLOATNULL: U8 = 6u8
 
-// one value of `oid`, in format 0 (text) or 1 (binary); float: it is a float sent as text
-private fun addValue(p: Params, oid: U32, format: U16, float: Bool, v: &Bytes): Params {
+fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<U8>())
+
+// one value of `oid`, in format 0 (text) or 1 (binary); check: what is demanded of the described type (CK_*)
+private fun addValue(p: Params, oid: U32, format: U16, check: U8, v: &Bytes): Params {
   var q = p
   q.types.push(oid)
   q.formats.push(format)
-  q.floats.push(float)
+  q.checks.push(check)
   q.values.pushBe32(v.len.truncU32())
   q.values.append(v)
   q
 }
-private fun addNull(p: Params, oid: U32): Params {
+private fun addNull(p: Params, oid: U32, check: U8): Params {
   var q = p
   q.types.push(oid)
   q.formats.push(0u16)
-  q.floats.push(false)
+  q.checks.push(check)
   q.values.pushBe32(0xFFFFFFFFu32)
   q
 }
 fun Params.int4(this, v: I32?): Params {
-  if (v == null) { return addNull(this, OID_INT4) }
+  if (v == null) { return addNull(this, OID_INT4, CK_NONE) }
   var b = Bytes()
   b.pushBe32(v.truncU32())
-  addValue(this, OID_INT4, 1u16, false, b)
+  addValue(this, OID_INT4, 1u16, CK_NONE, b)
 }
 fun Params.int8(this, v: I64?): Params {
-  if (v == null) { return addNull(this, OID_INT8) }
+  if (v == null) { return addNull(this, OID_INT8, CK_NONE) }
   var b = Bytes()
   b.pushBe64(v.truncU64())
-  addValue(this, OID_INT8, 1u16, false, b)
+  addValue(this, OID_INT8, 1u16, CK_NONE, b)
 }
 fun Params.bool(this, v: Bool?): Params {
-  if (v == null) { return addNull(this, OID_BOOL) }
+  if (v == null) { return addNull(this, OID_BOOL, CK_NONE) }
   var b = Bytes()
   b.push(if (v) { 1u8 } else { 0u8 })
-  addValue(this, OID_BOOL, 1u16, false, b)
+  addValue(this, OID_BOOL, 1u16, CK_NONE, b)
 }
 
 // the text of a float for the server: the shortest digits that read back to the same bits, and
@@ -69,35 +76,35 @@ private fun floatText(bits: U64, exp: U64, width: U64, digits: &String): String 
   if (mant != 0u64) { "NaN" } else if (neg) { "-Infinity" } else { "Infinity" }
 }
 fun Params.float4(this, v: F32?): Params {
-  if (v == null) { return addNull(this, OID_FLOAT4) }
+  if (v == null) { return addNull(this, 0u32, CK_FLOATNULL) }
   val bits = v.toBits().toU64()
   val s = floatText(bits, (bits >> 23u64) & 0xFFu64, 32u64, v.toStr())
-  addValue(this, 0u32, 0u16, true, s.utf8)
+  addValue(this, 0u32, 0u16, CK_FLOAT, s.utf8)
 }
 fun Params.float8(this, v: F64?): Params {
-  if (v == null) { return addNull(this, OID_FLOAT8) }
+  if (v == null) { return addNull(this, 0u32, CK_FLOATNULL) }
   val bits = v.toBits()
   val s = floatText(bits, (bits >> 52u64) & 0x7FFu64, 64u64, v.toStr())
-  addValue(this, 0u32, 0u16, true, s.utf8)
+  addValue(this, 0u32, 0u16, CK_FLOAT, s.utf8)
 }
-fun Params.text(this, v: &String): Params = addValue(this, 0u32, 0u16, false, v.utf8)
+fun Params.text(this, v: &String): Params = addValue(this, 0u32, 0u16, CK_NONE, v.utf8)
 fun Params.textOrNull(this, v: &String?): Params {
   val o = v.share()
-  if (o == null) { return addNull(this, 0u32) }
-  addValue(this, 0u32, 0u16, false, o.utf8)
+  if (o == null) { return addNull(this, 0u32, CK_NONE) }
+  addValue(this, 0u32, 0u16, CK_NONE, o.utf8)
 }
-fun Params.bytea(this, v: &Bytes): Params = addValue(this, OID_BYTEA, 1u16, false, v)
+fun Params.bytea(this, v: &Bytes): Params = addValue(this, OID_BYTEA, 1u16, CK_NONE, v)
 fun Params.byteaOrNull(this, v: &Bytes?): Params {
   val o = v.share()
-  if (o == null) { return addNull(this, OID_BYTEA) }
-  addValue(this, OID_BYTEA, 1u16, false, o)
+  if (o == null) { return addNull(this, OID_BYTEA, CK_NONE) }
+  addValue(this, OID_BYTEA, 1u16, CK_NONE, o)
 }
 // digits, exact, of the type numeric: for money
-fun Params.numeric(this, v: &String): Params = addValue(this, OID_NUMERIC, 0u16, false, v.utf8)
+fun Params.numeric(this, v: &String): Params = addValue(this, OID_NUMERIC, 0u16, CK_NONE, v.utf8)
 fun Params.numericOrNull(this, v: &String?): Params {
   val o = v.share()
-  if (o == null) { return addNull(this, OID_NUMERIC) }
-  addValue(this, OID_NUMERIC, 0u16, false, o.utf8)
+  if (o == null) { return addNull(this, OID_NUMERIC, CK_NONE) }
+  addValue(this, OID_NUMERIC, 0u16, CK_NONE, o.utf8)
 }
 // empty again, its memory kept
 fun Params.clear(this): Params {
@@ -105,7 +112,7 @@ fun Params.clear(this): Params {
   p.values.clear()
   p.types.clear()
   p.formats.clear()
-  p.floats.clear()
+  p.checks.clear()
   p
 }
 
@@ -116,13 +123,13 @@ internal fun parSize(p: &Params): U64 = p.values.len
 internal fun parTypes(p: &Params): Buf<U32> = p.types.share()
 internal fun parFormats(p: &Params): Buf<U16> = p.formats.share()
 internal fun parValues(p: &Params): Bytes = p.values.share()
-internal fun parFloats(p: &Params): Buf<Bool> = p.floats.share()
+internal fun parChecks(p: &Params): Buf<U8> = p.checks.share()
 
 // ---- a list of statements in a compact form (batch, pipeline) --------------------------------------------------------------------------
 // The SQL of all statements in one buffer, the values and the types of all parameters in others, and for each statement where it begins: about 12
 // bytes of bookkeeping for a statement, so that a hundred thousand of them fit a small heap. Offsets are 32 bits: a list holds under 4 GiB of each.
 
-data Qa(val sql: Bytes, val sqlAt: Buf<U32>, val vals: Bytes, val valAt: Buf<U32>, val types: Buf<U32>, val fmts: Buf<U16>, val floats: Buf<Bool>,
+data Qa(val sql: Bytes, val sqlAt: Buf<U32>, val vals: Bytes, val valAt: Buf<U32>, val types: Buf<U32>, val fmts: Buf<U16>, val checks: Buf<U8>,
   val parAt: Buf<U32>, val n: U64)
 
 internal fun qaNew(): Qa {
@@ -132,7 +139,7 @@ internal fun qaNew(): Qa {
   b.push(0u32)
   var c = Buf<U32>()
   c.push(0u32)
-  Qa(Bytes(), a, Bytes(), b, Buf<U32>(), Buf<U16>(), Buf<Bool>(), c, 0u64)
+  Qa(Bytes(), a, Bytes(), b, Buf<U32>(), Buf<U16>(), Buf<U8>(), c, 0u64)
 }
 fun Qa.addOne(&mut this, sql: &Bytes, p: &Params) {
   this.sql.append(sql)
@@ -142,7 +149,7 @@ fun Qa.addOne(&mut this, sql: &Bytes, p: &Params) {
   for (i in 0u64 until p.types.len) {
     this.types.push(p.types[i])
     this.fmts.push(p.formats[i])
-    this.floats.push(p.floats[i])
+    this.checks.push(p.checks[i])
   }
   this.parAt.push(this.types.len.truncU32())
   this.n = this.n + 1u64
@@ -163,11 +170,11 @@ fun Qa.paramsOf(&this, i: U64): Params {
   v.append(this.vals.sub(va, this.valAt[i + 1u64].toU64() - va))
   var t = Buf<U32>()
   var f = Buf<U16>()
-  var fl = Buf<Bool>()
+  var fl = Buf<U8>()
   for (k in this.parAt[i].toU64() until this.parAt[i + 1u64].toU64()) {
     t.push(this.types[k])
     f.push(this.fmts[k])
-    fl.push(this.floats[k])
+    fl.push(this.checks[k])
   }
   Params(v, t, f, fl)
 }

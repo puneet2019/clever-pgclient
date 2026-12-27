@@ -7,6 +7,8 @@ bin=$1
 dir=$(dirname "$0")
 out=$(dirname "$bin")
 bad=0
+# the logs of an earlier run (a --full run has more of them) would be counted with the ones of this run
+rm -f "$out"/cancelser.rows.*.log "$out"/cancelser.model.*.log
 tmo 60 "$bin" prep > /dev/null 2>&1 < /dev/null
 tmo 120 "$bin" real > "$out/cancelser.real.log" 2>&1 < /dev/null || bad=1
 grep -a '^cancelser' "$out/cancelser.real.log" | sed 's/^/   /'

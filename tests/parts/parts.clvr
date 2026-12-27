@@ -39,9 +39,13 @@ fun fmtOf(p: &Params, i: U64): U16 {
   val t = parFormats(p)
   t[i]
 }
-fun flOf(p: &Params, i: U64): Bool {
-  val t = parFloats(p)
+fun ckOf(p: &Params, i: U64): U8 {
+  val t = parChecks(p)
   t[i]
+}
+fun flOf(p: &Params, i: U64): Bool {
+  val t = parChecks(p)
+  t[i] == CK_FLOAT
 }
 
 fun base(): PgOptions = pgOptions(b"db.example", b"app")
@@ -175,8 +179,9 @@ fun partsParams(out: &mut Out, t: &mut Tally) {
   val fn = params().float8(null).float4(null)
   t.check(
     out,
-    "params: a NULL float is typed",
-    tyOf(fn, 0u64) == 701u32 && tyOf(fn, 1u64) == 700u32 && !flOf(fn, 0u64)
+    "params: a NULL float goes open as its value goes, with the check of a NULL (an array place only), not of a float",
+    tyOf(fn, 0u64) == 0u32 && tyOf(fn, 1u64) == 0u32 && !flOf(fn, 0u64) &&
+      ckOf(fn, 0u64) == CK_FLOATNULL && ckOf(fn, 1u64) == CK_FLOATNULL
   )
   val y = params().bytea(x"00ff").byteaOrNull(null)
   t.check(
@@ -570,7 +575,7 @@ fun partsFixes(out: &mut Out, t: &mut Tally) {
   t.check(
     out,
     "params: clear() forgets the marks of floats",
-    parCount(cl) == 0u64 && parFloats(cl).len == 0u64 && parSize(cl) == 0u64
+    parCount(cl) == 0u64 && parChecks(cl).len == 0u64 && parSize(cl) == 0u64
   )
   // the text of the server: C1 controls, direction marks, a whole sequence only
   t.check(out, "tame: a C1 control", tame(b"a\xc2\x9bb", 0u64, 4u64) == "a?b")
@@ -591,8 +596,18 @@ fun partsFixes(out: &mut Out, t: &mut Tally) {
   t.check(
     out,
     "floatFits: numbers",
-    floatFits(700u64) && floatFits(701u64) && floatFits(1700u64) && floatFits(23u64) &&
-      floatFits(20u64) && floatFits(21u64)
+    floatFits(700u64) && floatFits(701u64) && floatFits(1700u64)
+  )
+  t.check(
+    out,
+    "floatFits: the whole numbers are refused (a float written 2 would be an integer there)",
+    !floatFits(23u64) && !floatFits(20u64) && !floatFits(21u64) && !floatFits(26u64)
+  )
+  t.check(
+    out,
+    "checkFits: the NULL of a float is refused for an array type and for nothing else",
+    !checkFits(6u8, 1022u64) && !checkFits(6u8, 1231u64) && checkFits(6u8, 25u64) &&
+      checkFits(6u8, 23u64) && checkFits(6u8, 701u64) && checkFits(6u8, 16385u64)
   )
   t.check(
     out,

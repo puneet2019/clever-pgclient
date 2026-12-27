@@ -135,8 +135,13 @@ account 7 has 100
 there (NULL is `Fail.Decode`), `int8OrNull(c)` for one that may be NULL; the other getters have the same two forms. `text()` takes text, varchar, char,
 name, json, jsonb and xml, and also `uuid`, `date`, `timestamp`, `timestamptz` (written in UTC, as `+00`) and `numeric` from their binary forms; any other type
 is refused and the message proposes `::text`. In parameters, whole numbers go in binary with their type; text and floats go as text with the type left open (a float
-as the shortest digits that read back to the same bits). A float whose type the server leaves open (`$1 < $2` with two floats, a float for a `bytea`, `name` or `text`
-column, a domain) fails with `Fail.Untyped` and names the cast: write `$1::float8` in the SQL.
+as the shortest digits that read back to the same bits). The type that the server describes for a float must be `float4`, `float8` or `numeric`: a float for a place that the server
+leaves open (`$1 < $2` with two floats), for a `bytea`, `name` or `text` column, a domain, and for an integer place (`int2`, `int4`, `int8`: `count(*) / $1` with 2.0 would be a division of
+whole numbers, 3 for 7 rows, since the digits `2` are an integer there) fails with `Fail.Untyped` and names the cast: write `$1::float8` in the SQL. An INSERT of `float8(3.0)` into an integer column
+is refused for the same reason (as one of 3.5 always was): give a whole number parameter, or write `$1::float8`, and then the server rounds in silence (2.5 is stored as 2). The NULL of a float goes open as its value goes and is not checked, except that it
+is `Fail.Untyped` for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing; write `$1::float8`, which appends a NULL element). What a float NULL does,
+its value always did: `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)` and the like need the cast `$1::float8`, and `coalesce($1, 1) / 2` is a division of whole numbers.
+A float beside a `real` column is compared as `real` (its type is left open and takes the column's): write `$1::float8` to compare as double precision. A number given with `text()` takes the type of its place in the same way: use `int8()` or `numeric()` for a number.
 
 ## Failures
 

@@ -11,6 +11,8 @@ bad=0
 full=${CANCELKILL_FULL:-0}
 base=${CANCELKILL_PORT:-6790}
 psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -c "CREATE TABLE ck (id int8)" > /dev/null
+# the logs of an earlier run (a --full run has more of them) would be counted with the ones of this run
+rm -f "$out"/cancelkill.cancel.*.log "$out"/cancelkill.main.*.log
 cutters=()
 for i in 0 1 2 3; do
   echo "-" > "$out/cancelkill.ctl.$i"

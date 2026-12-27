@@ -1,0 +1,480 @@
+package nullpar
+
+// The NULL of a parameter goes exactly as its value goes: the same declared type, or open (a NULL has no value that a type could change). `nullpar real PORT`, against
+// PostgreSQL 17 (tests/pg.sh) in a session whose zone is not UTC: for every parameter function that exists, and every column type that sits beside it (timestamp,
+// timestamptz, date, text, varchar, numeric, real, smallint, float8, int4, int8), `UPDATE t SET col = coalesce($1, col)` is run with the function's value and with its NULL, as a single
+// call, a hit, in a block, in a batch and in a pipeline, and the table is compared by the server before and after: a NULL must leave every column as it was, (and where the
+// function goes open, must not fail); where the function declares its type, the NULL and the value fail or succeed alike. `nullpar wire`: the types on the wire (the
+// Parse of the dumping server tests/bytes/srv9.pl) are tested by tests/nullpar.sh from the dump this mode makes. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 128 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64, cache: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).statementCache(cache)
+
+fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg {
+  var db = pgConnect(net, rng, clock, opts(port, 16u64), b"")
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  db
+}
+
+// the number of parameter functions, their names, and the open ones (whose NULL must not be checked)
+// MARK-FUNCTIONS
+fun nfun(): U64 = 8u64
+fun fname(f: U64): String =
+  if (f == 0u64) { "int4" } else if (f == 1u64) { "int8" } else if (f == 2u64) { "bool" } else if (f == 3u64) { "float4" } else if (f == 4u64) { "float8" }
+else if (f == 5u64) { "text" } else if (f == 6u64) { "bytea" } else { "numeric" }
+fun isOpen(f: U64): Bool = f == 3u64 || f == 4u64 || f == 5u64
+fun mk(f: U64, isnull: Bool): Params =
+  if (f == 0u64) { if (isnull) { params().int4(null) } else { params().int4(7i32) } }
+else if (f == 1u64) { if (isnull) { params().int8(null) } else { params().int8(7i64) } }
+else if (f == 2u64) { if (isnull) { params().bool(null) } else { params().bool(true) } }
+else if (f == 3u64) { if (isnull) { params().float4(null) } else { params().float4(0.25f32) } }
+else if (f == 4u64) { if (isnull) { params().float8(null) } else { params().float8(0.25f64) } }
+else if (f == 5u64) { if (isnull) { params().textOrNull(null) } else { params().text("0.25") } }
+else if (f == 6u64) { if (isnull) { params().byteaOrNull(null) } else { params().bytea(b"x") } }
+else if (f == 7u64) { if (isnull) { params().numericOrNull(null) } else { params().numeric("0.25") } }
+else if (f == 8u64) { if (isnull) { params().float8(null) } else { params().float8(2.0f64) } }
+else if (f == 9u64) { if (isnull) { params().float8(null) } else { params().float8(2.5f64) } }
+else if (f == 10u64) { if (isnull) { params().float4(null) } else { params().float4(2.0f32) } }
+else { if (isnull) { params().float4(null) } else { params().float4(2.5f32) } }
+
+fun colName(i: U64): String =
+  if (i == 0u64) { "ts" } else if (i == 1u64) { "tz" } else if (i == 2u64) { "d" } else if (i == 3u64) { "tx" } else if (i == 4u64) { "v" } else if (i == 5u64) { "n" }
+else if (i == 6u64) { "r" } else if (i == 7u64) { "sm" } else if (i == 8u64) { "f8" } else if (i == 9u64) { "i4" } else { "i8" }
+
+fun snap(db: &mut Pg, net: &mut Net, clock: &mut Clock): String {
+  if (db.one(
+    net,
+    clock,
+    b"SELECT ts::text || '|' || tz::text || '|' || d::text || '|' || tx || '|' || v || '|' || n::text || '|' || r::text || '|' || sm::text || '|' || f8::text || '|' || i4::text || '|' || i8::text FROM t",
+    params()
+  )) {
+    db.text(0u64)
+  } else { "?" }
+}
+
+fun reset(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  db.exec(net, clock, b"TRUNCATE t", params())
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO t VALUES ('2024-03-10 02:30:00', '2024-11-03 06:30:00+00', '2024-02-29', 'b', 'b', 12345678901234567890.1234567891, 0.1, 7, 0.1, 7, 9007199254740993)",
+    params()
+  )
+}
+
+// one statement in one way (m: 0 a single call, 1 the fourth call of the same statement (a hit), 2 in a block, 3 a batch, 4 a pipeline): 1 when it worked, 2 when the client
+// refused it as Untyped, 3 when the server's own 22P02 came (a value that is no integer: 2.5, at Bind, before the server describes the statement), 0 for any other failure
+partial fun run(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  m: U64,
+  sql: &Bytes,
+  f: U64,
+  isnull: Bool
+): U64 {
+  var db = open(net, rng, clock, port)
+  var ok = false
+  var e = db.err()
+  if (m == 0u64) {
+    ok = db.exec(net, clock, sql, mk(f, isnull))
+    e = db.err()
+  } else if (m == 1u64) {
+    for (j in 0u64 until 3u64) {
+      db.exec(net, clock, sql, mk(f, isnull))
+      db.err()
+    }
+    ok = db.exec(net, clock, sql, mk(f, isnull))
+    e = db.err()
+  } else if (m == 2u64) {
+    ok = db.transaction(net, clock) { tx, n, c -> tx.exec(n, c, sql, mk(f, isnull)) }
+    e = db.err()
+  } else {
+    var q = queries()
+    q.add(sql, mk(f, isnull))
+    q.add(b"SELECT 1", params())
+    val started = if (m == 3u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val fin = db.finish(net, clock)
+    ok = started && fin
+    e = db.err()
+  }
+  db.close(net)
+  if (ok && e.kind == Fail.None) { return 1u64 }
+  if (e.kind == Fail.Untyped) { return 2u64 }
+  // a value that is no integer (2.5) fails at the server's Bind, before it describes the statement: the answer is the server's own 22P02, the statement did not run
+  if (e.kind == Fail.Server && e.sqlstate == "22P02") { return 3u64 }
+  0u64
+}
+
+partial fun real(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(
+    net,
+    clock,
+    b"CREATE TABLE t (ts timestamp, tz timestamptz, d date, tx text, v varchar(40), n numeric(40,10), r real, sm smallint, f8 float8, i4 int4, i8 int8)",
+    params()
+  )
+  reset(adm, net, clock)
+  val orig = snap(adm, net, clock)
+  for (f in 0u64 until nfun()) {
+    var changed = 0u64
+    var failed = 0u64
+    var differ = 0u64
+    var first = ""
+    var n = 0u64
+    for (ci in 0u64 until 11u64) {
+      val col = colName(ci)
+      val sql = "UPDATE t SET $col = coalesce(\$1, $col)"
+      for (m in 0u64 until 5u64) {
+        reset(adm, net, clock)
+        val okN = run(net, rng, clock, port, m, sql.utf8, f, true) == 1u64
+        val afterN = snap(adm, net, clock)
+        reset(adm, net, clock)
+        val okV = run(net, rng, clock, port, m, sql.utf8, f, false) == 1u64
+        n = n + 1u64
+        if (afterN != orig) {
+          changed = changed + 1u64
+          if (first == "") { first = "$col mode $m: NULL changed the row to $afterN" }
+        }
+        if (isOpen(f) && !okN) {
+          failed = failed + 1u64
+          if (first == "") { first = "$col mode $m: the statement with a NULL failed" }
+        }
+        if (!isOpen(f) && okN != okV) {
+          differ = differ + 1u64
+          if (first == "") { first = "$col mode $m: NULL ok $okN, value ok $okV" }
+        }
+      }
+    }
+    val nm = fname(f)
+    t.want(
+      out,
+      "$nm: UPDATE .. SET c = coalesce(\$1, c) over 11 column types, 5 ways: a NULL leaves every column as it was, and goes as its value goes",
+      changed == 0u64 && failed == 0u64 && differ == 0u64,
+      "$n cases, $changed changed, $failed failed, $differ differ: $first"
+    )
+  }
+  adm.close(net)
+}
+
+// the NULL of a float for a place that is an array is Untyped (it would be taken for a NULL list); for any other place it goes; the entry of a value serves a NULL and the
+// other way round, each with its own check
+partial fun extras(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE TABLE ta (af float8[], an numeric[], tx text)", params())
+  db.exec(net, clock, b"INSERT INTO ta VALUES ('{1,2}', '{1,2}', 'x')", params())
+  var bad1 = 0u64
+  var say1 = ""
+  for (k in 0u64 until 4u64) {
+    val sql =
+      if (k == 0u64) { b"UPDATE ta SET af = af || $1" } else if (k == 1u64) { b"UPDATE ta SET an = an || $1" } else if (k == 2u64) { b"UPDATE ta SET af = af || $1" } else { b"UPDATE ta SET an = an || $1" }
+    var d = open(net, rng, clock, port)
+    val ok = if (k < 2u64) { d.exec(
+      net,
+      clock,
+      sql,
+      params().float8(null)
+    ) } else { d.exec(net, clock, sql, params().float4(null)) }
+    val e = d.err()
+    val st = if (d.one(
+      net,
+      clock,
+      b"SELECT cardinality(af) || ',' || cardinality(an) FROM ta",
+      params()
+    )) { d.text(0u64) } else { "?" }
+    if (!(!ok && e.kind == Fail.Untyped && st == "2,2")) {
+      bad1 = bad1 + 1u64
+      say1 = "$say1 $k:${e.kind == Fail.Untyped}:$st"
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "af = af || \$1 and an = an || \$1 with the NULL of a float4 or float8: Untyped, nothing appended",
+    bad1 == 0u64,
+    "$bad1 wrong$say1"
+  )
+  val okc = db.exec(net, clock, b"UPDATE ta SET af = af || $1::float8", params().float8(null))
+  val stc = if (db.one(
+    net,
+    clock,
+    b"SELECT cardinality(af) FROM ta",
+    params()
+  )) { db.int8(0u64) } else { -1i64 }
+  t.want(
+    out,
+    "with the cast \$1::float8 the NULL is appended as a NULL element",
+    okc && stc == 3i64,
+    "$okc $stc"
+  )
+  var bad2 = 0u64
+  for (k in 0u64 until 2u64) {
+    val ok = if (k == 0u64) { db.exec(
+      net,
+      clock,
+      b"INSERT INTO ta (tx) VALUES ($1)",
+      params().float8(null)
+    ) } else { db.exec(net, clock, b"INSERT INTO ta (tx) VALUES ($1)", params().float4(null)) }
+    if (!ok) { bad2 = bad2 + 1u64 }
+    db.err()
+  }
+  val cnt = if (db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM ta WHERE tx IS NULL AND af IS NULL",
+    params()
+  )) { db.int8(0u64) } else { -1i64 }
+  t.want(
+    out,
+    "the NULL of a float into a text column goes on working",
+    bad2 == 0u64 && cnt == 2i64,
+    "$bad2 failed, $cnt rows"
+  )
+  // the NULL of a float for an array place is refused at a hit of a single call (nothing is sent: mayHaveRun false, after a miss that said true), and in a batch and a
+  // pipeline that meet the entry (the statement is not taken for a hit, the check is made at its place); the array is as it was
+  var d4 = open(net, rng, clock, port)
+  var e4 = d4.err()
+  var first4 = true
+  var missRan = false
+  for (k in 0u64 until 4u64) {
+    d4.exec(net, clock, b"UPDATE ta SET af = af || $1", params().float8(null))
+    e4 = d4.err()
+    if (k == 0u64) { missRan = e4.mayHaveRun }
+  }
+  val hitKind = e4.kind == Fail.Untyped
+  val hitSent = e4.mayHaveRun
+  t.want(
+    out,
+    "af = af || \$1 with a NULL float: the first call is a miss (told after it ran), the fourth is a hit that is refused before anything is sent",
+    hitKind && missRan && !hitSent,
+    "${hitKind} miss ran $missRan hit sent $hitSent"
+  )
+  var bad5 = 0u64
+  var say5 = ""
+  for (w in 0u64 until 2u64) {
+    var d5 = open(net, rng, clock, port)
+    for (k in 0u64 until 3u64) {
+      d5.exec(net, clock, b"UPDATE ta SET af = af || $1", params().float8(null))
+      d5.err()
+    }
+    var q = queries()
+    q.add(b"UPDATE ta SET af = af || $1", params().float8(null))
+    q.add(b"SELECT 1", params())
+    val started = if (w == 0u64) { d5.batch(net, clock, q) } else { d5.pipeline(net, clock, q) }
+    val fin = d5.finish(net, clock)
+    val es = d5.err()
+    val st = if (d5.one(
+      net,
+      clock,
+      b"SELECT cardinality(af) FROM ta WHERE af IS NOT NULL",
+      params()
+    )) { d5.int8(0u64) } else { -1i64 }
+    if (!(started && !fin && es.kind == Fail.Untyped && st == 3i64)) {
+      bad5 = bad5 + 1u64
+      say5 = "$say5 $w: ${es.kind == Fail.Untyped} $st"
+    }
+    d5.close(net)
+  }
+  t.want(
+    out,
+    "the same in a batch and in a pipeline that meet the entry: Untyped at the statement's place, the array as it was",
+    bad5 == 0u64,
+    "$bad5 wrong$say5"
+  )
+  d4.close(net)
+  // the entry of a NULL serves a value and the other way round
+  db.exec(net, clock, b"CREATE TABLE tv (v varchar(40), n numeric(40,10))", params())
+  db.exec(net, clock, b"INSERT INTO tv VALUES ('b', 12345678901234567890.1234567891)", params())
+  var d2 = open(net, rng, clock, port)
+  var nullsOk = 0u64
+  var valsRefused = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k % 2u64 == 0u64) {
+      if (d2.exec(
+        net,
+        clock,
+        b"UPDATE tv SET v = coalesce($1, v)",
+        params().float8(null)
+      ) && d2.err().kind == Fail.None) { nullsOk = nullsOk + 1u64 } else { d2.err() }
+    } else {
+      val ok = d2.exec(net, clock, b"UPDATE tv SET v = coalesce($1, v)", params().float8(0.25f64))
+      val e = d2.err()
+      if (!ok && e.kind == Fail.Untyped) { valsRefused = valsRefused + 1u64 }
+    }
+  }
+  val keep = if (d2.one(
+    net,
+    clock,
+    b"SELECT v || '|' || n::text FROM tv",
+    params()
+  )) { d2.text(0u64) } else { "?" }
+  t.want(
+    out,
+    "alternating NULL and value on one statement (one cache entry): the NULL goes every time, the value is refused every time (its check is its own; the first one, a miss, has run: told, not prevented), the number is as it was",
+    nullsOk == 4u64 &&
+      valsRefused == 4u64 &&
+      (keep == "b|12345678901234567890.1234567891" || keep == "0.25|12345678901234567890.1234567891"),
+    "$nullsOk $valsRefused $keep"
+  )
+  var d3 = open(net, rng, clock, port)
+  var good3 = 0u64
+  for (k in 0u64 until 8u64) {
+    val ok = if (k < 4u64) { d3.exec(
+      net,
+      clock,
+      b"UPDATE tv SET n = coalesce($1, n)",
+      params().float8(0.25f64)
+    ) } else { d3.exec(net, clock, b"UPDATE tv SET n = coalesce($1, n)", params().float8(null)) }
+    if (ok && d3.err().kind == Fail.None) { good3 = good3 + 1u64 } else { d3.err() }
+  }
+  val st3 =
+    if (d3.one(net, clock, b"SELECT n::text FROM tv", params())) { d3.text(0u64) } else { "?" }
+  t.want(
+    out,
+    "the entry made by a value serves a NULL: n = 0.25 stays 0.25 (not rounded by a double), all 8 calls work",
+    good3 == 8u64 && st3 == "0.2500000000",
+    "$good3 $st3"
+  )
+  db.close(net)
+  d2.close(net)
+  d3.close(net)
+}
+
+// a float for an integer place: 2.0 would go as `2` and be an integer, 2.5 as `2.5` and an error of the server, so the answer would depend on the value: both are Untyped, in every
+// place and every way; the NULL of a float goes there (it has no value to cut); the places that take a float (float8, numeric) are not refused
+partial fun ints(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var adm = open(net, rng, clock, port)
+  adm.exec(net, clock, b"CREATE TABLE ti (a2 smallint, a4 int4, a8 int8)", params())
+  adm.exec(net, clock, b"INSERT INTO ti VALUES (1, 1, 1)", params())
+  var bad = 0u64
+  var first = ""
+  var n = 0u64
+  for (i in 0u64 until 16u64) {
+    val sql =
+      if (i == 0u64) { b"SELECT (SELECT count(*) FROM generate_series(1, 7)) / $1" } else if (i == 1u64) { b"SELECT $1 / 2" } else if (i == 2u64) { b"SELECT 7 % $1" }
+    else if (i == 3u64) { b"SELECT sum(g) / $1 FROM generate_series(1, 7) g" } else if (i == 4u64) { b"SELECT count(*) FROM generate_series(1, 5) g WHERE g < $1" }
+    else if (i == 5u64) { b"INSERT INTO ti (a2) VALUES ($1)" } else if (i == 6u64) { b"INSERT INTO ti (a4) VALUES ($1)" } else if (i == 7u64) { b"INSERT INTO ti (a8) VALUES ($1)" }
+    else if (i == 8u64) { b"UPDATE ti SET a2 = $1" } else if (i == 9u64) { b"UPDATE ti SET a4 = $1" } else if (i == 10u64) { b"UPDATE ti SET a8 = $1" }
+    else if (i == 11u64) { b"SELECT 7 / $1 FROM generate_series(1, 1)" } else if (i == 12u64) { b"SELECT 7::numeric / $1" } else if (i == 13u64) { b"SELECT 7::float8 / $1" }
+    else if (i == 14u64) { b"SELECT count(*) / $1::float8 FROM generate_series(1, 7)" } else { b"SELECT 7::float4 / $1" }
+    for (f in 8u64 until 12u64) {
+      for (m in 0u64 until 5u64) {
+        // places 0 to 11 are integer places: refused; 12 to 15 take a float
+        val got0 = run(net, rng, clock, port, m, sql, f, false)
+        // 2.0 is refused by the client (Untyped); 2.5 by the client or, at the server's Bind, by the server: both fail, none runs as a value
+        val got = if (got0 == 3u64 && (f == 9u64 || f == 11u64)) { 2u64 } else { got0 }
+        val want = if (i < 12u64) { 2u64 } else { 1u64 }
+        n = n + 1u64
+        if (got != want) {
+          bad = bad + 1u64
+          if (first == "") { first = "place $i value $f mode $m: $got" }
+        }
+      }
+    }
+    // the NULL of a float goes into an integer place
+    if (i < 12u64) {
+      val gn = run(net, rng, clock, port, 0u64, sql, 8u64, true)
+      n = n + 1u64
+      if (gn != 1u64) {
+        bad = bad + 1u64
+        if (first == "") { first = "place $i NULL: $gn" }
+      }
+    }
+  }
+  t.want(
+    out,
+    "a float for an integer place (/, %, count(*) / \$1, sum / \$1, g < \$1, INSERT and UPDATE into int2, int4, int8): 2.0 is Untyped and 2.5 fails (Untyped, or the server's 22P02 at Bind) in 5 ways; float8 and numeric places take both; the NULL goes: $n cases",
+    bad == 0u64,
+    "$bad wrong $first"
+  )
+  adm.close(net)
+}
+
+// the types on the wire: a value and a NULL of each function in the same statement text but for a mark, against the dumping server
+partial fun wire(out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64) {
+  var db = pgConnect(net, rng, clock, opts(port, 0u64), b"")
+  for (f in 0u64 until nfun()) {
+    val nm = fname(f)
+    val sv = "SELECT \$1 /*$nm:value*/"
+    val sn = "SELECT \$1 /*$nm:null*/"
+    db.exec(net, clock, sv.utf8, mk(f, false))
+    db.err()
+    db.exec(net, clock, sn.utf8, mk(f, true))
+    db.err()
+  }
+  db.close(net)
+  out.println("wire: ${nfun()} functions")
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    real(out, t, net, rng, clock, port)
+    extras(out, t, net, rng, clock, port)
+    ints(out, t, net, rng, clock, port)
+  } else if (mode == b"wire") {
+    wire(out, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("nullpar: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

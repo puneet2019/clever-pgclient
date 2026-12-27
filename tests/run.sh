@@ -40,6 +40,7 @@
 #   seriesmodel  random batches and pipelines against a model, the cache off and on, in transaction() too; results of 0 to 2,000 rows left at a random row in six ways; singles, prepare(),
 #                uncached() and DEALLOCATE ALL between the series, the hits counted
 #   bytes        the messages of 30 mixed calls without a series, dumped (to compare with another build)
+#   nullpar      the NULL of a parameter goes as its value goes: every parameter function over neighbouring column types, five ways, the types on the wire; a float for an integer place is refused
 #   Every suite that counts cases fails when it saw fewer lines of the expected form than it should (`need`).
 #   model        random calls against a model of the state table and of the data, 4 seeds;
 #                `ok()` looks at nothing, a misfit after a seen failure is a new failure
@@ -115,7 +116,7 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits" "seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits" "seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters nullpar many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits" "seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits" "seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs up to 3.9 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -258,6 +259,15 @@ suite_getters() {
   build getters
   tests/getters.sh "$OUT/getters/getters" > "$OUT/getters.log" 2>&1 || { showred "$OUT/getters.log" 40; fail "tests/getters"; }
   cat "$OUT/getters.log"
+}
+
+suite_nullpar() {
+  step "nullpar: the NULL of a parameter goes as its value goes (the same type, or open): every parameter function over neighbouring column types, five ways of sending, the types on the wire; a float for an integer place"
+  build nullpar
+  PGPORT=5555 tests/pg.sh tests/nullpar.sh "$OUT/nullpar/nullpar" > "$OUT/nullpar.log" 2>&1 || { showred "$OUT/nullpar.log" 40; fail "tests/nullpar"; }
+  grep "nullpar" "$OUT/nullpar.log" | grep -v "^ok"
+  need "$OUT/nullpar.log" '^   nullpar: 16 checks, 0 wrong' 1 "nullpar (the server)"
+  need "$OUT/nullpar.log" '^nullpar wire: 8 functions, 0 wrong' 1 "nullpar (the wire)"
 }
 
 suite_cache() {
@@ -976,7 +986,7 @@ suite_bench() {
 
 run_suite() {
   case $1 in
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

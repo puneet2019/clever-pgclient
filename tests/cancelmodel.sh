@@ -11,6 +11,8 @@ if [[ ${CANCELMODEL_FULL:-0} == 1 ]]; then seeds=$(seq 1 48); rounds=150; wave=8
 perl "$(dirname "$0")/cancel/slowcancel.pl" ${CANCELMODEL_VIA:-6795} "$PGPORT" 300 > /dev/null 2>&1 < /dev/null &
 proxy=$!
 "$(dirname "$0")/waitport.sh" ${CANCELMODEL_VIA:-6795} "$proxy" || bad=1
+# the logs of an earlier run (a --full run has more of them) would be counted with the ones of this run
+rm -f "$out"/cancelmodel.[0-9]*.log
 pids=()
 n=0
 for seed in $seeds; do

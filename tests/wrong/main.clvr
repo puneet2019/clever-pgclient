@@ -243,8 +243,8 @@ partial fun main(io: Io): U8 {
   t.want(out, "numeric + 0.01", f4 && s4 == "12345678901234567.90", s4)
   t.want(
     out,
-    "a NULL float",
-    db.one(net, clock, b"SELECT count(*) FROM f WHERE $1 IS NULL", params().float8(null)) &&
+    "a NULL float (open, as its value is: the cast gives it its type)",
+    db.one(net, clock, b"SELECT count(*) FROM f WHERE $1::float8 IS NULL", params().float8(null)) &&
       db.int8(0u64) == 1i64,
     "1"
   )

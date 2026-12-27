@@ -11,7 +11,7 @@ enum Fail {
   Connect,     // no connection, or the login was refused
   Server,      // an ErrorResponse: sqlstate and what follows
   Decode,      // a getter that does not fit the column, NULL where none was expected, or bad UTF-8
-  Untyped,     // the server took a float parameter for text: write $1::float8
+  Untyped,     // the server took a float parameter (or the NULL of one) for another type: write the cast, $1::float8
   Count,       // one() found no row or more than one, maybe() more than one
   Busy,        // a result is open: read it to its end or skip() it; nothing was sent
   State,       // begin() in a transaction, commit() outside one, next() without a result, close() in one
@@ -78,4 +78,12 @@ fun PgError.describe(&this): String {
     return "${this.sqlstate} (the message is left out: it can quote a value)$at"
   }
   "${this.sqlstate} ${this.message}$at"
+}
+
+// the failure text of a parameter whose described type does not fit (rules.clvr checkFits): the cast that cures it
+internal fun untypedText(check: U8, oid: U64, num: U64): String {
+  if (check == 6u8) {
+    return "the server took the NULL float for \$${num} as an array type (the type with oid $oid): a NULL here would be taken for a NULL list; write \$${num}::float8 or \$${num}::float4"
+  }
+  "the server took the float for \$${num} as a type that is not float4, float8 or numeric (an integer, a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4"
 }

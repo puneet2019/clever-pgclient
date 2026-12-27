@@ -318,11 +318,39 @@ internal fun tame(b: &Bytes, at: U64, n: U64): String {
 // rows a read may take: rowsCap, but two at least, so that one() can see that there is a second
 internal fun rowsHeld(width: U64): U64 = if (rowsCap(width) < 2u64) { 2u64 } else { rowsCap(width) }
 
-// Is a float, sent as text with its type open, given a type that reads it right? float4, float8,
-// numeric and the whole numbers: anything else (text, varchar, bytea, name, unknown ..) stores or
-// compares its digits as text.
+// Is a float, sent as text with its type open, given a type that reads it right? float4, float8 and numeric only: anything else stores or compares its digits as text
+// (text, varchar, bytea, name, unknown ..) or, for a float that is a whole number and is written `2`, takes it for an integer where the place is int2, int4 or int8:
+// `count(*) / $1` with 2.0 would divide whole numbers and give 3 for 7 rows, with no error (with 2.5 it is an error of the server: the answer would depend on the value).
 internal fun floatFits(oid: U64): Bool =
-  oid == 700u64 || oid == 701u64 || oid == 1700u64 || oid == 21u64 || oid == 23u64 || oid == 20u64
+  oid == 700u64 || oid == 701u64 || oid == 1700u64
+
+// Is the oid of a built-in type an array type? (below 16384 are the server's own; the arrays of the catalogue's row types, 10000 on, are not listed)
+internal fun builtinArray(o: U64): Bool =
+  o == 22u64 || o == 30u64 || o == 143u64 || o == 199u64 || o == 271u64 || o == 629u64 ||
+  o == 651u64 || o == 719u64 || o == 775u64 || o == 791u64 || o == 1000u64 ||
+  o == 1001u64 || o == 1002u64 || o == 1003u64 || o == 1005u64 || o == 1006u64 || o == 1007u64 ||
+  o == 1008u64 || o == 1009u64 || o == 1010u64 ||
+  o == 1011u64 || o == 1012u64 || o == 1013u64 || o == 1014u64 || o == 1015u64 || o == 1016u64 ||
+  o == 1017u64 || o == 1018u64 || o == 1019u64 ||
+  o == 1020u64 || o == 1021u64 || o == 1022u64 || o == 1027u64 || o == 1028u64 || o == 1034u64 ||
+  o == 1040u64 || o == 1041u64 || o == 1115u64 ||
+  o == 1182u64 || o == 1183u64 || o == 1185u64 || o == 1187u64 || o == 1231u64 || o == 1263u64 ||
+  o == 1270u64 || o == 1561u64 || o == 1563u64 ||
+  o == 2201u64 || o == 2207u64 || o == 2208u64 || o == 2209u64 || o == 2210u64 || o == 2211u64 ||
+  o == 2951u64 || o == 3221u64 || o == 3643u64 ||
+  o == 3644u64 || o == 3645u64 || o == 3735u64 || o == 3770u64 || o == 3807u64 || o == 3905u64 ||
+  o == 3907u64 || o == 3909u64 || o == 3911u64 ||
+  o == 3913u64 || o == 3927u64 || o == 4073u64 || o == 4090u64 || o == 4097u64 || o == 6150u64 ||
+  o == 6151u64 || o == 6152u64 || o == 6153u64 ||
+  o == 6155u64 || o == 6157u64 || o == 210u64 || o == 270u64 || o == 272u64 || o == 273u64 ||
+  o == 2949u64 || o == 4192u64 || o == 5039u64
+
+// What is demanded of the type that the server describes for a parameter that went as text with its type open (params.clvr CK_*): a float: a number (floatFits); the NULL of a
+// float: anything but an array type (floatFits would refuse a NULL for a text column, where it has always worked).
+internal fun checkFits(check: U8, oid: U64): Bool =
+  if (check == 1u8) { floatFits(oid) }
+else if (check == 6u8) { !builtinArray(oid) }
+else { true }
 
 // Is the statement a ROLLBACK or an ABORT? Those are the statements whose tag may say ROLLBACK and be
 // right: for any other statement (COMMIT, END, PREPARE TRANSACTION, however it is spelled) the tag

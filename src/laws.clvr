@@ -218,6 +218,11 @@ law numbers_take_a_float(oid: U64): !(oid == 700u64 || oid == 701u64 || oid == 1
   floatFits(oid)
   proof by bv
 
+// a float written `2` is never taken for an integer: int2, int4, int8 and oid refuse it
+law a_float_is_never_taken_for_an_integer(oid: U64): !(oid == 21u64 || oid == 23u64 || oid == 20u64 || oid == 26u64) ||
+  !floatFits(oid)
+  proof by bv
+
 law one_never_waits_for_a_row_that_has_no_room(w: U64): rowsHeld(w) >= 2u64 && rowsHeld(w) <= 64u64
   proof by bv
 

@@ -44,7 +44,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   out, flight     the bytes of the flight, and its length; pushed: how many have left
 //   done            statements of the flight that completed
 //   plain, block    the statement's first word is a plain one; a transaction was open
-//   floats          which parameters are floats sent as text
+//   floats          the check of the type that the server describes for each parameter (params.clvr CK_*)
 //   maxMsg          the longest message taken
 //   watching        the interest the poller has for the socket
 //   short           the last receive took less than there was room for: the socket was empty then
@@ -66,7 +66,7 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val wall: Bool, val deadline: U64, val once: U64, val turns: Atomic<U64>, val turn: U64,
   val st: Array<U64, 24>, val q: Buf<U64>, val at: U64, val end: U64, val need: U64,
   val n: U64, val i: U64, val out: Bytes, val flight: U64, val pushed: U64, val done: U64,
-  val plain: Bool, val block: Bool, val floats: Buf<Bool>, val maxMsg: U64, val watching: U64, val short: Bool, val seenMisses: U64, val keeps: Bool, val seenTotal: U64,
+  val plain: Bool, val block: Bool, val floats: Buf<U8>, val maxMsg: U64, val watching: U64, val short: Bool, val seenMisses: U64, val keeps: Bool, val seenTotal: U64,
   val begun: Bool, val ended: U64, val isCommit: Bool, val committed: Bool, val endsText: Bool, val ghost: U64, val ghostPoll: U64, val kept: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
   val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots)
@@ -114,7 +114,7 @@ internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
     0u64,
     false,
     false,
-    Buf<Bool>(),
+    Buf<U8>(),
     maxMsg,
     0u64,
     false,
@@ -489,15 +489,12 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
     if (ix != NONE) {
       // a hit: no Parse. A float whose parameter the server took for text is refused before anything is sent
       val pts = this.cache.ptypes[ix].share()
-      val fl = parFloats(p)
+      val fl = parChecks(p)
       for (j in 0u64 until fl.len) {
-        if (fl[j] && (j + 1u64) * 4u64 <= pts.len) {
+        if (fl[j] != CK_NONE && (j + 1u64) * 4u64 <= pts.len) {
           val t = pts.loadBe32(j * 4u64).toU64()
-          if (!floatFits(t)) {
-            val num = j + 1u64
-            this.fail(failed(Fail.Untyped,
-              "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
-              false))
+          if (!checkFits(fl[j], t)) {
+            this.fail(failed(Fail.Untyped, untypedText(fl[j], t, j + 1u64), false))
             return 0u64
           }
         }
@@ -639,7 +636,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
   this.committed = false
   this.plain = plainWord(sql)
   this.keeps = !rollbackWord(sql)
-  this.floats = parFloats(p)
+  this.floats = parChecks(p)
   this.flight = n
   this.pushed = 0u64
   this.done = 0u64
@@ -890,14 +887,11 @@ fun Core.parse0(&mut this, most: U64) {
         }
       }
       for (j in 0u64 until this.floats.len) {
-        if (this.floats[j]) {
+        if (this.floats[j] != CK_NONE) {
           val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
-          if (!floatFits(t)) {
-            val num = j + 1u64
+          if (!checkFits(this.floats[j], t)) {
             // at once, before the first row is given out: the rows would be computed on text
-            this.fail(failed(Fail.Untyped,
-              "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
-              true))
+            this.fail(failed(Fail.Untyped, untypedText(this.floats[j], t, j + 1u64), true))
           }
         }
       }
@@ -1252,15 +1246,12 @@ fun Core.serParse(&mut this, most: U64) {
       // a float parameter that the server took for a type that is not a number: the statement is wrong already, and is reported at its place
       val si = this.ser.ends
       if (this.ser.kind != 3u64 && this.ser.pre == 0u64 && si < this.ser.total) {
-        val fl = parFloats(this.ser.q.paramsOf(si))
+        val fl = parChecks(this.ser.q.paramsOf(si))
         for (j in 0u64 until fl.len) {
-          if (fl[j]) {
+          if (fl[j] != CK_NONE) {
             val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
-            if (!floatFits(t) && this.pend.kind == Fail.None) {
-              val num = j + 1u64
-              this.pend = failedQ(Fail.Untyped,
-                "the server took the float for \$${num} as a type that is not a plain number (a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4",
-                true, si)
+            if (!checkFits(fl[j], t) && this.pend.kind == Fail.None) {
+              this.pend = failedQ(Fail.Untyped, untypedText(fl[j], t, j + 1u64), true, si)
             }
           }
         }
