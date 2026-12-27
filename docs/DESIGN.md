@@ -23,7 +23,7 @@ CleverLang functions and methods.
 | `src/pump.clvr` | the loop; the only file that waits |
 | `tests/` | `run.sh` and the suites it names; `parts`, `unit`, `fake`, `faults`, `live`, `wrong`, `table`, `many`, `bench`, `refused` |
 
-`private` in 0.4.2 means "this file", there is no `internal val`, and an extension function takes no
+`private` in 0.4.3 means "this file", there is no `internal val`, and an extension function takes no
 visibility modifier. So `Pg`, `Row`, `Params` and `PgOptions` keep every field private and the
 other files work through free `internal` functions defined beside the type (`rowTakeBuf`, `optHost`,
 `parTypes` ..), and `Pg` has one private field of the internal type `Core`, which the other files
@@ -150,7 +150,9 @@ another type is still a misfit and takes the slow way, which gives the message.
 (`ACCEPT_SASL` for `scram()`, `ACCEPT_NONE` for `trust()`: there is no default and no other way),
 and calls `login` (src/login.clvr), which holds the password as a `Secret` slice, the SCRAM state
 and `ks`, a `Secret` array, and wipes all of them on every way out (`sasl_scram_wipe`). `pgConnect`
-holds no secret, so the compiler erases the stack below `login` when it returns. The password and
+holds no secret, so the compiler erases the stack below `login` when it returns; `tests/scrub` shows it (Linux, in the default and the release build, which has several modules): after a login
+it reads the process through /proc and finds none of the four keys of the exchange and no form of the password in the dead stack, and none of the keys in the other writable memory, and with
+`--release --no-zeroize-secrets` it finds the keys, so that the scan is known to see (it cannot see registers, the 256 bytes at the stack pointer, or the caller's own password buffer). The password and
 the keys appear in no other file (tests/run.sh greps for `Secret<` and `declassify` outside login);
 the only declassify sites are in clever-sasl and clever-kdf (`tests/declassify.expect`).
 

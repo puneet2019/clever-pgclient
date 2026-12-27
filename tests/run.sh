@@ -48,6 +48,8 @@
 #   typestime    date, timestamp, timestamptz and DateTime both ways: the server as the oracle for the numbers, four TimeZone and DateStyle settings, every day of a window (--full: of the whole range)
 #   typeslearn   learnTypes(): the catalogue read once; text() and the list getters for an enum, citext, a domain over text; a list refused for a learned scalar place; the failure texts by what a type is over
 #   typesti      time and interval as values (PgTime, PgInterval): the server as the oracle both ways in a New York session and each IntervalStyle, the places, the edges, the infinities, a scripted server
+#   scrub        what a login leaves in memory (Linux, /proc): the keys of the SCRAM exchange and the password forms in the dead stack and in the other writable memory, default and release
+#                build, and the plant (--release --no-zeroize-secrets) that must show them; refused where /proc cannot be read
 #   typesnum     numeric as a value (PgNumeric): the server as the oracle both ways, units() and pgNumeric(), every malformed form against the scripted server
 #   Every suite that counts cases fails when it saw fewer lines of the expected form than it should (`need`).
 #   model        random calls against a model of the state table and of the data, 4 seeds;
@@ -77,9 +79,8 @@
 #
 # Heavy steps take the host lock (tools/heavy.sh). CLEVER_TV=strict: a function the translation
 # validator rejects is an error. Needs initdb, postgres and psql on PATH, and taskset for bench.
-# Programs that handle secrets are built with --cgu 1: CleverLang 0.4.2 fails to build an
-# executable with a secret computation in more than one codegen unit ("use of undefined value
-# '@clv.stack.scrub'"). Expected values never come from the code under test: they are the
+# Programs that handle secrets (the login) are built with the default codegen units: CleverLang 0.4.2 failed to build such an
+# executable unless it was given --cgu 1 ("use of undefined value '@clv.stack.scrub'"), 0.4.3 does not. Expected values never come from the code under test: they are the
 # documentation's, the SQL's and the scripted server's own bytes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -124,7 +125,7 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -137,7 +138,7 @@ build() { # DIR [--release]: a test program of tests/DIR, built into out/test/DI
   local d=$1 o=${BOUT:-$OUT}
   shift
   mkdir -p "$o"
-  (cd "tests/$d" && "../../$C" build --no-lock --cgu 1 "$@" -o "../../$o/$d") > "$o/$d.build.log" 2>&1 \
+  (cd "tests/$d" && "../../$C" build --no-lock "$@" -o "../../$o/$d") > "$o/$d.build.log" 2>&1 \
     || { cat "$o/$d.build.log"; fail "clever build tests/$d"; }
 }
 
@@ -321,6 +322,14 @@ suite_typesnum() {
   grep "typesnum:" "$OUT/typesnum.log"
   need "$OUT/typesnum.log" '^   typesnum: 7 checks, 0 wrong' 1 "typesnum (the server)"
   need "$OUT/typesnum.log" '^   typesnum: [0-9]+ checks, 0 wrong' 2 "typesnum (the scripted server)"
+}
+
+suite_scrub() {
+  step "scrub: what a login leaves in memory: the keys of the SCRAM exchange and the password forms, in the dead stack and in the other writable memory, in the default and the release build; the plant (--release --no-zeroize-secrets) must show them"
+  PGPORT=5562 SCRUB_OUT="$OUT/scrub" tests/pg.sh tests/scrub.sh > "$OUT/scrub.log" 2>&1 || { showred "$OUT/scrub.log" 40; fail "tests/scrub"; }
+  grep "scrub" "$OUT/scrub.log"
+  need "$OUT/scrub.log" '^   scrub (default|release): after the login 0 keys' 2 "scrub (the default and the release build: nothing left)"
+  need "$OUT/scrub.log" '^   scrub plant .*the scan sees what is left' 1 "scrub (the plant is seen)"
 }
 
 suite_typesti() {
@@ -1056,7 +1065,7 @@ suite_bench() {
 
 run_suite() {
   case $1 in
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

@@ -29,5 +29,5 @@ sasl = { path = "$deps/sasl", caps = [] }
 name = "typespar"
 entry = "src/typespar.clvr"
 TOML
-(cd "$D" && clever build --no-lock --cgu 1 -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
+(cd "$D" && clever build --no-lock -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
 "$D/out/typespar" all

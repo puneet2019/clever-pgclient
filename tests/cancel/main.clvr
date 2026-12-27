@@ -580,7 +580,12 @@ partial fun script(
   val p = num(args.bytes(2u64))
   if (mode == "late") { return lateCase(out, clock, rng, net, p) }
   if (mode == "endless") { return endlessCase(out, clock, rng, net, p) }
-  val grace = 800u64
+  // Where the grace time must not be spent it is 20 s and the call has 10 s: whoever waits through it is found, and a slow machine is not. The limit counts the waits, not the client's own work: the 15 MB of
+  // "deaf" cost 70 ms to build on a quiet machine and half a second on a busy one
+  val unspent = mode == "finish" || mode == "ownerr" || mode == "fatal" || mode == "commit" ||
+    mode == "repeat" || mode == "srv57" || mode == "bind57" || mode == "bind57s" || mode == "deaf"
+  val grace = if (unspent) { 20000u64 } else { 800u64 }
+  val soon = 10000u64
   // the burst needs a limit that strikes while the notices are being read (about 45 ms of parsing)
   val limit = if (mode == "burst") { 5u64 } else { 300u64 }
   var db = pgConnect(
@@ -651,14 +656,14 @@ partial fun script(
   if (mode == "finish") {
     what = "the cancel makes the held flight finish: Timeout, it may have taken effect, usable"
     good = !done && timeout && e.mayHaveRun && has(e.message, b"finished") && db.alive() &&
-      took < 300u64 + grace
+      took < soon
   } else if (mode == "ownerr") {
     what = "the server's own error comes first: its own failure, usable"
     good =
-      !done && e.kind == Fail.Server && e.sqlstate == "23505" && db.alive() && took < 300u64 + grace
+      !done && e.kind == Fail.Server && e.sqlstate == "23505" && db.alive() && took < soon
   } else if (mode == "fatal") {
     what = "FATAL in the grace time: its own reason, closed"
-    good = !done && e.sqlstate == "57P01" && !db.alive() && took < 300u64 + grace
+    good = !done && e.sqlstate == "57P01" && !db.alive() && took < soon
   } else if (mode == "ignore" || mode == "nokey") {
     what = "the cancel does nothing: after the grace time Timeout, closed"
     good = !done && timeout && !db.alive() && took >= 300u64 + grace - 60u64 &&
@@ -677,11 +682,11 @@ partial fun script(
       (!done && timeout && e.mayHaveRun && has(e.message, b"finished") && db.alive())
   } else if (mode == "commit") {
     what = "a COMMIT is never cancelled: closed at the limit, it may have run"
-    good = !done && timeout && e.mayHaveRun && !db.alive() && took < 300u64 + 400u64
+    good = !done && timeout && e.mayHaveRun && !db.alive() && took < soon
   } else if (mode == "repeat") {
     what =
       "0A000-like 26000 after the strike: the server's own failure, the statement is not sent again"
-    good = !done && e.sqlstate == "26000" && db.alive() && took < 300u64 + grace
+    good = !done && e.sqlstate == "26000" && db.alive() && took < soon
   } else if (mode == "lateA" || mode == "lateB") {
     what =
       "the answer 0A000 or 26000 is in the socket when the stopped client finds that its limit is over: the server's own failure, the statement is not sent again (the log has five queries: the three, the struck one, the next call), mayHaveRun false"
@@ -691,11 +696,11 @@ partial fun script(
     what =
       "the server's own 57014 at the Bind of a hit (nobody cancelled, no limit struck): its own failure, the statement is not sent again (the log has five queries), usable"
     good =
-      !done && e.kind == Fail.Server && e.sqlstate == "57014" && db.alive() && took < 300u64 + grace
+      !done && e.kind == Fail.Server && e.sqlstate == "57014" && db.alive() && took < soon
   } else if (mode == "bind57" || mode == "bind57s") {
     what =
       "a hit that the cancel finds at its Bind is answered with 57014: a Timeout, usable, and the entry stays (the next call is a hit: the server's log says so)"
-    good = !done && timeout && e.sqlstate == "57014" && db.alive() && took < 300u64 + grace
+    good = !done && timeout && e.sqlstate == "57014" && db.alive() && took < soon
   } else if (mode == "bigcancel" || mode == "closelisten") {
     what =
       "the cancel is answered with its 57014 (2,000 rows before it, or later when no new cancel can be made): Timeout, usable"
@@ -712,7 +717,7 @@ partial fun script(
   } else if (mode == "deaf") {
     what =
       "a flight that is still being sent at the limit with a grace time: closed at the limit, no cancel, no grace time spent"
-    good = !done && timeout && !db.alive() && took < 300u64 + 400u64
+    good = !done && timeout && !db.alive() && took < soon
   } else if (mode == "bigrow") {
     what =
       "one() holds a row of 2 MB and a second of 2 MB comes in the grace time (maxMessage 3 MB): the held row is let go, Timeout"

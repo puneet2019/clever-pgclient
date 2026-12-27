@@ -33,7 +33,7 @@ sasl = { path = "$deps/sasl", caps = [] }
 name = "cancelrace"
 entry = "src/cancelrace.clvr"
 TOML
-clever build --no-lock --cgu 1 -o "$D/out" > "$D/build.log" 2>&1 || { cat "$D/build.log"; exit 1; }
+clever build --no-lock -o "$D/out" > "$D/build.log" 2>&1 || { cat "$D/build.log"; exit 1; }
 bin=$D/out/cancelrace
 bad=0
 startpb() { # NAME PORT MODE

@@ -1,0 +1,39 @@
+package scrub
+
+import pgclient.*
+
+// The program of tests/scrub.sh: it logs in with the password in $PGPASSWORD (SCRAM, role `app`) and stops twice to read a line from its standard input, once before the login
+// and once after it, so that tests/scrubscan.pl can read its memory through /proc/PID/mem at both moments (a native program's Fs opens paths below its working directory only,
+// so it cannot do that itself). It prints READY 0 and READY 1 when it is waiting.
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+partial fun waitLine(inp: &mut In) {
+  var buf = Bytes.zeros(64u64)
+  inp.readSome(buf)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val pw = args.env(b"PGPASSWORD") ?: b""
+  out.println("READY 0")
+  waitLine(inp)
+  val options = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).database(b"shop").port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().scram()
+  var db = pgConnect(net, rng, clock, options, pw)
+  if (!db.ok()) {
+    out.println("login failed: ${db.err().describe()}")
+    return 2u8
+  }
+  db.one(net, clock, b"SELECT 1", params())
+  db.close(net)
+  out.println("READY 1")
+  waitLine(inp)
+  0u8
+}

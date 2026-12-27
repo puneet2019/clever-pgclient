@@ -136,7 +136,11 @@ for what in queued late; do
   hold=7; [[ $what == late ]] && hold=1
   psql -X -q -h 127.0.0.1 -p 6731 -U postgres -d postgres -c "BEGIN; SELECT pg_sleep($hold); COMMIT" > /dev/null 2>&1 &
   h=$!
-  sleep 0.4
+  # the holder has the pool's one connection when its own pg_sleep runs, not after a time (the one of the case before sleeps on at the server after its client is gone)
+  for _ in $(seq 400); do
+    [[ $(psql -X -At -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -c "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'BEGIN; SELECT pg_sleep($hold);%' AND pid <> pg_backend_pid()") == 1 ]] && break
+    sleep 0.05
+  done
   tmo 60 "$bin" pooled 6731 $what > "$out/cancel.pooled.$what.log" 2>&1 < /dev/null || bad=1
   grep -a '^cancel' "$out/cancel.pooled.$what.log" | sed 's/^/   /'
   [[ $(grep -ac "^cancel pooled $what: .*: ok$" "$out/cancel.pooled.$what.log") == 1 ]] || { echo "   WRONG: cancel pooled $what: no line of ok"; bad=1; }

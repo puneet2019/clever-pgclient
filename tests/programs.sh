@@ -26,7 +26,7 @@ if [[ $cmd == build ]]; then
     mkdir -p "$out/$n"
     mv "$f" "$out/$n/main.clvr"
     printf '[package]\nname = "%s"\n\n[deps]\npgclient = { path = "../../../.." }\n\n[[bin]]\nname = "%s"\nentry = "main.clvr"\n' "$n" "$n" > "$out/$n/clever.toml"
-    (cd "$out/$n" && clever build --no-lock --cgu 1 -o "../bin-$n" > "../$n.build.log" 2>&1) \
+    (cd "$out/$n" && clever build --no-lock -o "../bin-$n" > "../$n.build.log" 2>&1) \
       || { cat "$out/$n.build.log"; exit 1; }
   done
   [[ $(ls "$out"/p*.want | wc -l) == 10 ]] || { echo "README.md: expected ten programs with their output"; exit 1; }

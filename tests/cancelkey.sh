@@ -20,7 +20,7 @@ sasl = { path = "$deps/sasl", caps = [] }
 name = "cancelkey"
 entry = "src/cancelkey.clvr"
 TOML
-(cd "$D" && clever build --no-lock --cgu 1 -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
+(cd "$D" && clever build --no-lock -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
 "$D/out/cancelkey" plain
 # the key itself: a scripted server (tests/notices/srv.pl) that says process 77 and key 0x89ABCDEF
 sp=6174

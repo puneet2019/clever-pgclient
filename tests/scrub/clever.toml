@@ -1,0 +1,9 @@
+[package]
+name = "scrub"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "scrub"
+entry = "main.clvr"

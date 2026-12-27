@@ -24,7 +24,7 @@ sasl = { path = "$deps/sasl", caps = [] }
 name = "notsleak"
 entry = "src/notsleak.clvr"
 TOML
-clever build --no-lock --cgu 1 -o "$D/out" > "$D/build.log" 2>&1 || { cat "$D/build.log"; exit 1; }
+clever build --no-lock -o "$D/out" > "$D/build.log" 2>&1 || { cat "$D/build.log"; exit 1; }
 bad=0
 for m in len hold discard lossless; do
   timeout 250 "$D/out/notsleak" $m > "$D/run.$m.log" 2>&1 < /dev/null || bad=1

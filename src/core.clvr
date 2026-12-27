@@ -6,7 +6,7 @@ import pgwire.*
 // calls start (an unseen failure, a copy, a closed socket, an open result), how a failure is
 // kept and seen, how a flight is built and its replies read (`parse`), which pgwire error
 // becomes which Fail. Nothing here waits or touches the network: pump.clvr does, and calls
-// these. `private` in 0.4.2 means "this file", so Pg (api.clvr) has one private field of the
+// these. `private` in 0.4.3 means "this file", so Pg (api.clvr) has one private field of the
 // internal type Core, and the other files work on Core: a program can neither name it nor reach
 // it. Buffers held in a record are taken out, worked on and put back, so nothing is copied per
 // call.

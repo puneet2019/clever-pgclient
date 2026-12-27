@@ -1,6 +1,6 @@
 # clever-pgclient
 
-A PostgreSQL client for CleverLang 0.4 (package `pgclient`) on [clever-pgwire](https://github.com/puneet2019/clever-pgwire)
+A PostgreSQL client for CleverLang 0.4.3 or later (package `pgclient`) on [clever-pgwire](https://github.com/puneet2019/clever-pgwire)
 (the protocol) and [clever-sasl](https://github.com/puneet2019/clever-sasl) (SCRAM-SHA-256, with
 [clever-kdf](https://github.com/puneet2019/clever-kdf) under it). It opens the socket, keeps the time and decides
 the policy: one flight for each query, rows read where they were received, a failure that stays until the program
@@ -32,7 +32,7 @@ git clone https://github.com/puneet2019/clever-kdf deps/kdf
 ln -s . deps/deps
 ```
 
-Then a program of your own lists this package in its `clever.toml`; here, a directory `p1/` in the checkout `clever-pgclient`, with the first program below as `p1/main.clvr` (the package name in both files must be the same). In `p1/`, `clever lock --accept` records the surface of the program and its dependencies (read it first with `clever lock`), and `clever build --cgu 1 -o out` makes `out/p1`:
+Then a program of your own lists this package in its `clever.toml`; here, a directory `p1/` in the checkout `clever-pgclient`, with the first program below as `p1/main.clvr` (the package name in both files must be the same). In `p1/`, `clever lock --accept` records the surface of the program and its dependencies (read it first with `clever lock`), and `clever build -o out` makes `out/p1`:
 
 ```toml
 [package]
@@ -46,7 +46,7 @@ name = "p1"
 entry = "main.clvr"
 ```
 
-Programs that handle a password build with `clever build --cgu 1` on CleverLang 0.4.2. The programs below are compiled and run
+Programs that handle a password build with `clever build` on CleverLang 0.4.3 or later (0.4.2 needed `--cgu 1` for them, and miscompiles some loops without a word). The programs below are compiled and run
 by `tests/programs.sh` against PostgreSQL 17, and what they print is what is written under them. They need a server with the role `app`
 (password in `PGPASSWORD`) and the database `shop`.
 
@@ -404,7 +404,7 @@ already there, added, already there
 
 ## A time limit that keeps the connection
 
-`timeout(ms)` is the time one call may spend waiting for the server (30 s unless told otherwise; the program's own time between two rows does not count). When it is reached the library does not just
+`timeout(ms)` is the time one call may spend waiting for the server (30 s unless told otherwise; the program's own time between two rows does not count, nor what this library needs to build a large message: about 5 ms for each MB). When it is reached the library does not just
 close the connection: it takes one last look at the socket (a result that has arrived is not lost), then **sends a cancel on a connection of its own**, reads on for the grace time (`cancelGrace(ms)`, default 2,000) and says
 `Fail.Timeout`. The connection stays usable. A call can take up to the limit plus the grace time. `cancelGrace(0)` closes the connection at the limit instead.
 
@@ -750,6 +750,7 @@ tests/run.sh --suite NAME
 | `cancel`, `canceller`, `cancelser`, `cancelkey`, `cancelrace`, `cancelgap` | the time limit with a cancel for a statement and for a series, the handle of another task and its race against the next call (exact by the number of the call), the key of the session |
 | `notices`, `listen`, `notsleak` | notices; LISTEN/NOTIFY (quoting, the room of 1 MiB, the order of `notification()`, bytes, a result open); the queue of notifications does not grow for good |
 | `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk`, `serieswk`, `serieswall` | the cutting, killing and walking suites again with a window of 56 statements (`tests/seriessmall.sh`); random walks over the whole API, also with the wall of the loops raised |
+| `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
 Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`) on Linux was tested, on ARM64 and on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).

@@ -22,7 +22,7 @@ sasl = { path = "$deps/sasl", caps = [] }
 name = "typeslearn"
 entry = "src/typeslearn.clvr"
 TOML
-(cd "$D" && clever build --no-lock --cgu 1 -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
+(cd "$D" && clever build --no-lock -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
 bin=$D/out/typeslearn
 bad=0
 gone() { tests/gone.sh "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
