@@ -354,6 +354,7 @@ internal fun builtinArray(o: U64): Bool =
 internal fun checkFits(check: U8, oid: U64): Bool =
   if (check == 1u8) { floatFits(oid) }
 else if (check == 6u8) { !builtinArray(oid) }
+else if (check == 7u8) { oid == 1186u64 }
 else if (check == 2u8) { oid == 1114u64 }
 else if (check == 3u8) { oid == 1184u64 }
 else if (check == 4u8) { builtinArray(oid) || oid >= 16384u64 }

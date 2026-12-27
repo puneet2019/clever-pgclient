@@ -1,0 +1,1086 @@
+package typesti
+
+// time and interval as values. `typesti real PORT`: against PostgreSQL 17 (tests/pg.sh), the server is the oracle both ways, in a session in New York: values of the
+// server's read by time() and interval() against its own text and its own numbers, values written by params().time() and params().interval() compared by the server, every
+// place that a value can be in (a column of its own type or of another, a comparison, coalesce, +, a domain, NULL) with its outcome, the four IntervalStyle settings, the
+// edges and the infinities. `typesti bad PORT`: against the scripted server tests/typesarr/srv.pl: widths 0 to 20, NULL, values outside the range, and 8 and 16 bytes of
+// other types: a failure that says what is wrong, never a trap. Exits 1 if any check fails.
+import pgclient.*
+
+@limits(heap = 256 MiB)
+
+data T(val bad: U64, val total: U64)
+fun mark(good: Bool): String = if (good) { "ok   " } else { "WRONG" }
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = mark(good)
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).statementCache(16u64)
+
+partial fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg {
+  var db = pgConnect(net, rng, clock, opts(port), b"")
+  db.exec(net, clock, b"SET TimeZone = 'America/New_York'", params())
+  db
+}
+
+fun say(db: &mut Pg): String {
+  val e = db.err()
+  "${e.kind == Fail.None} ${e.sqlstate} ${e.message}"
+}
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun zeroIv(): PgInterval = PgInterval(0i32, 0i32, 0i64)
+fun sameIv(a: &PgInterval, b: &PgInterval): Bool =
+  a.months == b.months && a.days == b.days && a.micros == b.micros
+
+// the outcome of a statement with one parameter: "ok" with the text of the first column, "untyped", or the server's state
+fun outcome(db: &mut Pg, ok: Bool): String {
+  if (ok) { return "ok" }
+  val e = db.err()
+  if (e.kind == Fail.Untyped) { return "untyped" }
+  if (e.kind == Fail.Server) { return e.sqlstate.share() }
+  "other ${e.message}"
+}
+
+// ---- time ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+partial fun timeReal(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var db = open(net, rng, clock, port)
+  // 1. read: 3,000 values (random, the edges, whole seconds), against the text and the numbers of the server
+  var n1 = 0u64
+  var wrong1 = 0u64
+  var first = ""
+  var prev = PgTime(0i64)
+  var order = true
+  val sql1 =
+    b"SELECT t, t::text, (extract(epoch FROM t) * 1000000)::int8, extract(hour FROM t)::int4, extract(minute FROM t)::int4, floor(extract(second FROM t))::int4, (extract(microseconds FROM t))::int8 % 1000000 FROM (SELECT ((random() * 86399999999)::int8 * interval '1 microsecond')::time AS t FROM generate_series(1, 2000) UNION ALL SELECT ((random() * 86399)::int8 * interval '1 second')::time FROM generate_series(1, 1000) UNION ALL SELECT '00:00:00' UNION ALL SELECT '00:00:00.000001' UNION ALL SELECT '23:59:59.999999' UNION ALL SELECT '24:00:00' UNION ALL SELECT '12:00:00') s ORDER BY s.t"
+  if (db.query(net, clock, sql1, params())) {
+    while (db.next(net, clock)) {
+      val v = db.time(0u64)
+      val s = db.text(1u64)
+      val us = db.int8(2u64)
+      val h = db.int4(3u64)
+      val mi = db.int4(4u64)
+      val se = db.int4(5u64)
+      val fr = db.int8(6u64)
+      val viaText = db.text(0u64)
+      val good = v.micros == us && v.text() == s && viaText == s && v.hour().toI64() == h.toI64() &&
+        v.minute().toI64() == mi.toI64() &&
+        v.second().toI64() == se.toI64() && v.microsecond().toI64() == fr
+      if (!good) {
+        wrong1 = wrong1 + 1u64
+        if (first == "") { first = "$s ${v.text()} ${v.micros} $us" }
+      }
+      if (n1 > 0u64 && v < prev) { order = false }
+      prev = v
+      n1 = n1 + 1u64
+    }
+  }
+  t.want(
+    out,
+    "time() of 3,005 values: the micros, the parts and the text are the server's; text() agrees; 24:00:00 is a value, with the hour 24",
+    n1 == 3005u64 && wrong1 == 0u64 && db.err().kind == Fail.None,
+    "$n1 rows, $wrong1 wrong, first $first"
+  )
+  t.want(out, "the order of PgTime is the server's order", order, "$order")
+
+  // 2. the constructor: the edges and what it refuses
+  val e2a = pgTime(24u8, 0u8, 0u8, 0u32)
+  val e2b = pgTime(23u8, 59u8, 59u8, 999999u32)
+  val a2 = e2a ?: PgTime(0i64)
+  val b2 = e2b ?: PgTime(0i64)
+  var r2 = 0u64
+  if (pgTime(24u8, 0u8, 0u8, 1u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(24u8, 0u8, 1u8, 0u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(24u8, 1u8, 0u8, 0u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(25u8, 0u8, 0u8, 0u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(0u8, 60u8, 0u8, 0u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(0u8, 0u8, 60u8, 0u32) != null) { r2 = r2 + 1u64 }
+  if (pgTime(0u8, 0u8, 0u8, 1000000u32) != null) { r2 = r2 + 1u64 }
+  t.want(
+    out,
+    "pgTime(): 24:00:00 and 23:59:59.999999 are values; 24:00:00.000001, an hour over 24, a minute or a second of 60, a million microseconds are refused",
+    e2a != null && e2b != null && r2 == 0u64 && a2.micros == 86400000000i64 &&
+      b2.text() == "23:59:59.999999",
+    "$r2 accepted"
+  )
+
+  // 3. write: params().time() in every place of the table measured first (docs/DESIGN.md "time and interval"); the type is declared, so the place cannot change it
+  db.exec(net, clock, b"CREATE DOMAIN dtm AS time", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE tp (tm time, tt timetz, iv interval, ts timestamp, tz timestamptz, d date, tx text, v varchar(20), dt dtm, n int4)",
+    params()
+  )
+  var bad3 = 0u64
+  var say3 = ""
+  for (k in 0u64 until 36u64) {
+    val col = k / 3u64
+    val which = k % 3u64
+    val cname =
+      if (col == 0u64) { "tm" } else if (col == 1u64) { "tt" } else if (col == 2u64) { "iv" } else if (col == 3u64) { "ts" } else if (col == 4u64) { "tz" }
+    else if (col == 5u64) { "d" } else if (col == 6u64) { "tx" } else if (col == 7u64) { "v" } else if (col == 8u64) { "dt" } else if (col == 9u64) { "n" } else if (col == 10u64) { "tm" } else { "tx" }
+    if (col < 10u64 || which == 0u64) {
+      val v =
+        if (which == 0u64) { PgTime(86399500000i64) } else if (which == 1u64) { PgTime(86400000000i64) } else { PgTime(0i64) }
+      val sqlU = "UPDATE tp SET $cname = \$1"
+      db.exec(net, clock, b"TRUNCATE tp", params())
+      db.exec(net, clock, b"INSERT INTO tp DEFAULT VALUES", params())
+      val ok = db.exec(net, clock, sqlU.utf8, params().time(v))
+      val oc = outcome(db, ok)
+      var good = false
+      var seen = oc.share()
+      if (col == 3u64 || col == 4u64 || col == 5u64 || col == 9u64) {
+        // another type: the server's own error 42804 at the assignment (the type is declared; nothing is hidden)
+        good = oc == "42804"
+      } else if (db.one(net, clock, ("SELECT $cname::text FROM tp").utf8, params())) {
+        val got = db.text(0u64)
+        seen = "$oc $got"
+        val want0 = v.text()
+        // a timetz takes the zone of the session (-05 in January... the date of the day decides: the text says the zone that the server wrote)
+        good = ok &&
+          (if (col == 1u64) { got == "${want0}-05" || got == "${want0}-04" } else { got == want0 })
+      }
+      if (!good) {
+        bad3 = bad3 + 1u64
+        say3 = "$say3 $cname/$which:$seen"
+      }
+    }
+  }
+  t.want(
+    out,
+    "params().time() in a time, timetz (the session's zone), interval, text, varchar and domain column stores the value read back as text; into timestamp, timestamptz, date and int4 it is the server's 42804",
+    bad3 == 0u64,
+    "$bad3 wrong$say3"
+  )
+  var bad4 = 0u64
+  var say4 = ""
+  db.exec(net, clock, b"TRUNCATE tp", params())
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO tp (tm, tt, iv, ts, d) VALUES ('12:00:00', '12:00:00-05', '1 hour', '2024-02-29 12:00:00', '2024-02-29')",
+    params()
+  )
+  val v4 = PgTime(43200000000i64)
+  for (k in 0u64 until 8u64) {
+    val sql =
+      if (k == 0u64) { b"SELECT count(*)::text FROM tp WHERE tm = $1" } else if (k == 1u64) { b"SELECT date_trunc('hour', $1)::text" }
+    else if (k == 2u64) { b"SELECT extract(hour FROM $1)::int8::text" } else if (k == 3u64) { b"SELECT (d + $1)::text FROM tp" }
+    else if (k == 4u64) { b"SELECT coalesce($1, tm)::text FROM tp" } else if (k == 5u64) { b"SELECT ($1 + interval '1 hour')::text" }
+    else if (k == 6u64) { b"SELECT $1::text" } else { b"SELECT (ts + $1)::text FROM tp" }
+    val want =
+      if (k == 0u64) { "1" } else if (k == 1u64) { "12:00:00" } else if (k == 2u64) { "12" } else if (k == 3u64) { "2024-02-29 12:00:00" }
+    else if (k == 4u64) { "12:00:00" } else if (k == 5u64) { "13:00:00" } else if (k == 6u64) { "12:00:00" } else { "2024-03-01 00:00:00" }
+    val ok = db.one(net, clock, sql, params().time(v4))
+    val got = if (ok) { db.text(0u64) } else { "" }
+    val e = db.err()
+    // ts + time is the server's own error: no operator (42883), the type is declared
+    val good = ok && got == want && e.kind == Fail.None
+    if (!good) {
+      bad4 = bad4 + 1u64
+      say4 = "$say4 $k:${say(db)}/$got"
+    }
+  }
+  t.want(
+    out,
+    "params().time() as \$1 of =, date_trunc, extract, date + \$1, coalesce, + interval and ::text means a time in each",
+    bad4 == 0u64,
+    "$bad4 wrong$say4"
+  )
+  // NULL
+  val ok5 = db.one(
+    net,
+    clock,
+    b"SELECT $1::text IS NULL, $1 IS NULL, pg_typeof($1)::text",
+    params().time(null)
+  )
+  t.want(
+    out,
+    "params().time(null) is SQL NULL of the type time",
+    ok5 && db.bool(0u64) && db.bool(1u64) && db.text(2u64) == "time without time zone",
+    say(db)
+  )
+  // 4. NULL and the other getters
+  db.one(net, clock, b"SELECT NULL::time, '12:00:00'::time", params())
+  val nu = db.timeOrNull(0u64)
+  val nn = db.timeOrNull(1u64)
+  t.want(
+    out,
+    "timeOrNull(): null for NULL, a value for a value, no failure",
+    nu == null && nn != null && db.err().kind == Fail.None,
+    "ok"
+  )
+  db.one(net, clock, b"SELECT NULL::time", params())
+  db.time(0u64)
+  val e6 = db.err()
+  t.want(
+    out,
+    "time() of NULL is Decode and names timeOrNull",
+    e6.kind == Fail.Decode && has(e6.message, b"timeOrNull"),
+    e6.message.share()
+  )
+  // the NULL of another type is no NULL time: the type is looked at first
+  var badn = 0u64
+  for (k in 0u64 until 4u64) {
+    var dn = open(net, rng, clock, port)
+    val sqln =
+      if (k == 0u64) { b"SELECT NULL::int4" } else if (k == 1u64) { b"SELECT NULL::timetz" } else if (k == 2u64) { b"SELECT NULL::interval" } else { b"SELECT NULL::text" }
+    dn.one(net, clock, sqln, params())
+    val z = dn.timeOrNull(0u64)
+    if (!(z == null && dn.err().kind == Fail.Decode)) { badn = badn + 1u64 }
+    dn.close(net)
+  }
+  t.want(
+    out,
+    "timeOrNull() of the NULL of an int4, timetz, interval or text is Decode, not null",
+    badn == 0u64,
+    "$badn wrong"
+  )
+  db.close(net)
+  var bad7 = 0u64
+  var say7 = ""
+  for (k in 0u64 until 8u64) {
+    var d = open(net, rng, clock, port)
+    val sql =
+      if (k == 0u64) { b"SELECT 1::int4" } else if (k == 1u64) { b"SELECT 12345678::int8" } else if (k == 2u64) { b"SELECT '12:00:00'::text" }
+    else if (k == 3u64) { b"SELECT '12:00:00-05'::timetz" } else if (k == 4u64) { b"SELECT current_date" } else if (k == 5u64) { b"SELECT 1.5::float8" }
+    else if (k == 6u64) { b"SELECT now()" } else { b"SELECT '1 hour'::interval" }
+    d.one(net, clock, sql, params())
+    val z = d.time(0u64)
+    val ee = d.err()
+    if (!(ee.kind == Fail.Decode && has(
+      ee.message,
+      b"time"
+    ) && has(ee.message, b"::time") && z.micros == 0i64)) {
+      bad7 = bad7 + 1u64
+      say7 = "$say7 $k:${ee.message}"
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "time() of int4, int8, text, timetz, date, float8, timestamptz, interval: Decode naming the type and ::time",
+    bad7 == 0u64,
+    "$bad7 wrong$say7"
+  )
+  var d8 = open(net, rng, clock, port)
+  d8.one(net, clock, b"SELECT '12:00:00-05'::timetz::time, '12:00:00-05'::timetz::text", params())
+  t.want(
+    out,
+    "a timetz is read with ::time in the SQL, the zone dropped",
+    d8.time(0u64).text() == "12:00:00" && d8.err().kind == Fail.None,
+    d8.text(1u64)
+  )
+  d8.close(net)
+  // 5. every way a row is read
+  var d9 = open(net, rng, clock, port)
+  val want9 = PgTime(86400000000i64)
+  val ok1 = d9.one(net, clock, b"SELECT $1::time", params().text("24:00:00"))
+  val g1 = d9.time(0u64)
+  val okm = d9.maybe(net, clock, b"SELECT $1::time", params().time(want9))
+  val g2 = d9.time(0u64)
+  var bt = queries()
+  bt.add(b"SELECT $1::time", params().time(want9))
+  bt.add(b"SELECT NULL::time", params())
+  var gb = Buf<PgTime>()
+  var nulls = 0u64
+  if (d9.pipeline(net, clock, bt)) {
+    while (d9.nextResult(net, clock)) {
+      while (d9.next(net, clock)) {
+        val z = d9.timeOrNull(0u64)
+        if (z == null) { nulls = nulls + 1u64 } else { gb.push(z ?: PgTime(0i64)) }
+      }
+      d9.endResult(net, clock)
+    }
+  }
+  t.want(
+    out,
+    "one(), maybe() and a pipeline give the same value, 24:00:00 too",
+    ok1 && okm && g1 == want9 && g2 == want9 && gb.len == 1u64 && gb[0] == want9 && nulls == 1u64 &&
+      d9.err().kind == Fail.None,
+    "${gb.len} values, $nulls null"
+  )
+  d9.close(net)
+}
+
+// ---- interval ------------------------------------------------------------------------------------------------------------------------------------------
+
+// 2,000 intervals by a formula of the row number, so that two sessions read the same ones
+fun sqlIv(): Bytes =
+  b"SELECT iv, iv::text, (i * 7919) % 4001 - 2000 AS m, (i * 104729) % 2001 - 1000 AS d FROM (SELECT i, make_interval(0, ((i * 7919) % 4001 - 2000)::int, 0, ((i * 104729) % 2001 - 1000)::int, 0, 0, 0) + (((i * 6700417) % 200000001) - 100000000)::int8 * (((i * 31) % 3) + 1) * interval '977 microseconds' AS iv FROM generate_series(1::int8, 2000::int8) i UNION ALL SELECT 0::int8, interval '0'  UNION ALL SELECT 2001, interval '1 microsecond' UNION ALL SELECT 2002, interval '-1 microsecond' UNION ALL SELECT 2003, interval '1 mon -1 day' UNION ALL SELECT 2004, interval '2147483647 mons' UNION ALL SELECT 2005, interval '-2147483648 mons' UNION ALL SELECT 2006, interval '2147483647 days' UNION ALL SELECT 2007, interval '-2147483648 days' UNION ALL SELECT 2008, interval '2562047788:00:54.775807' UNION ALL SELECT 2009, interval '-2562047788:00:54.775807' - interval '1 microsecond' UNION ALL SELECT 2010, interval '1 year 1 mon 1 day 01:01:01.000001') s ORDER BY i"
+
+partial fun ivReal(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  var rd = open(net, rng, clock, port)
+  // the reference: the text of the server in the style postgres, and the three numbers of each value
+  var texts = Buf<String>()
+  var vals = Buf<PgInterval>()
+  if (rd.query(net, clock, sqlIv(), params())) {
+    while (rd.next(net, clock)) {
+      texts.push(rd.text(1u64))
+      vals.push(rd.interval(0u64))
+    }
+  }
+  t.want(
+    out,
+    "interval(): 2,011 values read",
+    texts.len == 2011u64 && rd.err().kind == Fail.None,
+    "${texts.len} ${say(rd)}"
+  )
+  if (vals.len != 2011u64) {
+    rd.close(net)
+    return
+  }
+  // 1. text() of the value is the server's text in the style postgres, and so is text() of the column; the numbers are the server's (a value written back reads the same)
+  var wrong1 = 0u64
+  var first1 = ""
+  for (i in 0u64 until texts.len) {
+    if (vals[i].text() != texts[i]) {
+      wrong1 = wrong1 + 1u64
+      if (first1 == "") { first1 = "${texts[i]} ${vals[i].text()}" }
+    }
+  }
+  t.want(
+    out,
+    "text() of 2,011 values is the server's text (IntervalStyle postgres)",
+    wrong1 == 0u64,
+    "$wrong1 wrong, first $first1"
+  )
+  // 2. the other three styles: the program reads the same values, and text() does not change
+  var wrong2 = 0u64
+  var first2 = ""
+  for (st in 0u64 until 4u64) {
+    val style =
+      if (st == 0u64) { "postgres" } else if (st == 1u64) { "postgres_verbose" } else if (st == 2u64) { "sql_standard" } else { "iso_8601" }
+    var db = open(net, rng, clock, port)
+    db.exec(net, clock, ("SET IntervalStyle = '$style'").utf8, params())
+    var i = 0u64
+    var differs = 0u64
+    if (db.query(net, clock, sqlIv(), params())) {
+      while (db.next(net, clock)) {
+        if (i < 2011u64) {
+          val v = db.interval(0u64)
+          val viaText = db.text(0u64)
+          val shown = db.text(1u64)
+          if (shown != texts[i]) { differs = differs + 1u64 }
+          if (!(sameIv(v, vals[i]) && v.text() == texts[i] && viaText == texts[i])) {
+            wrong2 = wrong2 + 1u64
+            if (first2 == "") { first2 = "$style ${texts[i]} / ${v.text()} / $viaText" }
+          }
+        }
+        i = i + 1u64
+      }
+    }
+    if (i != 2011u64) { wrong2 = wrong2 + 1u64 }
+    // the style is in force: the server's own text of the same values is another one in the other styles
+    if ((st == 0u64 && differs != 0u64) || (st != 0u64 && differs < 1000u64)) {
+      wrong2 = wrong2 + 1u64
+      if (first2 == "") { first2 = "$style: the server's text differs from the postgres style in $differs values" }
+    }
+    // and the values go to the server in every style and come back the same
+    var j = 0u64
+    for (k in 0u64 until 60u64) {
+      val x = vals[(k * 33u64) % 2011u64]
+      val ok = db.one(
+        net,
+        clock,
+        b"SELECT $1::interval, $1::interval = $1::text::interval",
+        params().interval(x)
+      )
+      if (!(ok && sameIv(db.interval(0u64), x))) {
+        wrong2 = wrong2 + 1u64
+        if (first2 == "") { first2 = "$style write ${x.text()}: ${say(db)}" }
+      }
+      j = j + 1u64
+    }
+    db.close(net)
+  }
+  t.want(
+    out,
+    "in each of the IntervalStyle settings: the same values are read, text() is the style postgres, and values written come back as they were",
+    wrong2 == 0u64,
+    "$wrong2 wrong, first $first2"
+  )
+  // 3. write: all 2,011 values, compared by the server with the text of the reference and read back
+  var wrong3 = 0u64
+  var first3 = ""
+  for (i in 0u64 until vals.len) {
+    val ok = rd.one(
+      net,
+      clock,
+      b"SELECT $1::interval, $1::text = $2::text",
+      params().interval(vals[i]).text(texts[i])
+    )
+    if (!(ok && sameIv(rd.interval(0u64), vals[i]) && rd.bool(1u64))) {
+      wrong3 = wrong3 + 1u64
+      if (first3 == "") { first3 = "${texts[i]} ${say(rd)}" }
+    }
+  }
+  t.want(
+    out,
+    "params().interval() of 2,011 values (the edges of months, days and micros among them): the server reads the same three numbers and writes the same text",
+    wrong3 == 0u64,
+    "$wrong3 wrong, first $first3"
+  )
+  // 4. the infinities
+  rd.one(
+    net,
+    clock,
+    b"SELECT 'infinity'::interval, '-infinity'::interval, '2147483647 mons'::interval, 'infinity'::interval = $1, '-infinity'::interval = $2, pg_typeof($1)::text",
+    params().interval(pgIntervalInfinity()).interval(pgIntervalMinusInfinity())
+  )
+  val pi = rd.interval(0u64)
+  val mi = rd.interval(1u64)
+  val big = rd.interval(2u64)
+  t.want(
+    out,
+    "the infinite intervals: read as values (isInfinite, text infinity and -infinity), written as the server's own, and a finite interval at the largest months is not infinite",
+    rd.err().kind == Fail.None && pi.isPlusInfinity() && mi.isMinusInfinity() &&
+      pi.text() == "infinity" && mi.text() == "-infinity" && !big.isInfinite() &&
+      rd.bool(3u64) && rd.bool(4u64) && pi.isInfinite() && sameIv(pi, pgIntervalInfinity()) &&
+      sameIv(mi, pgIntervalMinusInfinity()),
+    say(rd)
+  )
+  // 5. NULL and the other getters
+  val ok5 = rd.one(
+    net,
+    clock,
+    b"SELECT $1::interval IS NULL, pg_typeof($1::interval)::text",
+    params().interval(null)
+  )
+  t.want(
+    out,
+    "params().interval(null) is SQL NULL of the type interval",
+    ok5 && rd.bool(0u64) && rd.text(1u64) == "interval",
+    say(rd)
+  )
+  rd.one(net, clock, b"SELECT NULL::interval, '1 mon'::interval", params())
+  val nu = rd.intervalOrNull(0u64)
+  val nn = rd.intervalOrNull(1u64)
+  t.want(
+    out,
+    "intervalOrNull(): null for NULL, a value for a value, no failure",
+    nu == null && nn != null && rd.err().kind == Fail.None,
+    "ok"
+  )
+  rd.one(net, clock, b"SELECT NULL::interval", params())
+  rd.interval(0u64)
+  val e6 = rd.err()
+  t.want(
+    out,
+    "interval() of NULL is Decode and names intervalOrNull",
+    e6.kind == Fail.Decode && has(e6.message, b"intervalOrNull"),
+    e6.message.share()
+  )
+  var badn = 0u64
+  for (k in 0u64 until 4u64) {
+    var dn = open(net, rng, clock, port)
+    val sqln =
+      if (k == 0u64) { b"SELECT NULL::int4" } else if (k == 1u64) { b"SELECT NULL::time" } else if (k == 2u64) { b"SELECT NULL::timestamptz" } else { b"SELECT NULL::text" }
+    dn.one(net, clock, sqln, params())
+    val z = dn.intervalOrNull(0u64)
+    if (!(z == null && dn.err().kind == Fail.Decode)) { badn = badn + 1u64 }
+    dn.close(net)
+  }
+  t.want(
+    out,
+    "intervalOrNull() of the NULL of an int4, time, timestamptz or text is Decode, not null",
+    badn == 0u64,
+    "$badn wrong"
+  )
+  // the least parts together: the least microseconds with the least months, with the least days, with both (that is -infinity), and with other parts: written and read back
+  var badm = 0u64
+  var saym = ""
+  val lm = -2147483647i32 - 1i32
+  val lu = -9223372036854775807i64 - 1i64
+  for (k in 0u64 until 8u64) {
+    val x =
+      if (k == 0u64) { PgInterval(
+        lm,
+        0i32,
+        lu
+      ) } else if (k == 1u64) { PgInterval(
+        0i32,
+        lm,
+        lu
+      ) } else if (k == 2u64) { PgInterval(lm, lm, lu) }
+    else if (k == 3u64) { PgInterval(
+      5i32,
+      lm,
+      lu
+    ) } else if (k == 4u64) { PgInterval(
+      lm,
+      7i32,
+      lu
+    ) } else if (k == 5u64) { PgInterval(3i32, 4i32, lu) }
+    else if (k == 6u64) { PgInterval(lm, lm, 0i64) } else { PgInterval(lm, 2147483647i32, lu) }
+    var dm = open(net, rng, clock, port)
+    val okm = dm.one(net, clock, b"SELECT $1::interval", params().interval(x))
+    if (!(okm && sameIv(dm.interval(0u64), x))) {
+      badm = badm + 1u64
+      saym = "$saym $k:${say(dm)}"
+    }
+    dm.close(net)
+  }
+  t.want(
+    out,
+    "the least microseconds with the least months, the least days, both (-infinity) and other parts are written in a text that the server reads and come back as they were",
+    badm == 0u64,
+    "$badm wrong$saym"
+  )
+  rd.close(net)
+  var bad7 = 0u64
+  var say7 = ""
+  for (k in 0u64 until 7u64) {
+    var d = open(net, rng, clock, port)
+    val sql =
+      if (k == 0u64) { b"SELECT 1::int4" } else if (k == 1u64) { b"SELECT 12345678::int8" } else if (k == 2u64) { b"SELECT '1 mon'::text" }
+    else if (k == 3u64) { b"SELECT '12:00:00'::time" } else if (k == 4u64) { b"SELECT current_date" } else if (k == 5u64) { b"SELECT 1.5::float8" }
+    else { b"SELECT now()" }
+    d.one(net, clock, sql, params())
+    val z = d.interval(0u64)
+    val ee = d.err()
+    if (!(ee.kind == Fail.Decode && has(
+      ee.message,
+      b"interval"
+    ) && has(ee.message, b"::interval") && sameIv(z, zeroIv()))) {
+      bad7 = bad7 + 1u64
+      say7 = "$say7 $k:${ee.message}"
+    }
+    d.close(net)
+  }
+  t.want(
+    out,
+    "interval() of int4, int8, text, time, date, float8, timestamptz: Decode naming the type and ::interval",
+    bad7 == 0u64,
+    "$bad7 wrong$say7"
+  )
+  // 6. the places: what the type, open and checked, does in each (measured first: docs/DESIGN.md "time and interval")
+  var db = open(net, rng, clock, port)
+  db.exec(net, clock, b"CREATE DOMAIN div AS interval", params())
+  db.exec(
+    net,
+    clock,
+    b"CREATE TABLE tq (iv interval, tm time, tt timetz, ts timestamp, tz timestamptz, d date, tx text, v varchar(40), dv div, n int4)",
+    params()
+  )
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO tq (iv, tm, ts, tz, d) VALUES ('1 mon', '12:00', '2024-01-31 12:00', '2024-01-31 12:00-05', '2024-01-31')",
+    params()
+  )
+  var bad6 = 0u64
+  var say6 = ""
+  val x6 = PgInterval(1i32, 2i32, 11045600000i64)
+  for (k in 0u64 until 16u64) {
+    val col =
+      if (k == 0u64) { "iv" } else if (k == 1u64) { "tm" } else if (k == 2u64) { "tt" } else if (k == 3u64) { "ts" } else if (k == 4u64) { "tz" }
+    else if (k == 5u64) { "d" } else if (k == 6u64) { "tx" } else if (k == 7u64) { "v" } else if (k == 8u64) { "dv" } else if (k == 9u64) { "n" } else { "iv" }
+    if (k < 10u64) {
+      db.exec(
+        net,
+        clock,
+        b"UPDATE tq SET iv = NULL, tm = NULL, tt = NULL, ts = NULL, tz = NULL, d = NULL, tx = NULL, v = NULL, dv = NULL, n = NULL",
+        params()
+      )
+      val sqlU = "UPDATE tq SET $col = \$1"
+      val ok = db.exec(net, clock, sqlU.utf8, params().interval(x6))
+      val ran = db.err().mayHaveRun
+      val oc = outcome(db, ok)
+      var good = false
+      var seen = oc.share()
+      if (col == "iv") {
+        good = ok && db.one(net, clock, ("SELECT $col::text FROM tq").utf8, params()) &&
+          db.text(0u64) == x6.text()
+        seen = "$oc ${db.text(0u64)}"
+      } else {
+        // every other place (a time, timetz, timestamp, timestamptz, date, text, varchar, int4 or a domain): refused. At a miss the statement may have run (mayHaveRun) or the server may
+        // have refused the text at Bind; the value of a misread type is looked at below at a hit, where nothing is sent
+        val none =
+          db.one(net, clock, ("SELECT $col IS NULL FROM tq").utf8, params()) && db.bool(0u64)
+        good = !ok && (oc == "untyped" || has(oc, b"22")) && (none || ran)
+        seen = "$oc ran $ran stored ${!none}"
+        // at a hit: the value that the server would take for the other type ('infinity' for a timestamp, timestamptz or date) is not sent
+        db.exec(
+          net,
+          clock,
+          b"UPDATE tq SET iv = NULL, tm = NULL, tt = NULL, ts = NULL, tz = NULL, d = NULL, tx = NULL, v = NULL, dv = NULL, n = NULL",
+          params()
+        )
+        val inf = pgIntervalInfinity()
+        var last = true
+        var lastRan = false
+        var lastKind = Fail.None
+        for (rep in 0u64 until 4u64) {
+          last = db.exec(net, clock, sqlU.utf8, params().interval(inf))
+          lastRan = db.err().mayHaveRun
+          lastKind = db.err().kind
+          if (rep == 2u64) {
+            db.exec(
+              net,
+              clock,
+              b"UPDATE tq SET iv = NULL, tm = NULL, tt = NULL, ts = NULL, tz = NULL, d = NULL, tx = NULL, v = NULL, dv = NULL, n = NULL",
+              params()
+            )
+          }
+        }
+        val none2 =
+          db.one(net, clock, ("SELECT $col IS NULL FROM tq").utf8, params()) && db.bool(0u64)
+        good = good && !last && none2 &&
+          (lastKind == Fail.Server || (lastKind == Fail.Untyped && !lastRan))
+        seen = "$seen; fourth ${lastKind == Fail.Untyped} ran $lastRan stored ${!none2}"
+      }
+      if (!good) {
+        bad6 = bad6 + 1u64
+        say6 = "$say6 $col:$seen"
+      }
+    }
+  }
+  t.want(
+    out,
+    "params().interval() into an interval, text or varchar column is stored as the interval's text; into a time, timetz, timestamp, timestamptz, date, int4 or a domain it is Untyped and nothing is stored",
+    bad6 == 0u64,
+    "$bad6 wrong$say6"
+  )
+  db.exec(
+    net,
+    clock,
+    b"UPDATE tq SET iv = '1 mon', tm = '12:00', ts = '2024-01-31 12:00', tz = '2024-01-31 12:00-05', d = '2024-01-31'",
+    params()
+  )
+  var bad8 = 0u64
+  var say8 = ""
+  for (k in 0u64 until 14u64) {
+    val sql =
+      if (k == 0u64) { b"SELECT count(*)::text FROM tq WHERE iv = $1" } else if (k == 1u64) { b"SELECT (ts + $1)::text FROM tq" } else if (k == 2u64) { b"SELECT (tz + $1)::text FROM tq" }
+    else if (k == 3u64) { b"SELECT (d + $1)::text FROM tq" } else if (k == 4u64) { b"SELECT (tm + $1)::text FROM tq" } else if (k == 5u64) { b"SELECT coalesce($1, iv)::text FROM tq" }
+    else if (k == 6u64) { b"SELECT $1::text" } else if (k == 7u64) { b"SELECT $1" } else if (k == 8u64) { b"SELECT coalesce($1, tm)::text FROM tq" }
+    else if (k == 9u64) { b"SELECT extract(month FROM $1)::int8::text" } else if (k == 10u64) { b"SELECT ($1 * 2)::text" } else if (k == 11u64) { b"SELECT ($1 + $1)::text" }
+    else if (k == 12u64) { b"SELECT $1::interval::text" } else { b"SELECT count(*)::text FROM tq, generate_series(ts, ts + '3 days', $1)" }
+    val want =
+      if (k == 0u64) { "ok 1" } else if (k == 1u64) { "ok 2024-02-29 12:00:00" } else if (k == 2u64) { "ok 2024-02-29 12:00:00-05" } else if (k == 3u64) { "42725" }
+    else if (k == 4u64) { "ok 12:00:00" } else if (k == 5u64) { "ok 1 mon" } else if (k == 6u64) { "untyped" } else if (k == 7u64) { "untyped" } else if (k == 8u64) { "untyped" }
+    else if (k == 9u64) { "ok 1" } else if (k == 10u64) { "ok 2 mons" } else if (k == 11u64) { "ok 2 mons" } else if (k == 12u64) { "ok 1 mon" } else { "ok 1" }
+    val ok = db.one(net, clock, sql, params().interval(PgInterval(1i32, 0i32, 0i64)))
+    var got = outcome(db, ok)
+    if (ok) { got = "ok ${db.text(0u64)}" }
+    // the open place, where the server's own rule says no (an interval taken for a time, by coalesce; text in SELECT $1 and \$1::text) is refused by the check; where the
+    // server describes an interval, the value is the server's: the cases that the server itself refuses (an operator that is not unique) are its error
+    if (got != want && !(k >= 9u64 && k <= 11u64 && (got == "42725" || got == "42883" || got == "22P02" || got == "untyped")) && !(k == 8u64 && got == "22007")) {
+      bad8 = bad8 + 1u64
+      say8 = "$say8 $k:$got/$want"
+    }
+  }
+  t.want(
+    out,
+    "params().interval() as \$1 of =, ts + , tz + , d + , tm + , coalesce, extract, * and generate_series: what the server describes is an interval, the value is the server's; SELECT \$1 (text), \$1::text and coalesce with a time are Untyped",
+    bad8 == 0u64,
+    "$bad8 wrong$say8"
+  )
+  // NULL is checked as a value is
+  var bad9 = 0u64
+  var say9 = ""
+  for (k in 0u64 until 3u64) {
+    val sql =
+      if (k == 0u64) { b"UPDATE tq SET n = $1" } else if (k == 1u64) { b"UPDATE tq SET tm = $1" } else { b"UPDATE tq SET iv = $1" }
+    val ok = db.exec(net, clock, sql, params().interval(null))
+    val oc = outcome(db, ok)
+    if (oc != (if (k == 2u64) { "ok" } else { "untyped" })) {
+      bad9 = bad9 + 1u64
+      say9 = "$say9 $k:$oc"
+    }
+  }
+  t.want(
+    out,
+    "a NULL interval is Untyped in an int4 and a time place and stored in an interval place",
+    bad9 == 0u64,
+    "$bad9 wrong$say9"
+  )
+  // 7. the failure text at a time place (an INSERT, a SET, a comparison, a computation, a domain over time before and after learnTypes()): what it says, and each advice followed with the value looked at
+  db.exec(net, clock, b"CREATE DOMAIN dtmq AS time", params())
+  db.exec(net, clock, b"ALTER TABLE tq ADD COLUMN dm dtmq", params())
+  var bad10 = 0u64
+  var say10 = ""
+  val x10 = PgInterval(0i32, 1i32, 90000000000i64)
+  // the interval for the repeated calls reads as a time as well, so that the first call is accepted by the server (it runs) and the statement is kept: the next ones are refused without being sent
+  val x4 = PgInterval(0i32, 0i32, 14706000000i64)
+  val hour = PgTime(3600000000i64)
+  for (k in 0u64 until 7u64) {
+    db.exec(net, clock, b"TRUNCATE tq", params())
+    db.exec(net, clock, b"INSERT INTO tq (tm) VALUES ('12:00')", params())
+    if (k == 6u64) { db.learnTypes(net, clock) }
+    val sql =
+      if (k == 0u64) { b"INSERT INTO tq (tm) VALUES ($1)" } else if (k == 1u64) { b"UPDATE tq SET tm = $1" } else if (k == 2u64) { b"SELECT count(*)::text FROM tq WHERE tm = $1" }
+    else if (k == 3u64) { b"SELECT (tm - $1)::text FROM tq" } else if (k == 4u64) { b"UPDATE tq SET dm = $1" } else if (k == 5u64) { b"UPDATE tq SET dm = $1" } else { b"UPDATE tq SET dm = $1" }
+    val sel = k == 2u64 || k == 3u64
+    var msg = "no failure"
+    for (rep in 0u64 until 4u64) {
+      val ok = if (sel) { db.one(
+        net,
+        clock,
+        sql,
+        params().interval(x4)
+      ) } else { db.exec(net, clock, sql, params().interval(x4)) }
+      val e = db.err()
+      if (rep == 3u64 && !ok && e.kind == Fail.Untyped && !e.mayHaveRun) { msg = e.message.share() }
+    }
+    // the text: names params().time for storing, says what the cast does to a time, does not offer the bare cast as the way to store; an unlearned type of your own says both
+    var good = has(
+      msg,
+      b"params().time"
+    ) && has(msg, b"months and days") && has(msg, b"wraps at 24 hours") &&
+      !has(msg, b"write $1::interval, the") && !has(msg, b"or write $1::interval")
+    if (k == 4u64) { good = good && has(
+      msg,
+      b"where it is over interval"
+    ) && has(msg, b"type of your own") }
+    // the advice followed, the stored value looked at
+    var seen = "ok"
+    if (k == 0u64 || k == 1u64 || k == 4u64 || k == 6u64) {
+      val ok = db.exec(net, clock, sql, params().time(hour))
+      val col = if (k >= 4u64) { "dm" } else { "tm" }
+      val stored = db.one(
+        net,
+        clock,
+        ("SELECT $col::text FROM tq ORDER BY (tm = '01:00:00') DESC LIMIT 1").utf8,
+        params()
+      ) && db.text(0u64) == "01:00:00"
+      good = good && ok && stored
+      seen = "$ok $stored"
+    } else if (k == 2u64) {
+      val ok = db.one(net, clock, sql, params().time(PgTime(43200000000i64)))
+      good = good && ok && db.text(0u64) == "1"
+    } else if (k == 3u64) {
+      val ok = db.one(
+        net,
+        clock,
+        b"SELECT (tm - $1::interval)::text FROM tq",
+        params().interval(PgInterval(0i32, 1i32, 3600000000i64))
+      )
+      good = good && ok && db.text(0u64) == "11:00:00"
+    }
+    // and what the bare cast would have stored, in a time column: the wrapped time (1 day 25:00:00 as 01:00:00), in silence
+    if (k == 1u64) {
+      db.exec(net, clock, b"UPDATE tq SET tm = '12:00'", params())
+      val ok = db.exec(net, clock, b"UPDATE tq SET tm = $1::interval", params().interval(x10))
+      val got = db.one(net, clock, b"SELECT tm::text FROM tq LIMIT 1", params()) &&
+        db.text(0u64) == "01:00:00"
+      good = good && ok && got
+      seen = "$seen cast stored $got"
+    }
+    if (!good) {
+      bad10 = bad10 + 1u64
+      say10 = "$say10 $k:$seen $msg"
+    }
+  }
+  t.want(
+    out,
+    "at a time place (INSERT, SET, =, -, a domain over time before and after learnTypes()) the failure text names params().time for storing and says the cast wraps at 24 hours and drops months and days; each advice stores the right value, and the bare cast stores 01:00:00 for 1 day 25:00:00",
+    bad10 == 0u64,
+    "$bad10 wrong$say10"
+  )
+  // 8. `col - $1` with a bare $1 is taken by the server as the type of the column (timestamp - timestamp): checked, not sent after the first use; `col - $1::interval` is the subtraction of an interval
+  db.exec(net, clock, b"TRUNCATE tq", params())
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO tq (tm, ts, tz, d) VALUES ('12:00', '2024-01-31 12:00', '2024-01-31 12:00-05', '2024-01-31')",
+    params()
+  )
+  var bad11 = 0u64
+  var say11 = ""
+  for (k in 0u64 until 4u64) {
+    val col =
+      if (k == 0u64) { "ts" } else if (k == 1u64) { "tz" } else if (k == 2u64) { "d" } else { "tm" }
+    val bare = ("SELECT ($col - \$1)::text FROM tq").utf8
+    val cast = ("SELECT ($col - \$1::interval)::text FROM tq").utf8
+    val xs = if (k == 3u64) { x4 } else { pgIntervalInfinity() }
+    var firstRan = false
+    var firstUntyped = false
+    var lastUntyped = false
+    var lastRan = true
+    for (rep in 0u64 until 4u64) {
+      val ok = db.one(net, clock, bare, params().interval(xs))
+      val e = db.err()
+      if (rep == 0u64) {
+        firstUntyped = !ok && e.kind == Fail.Untyped
+        firstRan = e.mayHaveRun
+      }
+      if (rep == 3u64) {
+        lastUntyped = !ok && e.kind == Fail.Untyped
+        lastRan = e.mayHaveRun
+      }
+    }
+    val one =
+      if (k == 3u64) { PgInterval(0i32, 0i32, 3600000000i64) } else { PgInterval(0i32, 1i32, 0i64) }
+    val okc = db.one(net, clock, cast, params().interval(one))
+    val got = if (okc) { db.text(0u64) } else { "" }
+    val want =
+      if (k == 0u64) { "2024-01-30 12:00:00" } else if (k == 1u64) { "2024-01-30 12:00:00-05" } else if (k == 2u64) { "2024-01-30 00:00:00" } else { "11:00:00" }
+    // the first use: the server runs it and it is refused after (mayHaveRun), or the server's own error at Bind; the next uses are refused without a byte sent
+    if (!(lastUntyped && !lastRan && got == want && (firstUntyped || !firstRan))) {
+      bad11 = bad11 + 1u64
+      say11 = "$say11 $col:first $firstUntyped/$firstRan last $lastUntyped/$lastRan got $got"
+    }
+  }
+  t.want(
+    out,
+    "timestamp, timestamptz, date and time minus a bare \$1: Untyped from the second use on (nothing sent), and \$1::interval subtracts the interval",
+    bad11 == 0u64,
+    "$bad11 wrong$say11"
+  )
+  // a domain over interval, once it is learned, takes an interval as it is
+  db.exec(net, clock, b"UPDATE tq SET dv = NULL", params())
+  val okd =
+    db.exec(net, clock, b"UPDATE tq SET dv = $1", params().interval(PgInterval(1i32, 2i32, 3i64)))
+  val dvs = db.one(net, clock, b"SELECT dv::text FROM tq LIMIT 1", params()) &&
+    db.text(0u64) == "1 mon 2 days 00:00:00.000003"
+  t.want(
+    out,
+    "a domain over interval is a place for an interval once learnTypes() has been called",
+    okd && dvs,
+    say(db)
+  )
+  db.close(net)
+}
+
+// ---- the scripted server -------------------------------------------------------------------------------------------------------------------------------
+
+fun hx(b: &Bytes): String {
+  var s = Bytes()
+  for (c in b) {
+    val h = c.toU64() / 16u64
+    val l = c.toU64() % 16u64
+    s.push((if (h < 10u64) { 48u64 + h } else { 87u64 + h }).truncU8())
+    s.push((if (l < 10u64) { 48u64 + l } else { 87u64 + l }).truncU8())
+  }
+  String.fromUtf8(s) ?: ""
+}
+
+// what the getter and text() make of the bytes of a column of the type `oid` ("A:oid:hex" in the user name; no hex is NULL): [getter, text()]
+partial fun both(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  oid: U64,
+  v: &Bytes,
+  isNull: Bool,
+  tm: Bool
+): String {
+  val user = if (isNull) { "A:$oid:" } else { "A:$oid:${hx(v)}" }
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      user.utf8
+    ).port(port).plaintext().trust().timeout(5000u64).statementCache(0u64),
+    b""
+  )
+  db.one(net, clock, b"SELECT 1", params())
+  var g = ""
+  if (tm) {
+    val x = db.time(0u64)
+    g = if (db.err().kind == Fail.None) { x.text() } else { "REFUSED" }
+  } else {
+    val x = db.interval(0u64)
+    g = if (db.err().kind == Fail.None) { x.text() } else { "REFUSED" }
+  }
+  val tx = db.text(0u64)
+  db.close(net)
+  if (g == "REFUSED") { return "REFUSED" }
+  if (g == tx) { g } else { "DISAGREE getter $g text() $tx" }
+}
+
+fun iv16(micros: U64, days: U32, months: U32): Bytes {
+  var b = Bytes()
+  b.pushBe64(micros)
+  b.pushBe32(days)
+  b.pushBe32(months)
+  b
+}
+
+partial fun bad(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  // time: widths 0 to 20 of zeros, and the edges of the range as 8 bytes
+  var wrongs = 0u64
+  var say1 = ""
+  for (w in 0u64 until 21u64) {
+    var b = Bytes()
+    for (k in 0u64 until w) { b.push(0u8) }
+    val r = both(net, rng, clock, port, 1083u64, b, false, true)
+    val good = if (w == 8u64) { r == "00:00:00" } else { r == "REFUSED" }
+    if (!good) {
+      wrongs = wrongs + 1u64
+      say1 = "$say1 $w:$r"
+    }
+  }
+  t.want(
+    out,
+    "a time column of width 0 to 20: 8 reads, every other width is refused by time() and text() alike, no trap",
+    wrongs == 0u64,
+    "$wrongs wrong$say1"
+  )
+  var wrongr = 0u64
+  var sayr = ""
+  for (k in 0u64 until 8u64) {
+    var b = Bytes()
+    if (k == 0u64) { b.pushBe64(86400000000u64) } else if (k == 1u64) { b.pushBe64(86400000001u64) } else if (k == 2u64) { b.pushBe64(18446744073709551615u64) }
+    else if (k == 3u64) { b.pushBe64(9223372036854775807u64) } else if (k == 4u64) { b.pushBe64(9223372036854775808u64) } else if (k == 5u64) { b.pushBe64(86399999999u64) }
+    else if (k == 6u64) { b.pushBe64(0u64) } else { b.pushBe64(3600000000u64) }
+    val r = both(net, rng, clock, port, 1083u64, b, false, true)
+    val want =
+      if (k == 0u64) { "24:00:00" } else if (k == 5u64) { "23:59:59.999999" } else if (k == 6u64) { "00:00:00" } else if (k == 7u64) { "01:00:00" } else { "REFUSED" }
+    if (r != want) {
+      wrongr = wrongr + 1u64
+      sayr = "$sayr $k:$r"
+    }
+  }
+  t.want(
+    out,
+    "a time of 0 to 86,400,000,000 microseconds reads; a negative one and one over 86,400,000,000 are refused (getter and text() agree)",
+    wrongr == 0u64,
+    "$wrongr wrong$sayr"
+  )
+  val rn = both(net, rng, clock, port, 1083u64, Bytes(), true, true)
+  t.want(
+    out,
+    "a NULL time: REFUSED by time() (and its text() is the failure of a NULL)",
+    rn == "REFUSED",
+    rn
+  )
+  // interval: widths 0 to 20, the infinities and the finite values at the edges
+  var wrongi = 0u64
+  var sayi = ""
+  for (w in 0u64 until 21u64) {
+    var b = Bytes()
+    for (k in 0u64 until w) { b.push(0u8) }
+    val r = both(net, rng, clock, port, 1186u64, b, false, false)
+    val good = if (w == 16u64) { r == "00:00:00" } else { r == "REFUSED" }
+    if (!good) {
+      wrongi = wrongi + 1u64
+      sayi = "$sayi $w:$r"
+    }
+  }
+  t.want(
+    out,
+    "an interval column of width 0 to 20: 16 reads, every other width is refused by interval() and text() alike, no trap",
+    wrongi == 0u64,
+    "$wrongi wrong$sayi"
+  )
+  var wrongv = 0u64
+  var sayv = ""
+  for (k in 0u64 until 8u64) {
+    var b = Bytes()
+    // micros, days, months
+    if (k == 0u64) { b = iv16(9223372036854775807u64, 2147483647u32, 2147483647u32) }
+    else if (k == 1u64) { b = iv16(9223372036854775808u64, 2147483648u32, 2147483648u32) }
+    else if (k == 2u64) { b = iv16(9223372036854775807u64, 0u32, 2147483647u32) }
+    else if (k == 3u64) { b = iv16(9223372036854775807u64, 2147483647u32, 0u32) }
+    else if (k == 4u64) { b = iv16(0u64, 2147483647u32, 2147483647u32) }
+    else if (k == 5u64) { b = iv16(9223372036854775808u64, 4294967295u32, 2147483648u32) }
+    else if (k == 6u64) { b = iv16(86400000000u64, 1u32, 13u32) }
+    else { b = iv16(18446744073709551615u64, 4294967295u32, 4294967295u32) }
+    val r = both(net, rng, clock, port, 1186u64, b, false, false)
+    val want =
+      if (k == 0u64) { "infinity" } else if (k == 1u64) { "-infinity" } else if (k == 2u64) { "178956970 years 7 mons 2562047788:00:54.775807" }
+    else if (k == 3u64) { "2147483647 days 2562047788:00:54.775807" } else if (k == 4u64) { "178956970 years 7 mons 2147483647 days" }
+    else if (k == 5u64) { "-178956970 years -8 mons -1 days -2562047788:00:54.775808" } else if (k == 6u64) { "1 year 1 mon 1 day 24:00:00" } else { "-1 mons -1 days -00:00:00.000001" }
+    if (r != want) {
+      wrongv = wrongv + 1u64
+      sayv = "$sayv $k:$r"
+    }
+  }
+  t.want(
+    out,
+    "16 bytes of an interval, the edges: infinity only when all three parts are at the extreme, every other is a finite value with the server's text (getter and text() agree)",
+    wrongv == 0u64,
+    "$wrongv wrong$sayv"
+  )
+  // 8 and 16 bytes of other types
+  var wrongo = 0u64
+  var sayo = ""
+  for (k in 0u64 until 10u64) {
+    val oid =
+      if (k < 5u64) { if (k == 0u64) { 25u64 } else if (k == 1u64) { 20u64 } else if (k == 2u64) { 1114u64 } else if (k == 3u64) { 1184u64 } else { 1186u64 } } else { if (k == 5u64) { 25u64 } else if (k == 6u64) { 2950u64 } else if (k == 7u64) { 1700u64 } else if (k == 8u64) { 1083u64 } else { 1266u64 } }
+    var b = Bytes()
+    b.pushBe64(0u64)
+    if (k >= 5u64) { b.pushBe64(0u64) }
+    val r = both(net, rng, clock, port, oid, b, false, k < 5u64)
+    if (r != "REFUSED") {
+      wrongo = wrongo + 1u64
+      sayo = "$sayo $k/$oid:$r"
+    }
+  }
+  t.want(
+    out,
+    "8 bytes of text, int8, timestamp, timestamptz, interval are no time and 16 bytes of text, uuid, numeric, time, timetz are no interval: refused",
+    wrongo == 0u64,
+    "$wrongo wrong$sayo"
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = T(0u64, 0u64)
+  val mode = args.bytes(0u64)
+  val port = num(args.bytes(1u64))
+  if (mode == b"real") {
+    timeReal(out, t, net, rng, clock, port)
+    ivReal(out, t, net, rng, clock, port)
+  } else if (mode == b"bad") {
+    bad(out, t, net, rng, clock, port)
+  } else {
+    out.println("unknown mode")
+    return 2u8
+  }
+  out.println("typesti: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

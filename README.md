@@ -13,7 +13,7 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
 - **No COPY.** A COPY statement ends the connection with `Fail.Protocol`.
-- **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `timestamp` and `timestamptz` go in and out as values, and lists of
+- **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and lists of
   one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
 
 Version 0.1.0 is new code. Its tests and proofs are described in [docs/DESIGN.md](docs/DESIGN.md); nobody outside the project has audited it yet.
@@ -133,7 +133,7 @@ account 7 has 100
 
 **Values.** `int4()` reads int2 and int4; `int8()` reads int2, int4, int8 and **oid** (0 to 4,294,967,295). `int8(c)` is for a value that must be
 there (NULL is `Fail.Decode`), `int8OrNull(c)` for one that may be NULL; the other getters have the same two forms. `text()` takes text, varchar, char,
-name, json, jsonb and xml, and also `uuid`, `date`, `timestamp`, `timestamptz` (written in UTC, as `+00`) and `numeric` from their binary forms (a value outside the server's range is `Fail.Decode`); any other type
+name, json, jsonb and xml, and also `uuid`, `date`, `timestamp`, `timestamptz` (written in UTC, as `+00`), `numeric`, `time` and `interval` from their binary forms (a value outside the server's range is `Fail.Decode`); any other type
 is refused and the message proposes `::text`. In parameters, whole numbers go in binary with their type; text and floats go as text with the type left open (a float
 as the shortest digits that read back to the same bits). The type that the server describes for a float must be `float4`, `float8` or `numeric`: a float for a place that the server
 leaves open (`$1 < $2` with two floats), for a `bytea`, `name` or `text` column, a domain, and for an integer place (`int2`, `int4`, `int8`: `count(*) / $1` with 2.0 would be a division of
@@ -170,7 +170,7 @@ index, a list of 1,000 ids took 1.8 s against an `int4` column and 38 ms against
 
 A list is checked against the type that the server describes for its place: a list for a place that is no array (`tx = $1` with `ANY` forgotten, `SET tx = $1`) is
 `Fail.Untyped`. Write `unnest($1::text[])` and `cardinality($1::text[])`, since the server cannot guess the type of a bare `$1` there. A list for a place of a type of your own that is over text
-(a domain, `citext`) is not noticed, in `= $1` as in INSERT and SET: it is stored as the text of the list; write `= ANY($1)`, and a column of such a type is better read and written with its own cast.
+(a domain, `citext`) is not noticed until `learnTypes()` has been called (see Types of your own): it is stored as the text of the list in `= $1`, INSERT and SET; write `= ANY($1)`.
 
 Memory: a list takes heap by its elements, not by the bytes of the message: measured, 3,000,000 empty strings (a 12 MB message) need a heap between 64 and 128 MiB (about 40 bytes each),
 1,000,000 ids fit 64 MiB and not 32 MiB; give `main` `@limits(heap = ..)` for the longest list it reads. `maxMessage` bounds the message, 16 MiB by default.
@@ -200,6 +200,31 @@ in silence) and no `==`: the server says `1.0 = 1.00`, and equality of digits an
 the value back (null for a scale below 0 or over 16383). To write a numeric, `params().numeric(value.text())` is exact and declared `numeric`. The reader and `text()` are one: a value that the server never sends
 (a digit over 9999, a zero digit first or last, a scale over 16383, a width that does not fit its digits) is `Fail.Decode`, with `::text` as the remedy; for NaN and the infinities the weight and the scale that
 come with them are of no meaning.
+
+**time.** `time(c)` and `timeOrNull(c)` give a `PgTime`: the microseconds since midnight, 0 to 86,400,000,000. `24:00:00` is a value (the server sends it, takes it and compares it as the
+end of the day), so the hour of a `PgTime` is 0 to 24; `pgTime(hour, minute, second, micro)` makes one and gives null for a time that does not exist (the 24th hour only as exactly 24:00:00).
+`hour()`, `minute()`, `second()`, `microsecond()` and `text()` (`12:34:56.789012`, the fraction without trailing zeros) are the server's; two times are equal when their numbers are, and they are ordered. The column
+must be a `time`: a `timetz` is read with `::time` in the SQL (the zone is dropped), anything else is `Fail.Decode` with the remedy. A `time` goes as a parameter in binary with its type declared
+(`params().time(v)`, `params().time(null)`): a time is never changed by its place, and the declared type is what lets `date_trunc('hour', $1)`, `extract(hour FROM $1)`, `d + $1` and `coalesce($1, c)` mean a
+time. Into a `timetz` column it takes the zone of the session, as a literal would; into a timestamp, a date or an integer it is the server's own error.
+
+**interval.** `interval(c)` and `intervalOrNull(c)` give a `PgInterval` of `months`, `days` and `micros`, as the server keeps them: a month is not 30 days and a day is not 24 hours, and the server says
+`1 mon = 30 days`, so there is no `==` (compare the three numbers when that is what is meant). `text()` is the server's text in the style `postgres` (`1 year 2 mons -3 days +04:05:06.7`) whatever `IntervalStyle` the session
+has, for the value and for `text(c)` of the column alike. The infinities of PostgreSQL 17 are values (`isInfinite()`, `pgIntervalInfinity()`, `pgIntervalMinusInfinity()`, text `infinity` and `-infinity`); an interval
+is infinite when all three parts are at their extreme, and every other 16 bytes are a finite interval, one with months or microseconds at the largest too.
+
+**As a parameter.** `params().interval(v)` goes as text with its type left open, and it is meant for a place that is an interval: an `interval` column, `iv = $1`, `ts + $1`, `tz + $1`, `tm + $1`. After
+`learnTypes()` a domain over `interval` is such a place too. Everywhere else the call fails, in one of two ways: with the server's own error when it cannot read the text as the type of the place (22007, 22P02) or
+cannot choose a function (42725), and with `Fail.Untyped` when it could (text places, `SELECT $1`, `$1::text`, a domain that is not learned, a NULL, `infinity` at a timestamp, a value such as `02:00:00` at a `time`).
+A declared `interval` would be taken by a `time` column by its assignment cast, which wraps at 24 hours and drops the months and days, and an open one by a timestamp, timestamptz or date column as `infinity`, which is
+why it is checked.
+
+- Where you mean an interval, write `$1::interval`: `ts - $1::interval`, `d + $1::interval`, `extract(hour FROM $1::interval)`, `SELECT $1::interval`. A bare `ts - $1` is read by the server as a timestamp minus a timestamp (so
+  are `tz - $1`, `d - $1` and `tm - $1` for their types).
+- To store a time of day, use `params().time`. The server does store an interval in a `time` column when the cast is written, but it drops months and days and wraps at 24 hours, in silence: `25:00:00` becomes
+  `01:00:00`; this is why the failure at a `time` place does not offer `$1::interval` for storing.
+
+What `Fail.Untyped` can mean after the statement has run is said once, under "Casts" below, and holds here as for a float, a timestamp and a list.
 
 **A program with all of them** (`pgTimestamptzOf` and `pgDate` make the values, a `DateTime` of the standard library is the calendar):
 
@@ -256,9 +281,69 @@ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2024-02-29 12:00:00+00 2024-02-29
 2 words, the first is a b
 ```
 
-**Casts.** A value that goes with its type open (a float, a timestamp, a timestamptz, a list of text) takes the type of its place: where the server leaves the place open it has none, and the expression
+**Types of your own.** If a column is an enum, `citext`, or a list of one of them, call `db.learnTypes(net, clock)` once after connecting: without it `text()` and `textArray()` refuse such a column and say
+what to do (call `learnTypes()` once, or write `::text` in the SQL). The reason is that an enum or a `citext` is a type that was made in your database, with an oid of its own, which the client cannot know until it asks.
+The call asks once, with one statement that the statement cache does not keep, for every enum, every domain and every `citext`-like text type of the database and for their lists (in a test database of 2,000 tables
+there were 4,040 types above the built-in ones, and the call read 26 of them: the types of the tables are left out), and keeps the answer on the connection as three small lists (about 17 bytes a type; no row
+copies it). After it `text()` reads an enum, a `citext`, a domain over text and over an enum, and `textArray()` a list of them (a zero byte in such a value, and the single byte 01 of an enum, are refused: no
+text of PostgreSQL is that); hstore, a composite and a range stay refused with `::text` as the way out. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
+Call it again when a type was made, dropped or made again after the call (a dropped and made again type has a new oid; `text()` says that the call did not find the type, and calling it again does), and after a switch of the
+database behind a pooler, whose oids are another's. It works behind PgBouncer, in a transaction and in a block. The library never calls it by itself.
+If the call fails (a role that may not read `pg_type` gets the server's 42501, a failed transaction 25P02) it learns nothing and forgets what it knew. A call that is refused before it sends anything (a result still
+open, a series, or a failure that you have not looked at: it gives what every other call gives) leaves what was known as it was: look at `err()`, leave the state, and call it again. What it knows also makes two refusals exact: a list for a place that is a learned text type, enum or domain over one is
+`Fail.Untyped` (`= ANY($1)` is right there), and the failure text for a timestamp, a timestamptz or an interval at a domain says what the domain is over (an unlearned one gets both ways, with their conditions).
+Program 10 below uses it.
+
+**An enum, a time and an interval** (`learnTypes` for the enum, `pgTime` for a time of day, `PgInterval` for months, days and microseconds):
+
+<!-- program: 10 -->
+```clever
+package p10
+
+import pgclient.*
+import std.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"DROP TYPE IF EXISTS mood", params())
+    db.exec(n, c, b"CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", params())
+    // an enum is a type of this database: call learnTypes() once, then text() and textArray() read it
+    if (db.learnTypes(n, c) && db.one(n, c, b"SELECT 'happy'::mood, ARRAY['sad', 'ok']::mood[]", params())) {
+      val moods = db.textArray(1u64)
+      out.println("${db.text(0u64)}, and a list of ${moods.len}: ${moods[0u64]}, ${moods[1u64]}")
+    }
+    db.exec(n, c, b"DROP TYPE mood", params())
+    // a time of day goes with its type declared, an interval as text that the server's type is checked against
+    val lunch = pgTime(12u8, 30u8, 0u8, 0u32) ?: PgTime(0i64)
+    val span = PgInterval(1i32, 2i32, 5400000000i64)
+    if (db.one(n, c, b"SELECT $1 + $2::interval, $2::interval, 'infinity'::interval", params().time(lunch).interval(span))) {
+      val later = db.time(0u64)
+      val back = db.interval(1u64)
+      val never = db.interval(2u64)
+      out.println("${lunch.text()} plus ${span.text()} is ${later.text()}")
+      out.println("${back.months} month, ${back.days} days, ${back.micros} microseconds; ${never.text()} is infinite: ${never.isInfinite()}")
+    }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+happy, and a list of 2: sad, ok
+12:30:00 plus 1 mon 2 days 01:30:00 is 14:00:00
+1 month, 2 days, 5400000000 microseconds; infinity is infinite: true
+```
+
+**Casts.** A value that goes with its type open (a float, a timestamp, a timestamptz, an interval, a list of text) takes the type of its place: where the server leaves the place open it has none, and the expression
 needs a cast: `$1 + interval '1 day'`, `date_trunc('day', $1)`, `extract(.. FROM $1)`, `unnest($1)`, `cardinality($1)`, `SELECT $1`, `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)`
-are written with the value's own type: `$1::timestamp`, `$1::timestamptz`, `$1::float8`, and `$1::text[]` for `unnest` and `cardinality`. A list for a place of a type of your own over text (`citext`, a domain) is not noticed, in a comparison, an INSERT or a SET: see Lists.
+are written with the value's own type: `$1::timestamp`, `$1::timestamptz`, `$1::interval`, `$1::float8`, and `$1::text[]` for `unnest` and `cardinality`. A list for a place of a type of your own over text (`citext`, a domain) is not noticed until `learnTypes()` has been called, in a comparison, an INSERT or a SET: see Lists.
 
 **`Fail.Untyped` can come after the statement has run**, and `mayHaveRun` says so. Outside a transaction an INSERT that is refused in this way has stored its row, with what the server made of the value.
 Look at the table before you correct the call and repeat it, or run such statements in `transaction()`, which then commits nothing. Without the statement cache (the default) this is so at every use; with the cache a single
@@ -632,6 +717,8 @@ is parsed under a name of the connection and then run without a Parse. The key i
 - **A hazard that no error shows.** A parameter of open type is fixed when the statement is parsed. If a column's type changes while a statement is cached (float4 to float8, timestamp to timestamptz), a later INSERT with a parameter whose type
   the SQL leaves open is read in the old type and the value is stored changed, with no error. The remedies: name the type in the SQL (`$2::float8`, `$1::timestamptz`); or, after such a DDL, a new connection or `DISCARD ALL` on each open one; behind a pooler `DISCARD ALL` reaches only the
   server connection that carried it, so renew the pooler's server connections (`RECONNECT` on PgBouncer's console). Giving the parameter its type in the client (`params().float8(..)`) is not a remedy.
+  The same entry works the other way too, and loudly: a statement that the connection refused as `Fail.Untyped` (a timestamp for a `timestamptz` column) stays refused after `ALTER TABLE .. ALTER COLUMN .. TYPE` has given the column the
+  right type, until the entry is gone: `DISCARD ALL`, or a new connection. `uncached()` lets one call through and leaves the entry, so the next call is refused again.
 - **When the server says the entry is wrong** (0A000 after DDL, 26000 after a `DEALLOCATE` or another pooler session) the call is repeated once if nothing has run and the call still has time: the error came at Bind, the query was alone in its flight, and no transaction is open. The entry is forgotten all the same, and so are all entries when a `DISCARD` or `DEALLOCATE` has failed. A 57014 at Bind (a cancel) says nothing of the entry, and nothing is sent again after the time limit has struck.
 - **Behind PgBouncer** (transaction mode with the default `max_prepared_statements`, and session mode) the answers are the same with the cache on and off. With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must.
 - After a DDL that changes a cached statement's result type the statement is parsed again under a new text, so that a pooler that keeps its statements by the text cannot find the stale one (see [docs/DESIGN.md](docs/DESIGN.md)).

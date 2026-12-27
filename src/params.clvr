@@ -31,6 +31,8 @@ internal const CK_LIST: U8 = 4u8
 internal const CK_BAD: U8 = 5u8
 // the NULL of a float: not checked, but for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing)
 internal const CK_FLOATNULL: U8 = 6u8
+// an interval, which goes as text with its type open and may be taken for no other type
+internal const CK_INTERVAL: U8 = 7u8
 
 fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<U8>())
 
@@ -100,6 +102,21 @@ fun Params.uuid(this, v: PgUuid?): Params {
   b.pushBe64(v.hi)
   b.pushBe64(v.lo)
   addValue(this, OID_UUID, 1u16, CK_NONE, b)
+}
+// a time of day, in binary with its type declared: a time is not changed by its place, and the declared type is what makes date_trunc('hour', $1), extract(hour FROM $1),
+// d + $1 and coalesce($1, c) mean what they say
+fun Params.time(this, v: PgTime?): Params {
+  if (v == null) { return addNull(this, OID_TIME, CK_NONE) }
+  var b = Bytes()
+  b.pushBe64(v.micros.truncU64())
+  addValue(this, OID_TIME, 1u16, CK_NONE, b)
+}
+// an interval goes as the server's own text (the postgres style) with its type left open, and the type that the server describes is checked, for a NULL as for a value (a declared
+// interval would be taken by a time column by its assignment cast, which wraps at 24 hours and drops the months and days, and an open one by a timestamp column as infinity):
+// any place but an interval is Fail.Untyped
+fun Params.interval(this, v: PgInterval?): Params {
+  if (v == null) { return addNull(this, 0u32, CK_INTERVAL) }
+  addValue(this, 0u32, 0u16, CK_INTERVAL, intervalParamText(v.months, v.days, v.micros))
 }
 // a date, in binary with its type declared (midnight in the session's zone is what SQL means by a date against a timestamp)
 fun Params.date(this, v: PgDate?): Params {

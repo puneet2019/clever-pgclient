@@ -624,6 +624,8 @@ One line each: what was planted, which suite is red.
 | a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |
 | only the first of two checked parameters looked at (hit, miss, series gate, series pending failure); the message always naming $1; a timestamptz taken for a date place; a failure text that names the bare cast for a timestamp or date place; a number outside the range with a calendar time | `typestime` |
 | dates: no check of the day of the month, rounding up, no floor correction, the BC suffix dropped, a timestamptz taken as a timestamp, the parameter unchecked, no range check of the wire | `typestime`, `getters` |
+| learnTypes: a zero byte or the byte 01 of an enum read, a list taken for a learned scalar place, the domain chain cut, a failed call that keeps the map, an unknown type that says "not found", the catalogue read in a second place, citext not learned, the bare cast named for a time domain | `typeslearn` |
+| time: 24:00:00 refused, a negative time read, the fraction's zeros kept, `pgTime` taking 24:00:00.000001. interval: infinity by one part, the `+` sign dropped, the fraction's zeros kept, the least micros written in the text that the server refuses, days and months swapped, the check taking any type or none, the NULL unchecked, years not split from months; the failure at a time place naming the bare cast for storing, or not saying that it wraps; a learned domain over interval refused | `typesti` |
 
 ## What the failure text names (error.clvr untypedText)
 
@@ -652,3 +654,51 @@ For a `date` place both texts name `params().date` first and then the cast follo
 finds nothing at 02:00. The texts say "a bare cast would convert by the session's time zone", not one of the two casts, since a user is as likely to write the other. The tests of the text: `tests/typestime` "the advice .. followed as INSERT and as SET" (every place:
 domains over the four types, time, timetz, text, varchar), "a date column in a comparison", "two checked parameters"; a timestamptz at a `time` place is refused (its plant, a timestamptz that fits a time, is red there); `units()` has the neighbours of 2^64 (the sum in
 a U64 is checked before it adds); `numericOrNull` of a NULL int4 is Decode.
+
+## learnTypes (api.clvr, row.clvr)
+
+What the server says (a database with an enum, citext in a schema off the search path, domains over text, enum, timestamp, date, timestamptz, time, timetz, numeric and a domain, arrays of them, hstore, a composite, a range):
+the receive function decides, in the language `internal`: `textrecv` for citext (as for text), `enum_recv` for an enum, `domain_recv` for a domain, `array_recv` for an array, `hstore_recv` is language `c`; a column of a domain is
+described with its base type (a domain over an enum shows the enum's oid; a domain over a domain, the base's); a place that is a domain, and an array of a domain, carry the domain's own oid; a type dropped and made
+again has another oid (16619 to 22667); a role without the right gets 42501. The unfiltered catalogue above oid 16383 is 4,040 rows in a database with 2,000 tables (the row types and arrays of the tables); the query keeps 26.
+The map is in the `Row` (oids ascending, a class: 1 text, 2 enum, 3 domain, 4 array, and what each is over), found by a binary search, replaced as a whole by a call and emptied by a failed one; a row that was kept keeps the map it
+was made with. `text()` of an oid from 16384 on: learned and text-like (through the domains) is read, with a refusal for a zero byte and for the single byte 01 of an enum; unknown without a call says "call learnTypes()", unknown after one
+says that learnTypes() did not find it and a call again does, and a known non-text type is the old refusal with `::text`. The list kinds: a list for a place is refused when the type is learned and is no array (a domain over an array is an array).
+The check of the described type asks the connection (`Core.checkOk`) and the texts of the failures ask what a type is over (`Core.typeBase`); a type that is not learned behaves as before. `tests/typeslearn` has the server as the oracle for all
+of it, the scripted server for the zero byte and the byte 01, and a static check that nothing in `src` calls the function (never run in secret) and the catalogue is read in one place.
+
+## time and interval (timeofday.clvr, interval.clvr)
+
+What the server does with a time or an interval in each place (measured, PostgreSQL 17, a session in New York; the place, the type of the parameter left open and declared):
+
+| place | a time, open | a time, declared `time` | an interval, open | an interval, declared `interval` |
+|---|---|---|---|---|
+| `time`, `interval`, text, varchar, a domain over `time` or `interval` column | stored as written (24:00:00 too) | the same | stored as written | the same |
+| `timetz` column | stored with the session's zone | the same | server error (22007) | 42804 at Parse |
+| `timestamp`, `timestamptz`, `date`, `int4` column | server error (22007, 22P02) | 42804 at Parse | `infinity` is stored in a timestamp, timestamptz or date; any other text is 22007 | 42804 at Parse |
+| `time` column | | | server error (22007) | **assignment cast: `25:00:00` is stored as 01:00:00, months and days are dropped**, an infinite interval is an error |
+| `$1 + interval`, `coalesce($1, tm)`, `tm = $1` | a time | a time | | |
+| `date_trunc('hour', $1)`, `extract(hour FROM $1)`, `d + $1` | **42725 not unique** | a time | 42725 | an interval |
+| `coalesce($1, iv)` | an interval (the time is converted) | 42804 | an interval | an interval |
+| `SELECT $1`, `$1::text` | text | a time | text | an interval |
+
+So a time goes **declared**: nothing in a place changes it, and open it is not usable in the functions whose argument is not unique; an interval goes as **text with its type open and the described type checked**
+(`CK_INTERVAL`; a place whose described type is not 1186 is refused, but only when the server has read the text as that type: where it cannot (22007, 22P02, or 42725 for a function that is not unique) the server's own
+error comes at every use and the check never speaks, so `Fail.Untyped` is what text places, `SELECT $1`, a domain that is not learned, a NULL, `infinity` at a timestamp and a value such as `02:00:00` at a `time` get;
+a domain over an interval carries its own oid and is refused as an unknown type of the program's own **until `learnTypes()`**, after which it is a place for an interval), because declared it is converted without
+a word by a `time` column, and open an infinite one is stored by a timestamp. The NULL is checked as the value is. At a miss the statement may have run by the time the check can look (`mayHaveRun`), as for the dates.
+
+The wire: `time` is 8 bytes, the microseconds since midnight, 0 to 86,400,000,000 inclusive (the server sends and takes 24:00:00; 86,400,000,001 and the negatives are "time out of range" in COPY); the reader refuses
+what the server would refuse. `interval` is 16 bytes: microseconds (8), days (4), months (4); `infinity` is all three at the I64 and I32 maximum and `-infinity` all three at the minimum; every other 16 bytes
+(for instance the maximum months alone) are a finite interval that the server prints as such. The text is the style `postgres`: `N years`, `N mons`, `N days` with the plural for any count but 1, the sign repeated on each field and
+a `+` in front of a positive field that follows a negative one, the time as `HH:MM:SS` with the fraction cut of trailing zeros, hours past 24 as they are, zero as `00:00:00`; the same for every `IntervalStyle` of the session
+(`tests/typesti` reads 2,011 values in each of the four styles, and checks that the server's own text in the other three differs from it). The least microseconds (-9223372036854775808) have a text, `-2562047788:00:54.775808`,
+that **the server's input refuses** (measured): a value is written to the server in units for that one number (`-2562047788 hours -54.775808 seconds`, which it reads), and `text()` keeps the server's own text.
+The failure for an interval at a `time` place (a time column, a learned domain over time) names `params().time` for storing and says that an interval stored there loses its months and days and wraps at 24 hours, in
+silence; it names `$n::interval` only for a comparison or a computation (`tests/typesti` follows the advice for INSERT, SET, `=` and `-` and looks at the value, and stores `1 day 25:00:00` through the bare cast to show
+`01:00:00`). `ts - $1`, `tz - $1`, `d - $1` and `tm - $1` with a bare `$1` are taken by the server as the type of the column: for a timestamp, a timestamptz or a date it reads the text only when it can (`infinity`), and is otherwise at its own error 22007 at every use; a `time` is refused (`Untyped`) only for a text that reads as a time. A domain over interval is a place for an interval once learned
+(`Core.checkOk`). Cost of a long map: no row copies it (one `Row` per connection holds three lists), and `tests/typeslearn` reads a learned enum among 1,000 against a read of text, alternating, and prints both times (they are information: a busy machine is no judge).
+`PgInterval` has no `Eq` (so `==` is refused by the compiler): the server says `1 mon = 30 days`; there is no order for the same reason.
+`tests/typesti`: the server as the oracle in New York for 3,005 times (the parts by `extract`, the micros by epoch), the edges by hand and what `pgTime` refuses, every place of the table above for a time and an interval with its
+outcome (a hit after a miss, the infinity at every place that is not an interval), 2,011 intervals read and written back in each style (three numbers equal, text equal), the infinities, NULL, every other getter, and the scripted server for
+widths 0 to 20, the edges of the range and 8 and 16 bytes of other types.

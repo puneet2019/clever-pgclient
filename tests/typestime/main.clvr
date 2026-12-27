@@ -739,7 +739,7 @@ fun plExpr(i: U64): String =
 fun plPhrase(i: U64): String =
   if (i == 0u64 || i == 1u64 || i == 3u64) { "::timestamp when it is over timestamp, date, time or text" } else if (i == 2u64) { "AT TIME ZONE 'UTC' when it is over timestamptz" } else if (i == 4u64) { "as time, not as timestamp" }
 else if (i == 5u64 || i == 6u64) { "write \$1::timestamp" } else if (i == 7u64 || i == 8u64 || i == 10u64) { "AT TIME ZONE 'UTC' when it is over timestamp, date or time" }
-else if (i == 9u64) { "::timestamptz when it is over timestamptz or text" } else if (i == 11u64) { "AT TIME ZONE 'UTC' for the time of day in UTC" } else { "write \$1::timestamptz" }
+else if (i == 9u64) { "::timestamptz when it is over timestamptz, timetz or text" } else if (i == 11u64) { "AT TIME ZONE 'UTC' for the time of day in UTC" } else { "write \$1::timestamptz" }
 fun plWant(i: U64): String =
   if (i == 0u64) { "2024-02-29 12:00:00" } else if (i == 1u64) { "2024-02-29" } else if (i == 2u64) { "2024-02-29 07:00:00-05" } else if (i == 3u64 || i == 4u64) { "12:00:00" } else if (i == 5u64 || i == 6u64) { "2024-02-29 12:00:00" }
 else if (i == 7u64) { "2024-02-29 12:00:00" } else if (i == 8u64) { "2024-07-01" } else if (i == 9u64) { "2024-02-29 07:00:00-05" } else if (i == 10u64 || i == 11u64) { "12:00:00" } else if (i == 12u64) { "07:00:00-05" } else { "2024-02-29 07:00:00-05" }

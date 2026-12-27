@@ -449,6 +449,18 @@ fun Core.guard(&mut this): Bool {
   true
 }
 
+// The check of the described type of a parameter, with what this connection has learned of the types of the database: a list for a place that is a type of the database is refused
+// when learnTypes() found it to be no array (a text type, an enum, a domain over one); a type that is not known is let through, as before.
+fun Core.checkOk(&this, check: U8, oid: U64): Bool {
+  if (check == CK_LIST && oid >= 16384u64) { return rowListKind(this.row, oid) != 0u64 }
+  // an interval place that is a domain over interval: the place takes the interval as it is
+  if (check == CK_INTERVAL && oid >= 16384u64) { return rowBaseOf(this.row, oid) == 1186u64 }
+  checkFits(check, oid)
+}
+// what a type of the database is over, for the text of a failure (0 when it is not known)
+fun Core.typeBase(&this, oid: U64): U64 =
+  if (oid >= 16384u64) { rowBaseOf(this.row, oid) } else { oid }
+
 // ---- flights ---------------------------------------------------------------------------------
 
 // The messages of one statement as one flight into this.out: Parse, Bind (every result in the
@@ -497,8 +509,12 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
       for (j in 0u64 until fl.len) {
         if (fl[j] != CK_NONE && (j + 1u64) * 4u64 <= pts.len) {
           val t = pts.loadBe32(j * 4u64).toU64()
-          if (!checkFits(fl[j], t)) {
-            this.fail(failed(Fail.Untyped, untypedText(fl[j], t, j + 1u64), false))
+          if (!this.checkOk(fl[j], t)) {
+            this.fail(failed(
+              Fail.Untyped,
+              untypedText(fl[j], t, j + 1u64, this.typeBase(t)),
+              false
+            ))
             return 0u64
           }
         }
@@ -894,12 +910,12 @@ fun Core.parse0(&mut this, most: U64) {
       for (j in 0u64 until this.floats.len) {
         if (this.floats[j] != CK_NONE) {
           val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
-          if (!checkFits(this.floats[j], t)) {
+          if (!this.checkOk(this.floats[j], t)) {
             // at once, before the first row is given out: the rows would be computed on text
             // the statement has run unless it was only prepared (Parse and Describe: nothing is run)
             this.fail(failed(
               Fail.Untyped,
-              untypedText(this.floats[j], t, j + 1u64),
+              untypedText(this.floats[j], t, j + 1u64, this.typeBase(t)),
               this.cache.mode != 3u64
             ))
           }
@@ -1260,8 +1276,9 @@ fun Core.serParse(&mut this, most: U64) {
         for (j in 0u64 until fl.len) {
           if (fl[j] != CK_NONE) {
             val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
-            if (!checkFits(fl[j], t) && this.pend.kind == Fail.None) {
-              this.pend = failedQ(Fail.Untyped, untypedText(fl[j], t, j + 1u64), true, si)
+            if (!this.checkOk(fl[j], t) && this.pend.kind == Fail.None) {
+              this.pend =
+                failedQ(Fail.Untyped, untypedText(fl[j], t, j + 1u64, this.typeBase(t)), true, si)
             }
           }
         }

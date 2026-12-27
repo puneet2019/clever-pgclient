@@ -146,6 +146,14 @@ internal fun pgNotsLen(db: &Pg): U64 = db.core.nots.items.len
 internal fun pgHold(db: &Pg): Bool = db.core.hold
 internal fun pgDiscards(db: &Pg): U64 = db.core.cache.discards
 internal fun pgHits(db: &Pg): U64 = db.core.cache.hits
+// for the tests: what learnTypes() found, and the way to put a catalogue in without a server
+internal fun pgLearned(db: &Pg): U64 = rowLearnedCount(db.core.row)
+internal fun pgLearnSet(
+  db: &mut Pg,
+  lt: Buf<U64>,
+  lc: Buf<U8>,
+  lr: Buf<U64>
+) { rowLearn(db.core.row, lt, lc, lr) }
 // uncached() said before a call is used up by it, also by a call that waits (for the tests)
 internal fun pgCallUnc(db: &Pg): Bool = db.core.callUnc || db.core.cache.noCache
 internal fun pgCallOnce(db: &Pg): U64 = db.core.callOnce
@@ -204,6 +212,34 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
   }
   this.core.look()
 }
+// Reads the types that the database made (an oid from 16384 on) that matter to the client, once, in one unnamed statement that is not kept by the cache: the text types (citext and
+// the like), the enums, the domains with what they are over, and the arrays of those. Afterwards text() and textArray() read an enum, citext or a domain over text, a list is refused for
+// a place that is such a type, and the failure text of a parameter says what the type of its place is over. It is called by the program and by nothing else, and it replaces what was learned
+// before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It is no cost behind a pooler and works in a transaction. A type dropped and made again
+// has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
+fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  var lt = Buf<U64>()
+  var lc = Buf<U8>()
+  var lr = Buf<U64>()
+  this.uncached()
+  val started = this.core.cancel.calls.load()
+  val ok = this.each(net, clock, LEARN_SQL, params()) { row ->
+      val o = row.int8(0u64)
+    val k = row.int8(1u64)
+    val r = row.int8(2u64)
+    lt.push(o.truncU64())
+    lc.push(k.truncU8())
+    lr.push(r.truncU64())
+  }
+  if (!ok || !this.core.row.ok()) {
+    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+    if (this.core.cancel.calls.load() != started) { rowUnlearn(this.core.row) }
+    return false
+  }
+  rowLearn(this.core.row, lt, lc, lr)
+  true
+}
+
 // exactly one row, there until the next call; else Fail.Count
 fun Pg.one(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool {
   val r = this.core.single(net, clock, sql, p)
@@ -226,6 +262,10 @@ fun Pg.float8(&mut this, c: U64): F64 = this.core.row.float8(c)
 fun Pg.text(&mut this, c: U64): String = this.core.row.text(c)
 fun Pg.bytes(&mut this, c: U64): Bytes = this.core.row.bytes(c)
 fun Pg.uuid(&mut this, c: U64): PgUuid = this.core.row.uuid(c)
+fun Pg.time(&mut this, c: U64): PgTime = this.core.row.time(c)
+fun Pg.timeOrNull(&mut this, c: U64): PgTime? = this.core.row.timeOrNull(c)
+fun Pg.interval(&mut this, c: U64): PgInterval = this.core.row.interval(c)
+fun Pg.intervalOrNull(&mut this, c: U64): PgInterval? = this.core.row.intervalOrNull(c)
 fun Pg.numeric(&mut this, c: U64): PgNumeric = this.core.row.numeric(c)
 fun Pg.numericOrNull(&mut this, c: U64): PgNumeric? = this.core.row.numericOrNull(c)
 fun Pg.date(&mut this, c: U64): PgDate = this.core.row.date(c)
@@ -453,3 +493,7 @@ fun Pg.notify(
 // err(): see README (the number of dropped ones, Busy, State, Closed). It waits without a flight: no cancel is sent for it, and the time limit of the connection does not apply.
 fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNotification? =
   this.core.waitNotification(net, clock, ms)
+
+// the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those
+private const LEARN_SQL: Bytes =
+  b"WITH sc AS (SELECT t.oid, t.typtype, t.typbasetype FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE 1 END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc) ORDER BY 1"

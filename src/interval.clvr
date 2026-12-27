@@ -1,0 +1,125 @@
+package pgclient
+
+// interval as a value: months, days and microseconds, as the server keeps them (a month is not 30 days and a day is not 24 hours: the server says 1 mon = 30 days and
+// an equality of the three numbers would not, so there is no `==`). The two infinities of PostgreSQL 17 are values: an interval is infinite only when all three parts are at the
+// extreme (every other 16 bytes are a finite interval, also one with months or microseconds at their largest). text() is the server's text in the IntervalStyle `postgres`, whatever the
+// session's style is. docs/DESIGN.md "time and interval".
+
+data PgInterval(val months: I32, val days: I32, val micros: I64)
+
+internal const OID_INTERVAL: U32 = 1186u32
+
+fun pgIntervalInfinity(): PgInterval =
+  PgInterval(2147483647i32, 2147483647i32, 9223372036854775807i64)
+fun pgIntervalMinusInfinity(): PgInterval =
+  PgInterval(-2147483647i32 - 1i32, -2147483647i32 - 1i32, -9223372036854775807i64 - 1i64)
+
+fun PgInterval.isInfinite(&this): Bool = this.isPlusInfinity() || this.isMinusInfinity()
+fun PgInterval.isPlusInfinity(&this): Bool = this.months == 2147483647i32 &&
+  this.days == 2147483647i32 && this.micros == 9223372036854775807i64
+fun PgInterval.isMinusInfinity(&this): Bool =
+  this.months == -2147483647i32 - 1i32 && this.days == -2147483647i32 - 1i32 &&
+  this.micros == -9223372036854775807i64 - 1i64
+
+// the reader of the wire, which the getter and text() share: micros (8), days (4), months (4); every 16 bytes are an interval
+internal fun intervalAt(buf: &Bytes, at: U64, n: U64): PgInterval? {
+  if (n != 16u64 || at > buf.len || 16u64 > buf.len - at) { return null }
+  PgInterval(
+    buf.loadBe32(at + 12u64).truncI32(),
+    buf.loadBe32(at + 8u64).truncI32(),
+    buf.loadBe64(at).truncI64()
+  )
+}
+
+private fun ivSigned(b: &mut Buf<U8>, v: I64) {
+  var mag = v.truncU64()
+  if (v < 0i64) {
+    b.push(45u8)
+    mag = 0u64 -% v.truncU64()
+  }
+  putNum(b, mag, 1u64)
+}
+
+// one field of the postgres style: ` N unit(s)`, with a sign + where the field before was negative; flags: 1 nothing has been written, 2 the field before was negative
+private fun ivPart(b: &mut Buf<U8>, v: I64, unit: &Bytes, flags: U8): U8 {
+  if (v == 0i64) { return flags }
+  if ((flags & 1u8) == 0u8) { b.push(32u8) }
+  if ((flags & 2u8) != 0u8 && v > 0i64) { b.push(43u8) }
+  ivSigned(b, v)
+  b.push(32u8)
+  b.append(unit)
+  if (v != 1i64) { b.push(115u8) }
+  if (v < 0i64) { 2u8 } else { 0u8 }
+}
+
+// the text of the postgres style: `1 year 2 mons -3 days +04:05:06.7`, `00:00:00` for zero, `infinity` and `-infinity`
+internal fun intervalTextOf(months: I32, days: I32, micros: I64): Bytes {
+  var b = Bytes()
+  if (months == 2147483647i32 && days == 2147483647i32 && micros == 9223372036854775807i64) {
+    b.append(b"infinity")
+    return b
+  }
+  if (months == -2147483647i32 - 1i32 && days == -2147483647i32 - 1i32 && micros == -9223372036854775807i64 - 1i64) {
+    b.append(b"-infinity")
+    return b
+  }
+  val m64 = months.toI64()
+  var flags = 1u8
+  flags = ivPart(b, m64 / 12i64, b"year", flags)
+  flags = ivPart(b, m64 % 12i64, b"mon", flags)
+  flags = ivPart(b, days.toI64(), b"day", flags)
+  // the time: hours, minutes, seconds and the fraction, cut towards zero, all of the sign of the whole
+  val hour = micros / 3600000000i64
+  val r1 = micros % 3600000000i64
+  val minute = r1 / 60000000i64
+  val r2 = r1 % 60000000i64
+  val sec = r2 / 1000000i64
+  val fsec = r2 % 1000000i64
+  if ((flags & 1u8) != 0u8 || hour != 0i64 || minute != 0i64 || sec != 0i64 || fsec != 0i64) {
+    val minus = hour < 0i64 || minute < 0i64 || sec < 0i64 || fsec < 0i64
+    if ((flags & 1u8) == 0u8) { b.push(32u8) }
+    if (minus) { b.push(45u8) } else if ((flags & 2u8) != 0u8) { b.push(43u8) }
+    putNum(b, (if (hour < 0i64) { 0i64 - hour } else { hour }).truncU64(), 2u64)
+    b.push(58u8)
+    putNum(b, (if (minute < 0i64) { 0i64 - minute } else { minute }).truncU64(), 2u64)
+    b.push(58u8)
+    putNum(b, (if (sec < 0i64) { 0i64 - sec } else { sec }).truncU64(), 2u64)
+    if (fsec != 0i64) {
+      b.push(46u8)
+      var f = Bytes()
+      putNum(f, (if (fsec < 0i64) { 0i64 - fsec } else { fsec }).truncU64(), 6u64)
+      var end = f.len
+      for (k in 0u64 until 6u64) {
+        if (end > 0u64 && f[end - 1u64] == 48u8) { end = end - 1u64 }
+      }
+      for (i in 0u64 until end) { b.push(f[i]) }
+    }
+  }
+  b
+}
+
+internal fun intervalText(buf: &Bytes, at: U64, n: U64): Bytes? {
+  val v = intervalAt(buf, at, n) ?: return null
+  intervalTextOf(v.months, v.days, v.micros)
+}
+
+fun PgInterval.text(&this): String =
+  String.fromUtf8(intervalTextOf(this.months, this.days, this.micros)) ?: ""
+
+// the text that goes to the server: the same, except for the one number that the server's own text of it cannot be read back from (the least microseconds, -2562047788:00:54.775808, which
+// its input refuses as a time): that one is written in units, which it reads
+internal fun intervalParamText(months: I32, days: I32, micros: I64): Bytes {
+  val minus = -2147483647i32 - 1i32
+  if (micros != -9223372036854775807i64 - 1i64 || (months == minus && days == minus)) { return intervalTextOf(
+    months,
+    days,
+    micros
+  ) }
+  var b = Bytes()
+  if (months != 0i32 || days != 0i32) {
+    b = intervalTextOf(months, days, 0i64)
+    b.push(32u8)
+  }
+  b.append(b"-2562047788 hours -54.775808 seconds")
+  b
+}

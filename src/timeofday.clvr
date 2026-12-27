@@ -1,0 +1,71 @@
+package pgclient
+
+// time as a value: the microseconds since midnight, 0 to 86,400,000,000 (24:00:00 is a value: the server sends it and takes it). Two values are equal when their numbers are. A number outside the
+// range, made by hand, has no hour, minute or second and no text; the server never sends one. docs/DESIGN.md "time and interval".
+
+@derive(Eq, Ord)
+data PgTime(val micros: I64)
+
+internal const OID_TIME: U32 = 1083u32
+internal const TIME_MAX: I64 = 86400000000i64
+
+// the time `hour`:`minute`:`second`.`micro` (microseconds), or null when it does not exist: an hour over 23 (24:00:00 exactly is the one value of the 24th hour), a minute or a second over 59, microseconds over 999,999
+fun pgTime(hour: U8, minute: U8, second: U8, micro: U32): PgTime? {
+  if (minute > 59u8 || second > 59u8 || micro > 999999u32) { return null }
+  if (hour == 24u8) {
+    if (minute != 0u8 || second != 0u8 || micro != 0u32) { return null }
+    return PgTime(TIME_MAX)
+  }
+  if (hour > 23u8) { return null }
+  PgTime((hour.toI64() * 3600i64 + minute.toI64() * 60i64 + second.toI64()) * 1000000i64 + micro.toI64())
+}
+
+private fun inDay(t: &PgTime): Bool = t.micros >= 0i64 && t.micros <= TIME_MAX
+// the parts of a time in the range (0 outside it): the hour is 24 for 24:00:00
+fun PgTime.hour(&this): U8 =
+  if (inDay(this)) { (this.micros / 3600000000i64).truncU8() } else { 0u8 }
+fun PgTime.minute(&this): U8 =
+  if (inDay(this)) { ((this.micros / 60000000i64) % 60i64).truncU8() } else { 0u8 }
+fun PgTime.second(&this): U8 =
+  if (inDay(this)) { ((this.micros / 1000000i64) % 60i64).truncU8() } else { 0u8 }
+fun PgTime.microsecond(&this): U32 =
+  if (inDay(this)) { (this.micros % 1000000i64).truncU32() } else { 0u32 }
+
+// the reader of the wire, which the getter and text() share
+internal fun timeAt(buf: &Bytes, at: U64, n: U64): PgTime? {
+  if (n != 8u64 || at > buf.len || 8u64 > buf.len - at) { return null }
+  val v = buf.loadBe64(at).truncI64()
+  if (v < 0i64 || v > TIME_MAX) { return null }
+  PgTime(v)
+}
+
+// HH:MM:SS, and .ffffff without its trailing zeros when there is a fraction, as the server writes it
+internal fun timeTextOf(us: I64): Bytes {
+  var b = Bytes()
+  if (us < 0i64 || us > TIME_MAX) { return b }
+  val secs = us / 1000000i64
+  val frac = (us % 1000000i64).truncU64()
+  putNum(b, (secs / 3600i64).truncU64(), 2u64)
+  b.push(58u8)
+  putNum(b, ((secs / 60i64) % 60i64).truncU64(), 2u64)
+  b.push(58u8)
+  putNum(b, (secs % 60i64).truncU64(), 2u64)
+  if (frac != 0u64) {
+    b.push(46u8)
+    var f = Bytes()
+    putNum(f, frac, 6u64)
+    var end = f.len
+    for (k in 0u64 until 6u64) {
+      if (end > 0u64 && f[end - 1u64] == 48u8) { end = end - 1u64 }
+    }
+    for (i in 0u64 until end) { b.push(f[i]) }
+  }
+  b
+}
+
+internal fun timeText(buf: &Bytes, at: U64, n: U64): Bytes? {
+  val t = timeAt(buf, at, n) ?: return null
+  timeTextOf(t.micros)
+}
+
+fun PgTime.text(&this): String = String.fromUtf8(timeTextOf(this.micros)) ?: ""

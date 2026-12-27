@@ -12,7 +12,8 @@ internal const OID_NUMERIC_T: U32 = 1700u32
 
 // the types that text() reads from their binary form
 internal fun binaryText(t: U32): Bool =
-  t == OID_UUID || t == OID_DATE || t == OID_TIMESTAMP || t == OID_TIMESTAMPTZ || t == OID_NUMERIC_T
+  t == OID_UUID || t == OID_DATE || t == OID_TIMESTAMP || t == OID_TIMESTAMPTZ ||
+  t == OID_NUMERIC_T || t == OID_TIME || t == OID_INTERVAL
 
 private fun hexDigit(x: U64): U8 = (if (x < 10u64) { 48u64 + x } else { 87u64 + x }).truncU8()
 
@@ -136,5 +137,7 @@ internal fun binaryTextOf(buf: &Bytes, at: U64, n: U64, t: U32): Bytes? {
   if (t == OID_DATE) { return dateText(buf, at, n) }
   if (t == OID_TIMESTAMP) { return timestampText(buf, at, n, false) }
   if (t == OID_TIMESTAMPTZ) { return timestampText(buf, at, n, true) }
+  if (t == OID_TIME) { return timeText(buf, at, n) }
+  if (t == OID_INTERVAL) { return intervalText(buf, at, n) }
   numericText(buf, at, n)
 }

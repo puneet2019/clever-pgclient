@@ -85,14 +85,15 @@ internal fun typeNameOf(oid: U64): String =
   if (oid == 16u64) { "boolean" } else if (oid == 17u64) { "bytea" } else if (oid == 20u64) { "bigint" } else if (oid == 21u64) { "smallint" }
 else if (oid == 23u64) { "integer" } else if (oid == 25u64) { "text" } else if (oid == 114u64) { "json" } else if (oid == 700u64) { "real" }
 else if (oid == 701u64) { "double precision" } else if (oid == 705u64) { "unknown" } else if (oid == 1042u64) { "character" }
-else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "date" } else if (oid == 1083u64) { "time" }
+else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "date" } else if (oid == 1083u64) { "time" } else if (oid == 1266u64) { "timetz" }
 else if (oid == 1114u64) { "timestamp" } else if (oid == 1184u64) { "timestamptz" } else if (oid == 1186u64) { "interval" }
 else if (oid == 1700u64) { "numeric" } else if (oid == 2950u64) { "uuid" } else if (oid == 3802u64) { "jsonb" }
 else if (oid == 1007u64) { "integer[]" } else if (oid == 1009u64) { "text[]" } else if (oid == 1016u64) { "bigint[]" }
 else { "the type with oid $oid" }
 
 // The failure text of a parameter whose described type does not fit (rules.clvr checkFits): the type found and the cast that cures it.
-internal fun untypedText(check: U8, oid: U64, num: U64): String {
+// `base` is what a type of the database is over, when learnTypes() knows it (0 when it does not): through the domains, a built-in oid, 25 for a text type or an enum of its own.
+internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
   val found = typeNameOf(oid)
   // A timestamp and a timestamptz are one instant only when the zone says so: a bare cast between the two converts by the session's time zone and stores another value, so the text
   // names the way that does not (the right parameter, or the zone said in the SQL) by the type that was found. Where the place is a type of the program's own (an oid from 16384 on:
@@ -109,7 +110,14 @@ internal fun untypedText(check: U8, oid: U64, num: U64): String {
       return "the server took the timestamp for \$${num} as time, not as timestamp: write \$${num}::timestamp (the time of day of the value)"
     }
     if (oid >= 16384u64) {
-      return "the server took the timestamp for \$${num} as a type of your own (oid $oid), whose base type the client cannot know: write \$${num}::timestamp when it is over timestamp, date, time or text, and \$${num}::timestamp AT TIME ZONE 'UTC' when it is over timestamptz (a bare cast would convert by the session's time zone)"
+      if (base == 1184u64) {
+        return "the server took the timestamp for \$${num} as a type of your own (oid $oid) over timestamptz: write \$${num}::timestamp AT TIME ZONE 'UTC' (a bare cast would convert by the session's time zone)"
+      }
+      if (base != 0u64) {
+        val over = typeNameOf(base)
+        return "the server took the timestamp for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamp"
+      }
+      return "the server took the timestamp for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamp when it is over timestamp, date, time or text, and \$${num}::timestamp AT TIME ZONE 'UTC' when it is over timestamptz (a bare cast would convert by the session's time zone)"
     }
     return "the server took the timestamp for \$${num} as $found, not as timestamp: write \$${num}::timestamp"
   }
@@ -124,11 +132,36 @@ internal fun untypedText(check: U8, oid: U64, num: U64): String {
       return "the server took the timestamptz for \$${num} as time, not as timestamptz: write \$${num}::timestamptz AT TIME ZONE 'UTC' for the time of day in UTC (a bare cast gives the time of day of the session's time zone)"
     }
     if (oid >= 16384u64) {
-      return "the server took the timestamptz for \$${num} as a type of your own (oid $oid), whose base type the client cannot know: write \$${num}::timestamptz when it is over timestamptz or text, and \$${num}::timestamptz AT TIME ZONE 'UTC' when it is over timestamp, date or time (a bare cast would convert by the session's time zone)"
+      if (base == 1114u64 || base == 1082u64 || base == 1083u64) {
+        val over = typeNameOf(base)
+        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz AT TIME ZONE 'UTC' (a bare cast would convert by the session's time zone)"
+      }
+      if (base != 0u64) {
+        val over = typeNameOf(base)
+        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz"
+      }
+      return "the server took the timestamptz for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamptz when it is over timestamptz, timetz or text, and \$${num}::timestamptz AT TIME ZONE 'UTC' when it is over timestamp, date or time (a bare cast would convert by the session's time zone)"
     }
     return "the server took the timestamptz for \$${num} as $found, not as timestamptz: write \$${num}::timestamptz"
   }
+  if (check == 7u8) {
+    if (oid == 1083u64 || base == 1083u64) {
+      return "the server took the interval for \$${num} as a time (oid $oid): an interval stored in a time column loses its months and days and wraps at 24 hours, in silence. To store a time, give the time itself (params().time); write \$${num}::interval only where an interval is meant in a comparison or a computation"
+    }
+    if (oid >= 16384u64 && base == 0u64) {
+      return "the server took the interval for \$${num} as a type of your own (oid $oid), whose base type the client does not know: where it is over interval, write \$${num}::interval; where it is over time, give the time itself (params().time) to store it: an interval stored in a time column loses its months and days and wraps at 24 hours, in silence"
+    }
+    if (oid >= 16384u64) {
+      val over = if (base == 25u64) { "text or an enum" } else { typeNameOf(base) }
+      return "the server took the interval for \$${num} as a type of your own (oid $oid) over $over, not as interval: write \$${num}::interval"
+    }
+    return "the server took the interval for \$${num} as ${typeNameOf(oid)}, not as interval: write \$${num}::interval"
+  }
   if (check == 4u8) {
+    if (oid >= 16384u64 && base != 0u64) {
+      val over = if (base == 25u64) { "text or an enum" } else { typeNameOf(base) }
+      return "the server took the list for \$${num} as a type of your own (oid $oid) over $over, which is no array: use it as = ANY(\$${num}) (stored in such a column it would be the text of the list)"
+    }
     return "the server took the list for \$${num} as $found, which is not an array: use it as = ANY(\$${num}) or write \$${num}::text[] (stored in a text column it would be the text of the list)"
   }
   if (check == 6u8) {

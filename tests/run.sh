@@ -46,6 +46,8 @@
 #   typesuuid    the uuid as a value (PgUuid): the server as the oracle both ways, NULL, every other getter, every way a row is read, widths 0 to 20 and NULL against a scripted server
 #   typesarr     lists of one dimension (int8Array, textArray, uuidArray and OrNull; the parameters): the server as the oracle both ways, NULL, quoting, 100,000 ids, the cache, malformed values
 #   typestime    date, timestamp, timestamptz and DateTime both ways: the server as the oracle for the numbers, four TimeZone and DateStyle settings, every day of a window (--full: of the whole range)
+#   typeslearn   learnTypes(): the catalogue read once; text() and the list getters for an enum, citext, a domain over text; a list refused for a learned scalar place; the failure texts by what a type is over
+#   typesti      time and interval as values (PgTime, PgInterval): the server as the oracle both ways in a New York session and each IntervalStyle, the places, the edges, the infinities, a scripted server
 #   typesnum     numeric as a value (PgNumeric): the server as the oracle both ways, units() and pgNumeric(), every malformed form against the scripted server
 #   Every suite that counts cases fails when it saw fewer lines of the expected form than it should (`need`).
 #   model        random calls against a model of the state table and of the data, 4 seeds;
@@ -122,7 +124,7 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -304,6 +306,14 @@ suite_typestime() {
   need "$OUT/typestime.log" '^   typestime: 1 checks, 0 wrong' 1 "typestime (the days)"
 }
 
+suite_typeslearn() {
+  step "typeslearn: learnTypes(): an enum, citext, a domain over text and the lists of them are read as text after it, refused with the way out before it; the places for a list; the failure texts by what a type is over; a type dropped and made again; a role that may not read the catalogue; never run in secret"
+  PGPORT=5557 tests/pg.sh tests/typeslearn.sh > "$OUT/typeslearn.log" 2>&1 || { showred "$OUT/typeslearn.log" 40; fail "tests/typeslearn"; }
+  grep "typeslearn:\|learnTypes:" "$OUT/typeslearn.log"
+  need "$OUT/typeslearn.log" '^   typeslearn: [0-9]+ checks, 0 wrong' 2 "typeslearn (the server and the scripted server)"
+  need "$OUT/typeslearn.log" '^   learnTypes: the query of the catalogue is in one place' 1 "typeslearn (never in secret)"
+}
+
 suite_typesnum() {
   step "typesnum: numeric as a value (PgNumeric): the server as the oracle both ways (3,000 values over ten kinds of computation, units() at four scales, the ends of I64, pgNumeric() written and divided by the server), every malformed form against the scripted server"
   build typesnum
@@ -311,6 +321,14 @@ suite_typesnum() {
   grep "typesnum:" "$OUT/typesnum.log"
   need "$OUT/typesnum.log" '^   typesnum: 7 checks, 0 wrong' 1 "typesnum (the server)"
   need "$OUT/typesnum.log" '^   typesnum: [0-9]+ checks, 0 wrong' 2 "typesnum (the scripted server)"
+}
+
+suite_typesti() {
+  step "typesti: time and interval as values: the server as the oracle both ways in a session in New York and in each IntervalStyle, the places of a value, the edges and the infinities, widths against the scripted server"
+  build typesti
+  PGPORT=5560 tests/pg.sh tests/typesti.sh "$OUT/typesti/typesti" > "$OUT/typesti.log" 2>&1 || { showred "$OUT/typesti.log" 40; fail "tests/typesti"; }
+  grep "typesti:" "$OUT/typesti.log"
+  need "$OUT/typesti.log" '^   typesti: [0-9]+ checks, 0 wrong' 2 "typesti (the server, the scripted server)"
 }
 
 suite_typesuuid() {
@@ -1038,7 +1056,7 @@ suite_bench() {
 
 run_suite() {
   case $1 in
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

@@ -611,7 +611,7 @@ fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U6
       var good = !(pts.len == 0u64 && tn > 0u64)
       for (j in 0u64 until tn) {
         if (this.ser.q.checks[ta + j] != CK_NONE && (j + 1u64) * 4u64 <= pts.len) {
-          if (!checkFits(
+          if (!this.checkOk(
             this.ser.q.checks[ta + j],
             pts.loadBe32(j * 4u64).toU64()
           )) { good = false }
