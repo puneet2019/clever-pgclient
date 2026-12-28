@@ -69,7 +69,7 @@ cases() {
 one() { (cd "$OUT/$1" && "$C" sim src/sim.clvr --entry run --seeds "$2" --expect 0 "$3" "$4" "$5" 2>&1); }
 
 ways="0:0 300:0 2500:0 0:1 1200:1 0:2 600:2"
-events=20
+events=29
 sim() {
   pkg sim tests/book/sim.clvr
   local w s log n=0 mask=0 v pids=() i=0
@@ -88,7 +88,7 @@ sim() {
   done
   if [[ $n == "$i" ]]; then echo "   book sim: $((n * SEEDS)) schedules in $n ways, all of them right"; else echo "   WRONG: book sim: $n of $i ways are right"; fi
   for w in $ways; do
-    for s in 1 2 3 4 5 6; do
+    for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
       v=$(cd "$OUT/sim" && "$C" run src/sim.clvr seen "$s" "${w%%:*}" "${w##*:}" --seed "$s" 2>&1 | tail -1)
       [[ $v =~ ^[0-9]+$ ]] && mask=$((mask | v))
     done
@@ -197,6 +197,10 @@ plants() {
   printf '[package]\nname = "pgclient"\n' > "$OUT/laws/clever.toml"
   while IFS='|' read -r name file change; do
     [[ -z $name || $name == \#* ]] && continue
+    # PLANTS: only the ones whose name this pattern fits; PART="I N": the I-th of N parts
+    [[ -n ${PLANTS:-} && ! $name =~ $PLANTS ]] && continue
+    seen=$((${seen:-0} + 1))
+    [[ -n ${PART:-} && $((seen % ${PART#* } + 1)) != "${PART% *}" ]] && continue
     all=$((all + 1))
     pkg plant tests/book/sim.clvr
     cp "$OUT/plant/src/$file" "$OUT/plant.before"
@@ -217,6 +221,7 @@ plants() {
     fi
   done < tests/book/plants.txt
   echo "   book plants: $red of $all red"
+  [[ $all -gt 0 && $red == "$all" ]] || bad=1
 }
 
 for w in $what; do

@@ -14,8 +14,8 @@ internal const SLOTS: U64 = 64u64
 internal const LINE_MOST: U64 = 256u64
 internal const BLOCKS_MOST: U64 = 128u64
 // places to wait: the line, and one more for each connection, for who comes back to the line
-// because the connection he was handed was dead
-internal const SEATS: U64 = 320u64
+// because the connection he was handed was dead, and one for tend()
+internal const SEATS: U64 = 321u64
 internal const NOSEAT: U64 = 0xFFFFu64
 // logins under way at the same time
 internal const OPENERS: U64 = 2u64
@@ -23,6 +23,15 @@ internal const OPENERS: U64 = 2u64
 internal const REFUSED_NS: U64 = 1000000000u64
 // a waiter without a bell looks again after this time
 internal const NO_BELL_NS: U64 = 5000000u64
+// a connection whose server was not heard for this long is asked before it is lent
+internal const ASK_AFTER_NS: U64 = 1000000000u64
+// how long the server may take to answer that
+internal const ASK_NS: U64 = 1000000000u64
+internal const TEND_LEAST: U64 = 2000000u64
+// tend() asks what was not heard for so many times longer: 30 s
+internal const TEND_TIMES: U64 = 30u64
+// no end: the moment that never comes, and the life without an age
+internal const NEVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 // ---- the answers -----------------------------------------------------------------------------
 
@@ -50,11 +59,28 @@ internal const G_GONE: U64 = 4u64     // given back before: nothing was changed
 internal const G_COPY: U64 = 5u64     // another copy of it is in use: nothing was changed
 internal const G_UNRUNG: U64 = 6u64   // the last answer named a bell that was not rung: nothing was done
 
+internal const G_OLD: U64 = 7u64      // it is his, and too old to rest: he closes it
+
+// what is to be done with a connection that rested, before it is lent
+internal const K_LEND: U64 = 0u64     // nothing
+internal const K_ASK: U64 = 1u64      // the server is asked whether it is there
+internal const K_OLD: U64 = 2u64      // it is closed: its age is over
+internal const K_TEND: U64 = 3u64     // as K_ASK, by tend(): all of his time is for the answer (never an answer of the book)
+
+// why a connection was closed
+internal const C_OLD: U64 = 0u64      // its age was over
+internal const C_DEAD: U64 = 1u64     // the server had ended it, or refused the reset
+internal const C_SILENT: U64 = 2u64   // no answer to the reset or to the question
+internal const C_LEFT: U64 = 3u64     // it came back closed, or not at rest
+internal const C_SHUT: U64 = 4u64     // the pool was shut
+internal const REASONS: U64 = 5u64
+
 // how a login ended
 internal const O_WELL: U64 = 0u64     // logged in
 internal const O_AWAY: U64 = 1u64     // no answer, no connection, or an answer that can change
 internal const O_FINAL: U64 = 2u64    // password, role, database, options: trying again is no use
 internal const O_CUT: U64 = 3u64      // the deadline of its take() ended it, not the server
+internal const O_WRONG: U64 = 4u64    // the password was refused: as O_FINAL, if it is still the pool's
 
 // ---- who gets what ---------------------------------------------------------------------------
 
@@ -108,12 +134,68 @@ internal fun openEnd(well: Bool, final: Bool, timeout: Bool, limit: U64, connect
     O_AWAY
   }
 
+// A refused password says something only when no other was set since: used, now: their counts.
+internal fun wrongEnd(how: U64, used: U64, now: U64): U64 =
+  if (how != O_WRONG) { how } else if (used < now) { O_WRONG } else { O_FINAL }
+
 // The pause after the login that failed as the n-th in a row (n from 0): 33 to 67 ms, twice as
 // long each time, 1.1 to 2.1 s at the most. dice: any number, so that many programs do not
 // come back at the same moment.
 internal fun pauseAfter(n: U64, dice: U64): U64 {
   val half = 33554432u64 << (if (n > 5u64) { 5u32 } else { n.truncU32() })
   half + (dice & (half - 1u64))
+}
+
+// ---- age and rest ----------------------------------------------------------------------------
+
+// one less than the largest power of two that is not above x; 0 for 0
+internal fun maskBelow(x: U64): U64 {
+  val a = x | (x >> 1u32)
+  val b = a | (a >> 2u32)
+  val c = b | (b >> 4u32)
+  val d = c | (c >> 8u32)
+  val e = d | (d >> 16u32)
+  (e | (e >> 32u32)) >> 1u32
+}
+
+// When a connection made at `born` is too old: somewhere in the last eighth of its life, so that those made
+// together do not end together. dice: any number.
+internal fun lifeEnd(born: U64, life: U64, dice: U64): U64 =
+  if (life == NEVER || born > NEVER - life) { NEVER } else { born + life - (dice & maskBelow(life >> 3u32)) }
+
+// What is to be done with one that rests. dies: lifeEnd; heard: the last moment at which the server is known
+// to have answered; after: how long that may be ago.
+internal fun restRule(now: U64, dies: U64, heard: U64, after: U64): U64 =
+  if (now >= dies) { K_OLD } else if (now > heard && now - heard >= after) { K_ASK } else { K_LEND }
+
+// how long a taker waits for the answer: a second, and half of his time at the most, so that a login fits in
+internal fun askLimit(now: U64, dl: U64): U64 =
+  if (dl <= now) { 0u64 } else if ((dl - now) / 2u64 < ASK_NS) { (dl - now) / 2u64 } else { ASK_NS }
+
+// How long tend() keeps one from those who take, at the most: half of wait(), and a second. Never under 2 ms: an
+// answer that has no time to come would be a silence.
+internal fun tendLimit(waits: U64): U64 =
+  if (waits / 2u64 > ASK_NS) { ASK_NS } else if (waits / 2u64 < TEND_LEAST) { TEND_LEAST } else { waits / 2u64 }
+
+// The time for the answer to the question: none, when nobody asks.
+internal fun askTime(what: U64, now: U64, dl: U64): U64 =
+  if (what == K_ASK) { askLimit(
+    now,
+    dl
+  ) } else if (what == K_TEND && dl > now) { dl - now } else { 0u64 }
+
+// Who met a connection whose server is silent logs in, when he may, and does not try the next that rests:
+// they lie behind the same silence. idle: how many rest, as he is told.
+internal fun idleFor(idle: U64, silent: Bool, open: Bool): U64 =
+  if (silent && open) { 0u64 } else { idle }
+
+internal fun tendAfter(after: U64): U64 =
+  if (after > NEVER / TEND_TIMES) { NEVER } else { after * TEND_TIMES }
+
+// when tend() has to look at one that rests: its age is over, or the server was not heard for so long
+internal fun tendAt(dies: U64, heard: U64, after: U64): U64 {
+  val t = if (heard > NEVER - after) { NEVER } else { heard + after }
+  if (dies < t) { dies } else { t }
 }
 
 // ---- giving back -----------------------------------------------------------------------------

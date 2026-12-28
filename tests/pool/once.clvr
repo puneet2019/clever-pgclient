@@ -1,0 +1,215 @@
+package pgclient
+
+// Nothing of a user's is sent twice, and what a call says of itself is true (tests/pool.sh once): tasks that
+// insert numbers, each number in one call, while the connections of the pool grow old, are asked, looked after
+// by tend(), go silent behind a proxy and are cut (tests/pool/gap.pl). At the end each call is compared with
+// the rows that the server has: one that went well has stored its number once, one that says that it cannot have
+// run has stored nothing, nothing is stored twice, and what may be tried again is not there.
+// Arguments: PORT(of the proxy) CONTROL SERVER HOLD(0 suspended, 1 blocking) SEED MS LIFE(ms, 0 never)
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun gap(net: &mut Net, control: U64, word: &Bytes): U64 {
+  val h = net.connectTimeout(b"127.0.0.1", control, 5000u64)
+  if (h == 0u64) { return 999999u64 }
+  net.send(h, word)
+  var b: Array<U8, 32> = [0; 32]
+  val n = net.recv(h, b)
+  net.close(h)
+  if (n == 0u64 || n > 32u64) { return 999998u64 }
+  num64(b.sub(0u64, n))
+}
+
+// a pause of the program. In the blocking form it holds its thread as every call does: through C a task that sleeps with a
+// connection in its hands may not be woken while the others hold the threads (README, "In tasks")
+suspend fun pause(net: &mut Net, clock: &mut Clock, ms: U64, hold: Bool) {
+  if (!hold) {
+    clock.sleepMs(ms)
+    return
+  }
+  if (ms == 0u64) { return }
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+const TASKS: U64 = 12u64
+const EACH: U64 = 4096u64
+// what a call said, by its number: 0 it was not made; 1 well; 2 failed, may have run; 3 failed, cannot have run;
+// 4 failed, and to be tried again
+data Said1(val of: Buf<Atomic<U64>>)
+
+suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool, end: U64, seed: U64,
+  said: &Said1) {
+  var net = net0
+  var clock = clock0
+  var x = seed * 7919u64 + me * 104729u64 + 13u64
+  for (i in 0u64 until EACH) {
+    if (clock.now() >= end) { break }
+    x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+    val k = (x >> 8u32) % 5u64
+    val n = me * EACH + i
+    val p = params().int8(n.truncI64())
+    val ins = b"INSERT INTO once VALUES ($1)"
+    var e = noError()
+    if (k <= 1u64) {
+      var a: Pg =
+        if (hold) { pool.exec(net, clock, ins, p) } else { pool.execAsync(net, clock, ins, p) }
+      e = a.err()
+    } else if (k == 2u64) {
+      val r = b"INSERT INTO once VALUES ($1) RETURNING id"
+      var a: Pg = if (hold) { pool.one(net, clock, r, p) } else { pool.oneAsync(net, clock, r, p) }
+      e = a.err()
+      if (!e.failed() && a.int8(0u64) != n.truncI64()) { e = failed(
+        Fail.State,
+        "another one's row",
+        false
+      ) }
+    } else if (k == 3u64 && hold) {
+      e = pool.transaction(net, clock) { db, n2, c2 -> db.exec(n2, c2, ins, p) }
+    } else {
+      // taken, used and given back by hand; sometimes with a pause before the statement
+      var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+      if (x % 7u64 == 0u64) { pause(net, clock, 20u64, hold) }
+      if (hold) { a.exec(net, clock, ins, p) } else { a.execAsync(net, clock, ins, p) }
+      e = a.err()
+      pool.give(net, clock, a)
+    }
+    said.of[n].store(
+      if (!e.failed()) { 1u64 } else if (e.isRetryable()) { 4u64 } else if (e.mayHaveRun) { 2u64 } else { 3u64 }
+    )
+    // pauses, so that some connections rest when the silence comes
+    pause(net, clock, (x >> 4u32) % 40u64, hold)
+  }
+}
+suspend fun tender(pool: &PgPool, net0: Net, clock0: Clock, hold: Bool) {
+  var net = net0
+  var clock = clock0
+  if (hold) { pool.tend(net, clock) } else { pool.tendAsync(net, clock) }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num64(args.bytes(0u64))
+  val control = num64(args.bytes(1u64))
+  val server = num64(args.bytes(2u64))
+  val hold = num64(args.bytes(3u64)) == 1u64
+  val seed = num64(args.bytes(4u64))
+  val ms = num64(args.bytes(5u64))
+  val life = num64(args.bytes(6u64))
+  val plain = pgOptions(b"127.0.0.1", b"postgres").database(b"shop").plaintext().trust()
+  var watch: Pg = pgConnectAsync(net, rng, clock, plain.share().port(server), b"")
+  watch.execAsync(net, clock, b"CREATE TABLE IF NOT EXISTS once (id int8)", params())
+  watch.execAsync(net, clock, b"TRUNCATE once", params())
+  val o =
+    plain.share().port(port).set(b"application_name", b"once").timeout(300u64).cancelGrace(100u64)
+  val c0 = gap(net, control, b"count")
+  val pool: PgPool = pgPool(
+    net,
+    rng,
+    askedAfter(
+      poolOptions(o).max(10u64).wait(5000u64).life(if (life == 0u64) { NO_LIMIT } else { life }),
+      5000000u64
+    ),
+    b""
+  )
+  var said = Said1(Buf<Atomic<U64>>())
+  for (i in 0u64 until TASKS * EACH) { said.of.push(Atomic<U64>(0u64)) }
+  val end = clock.now() + ms * 1000000u64
+  var x = seed * 31u64 + 7u64
+  scope {
+    for (i in 0u64 until TASKS + 1u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      if (i == TASKS) { spawn { tender(pool, n1, c1, hold) } } else { spawn { worker(
+        pool,
+        n1,
+        c1,
+        i,
+        hold,
+        end,
+        seed,
+        said
+      ) } }
+    }
+    for (i in 0u64 until 100000u64) {
+      if (clock.now() >= end) { break }
+      x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+      pause(net, clock, 40u64 + (x >> 8u32) % 160u64, hold)
+      val cut = (x >> 16u32) % 3u64 == 0u64
+      gap(net, control, if (cut) { b"cut" } else { b"silent" })
+      // a question has a second: some silences last longer
+      if (!cut && (x >> 20u32) % 2u64 == 0u64) { pause(net, clock, 1300u64, hold) }
+    }
+    // the tasks come to their end; tend() goes on until the pool is shut
+    pause(net, clock, 1500u64, hold)
+    if (hold) { pool.shut(net, clock, 20000u64) } else { pool.shutAsync(net, clock, 20000u64) }
+  }
+  // behind a silence the server may still be at work: it is over when nobody is there any more
+  gap(net, control, b"cut")
+  var left = 9i64
+  for (i in 0u64 until 400u64) {
+    if (watch.oneAsync(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'once'",
+      params()
+    )) { left = watch.int8(0u64) }
+    if (left == 0i64) { break }
+    clock.sleepMs(50u64)
+  }
+  var rows = Buf<U64>()
+  for (i in 0u64 until TASKS * EACH) { rows.push(0u64) }
+  var alien = 0u64
+  watch.queryAsync(net, clock, b"SELECT id FROM once", params())
+  for (i in 0u64 until 1000000u64) {
+    if (!watch.nextAsync(net, clock)) { break }
+    val n = watch.int8(0u64).truncU64()
+    if (n < TASKS * EACH) { rows[n] = rows[n] + 1u64 } else { alien = alien + 1u64 }
+  }
+  val whole = watch.ok()
+  var well = 0u64
+  var maybe = 0u64
+  var maybeThere = 0u64
+  var never = 0u64
+  var again = 0u64
+  var bad = 0u64
+  for (n in 0u64 until TASKS * EACH) {
+    val s = said.of[n].load()
+    val r = rows[n]
+    var wrong = r > 1u64
+    if (s == 0u64 && r != 0u64) { wrong = true }
+    if (s == 1u64) { well = well + 1u64; if (r != 1u64) { wrong = true } }
+    if (s == 2u64) { maybe = maybe + 1u64; maybeThere = maybeThere + r }
+    if (s == 3u64) { never = never + 1u64; if (r != 0u64) { wrong = true } }
+    if (s == 4u64) { again = again + 1u64; if (r != 0u64) { wrong = true } }
+    if (wrong) {
+      bad = bad + 1u64
+      if (bad < 6u64) { out.println("BAD number $n said $s and is there $r times") }
+    }
+  }
+  val f = pool.figures(clock)
+  // a cancel request has a connection of its own
+  val conns = gap(net, control, b"count") - c0 - gap(net, control, b"cancels")
+  // one that the proxy cut before it said what it is: a cancel request, or a login that failed
+  val mute = gap(net, control, b"mute")
+  val adds = f.open + f.opening + f.waiting == 0u64 &&
+    f.logins == f.tooOld + f.dead + f.silent + f.left + f.byShut &&
+    conns >= f.logins + f.failedLogins &&
+    conns - f.logins - f.failedLogins <= mute
+  // (that something was silent, dead, too old or lost is asked of all runs together, by tests/pool.sh)
+  val seen = well > 100u64
+  val ok = bad == 0u64 && alien == 0u64 && whole && left == 0i64 && adds && seen
+  out.println("pool once: $well calls went well, $maybe may have run ($maybeThere are there), $never cannot, $again to be tried again, $bad wrong; logins ${f.logins}, failed ${f.failedLogins}, too old ${f.tooOld}, dead ${f.dead}, silent ${f.silent}, left ${f.left}, by shut ${f.byShut}, connections $conns ($mute without a word), sessions left $left: ${if (ok) { 1u64 } else { 0u64 }}")
+  watch.close(net)
+  if (ok) { 0u8 } else { 1u8 }
+}

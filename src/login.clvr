@@ -14,7 +14,8 @@ import sasl.{sasl_scram_init, sasl_scram_start, sasl_scram_server_first, sasl_sc
 // compiler erases the stack below it when it returns. The server's SCRAM signature is verified before the
 // server's AuthenticationOk counts (pgwire enforces that one comes after the other). Nothing here
 // puts the password in a message of ours. The SCRAM iteration count is judged before the long
-// calculation starts, against the options and the time that is left: nothing interrupts it.
+// calculation starts, against the options (`Connect` when it lies outside) and the time that is left (`Timeout` when
+// that is too short): nothing interrupts it.
 
 // The connection of pgConnect and of a pool: the socket, and the login, with 24 random bytes and one time limit for the
 // look-up of the name, the connection and the login (a pool gives what the caller of take() has left).
@@ -173,7 +174,14 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
           )
           return false
         }
-        if (!iterOk(iters, least, most, leftMs)) {
+        val taken = iterRule(iters, least, most, leftMs)
+        if (taken == ITER_LATE) {
+          val need = iterMs(iters)
+          refuse(core, net, Fail.Timeout,
+            "the time is too short for the login: the server asks for $iters SCRAM iterations, which can take $need ms, and $leftMs ms are left")
+          return false
+        }
+        if (taken != ITER_TAKEN) {
           refuse(core, net, Fail.Connect,
             "the server asks for $iters SCRAM iterations: not taken (between $least and $most, and few enough for the time left)")
           return false
@@ -417,7 +425,14 @@ private suspend fun stepsAsync(core: &mut Core, net: &mut Net, clock: &mut Clock
           )
           return false
         }
-        if (!iterOk(iters, least, most, leftMs)) {
+        val taken = iterRule(iters, least, most, leftMs)
+        if (taken == ITER_LATE) {
+          val need = iterMs(iters)
+          refuse(core, net, Fail.Timeout,
+            "the time is too short for the login: the server asks for $iters SCRAM iterations, which can take $need ms, and $leftMs ms are left")
+          return false
+        }
+        if (taken != ITER_TAKEN) {
           refuse(core, net, Fail.Connect,
             "the server asks for $iters SCRAM iterations: not taken (between $least and $most, and few enough for the time left)")
           return false

@@ -1,0 +1,15 @@
+
+// put behind src/pool.clvr by tests/pool.sh, for tests/pool/tend.clvr: the steps of setPassword(), each alone, and a login that
+// got no answer at another time
+fun stepVault(p: &PgPool, password: &Bytes): U64 = p.vault.renew(password)
+fun stepLast(p: &PgPool, count: U64) { p.last.anew(count) }
+fun stepBook(p: &PgPool, net: &mut Net, clock: &mut Clock, count: U64) {
+  var to: Array<U64, 6> = [0; 6]
+  p.book.anew(count, clock.now(), to)
+  poolRing(p, net, to)
+}
+fun stepAway(p: &PgPool, at: U64) {
+  var to: Array<U64, 6> = [0; 6]
+  p.book.ask(at, at + 1u64, false, to)
+  p.book.opened(to[TO_SLOT], to[TO_TICKET], O_AWAY, 0u64, at, at + 1u64, false, 0u64, to)
+}

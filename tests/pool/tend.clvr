@@ -1,0 +1,1272 @@
+package pgclient
+
+// What happens beside the callers of a pool: tend(), shut() from two tasks and during everything, a password
+// that changes while a login is under way. Between the pool and the real server stands a proxy that can hold
+// what the server says, and that can go silent (tests/pool/gap.pl). Suspended, or each task with a thread of
+// its own. Where something is waited for it has 20 s, and a wrong pool never comes there; nothing is judged by
+// how fast it was. Arguments: PORT(of the proxy) CONTROL SERVER HOLD(0 suspended, 1 blocking)
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len < w.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+fun lowest(net: &mut Net): U64 {
+  val p = net.poller()
+  val r = p & 0x3F_FFFFu64
+  net.close(p)
+  r
+}
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool tend: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool tend: $what: WRONG ($why)")
+  }
+}
+
+// a word for the proxy; the answer: how many connections it has seen
+fun gap(net: &mut Net, control: U64, word: &Bytes): U64 {
+  val h = net.connectTimeout(b"127.0.0.1", control, 5000u64)
+  if (h == 0u64) { return 999999u64 }
+  net.send(h, word)
+  var b: Array<U8, 32> = [0; 32]
+  val n = net.recv(h, b)
+  net.close(h)
+  if (n == 0u64 || n > 32u64) { return 999998u64 }
+  num64(b.sub(0u64, n))
+}
+
+// what one task did: 0 not yet, 1 it has a connection, else its failure
+data One(
+  val done: Atomic<U64>,
+  val ok: Atomic<U64>,
+  val state: Atomic<U64>,
+  val refused: Atomic<U64>,
+  val left: Atomic<U64>
+)
+fun oneNew(): One =
+  One(Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64))
+
+suspend fun taker(pool: &PgPool, net0: Net, clock0: Clock, hold: Bool, o: &One) {
+  var net = net0
+  var clock = clock0
+  var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+  val ok = if (hold) { a.exec(net, clock, b"SELECT 1", params()) } else { a.execAsync(
+    net,
+    clock,
+    b"SELECT 1",
+    params()
+  ) }
+  val e = a.err()
+  if (ok) { o.ok.fetchAdd(1u64) }
+  if (e.kind == Fail.State && has(e.message, b"the pool is shut")) { o.state.fetchAdd(1u64) }
+  if (e.sqlstate == "28P01") { o.refused.fetchAdd(1u64) }
+  pool.give(net, clock, a)
+  o.done.fetchAdd(1u64)
+}
+suspend fun tender(pool: &PgPool, net0: Net, clock0: Clock, hold: Bool, o: &One) {
+  var net = net0
+  var clock = clock0
+  if (hold) { pool.tend(net, clock) } else { pool.tendAsync(net, clock) }
+  o.done.fetchAdd(1u64)
+}
+suspend fun shutter(pool: &PgPool, net0: Net, clock0: Clock, hold: Bool, ms: U64, o: &One) {
+  var net = net0
+  var clock = clock0
+  val n = if (hold) { pool.shut(net, clock, ms) } else { pool.shutAsync(net, clock, ms) }
+  o.left.fetchAdd(n)
+  o.done.fetchAdd(1u64)
+}
+
+// everything that a case needs
+data W(val port: U64, val control: U64, val server: U64, val hold: Bool)
+fun W.options(&this): PgOptions = pgOptions(
+  b"127.0.0.1",
+  b"postgres"
+).port(this.port).database(b"shop").plaintext().trust().set(b"application_name", b"tend")
+
+// waits until the figure has the value, 20 s; the value at the end
+suspend fun comes(pool: &PgPool, net: &mut Net, clock: &mut Clock, which: U64, value: U64): Bool {
+  var f: Array<U64, 15> = [0; 15]
+  for (i in 0u64 until 4000u64) {
+    poolFigures(pool, clock.now(), f)
+    if (f[which] == value) { return true }
+    clock.sleepMs(5u64)
+  }
+  false
+}
+suspend fun done(o: &One, clock: &mut Clock, n: U64): Bool {
+  for (i in 0u64 until 4000u64) {
+    if (o.done.load() >= n) { return true }
+    clock.sleepMs(5u64)
+  }
+  false
+}
+// n connections that rest
+suspend fun rest(pool: &PgPool, net: &mut Net, clock: &mut Clock, n: U64): U64 {
+  var held = Buf<Pg>()
+  var pids = 0u64
+  for (i in 0u64 until n) {
+    var a: Pg = pool.takeAsync(net, clock)
+    a.execAsync(net, clock, b"SELECT 1", params())
+    pids = pids * 31u64 + pgProcess(a)
+    held.push(a)
+  }
+  for (i in 0u64 until n) {
+    val a: Pg = held[i].share()
+    pool.give(net, clock, a)
+  }
+  pids
+}
+suspend fun sessions(db: &mut Pg, net: &mut Net, clock: &mut Clock, n: U64): U64 {
+  var x = 999u64
+  for (i in 0u64 until 400u64) {
+    if (db.oneAsync(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'tend'",
+      params()
+    )) { x = db.int8(0u64).truncU64() }
+    if (x == n) { break }
+    clock.sleepMs(50u64)
+  }
+  x
+}
+// at the end of a case: what was opened is closed, and the proxy has seen as many connections as there were logins
+fun square(f: &PgPoolFigures, conns: U64): Bool =
+  f.open == 0u64 && f.opening == 0u64 && f.waiting == 0u64 &&
+  f.logins == f.tooOld + f.dead + f.silent + f.left + f.byShut && conns == f.logins + f.failedLogins
+fun shown(f: &PgPoolFigures): String =
+  "open ${f.open} rest ${f.resting} out ${f.out} opening ${f.opening} waiting ${f.waiting} logins ${f.logins} failed ${f.failedLogins} old ${f.tooOld} dead ${f.dead} silent ${f.silent} left ${f.left} shut ${f.byShut}"
+
+// ---- tend ------------------------------------------------------------------------------------
+
+suspend fun ages(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  val c0 = gap(net, w.control, b"count")
+  val p: PgPool = pgPool(net, rng, poolOptions(w.options()).max(3u64).life(400u64), b"")
+  rest(p, net, clock, 3u64)
+  clock.sleepMs(900u64)
+  val f1 = p.figures(clock)
+  val s1 = sessions(watch, net, clock, 3u64)
+  t.want(
+    out,
+    "a pool that nobody calls keeps what is too old",
+    f1.open == 3u64 && s1 == 3u64,
+    "$s1 ${shown(f1)}"
+  )
+  val o = oneNew()
+  val o2 = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    val (n2, r2) = r1.split()
+    val (c2, q2) = q1.split()
+    net = r2
+    clock = q2
+    spawn { tender(p, n1, c1, w.hold, o) }
+    val closed = comes(p, net, clock, 9u64 + C_OLD, 3u64)
+    val f2 = p.figures(clock)
+    t.want(out, "tend closes it", closed && f2.open == 0u64, shown(f2))
+    spawn { tender(p, n2, c2, w.hold, o2) }
+    t.want(out, "a second one returns at once", done(o2, clock, 1u64) && o.done.load() == 0u64, "")
+    // what comes later, while it sleeps
+    rest(p, net, clock, 2u64)
+    t.want(out, "and what comes to rest later", comes(p, net, clock, 9u64 + C_OLD, 5u64), "")
+    val left = p.shutAsync(net, clock, 20000u64)
+    t.want(out, "shut ends it", left == 0u64 && done(o, clock, 1u64), "$left")
+  }
+  val f = p.figures(clock)
+  val c1x = gap(net, w.control, b"count") - c0
+  val s = sessions(watch, net, clock, 0u64)
+  t.want(out, "tend: all is accounted for", square(f, c1x) && s == 0u64, "$c1x $s ${shown(f)}")
+}
+
+suspend fun silence(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val c0 = gap(net, w.control, b"count")
+  // 10 ms without a word: who takes asks; 30 times that: tend asks
+  val p: PgPool =
+    pgPool(net, rng, askedAfter(poolOptions(w.options()).max(4u64), 10000000u64), b"")
+  rest(p, net, clock, 3u64)
+  val sent0 = gap(net, w.control, b"sent")
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { tender(p, n1, c1, w.hold, o) }
+    clock.sleepMs(1500u64)
+    val f1 = p.figures(clock)
+    // 3 connections, 1.5 s, a question each 300 ms: some 15 of them. Without a pause there would be thousands
+    val sent = gap(net, w.control, b"sent") - sent0
+    t.want(out, "tend asks each now and then", sent >= 3u64 && sent < 200u64, "$sent")
+    t.want(out, "tend leaves alone what answers", f1.open == 3u64 && f1.logins == 3u64, shown(f1))
+    gap(net, w.control, b"silent")
+    val found = comes(p, net, clock, 9u64 + C_SILENT, 3u64)
+    val f2 = p.figures(clock)
+    t.want(out, "it finds what has gone silent", found && f2.open == 0u64, shown(f2))
+    p.shutAsync(net, clock, 20000u64)
+    t.want(out, "and ends", done(o, clock, 1u64), "")
+  }
+  val f = p.figures(clock)
+  val c1x = gap(net, w.control, b"count") - c0
+  gap(net, w.control, b"cut")
+  t.want(out, "silent: all is accounted for", square(f, c1x), "$c1x ${shown(f)}")
+}
+
+// who takes meets a silence of the real server, and one login makes good for it
+suspend fun met(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool = pgPool(net, rng, poolOptions(w.options()).max(4u64).wait(20000u64), b"")
+  rest(p, net, clock, 3u64)
+  clock.sleepMs(1200u64)
+  gap(net, w.control, b"silent")
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { taker(p, n1, c1, w.hold, o) }
+  }
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "a proxy that has dropped all: the user does not see it",
+    o.ok.load() == 1u64 && f.silent == 1u64 && f.logins == 4u64,
+    "${o.ok.load()} ${shown(f)}"
+  )
+  p.shutAsync(net, clock, 1000u64)
+  gap(net, w.control, b"cut")
+}
+
+// ---- shut ------------------------------------------------------------------------------------
+
+suspend fun twoAtOnce(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  val c0 = gap(net, w.control, b"count")
+  val before = lowest(net)
+  val p: PgPool = pgPool(net, rng, poolOptions(w.options()).max(2u64).wait(60000u64), b"")
+  rest(p, net, clock, 2u64)
+  var a: Pg = p.takeAsync(net, clock)
+  var b: Pg = p.takeAsync(net, clock)
+  val waiters = oneNew()
+  val shuts = oneNew()
+  val tends = oneNew()
+  scope {
+    for (i in 0u64 until 2u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { taker(p, n1, c1, w.hold, waiters) }
+    }
+    t.want(out, "two wait", comes(p, net, clock, 3u64, 2u64), "")
+    if (!w.hold) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { tender(p, n1, c1, false, tends) }
+      // it is asleep when the pool is shut
+      clock.sleepMs(500u64)
+    } else { tends.done.store(1u64) }
+    val l0 = p.shutAsync(net, clock, 0u64)
+    t.want(out, "shut does not wait, and says who is out", l0 == 2u64, "$l0")
+    t.want(
+      out,
+      "who waits is told, and tend ends",
+      done(waiters, clock, 2u64) && waiters.state.load() == 2u64 && done(tends, clock, 1u64),
+      "${waiters.done.load()} ${waiters.state.load()} ${tends.done.load()}"
+    )
+    for (i in 0u64 until 2u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { shutter(p, n1, c1, w.hold, 20000u64, shuts) }
+    }
+    clock.sleepMs(200u64)
+    val early = shuts.done.load()
+    a.execAsync(net, clock, b"SELECT 1", params())
+    val ok = a.ok()
+    p.give(net, clock, a)
+    p.give(net, clock, b)
+    t.want(
+      out,
+      "two shut at once wait for those who are out, and both end",
+      early == 0u64 && ok && done(shuts, clock, 2u64) && shuts.left.load() == 0u64,
+      "$early $ok ${shuts.done.load()} ${shuts.left.load()}"
+    )
+  }
+  val l3 = p.shutAsync(net, clock, 1000u64)
+  val after = lowest(net)
+  t.want(
+    out,
+    "once more: nothing is left, no handle and no session",
+    l3 == 0u64 && before == after && sessions(watch, net, clock, 0u64) == 0u64,
+    "$l3 $before $after"
+  )
+  val f = p.figures(clock)
+  val c1x = gap(net, w.control, b"count") - c0
+  t.want(out, "two at once: all is accounted for", square(f, c1x), "$c1x ${shown(f)}")
+}
+
+// shut() while somebody logs in, and while somebody looks at one that rested
+suspend fun during(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg, look: Bool) {
+  var net = net0
+  var clock = clock0
+  val what = if (look) { "a look" } else { "a login" }
+  val c0 = gap(net, w.control, b"count")
+  val before = lowest(net)
+  val p: PgPool =
+    pgPool(net, rng, askedAfter(poolOptions(w.options()).max(1u64).wait(20000u64), 1u64), b"")
+  if (look) { rest(p, net, clock, 1u64) }
+  gap(net, w.control, b"hold")
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { taker(p, n1, c1, w.hold, o) }
+    val under = comes(p, net, clock, if (look) { 2u64 } else { 6u64 }, 1u64)
+    val l0 = p.shutAsync(net, clock, 0u64)
+    t.want(out, "shut during $what: it is still under way", under && l0 == 1u64, "$under $l0")
+    // the look ends by its own bound, the login when the server's words come
+    if (!look) { gap(net, w.control, b"pass") }
+    val l1 = p.shutAsync(net, clock, 20000u64)
+    t.want(out, "shut during $what: it waits for its end", l1 == 0u64, "$l1")
+    t.want(
+      out,
+      "shut during $what: the taker is told",
+      done(o, clock, 1u64) && o.state.load() == 1u64,
+      "${o.done.load()} ${o.ok.load()} ${o.state.load()}"
+    )
+  }
+  gap(net, w.control, b"pass")
+  // the look's connection was closed without a word
+  if (look) { gap(net, w.control, b"cut") }
+  val s = sessions(watch, net, clock, 0u64)
+  val after = lowest(net)
+  val f = p.figures(clock)
+  val c1x = gap(net, w.control, b"count") - c0
+  t.want(
+    out,
+    "shut during $what: nothing is left",
+    s == 0u64 && before == after && square(f, c1x),
+    "$s $before $after $c1x ${shown(f)}"
+  )
+}
+
+// ---- another password while a login is under way ---------------------------------------------
+
+suspend fun renewed(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  val c0 = gap(net, w.control, b"count")
+  val o1 = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).port(w.port).database(b"shop").plaintext().scram().set(b"application_name", b"tend")
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o1).max(3u64).wait(20000u64), b"correct horse")
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  gap(net, w.control, b"hold")
+  val o = oneNew()
+  scope {
+    for (i in 0u64 until 2u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { taker(p, n1, c1, w.hold, o) }
+    }
+    val under = comes(p, net, clock, 6u64, 2u64)
+    // both have taken the old password from the vault when the proxy has seen their connections
+    var seen = 0u64
+    for (i in 0u64 until 4000u64) {
+      seen = gap(net, w.control, b"count") - c0
+      if (seen == 2u64) { break }
+      clock.sleepMs(5u64)
+    }
+    val e = p.setPassword(net, clock, b"battery staple")
+    gap(net, w.control, b"pass")
+    t.want(
+      out,
+      "two logins are held, and the password changes",
+      under && seen == 2u64 && !e.failed(),
+      "$under $seen ${e.describe()}"
+    )
+  }
+  t.want(
+    out,
+    "both go on with the new one",
+    o.ok.load() == 2u64 && o.refused.load() == 0u64,
+    "${o.ok.load()} ${o.refused.load()}"
+  )
+  val f = p.figures(clock)
+  // the second of them can take the connection that the first one has given back
+  t.want(
+    out,
+    "the refusals are counted, and nothing else",
+    f.failedLogins == 2u64 && f.logins >= 1u64 && f.logins <= 2u64,
+    shown(f)
+  )
+  // the pool has no pause and no refusal to tell of: one more login, at once
+  var a: Pg = p.takeAsync(net, clock)
+  var b: Pg = p.takeAsync(net, clock)
+  var c: Pg = p.takeAsync(net, clock)
+  val e = c.err()
+  t.want(out, "nobody is told of the old one's refusal", a.ok() && b.ok() && c.ok(), e.describe())
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.give(net, clock, c)
+  p.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+  val f2 = p.figures(clock)
+  val c1x = gap(net, w.control, b"count") - c0
+  t.want(out, "password: all is accounted for", square(f2, c1x), "$c1x ${shown(f2)}")
+}
+
+// when the first login is held: another password; then that login hears its refusal, and the second one hears nothing
+suspend fun changer(q: &PgPool, net0: Net, clock0: Clock, w: &W, c0: U64, o: &One) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until 700u64) {
+    if (gap(net, w.control, b"count") - c0 == 1u64) { break }
+    clock.sleepMs(5u64)
+  }
+  q.setPassword(net, clock, b"battery staple")
+  gap(net, w.control, b"old")
+  if (comes(q, net, clock, 8u64, 1u64)) { o.ok.fetchAdd(1u64) }
+}
+
+// a password while somebody waits for the end of the pause; and a refusal of the old one, whose taker then runs out of time
+suspend fun paused(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  val before = lowest(net)
+  val o1 = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).port(w.port).database(b"shop").plaintext().scram().set(b"application_name", b"tend")
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o1.share()).max(2u64).wait(20000u64), b"correct horse")
+  var a: Pg = p.takeAsync(net, clock)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  var b: Pg = p.takeAsync(net, clock)
+  val e0 = b.err()
+  p.give(net, clock, b)
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { taker(p, n1, c1, w.hold, o) }
+    val waits = comes(p, net, clock, 3u64, 1u64)
+    val e = p.setPassword(net, clock, b"battery staple")
+    t.want(
+      out,
+      "somebody waits in the pause after a refusal",
+      e0.sqlstate == "28P01" && waits && !e.failed(),
+      "${e0.describe()} $waits"
+    )
+  }
+  t.want(out, "the new password calls him", o.ok.load() == 1u64, "${o.ok.load()}")
+  p.give(net, clock, a)
+  val left = p.shutAsync(net, clock, 5000u64)
+  val after = lowest(net)
+  t.want(
+    out,
+    "his bell was rung: every handle is closed",
+    left == 0u64 && before == after,
+    "$left $before $after"
+  )
+
+  // the pool has the old one of two again
+  val q: PgPool =
+    pgPool(net, rng, poolOptions(o1).max(1u64).wait(4000u64), b"correct horse")
+  val c0 = gap(net, w.control, b"count")
+  gap(net, w.control, b"hold")
+  var e2 = noError()
+  val o3 = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    val (n2, r2) = r1.split()
+    val (c2, q2) = q1.split()
+    net = r2
+    clock = q2
+    spawn { changer(q, n2, c2, w, c0, o3) }
+    var n4 = n1
+    var c4 = c1
+    var x: Pg = if (w.hold) { q.take(n4, c4) } else { q.takeAsync(n4, c4) }
+    e2 = x.err()
+    q.give(n4, c4, x)
+  }
+  t.want(
+    out,
+    "his time ends, and he is not told of the old refusal",
+    o3.ok.load() == 1u64 && e2.kind == Fail.Timeout && e2.sqlstate == "" &&
+      !has(e2.message, b"password"),
+    "${o3.ok.load()} ${e2.describe()}"
+  )
+  gap(net, w.control, b"pass")
+  q.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+}
+
+// A login with the old password is held for 3.2 of his 4 s. Meanwhile the password is another one, and a login with that one fails
+// because the database is closed to the role: all pause for a second. Then his refusal comes. No time is left for another
+// login, so he is told at once, and what he is told is why nobody can log in now, not that the old password was wrong
+suspend fun late(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  watch.execAsync(net, clock, b"REVOKE CONNECT ON DATABASE shop FROM PUBLIC, app", params())
+  val o1 = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).port(w.port).database(b"shop").plaintext().scram().set(b"application_name", b"tend")
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o1).max(2u64).wait(4000u64), b"correct horse")
+  val c0 = gap(net, w.control, b"count")
+  gap(net, w.control, b"hold")
+  val t0 = clock.now()
+  val b = oneNew()
+  var e1 = noError()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { closer(p, n1, c1, w, c0, t0, b) }
+    var a: Pg = if (w.hold) { p.take(net, clock) } else { p.takeAsync(net, clock) }
+    e1 = a.err()
+    p.give(net, clock, a)
+  }
+  t.want(
+    out,
+    "the refusal of the old one, and no time left: he is told why nobody logs in now",
+    b.ok.load() == 1u64 && has(e1.message, b"permission denied") && !has(e1.message, b"password"),
+    "${b.ok.load()} ${e1.describe()}"
+  )
+  gap(net, w.control, b"pass")
+  p.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"GRANT CONNECT ON DATABASE shop TO PUBLIC, app", params())
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+}
+suspend fun closer(p: &PgPool, net0: Net, clock0: Clock, w: &W, c0: U64, t0: U64, o: &One) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until 700u64) {
+    if (gap(net, w.control, b"count") - c0 == 1u64) { break }
+    clock.sleepMs(5u64)
+  }
+  p.setPassword(net, clock, b"battery staple")
+  gap(net, w.control, b"new")
+  for (i in 0u64 until 4000u64) {
+    if (clock.now() - t0 >= 3200000000u64) { break }
+    clock.sleepMs(2u64)
+  }
+  var b: Pg = p.takeAsync(net, clock)
+  val e = b.err()
+  p.give(net, clock, b)
+  if (e.sqlstate == "42501") { o.ok.fetchAdd(1u64) }
+  gap(net, w.control, b"old")
+}
+
+// ---- the steps of setPassword(), one at a time ------------------------------------------------
+
+fun app(w: &W): PgOptions = pgOptions(
+  b"127.0.0.1",
+  b"app"
+).port(w.port).database(b"shop").plaintext().scram().set(b"application_name", b"tend")
+
+// takes one, and says whether he was the n-th
+suspend fun nth(pool: &PgPool, net0: Net, clock0: Clock, hold: Bool, n: U64, served: &Atomic<U64>,
+  good: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+  if (a.ok()) { if (served.fetchAdd(1u64) == n) { good.fetchAdd(1u64) } }
+  pool.give(net, clock, a)
+}
+
+// One logs in with the old password, four wait for the only place. The vault has the new one, and setPassword() stands
+// still there: the refusal comes. All are served, in the order in which they came, and one login has failed
+suspend fun halfway(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  val p: PgPool = pgPool(net, rng, poolOptions(app(w)).max(1u64).wait(20000u64), b"correct horse")
+  val c0 = gap(net, w.control, b"count")
+  gap(net, w.control, b"hold")
+  val served = Atomic<U64>(0u64)
+  val good = Atomic<U64>(0u64)
+  var ready = true
+  var n = 0u64
+  scope {
+    for (i in 0u64 until 5u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { nth(p, n1, c1, w.hold, i, served, good) }
+      if (i == 0u64) {
+        // he has taken the old password from the vault when the proxy has seen his connection
+        for (k in 0u64 until 4000u64) {
+          if (gap(net, w.control, b"count") - c0 == 1u64) { break }
+          clock.sleepMs(5u64)
+        }
+      } else if (!comes(p, net, clock, 3u64, i)) { ready = false }
+    }
+    n = stepVault(p, b"battery staple")
+    gap(net, w.control, b"pass")
+  }
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "halfway through setPassword(): the refusal of the old one sends nobody away",
+    ready && n == 1u64 && served.load() == 5u64 && f.failedLogins == 1u64,
+    "$ready ${served.load()} ${shown(f)}"
+  )
+  t.want(
+    out,
+    "halfway: who heard it keeps his place, and so do the others",
+    good.load() == 5u64,
+    "${good.load()} of 5"
+  )
+  stepBook(p, net, clock, n)
+  stepLast(p, n)
+  p.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+}
+
+// The old one is refused after a whole setPassword(), and he goes on: but the server is away for a minute, one connection is out,
+// and he waits until his time is over. What he is told then is not that refusal
+suspend fun waited(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool = pgPool(net, rng, poolOptions(app(w)).max(3u64).wait(4000u64), b"correct horse")
+  var a: Pg = p.takeAsync(net, clock)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  val c0 = gap(net, w.control, b"count")
+  gap(net, w.control, b"hold")
+  var e = noError()
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { slowed(p, n1, c1, w, c0, o) }
+    var b: Pg = if (w.hold) { p.take(net, clock) } else { p.takeAsync(net, clock) }
+    e = b.err()
+    p.give(net, clock, b)
+  }
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "he goes on, waits, and his time ends: he is not told of the old refusal",
+    o.ok.load() == 1u64 && f.failedLogins == 2u64 && e.kind == Fail.Timeout &&
+      !has(e.message, b"password"),
+    "${o.ok.load()} ${shown(f)} ${e.describe()}"
+  )
+  p.give(net, clock, a)
+  p.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+}
+suspend fun slowed(p: &PgPool, net0: Net, clock0: Clock, w: &W, c0: U64, o: &One) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until 700u64) {
+    if (gap(net, w.control, b"count") - c0 == 1u64) { break }
+    clock.sleepMs(5u64)
+  }
+  if (!p.setPassword(net, clock, b"battery staple").failed()) { o.ok.fetchAdd(1u64) }
+  stepAway(p, clock.now() + 60000000000u64)
+  gap(net, w.control, b"pass")
+}
+
+// All pause because the old password was refused, or because the server was away. The vault has the new one, and setPassword()
+// stands still there (last: or after it has erased what is remembered): who asks now logs in, he is not told of the old one
+suspend fun between(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W,
+  watch: &mut Pg, last: Bool, away: Bool) {
+  var net = net0
+  var clock = clock0
+  val what =
+    if (away) { "nobody answered" } else if (last) { "refused, the words erased" } else { "refused" }
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  val p: PgPool = pgPool(net, rng, poolOptions(app(w)).max(1u64).wait(20000u64), b"correct horse")
+  // a login that failed a minute from now: the pause is longer than his wait
+  if (away) { stepAway(p, clock.now() + 60000000000u64) }
+  var a: Pg = p.takeAsync(net, clock)
+  val e = a.err()
+  p.give(net, clock, a)
+  val n = stepVault(p, b"battery staple")
+  if (last) { stepLast(p, n) }
+  val o = oneNew()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { taker(p, n1, c1, w.hold, o) }
+  }
+  t.want(
+    out,
+    "$what, and then half of setPassword(): who asks is served",
+    n == 1u64 && e.failed() && o.ok.load() == 1u64,
+    "$n ${o.ok.load()} ${e.describe()}"
+  )
+  if (away) {
+    // nobody had said anything
+    t.want(
+      out,
+      "no words are left: a sentence of its own",
+      e.kind == Fail.Connect && has(e.message, b"another password at this moment"),
+      e.describe()
+    )
+  }
+  stepBook(p, net, clock, n)
+  stepLast(p, n)
+  p.shutAsync(net, clock, 5000u64)
+  watch.execAsync(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+}
+
+// the new password is refused before setPassword() has come to its end: that refusal is news, and stays
+suspend fun early(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool = pgPool(net, rng, poolOptions(app(w)).max(1u64).wait(20000u64), b"wrong")
+  val n = stepVault(p, b"wrong too")
+  var a: Pg = p.takeAsync(net, clock)
+  val e = a.err()
+  p.give(net, clock, a)
+  stepBook(p, net, clock, n)
+  stepLast(p, n)
+  var b: Pg = p.takeAsync(net, clock)
+  val e2 = b.err()
+  p.give(net, clock, b)
+  t.want(
+    out,
+    "the new one is refused before the end of setPassword(): the next is told so",
+    e.sqlstate == "28P01" && e2.sqlstate == "28P01" && has(e2.message, b"password"),
+    "${e.describe()} / ${e2.describe()}"
+  )
+  p.shutAsync(net, clock, 5000u64)
+}
+
+// ---- how long tend() keeps one ----------------------------------------------------------------
+
+// max(1), wait(700), and a server that falls silent while tend() asks: who takes then has his connection in time, for tend() waits
+// for half of wait() at the most
+suspend fun patient(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  var good = false
+  var why = ""
+  // a machine that stands still can spoil a round; a tend() that waits for a second spoils each
+  for (i in 0u64 until 5u64) {
+    val p: PgPool =
+      pgPool(
+        net,
+        rng,
+        askedAfter(poolOptions(w.options()).max(1u64).wait(700u64), 10000000u64),
+        b""
+      )
+    rest(p, net, clock, 1u64)
+    gap(net, w.control, b"silent")
+    val o = oneNew()
+    val o2 = oneNew()
+    scope {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      val (n2, r2) = r1.split()
+      val (c2, q2) = q1.split()
+      net = r2
+      clock = q2
+      spawn { tender(p, n1, c1, w.hold, o) }
+      val has1 = comes(p, net, clock, 2u64, 1u64)
+      spawn { taker(p, n2, c2, w.hold, o2) }
+      done(o2, clock, 1u64)
+      val f = p.figures(clock)
+      good = has1 && o2.ok.load() == 1u64 && f.silent == 1u64
+      why = "$has1 ${o2.ok.load()} ${shown(f)}"
+      p.shutAsync(net, clock, 20000u64)
+    }
+    gap(net, w.control, b"cut")
+    if (good) { break }
+  }
+  t.want(out, "tend waits for half of wait(): who takes meanwhile is served", good, why)
+}
+
+// The same for the answer to a reset that tend() reads. It does not come: he lays the connection back after half of wait(), and who
+// waits has it, before anybody says that the server is silent
+suspend fun unanswered(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  var good = false
+  var why = ""
+  for (i in 0u64 until 5u64) {
+    val p: PgPool =
+      pgPool(
+        net,
+        rng,
+        askedAfter(poolOptions(w.options()).max(1u64).wait(700u64), 10000000u64),
+        b""
+      )
+    var a: Pg = p.takeAsync(net, clock)
+    a.execAsync(net, clock, b"SELECT 1", params())
+    gap(net, w.control, b"hold")
+    p.give(net, clock, a)
+    val o = oneNew()
+    val o2 = oneNew()
+    scope {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      val (n2, r2) = r1.split()
+      val (c2, q2) = q1.split()
+      net = r2
+      clock = q2
+      spawn { tender(p, n1, c1, w.hold, o) }
+      val has1 = comes(p, net, clock, 2u64, 1u64)
+      spawn { taker(p, n2, c2, w.hold, o2) }
+      val waits = comes(p, net, clock, 3u64, 1u64)
+      val left = comes(p, net, clock, 3u64, 0u64)
+      val f = p.figures(clock)
+      gap(net, w.control, b"pass")
+      good = has1 && waits && left && f.silent == 0u64 && f.logins == 1u64
+      why = "$has1 $waits $left ${shown(f)}"
+      done(o2, clock, 1u64)
+      p.shutAsync(net, clock, 20000u64)
+    }
+    if (good) { break }
+  }
+  t.want(out, "tend waits as long for the answer to a reset", good, why)
+}
+
+// a take whose time ends while the answer to the reset is still owed has heard nothing: when that has come, the next one asks
+suspend fun unheard(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  var good = false
+  var why = ""
+  for (i in 0u64 until 5u64) {
+    val p: PgPool =
+      pgPool(
+        net,
+        rng,
+        askedAfter(poolOptions(w.options()).max(1u64).wait(20000u64), 800000000u64),
+        b""
+      )
+    var a: Pg = p.takeAsync(net, clock)
+    a.execAsync(net, clock, b"SELECT 1", params())
+    gap(net, w.control, b"hold")
+    val t0 = clock.now()
+    p.give(net, clock, a)
+    var b: Pg = poolTakeAsync(p, net, clock, 700000000u64, false)
+    val late = b.err().kind == Fail.Timeout
+    p.give(net, clock, b)
+    gap(net, w.control, b"pass")
+    for (k in 0u64 until 4000u64) {
+      if (clock.now() - t0 >= 850000000u64) { break }
+      clock.sleepMs(5u64)
+    }
+    val s0 = gap(net, w.control, b"sent")
+    var c: Pg = p.takeAsync(net, clock)
+    val s1 = gap(net, w.control, b"sent")
+    val ok = c.ok()
+    p.give(net, clock, c)
+    val f = p.figures(clock)
+    p.shutAsync(net, clock, 5000u64)
+    good = late && ok && f.logins == 1u64 && s1 == s0 + 1u64
+    why = "$late $ok $s0 $s1 ${shown(f)}"
+    if (good) { break }
+  }
+  t.want(out, "who was late has heard nothing: the next one asks", good, why)
+}
+
+// less than 1 ms: a taker has it unasked, tend() has learned nothing
+suspend fun moment(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool = pgPool(net, rng, poolOptions(w.options()).max(1u64).wait(20000u64), b"")
+  var a: Pg = p.takeAsync(net, clock)
+  val s0 = gap(net, w.control, b"sent")
+  var lent = 0u64
+  var late = 0u64
+  insideOf(a) { c ->
+      for (i in 0u64 until 50u64) {
+        val soon = clock.now() + 900000u64
+        if (poolReady(p, net, clock, c, soon, K_ASK) == RD_WELL) { lent = lent + 1u64 }
+        val soon2 = clock.now() + 900000u64
+        if (poolReady(p, net, clock, c, soon2, K_TEND) == RD_LATE) { late = late + 1u64 }
+      }
+  }
+  val s1 = gap(net, w.control, b"sent")
+  t.want(
+    out,
+    "less than 1 ms: nobody asks, and only who takes is content with that",
+    lent > 0u64 && late == 50u64 && s0 == s1,
+    "$lent lent, $late late, ${s1 - s0} sent"
+  )
+  p.give(net, clock, a)
+  p.shutAsync(net, clock, 5000u64)
+}
+
+// ---- a login that has too little time left ---------------------------------------------------
+
+// the role whose password has 1,000,000 iterations: 4 s are asked for, and it takes one or so
+fun slow(w: &W): PgOptions =
+  pgOptions(b"127.0.0.1", b"slow").port(w.server).database(b"shop").plaintext().scram()
+
+suspend fun entered(net: &mut Net, rng: &mut Rng, clock: &mut Clock, hold: Bool, o: &PgOptions,
+  password: &Bytes): PgError {
+  var db: Pg = if (hold) { pgConnect(net, rng, clock, o, password) } else {
+    pgConnectAsync(net, rng, clock, o, password)
+  }
+  val e = db.err()
+  db.close(net)
+  e
+}
+
+// what pgConnect says: the time, when only that is short; the count, when the options do not take it
+suspend fun brisk(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val e1 = entered(net, rng, clock, w.hold, slow(w).connectTimeout(1000u64), b"many rounds")
+  t.want(
+    out,
+    "pgConnect, no time for the calculation: that is said",
+    e1.kind == Fail.Timeout && !e1.mayHaveRun &&
+      has(e1.message, b"time is too short for the login"),
+    e1.describe()
+  )
+  val o2 = slow(w).connectTimeout(1000u64).scramIterations(4096u64, 5000u64)
+  val e2 = entered(net, rng, clock, w.hold, o2, b"many rounds")
+  t.want(
+    out,
+    "pgConnect, a count over the cap and no time either: the count is said",
+    e2.kind == Fail.Connect && !e2.mayHaveRun && has(e2.message, b"iterations: not taken"),
+    e2.describe()
+  )
+  var late = 0u64
+  var why = ""
+  for (i in 0u64 until 10u64) {
+    val o3 =
+      pgOptions(
+        b"127.0.0.1",
+        b"app"
+      ).port(w.server).database(b"shop").plaintext().scram().connectTimeout(10u64)
+    val e3 = entered(net, rng, clock, w.hold, o3, b"correct horse")
+    if (e3.kind == Fail.Timeout && !e3.mayHaveRun) { late = late + 1u64 } else { why = e3.describe() }
+  }
+  t.want(out, "pgConnect with 10 ms: each time a Timeout", late == 10u64, "$late $why")
+}
+
+suspend fun within(p: &PgPool, net: &mut Net, clock: &mut Clock, hold: Bool, ms: U64): PgError {
+  var a: Pg = if (hold) { poolTake(p, net, clock, ms * 1000000u64, true) } else {
+    poolTakeAsync(p, net, clock, ms * 1000000u64, false)
+  }
+  val e = a.err()
+  p.give(net, clock, a)
+  e
+}
+
+// in a pool that is the end of his time, and nobody pauses for it: ten who come after him with less time than the
+// shortest pause begin a login too, and are late as he is
+suspend fun shortage(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool = pgPool(net, rng, poolOptions(slow(w)).max(1u64).wait(20000u64), b"many rounds")
+  val e1 = within(p, net, clock, w.hold, 1000u64)
+  var told = if (e1.kind == Fail.Timeout) { 1u64 } else { 0u64 }
+  var why = e1.describe()
+  for (i in 0u64 until 10u64) {
+    val e = within(p, net, clock, w.hold, 30u64)
+    if (e.kind == Fail.Timeout) { told = told + 1u64 } else { why = e.describe() }
+  }
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "a pool, no time for the calculation: he is late, and nobody pauses",
+    told == 11u64 && f.timeouts == 11u64 && has(e1.message, b"too short for the login") &&
+      !e1.mayHaveRun,
+    "$told told, ${f.timeouts} counted, $why"
+  )
+  val e2 = within(p, net, clock, w.hold, 20000u64)
+  t.want(out, "and who has the time is served", !e2.failed(), e2.describe())
+  p.shutAsync(net, clock, 5000u64)
+  // here connectTimeout is too short, whatever wait() is
+  val q: PgPool = pgPool(
+    net,
+    rng,
+    poolOptions(slow(w).connectTimeout(1000u64)).max(1u64).wait(20000u64),
+    b"many rounds"
+  )
+  val e3 = within(q, net, clock, w.hold, 2500u64)
+  t.want(
+    out,
+    "a pool whose connectTimeout is too short: that is said",
+    e3.kind == Fail.Timeout && !e3.mayHaveRun && has(e3.message, b"too short for the login"),
+    e3.describe()
+  )
+  q.shutAsync(net, clock, 5000u64)
+}
+
+data Crowd(val served: Atomic<U64>, val late: Atomic<U64>, val other: Atomic<U64>)
+suspend fun pressed(p: &PgPool, net0: Net, clock0: Clock, hold: Bool, end: U64, c: &Crowd) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until 1000000u64) {
+    if (clock.now() >= end) { break }
+    var a: Pg = if (hold) { p.take(net, clock) } else { p.takeAsync(net, clock) }
+    val e = a.err()
+    if (!e.failed()) {
+      c.served.fetchAdd(1u64)
+      // a program that blocks does not sleep suspended
+      if (hold) {
+        var evs: Array<U8, 16> = [0; 16]
+        val h = net.poller()
+        net.wait(h, evs, 20u64)
+        net.close(h)
+      } else { clock.sleepMs(20u64) }
+    } else if (e.kind == Fail.Timeout) { c.late.fetchAdd(1u64) } else { c.other.fetchAdd(1u64) }
+    p.give(net, clock, a)
+  }
+}
+// A pool that is far too small, whose connections live for 60 ms: each login falls to the first in line, who has the least
+// time left. Many of them are cut. Not one of the others hears of a server that is away
+// (with a thread for each task there are only as many at once as the runtime has threads, and with few of them no crowd: then none need be cut)
+suspend fun crowded(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
+  var net = net0
+  var clock = clock0
+  val o = pgOptions(b"127.0.0.1", b"app").port(w.server).database(b"shop").plaintext().scram()
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o).max(2u64).wait(200u64).life(60u64), b"correct horse")
+  val c = Crowd(Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64))
+  val end = clock.now() + 5000000000u64
+  scope {
+    for (i in 0u64 until 24u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { pressed(p, n1, c1, w.hold, end, c) }
+    }
+  }
+  val f = p.figures(clock)
+  val said =
+    "${c.served.load()} served, ${c.late.load()} late, ${c.other.load()} told something else, ${f.logins} logins, ${f.failedLogins} failed"
+  t.want(
+    out,
+    "a crowd and short lives: some logins are cut, and nobody pauses",
+    c.served.load() > 0u64 && (w.hold || f.failedLogins > 0u64) && c.other.load() == 0u64,
+    said
+  )
+  t.want(
+    out,
+    "each who is late is counted",
+    c.late.load() == f.timeouts,
+    "$said, ${f.timeouts} counted"
+  )
+  out.println("  a crowd and short lives: $said")
+  p.shutAsync(net, clock, 5000u64)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val w = W(
+    num64(args.bytes(0u64)),
+    num64(args.bytes(1u64)),
+    num64(args.bytes(2u64)),
+    num64(args.bytes(3u64)) == 1u64
+  )
+  var t = T(0u64, 0u64)
+  var watch: Pg = pgConnectAsync(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(w.server).database(b"shop").plaintext().trust(),
+    b""
+  )
+  for (k in 0u64 until 22u64) {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    if (k == 0u64) { ages(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 1u64) { silence(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 2u64) { met(t, out, n1, rng, c1, w) } else if (k == 3u64) { twoAtOnce(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 4u64) { during(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch,
+      false
+    ) } else if (k == 5u64) { during(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch,
+      true
+    ) } else if (k == 6u64) { renewed(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 7u64) { paused(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 8u64) { late(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 9u64) { halfway(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k <= 12u64) { between(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch,
+      k == 11u64,
+      k == 12u64
+    ) } else if (k == 13u64) { early(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 14u64) { patient(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 15u64) { unanswered(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 16u64) { unheard(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 17u64) { moment(t, out, n1, rng, c1, w) } else if (k == 18u64) { waited(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w,
+      watch
+    ) } else if (k == 19u64) { brisk(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else if (k == 20u64) { shortage(
+      t,
+      out,
+      n1,
+      rng,
+      c1,
+      w
+    ) } else { crowded(t, out, n1, rng, c1, w) }
+  }
+  watch.close(net)
+  out.println("pool tend: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

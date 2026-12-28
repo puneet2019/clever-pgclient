@@ -89,10 +89,18 @@ fun Core.unseen(&mut this): PgError = if (this.blocked()) { this.errNow() } else
 
 // Sends the reset, and waits for nothing: false when the kernel did not take it whole.
 fun Core.resetSend(&mut this, net: &mut Net): Bool {
+  // the server will have none of our names: entries, and Closes that are owed, go
+  this.cache.clear()
+  this.sendAlone(net, RESET)
+}
+// A question that changes nothing, as the reset is sent and read: an empty statement.
+fun Core.askSend(&mut this, net: &mut Net): Bool = this.sendAlone(net, b"")
+
+fun Core.sendAlone(&mut this, net: &mut Net, sql: &Bytes): Bool {
   var out = this.out.share()
   this.out = Bytes()
   if (out.len < OUT_START) { out.resize(OUT_START, 0u8) }
-  val n = pgwire_put_query(out, 0u64, RESET)
+  val n = pgwire_put_query(out, 0u64, sql)
   this.out = out
   if (isErr(n)) { return false }
   var st = this.st
@@ -102,12 +110,10 @@ fun Core.resetSend(&mut this, net: &mut Net): Bool {
   this.st = st
   this.q = q
   if (isErr(t)) { return false }
-  // the server will have none of our names: entries, and Closes that are owed, go
-  this.cache.clear()
   net.send(this.h, this.out.sub(0u64, n)) == n
 }
 
-// Reads the answer to the reset, until `until`. Settings, notices and notifications can come before
+// Reads the answer to the reset or to the question, until `until`: the program's own limits do not count here. Settings, notices and notifications can come before
 // it and between its parts: the settings of the pooler are noted, all else is of the last user.
 // Anything but success, whole and outside a transaction is RR_BAD.
 fun Core.resetRead(&mut this, net: &mut Net, clock: &mut Clock, until1: U64): U64 {

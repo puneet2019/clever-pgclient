@@ -92,7 +92,8 @@ fun main(io: Io): U8 {
       val w = if (m == 0u64) { "Always" } else { "Never" }
       if (cache == 0u64) {
         val r = if (m == 0u64) { PgReset.Always } else { PgReset.Never }
-        val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64).reset(r), b"")
+        val p: PgPool =
+          pgPool(net, rng, askedAfter(poolOptions(o.share()).max(2u64).reset(r), 1u64), b"")
         onPool(t, out, net, clock, p, w)
         p.shut(net, clock, 1000u64)
       }

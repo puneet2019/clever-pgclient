@@ -135,7 +135,7 @@ fun mix(s: &mut U64): U64 {
   z ^ (z >> 31u32)
 }
 
-fun ringIt(w: &World, net: &mut Net, to: &mut Array<U64, 5>) {
+fun ringIt(w: &World, net: &mut Net, to: &mut Array<U64, 6>) {
   val b = to[TO_RING]
   to[TO_RING] = 0u64
   if (b == 0u64) { return }
@@ -156,7 +156,7 @@ suspend fun line(
   seat: U64,
   turn: U64,
   blocks: Bool,
-  to: &mut Array<U64, 5>,
+  to: &mut Array<U64, 6>,
   looks: &mut U64
 ): U64 {
   var bell = w.book.bellOf(seat, turn)
@@ -200,7 +200,7 @@ suspend fun worker(w: &World, net0: Net, clock0: Clock, me: U64, blocks: Bool, s
   var net = net0
   var clock = clock0
   var rnd = seed *% 0xD134_2543_DE82_EF95u64 + me
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 6> = [0; 6]
   for (n in 0u64 until 100000000u64) {
     if (w.left.fetchSub(1i64) <= 0i64) { break }
     val t0 = clock.now()
@@ -228,7 +228,7 @@ suspend fun worker(w: &World, net0: Net, clock0: Clock, me: U64, blocks: Bool, s
           break
         }
         w.srv.close(x[0u64], 1u64 + me)
-        k = w.book.retry(s, ticket, Rests(false), clock.now(), dl, blocks, to)
+        k = w.book.retry(s, ticket, Rests(false, C_LEFT, 0u64), clock.now(), dl, blocks, to)
       } else if (k == B_OPENS) {
         if (mix(rnd) % 4u64 == 0u64) { clvWaitTimer(clock.now() + 200000u64) } else { spin(
           clock,
@@ -240,6 +240,7 @@ suspend fun worker(w: &World, net0: Net, clock0: Clock, me: U64, blocks: Bool, s
           s,
           ticket,
           if (well) { O_WELL } else { O_AWAY },
+          0u64,
           clock.now(),
           dl,
           blocks,
@@ -274,7 +275,7 @@ suspend fun worker(w: &World, net0: Net, clock0: Clock, me: U64, blocks: Bool, s
       if (w.book.whoseIs(9u64, s, ticket, true) != G_MINE) { w.srv.wrong(11u64) }
       w.srv.rest(x[0u64], 1u64 + me)
       var held = heldNew()
-      val laid = slotLay(w.slots[s], x, held)
+      val laid = slotLay(w.slots[s], x, held, 0u64)
       if (!laid.yes) { w.srv.wrong(12u64) }
       val v = w.book.give(9u64, s, ticket, true, laid, clock.now(), to)
       ringIt(w, net, to)
@@ -302,7 +303,7 @@ suspend fun shutAll(w: &World, net0: Net, clock0: Clock, after: U64): U64 {
   var net = net0
   var clock = clock0
   if (after > 0u64) { clvWaitTimer(clock.now() + after * 1000u64) }
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 6> = [0; 6]
   var last = 0u64
   val t0 = clock.now()
   for (i in 0u64 until 100000000u64) {
@@ -321,7 +322,7 @@ suspend fun shutAll(w: &World, net0: Net, clock0: Clock, after: U64): U64 {
         s,
         ticket,
         true,
-        Rests(false),
+        Rests(false, C_LEFT, 0u64),
         clock.now(),
         to
       ) != G_CLOSED) { w.srv.wrong(17u64) }
@@ -370,7 +371,9 @@ suspend fun main(io: Io): U8 {
       9u64,
       most,
       lineN,
-      BLOCKS_MOST
+      BLOCKS_MOST,
+      NEVER,
+      ASK_AFTER_NS
     )).share(), srv, stat, slots, Atomic<I64>(rounds.truncI64()), sock, numOf(args.env(b"HOLD") ?: b"20"), numOf(args.env(b"DEAD") ?: b"10"), numOf(
       args.env(b"FAIL") ?: b"5"
     ), plant, numOf(args.env(b"DL") ?: b"20000"), Atomic<U64>(0u64), clock.now() +
@@ -394,7 +397,7 @@ suspend fun main(io: Io): U8 {
       }
     }
     val ms = (clock.now() - t0) / 1000000u64
-    var f: Array<U64, 7> = [0; 7]
+    var f: Array<U64, 15> = [0; 15]
     w.book.figures(clock.now(), f)
     val open = w.srv.get(1u64)
     if (f[0u64] != open || f[1u64] != open || f[2u64] != 0u64 || f[3u64] != 0u64) { w.srv.wrong(30u64) }

@@ -70,7 +70,7 @@ suspend fun line(
   val order = Atomic<U64>(0u64)
   var out = Buf<Pg>()
   for (i in 0u64 until most) { out.push(pool.takeAsync(net, clock)) }
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   var waiting = 0u64
   var refused = false
   scope {

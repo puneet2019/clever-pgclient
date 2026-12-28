@@ -299,6 +299,16 @@ fun partsRules(out: &mut Out, t: &mut Tally) {
   t.check(out, "iterOk: 1000000 with 1 s left", !iterOk(1000000u64, 4096u64, 1000000u64, 1000u64))
   t.check(out, "iterOk: 250000 with 1 s left", iterOk(250000u64, 4096u64, 1000000u64, 1000u64))
   t.check(out, "iterOk: 250001 with 1 s left", !iterOk(250001u64, 4096u64, 1000000u64, 1000u64))
+  t.check(out, "iterRule: 250001 with 1 s left: the time",
+    iterRule(250001u64, 4096u64, 1000000u64, 1000u64) == ITER_LATE &&
+      iterMs(250001u64) == 1001u64 &&
+      iterMs(4096u64) == 17u64 && iterMs(250000u64) == 1000u64)
+  t.check(out, "iterRule: 1000001 with nothing left: the count",
+    iterRule(1000001u64, 4096u64, 1000000u64, 0u64) == ITER_REFUSED)
+  t.check(out, "iterRule: 4095 with nothing left: the count",
+    iterRule(4095u64, 4096u64, 1000000u64, 0u64) == ITER_REFUSED)
+  t.check(out, "iterRule: 4096 with 17 ms left",
+    iterRule(4096u64, 4096u64, 1000000u64, 17u64) == ITER_TAKEN)
   t.check(out, "iterOk: no time limit", iterOk(1000000u64, 4096u64, 1000000u64, NO_LIMIT))
   t.check(
     out,

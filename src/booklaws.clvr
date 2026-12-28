@@ -176,3 +176,78 @@ law only_the_right_copy_of_a_lease_gives_back(
 ): (whose(i, o, c) == G_MINE) ==
   (i && o && c)
   proof by bv
+
+// ---- age and rest ----------------------------------------------------------------------------
+
+law nothing_is_older_than_its_life(b: U64, l: U64, d: U64): l == NEVER || b > NEVER - l ||
+  lifeEnd(b, l, d) <= b + l
+  proof by bv
+
+law an_age_ends_in_the_last_eighth(b: U64, l: U64, d: U64): l == NEVER || b > NEVER - l ||
+  lifeEnd(b, l, d) >= b + l - (l >> 3u32)
+  proof by bv
+
+law without_a_life_there_is_no_age(b: U64, d: U64): lifeEnd(b, NEVER, d) == NEVER
+  proof by bv
+
+law what_is_too_old_is_never_lent(n: U64, d: U64, h: U64, a: U64): n < d ||
+  restRule(n, d, h, a) == K_OLD
+  proof by bv
+
+law what_was_not_heard_is_never_lent_unasked(n: U64, d: U64, h: U64, a: U64): n <= h || n - h < a ||
+  restRule(n, d, h, a) != K_LEND
+  proof by bv
+
+law what_was_heard_just_now_is_not_asked(n: U64, d: U64, h: U64, a: U64): (n > h && n - h >= a) ||
+  restRule(n, d, h, a) != K_ASK
+  proof by bv
+
+law a_look_leaves_half_of_the_time(n: U64, d: U64): (d <= n && askLimit(n, d) == 0u64) ||
+  (d > n && askLimit(n, d) <= (d - n) / 2u64)
+  proof by bv
+
+law a_look_is_bounded(n: U64, d: U64): askLimit(n, d) <= ASK_NS
+  proof by bv
+
+law a_look_has_all_that_it_may(n: U64, d: U64): d <= n || askLimit(n, d) == ASK_NS ||
+  askLimit(n, d) == (d - n) / 2u64
+  proof by bv
+
+law tend_keeps_one_for_half_a_wait(w: U64): tendLimit(w) == TEND_LEAST ||
+  (tendLimit(w) <= w / 2u64 && tendLimit(w) <= ASK_NS)
+  proof by bv
+
+law tend_leaves_time_for_an_answer(w: U64): tendLimit(w) >= TEND_LEAST &&
+  (w / 2u64 < TEND_LEAST || w / 2u64 > ASK_NS || tendLimit(w) == w / 2u64)
+  proof by bv
+
+law no_question_lasts_past_the_end(k: U64, n: U64, d: U64): (d <= n && askTime(k, n, d) == 0u64) ||
+  (d > n && askTime(k, n, d) <= d - n)
+  proof by bv
+
+law who_met_a_silent_one_logs_in(i: U64, w: Bool): lineRule(false, idleFor(i, true, true), false,
+  true, true, false, w) == B_OPENS
+  proof by bv
+
+law else_he_takes_the_next_that_rests(i: U64, s: Bool, o: Bool): (s && o) || idleFor(i, s, o) == i
+  proof by bv
+
+law tend_sleeps_past_nothing(n: U64, d: U64, h: U64, a: U64): h > NEVER - a ||
+  n >= tendAt(d, h, a) || restRule(n, d, h, a) == K_LEND
+  proof by bv
+
+law tend_wakes_for_something(n: U64, d: U64, h: U64, a: U64): a == 0u64 || h > NEVER - a ||
+  n < tendAt(d, h, a) || restRule(n, d, h, a) != K_LEND
+  proof by bv
+
+// ---- another password ------------------------------------------------------------------------
+
+law a_refusal_of_an_old_password_is_no_refusal(u: U64, n: U64): u >= n ||
+  wrongEnd(O_WRONG, u, n) == O_WRONG
+  proof by bv
+
+law a_refusal_of_the_password_is_final(u: U64, n: U64): u < n || wrongEnd(O_WRONG, u, n) == O_FINAL
+  proof by bv
+
+law every_other_end_stays(h: U64, u: U64, n: U64): h == O_WRONG || wrongEnd(h, u, n) == h
+  proof by bv

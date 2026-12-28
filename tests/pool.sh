@@ -8,6 +8,11 @@
 #   swap   a block that puts another connection in the place of its own, after a COMMIT or without one, by default and through C: what is stored is never retryable, what is lost never told as done
 #   fuzz   blocks that do random things with their connection, by default and through C (tests/pool/fuzz.clvr): FUZZ="ROUNDS SEEDS" (150 2)
 #   viac   calls, cases, blocks and crowd built with --via-c, where the number of a closed socket is soon another one's
+#   viacage age, look, tend and once built with --via-c
+#   age    how long a connection is used, another password, the figures, against the real server
+#   look   the question before lending: whom the pool asks, every answer, and none, too little time for one (tests/pool/srv.pl)
+#   tend   tend(), shut() from two tasks, during a login, during a look, with some who wait; a password that changes while logins are held, and setPassword() one step at a time (tests/pool/steps.txt); how long tend() keeps one; a login that has too little time left (its main is suspended by hand, both forms)
+#   once   inserts through a proxy that goes silent and cuts, with ages, questions and tend(): each call is compared with the rows, nothing is there twice: ONCE="MS SEEDS" (6000 2)
 #   learn  the option learnTypes(): 10 connections with and without it, a failure and the end of the time while a connection learns
 #   chaos  24 tasks that misbehave over 1 to 5 connections, in peace and while the server crashes: CHAOS worlds (4) each
 #   bouncer the pool behind PgBouncer in transaction mode: right with the cache off, and what README says of it with the cache on; 24 tasks at once (herd.clvr), with controls that go wrong
@@ -45,6 +50,8 @@ build() {
     perl -0pi -e '$a = s{(  val r0 = pc\.running\.load\(\)\n)(  pc\.begun\.fetchAdd)}{$1  if (ms == 2001u64) { clvWaitMs(clock) }\n$2}g; $b = s{(  sentNo = r0\n)}{$1  if (ms == 2002u64) { clvWaitMs(clock) }\n}g; exit 1 if $a != 2 || $b != 2; $_ .= "\nfun clvWaitMs(clock: &mut Clock) {\n  val t = clock.now() + 2000000u64\n  for (i in 0u64 until 1000000000u64) { if (clock.now() >= t) { break } }\n}\n"' "$D/$n/src/cancel.clvr" \
       || { echo "WRONG: tests/pool strike: the delays could not be put into cancel.clvr"; return 1; }
   fi
+  # setPassword() one step at a time (tests/pool/tend.clvr)
+  if [[ $n == tend ]]; then cat tests/pool/steps.txt >> "$D/$n/src/pool.clvr"; fi
   cat > "$D/$n/clever.toml" << TOML
 [package]
 name = "pgclient"
@@ -73,6 +80,15 @@ scripted() {
   wait "$srv" 2> /dev/null || true
   if [[ $st != 0 ]]; then cat "$out/$n.log"; echo "WRONG: tests/pool $n (status $st)"; exit 1; fi
   tail -1 "$out/$n.log"
+}
+
+# LOG PROGRAM ARGS..: a program behind tests/pool/gap.pl, which stands before a real server; ARGS follow the three ports
+behind() {
+  local log=$1
+  shift
+  tmo 300 tests/pg.sh bash -c 'g1=$1 g2=$2 prog=$3; shift 3; perl tests/pool/gap.pl "$g1" "$g2" "$PGPORT" & g=$!; trap "kill $g" EXIT
+    for i in $(seq 100); do (exec 3<> "/dev/tcp/127.0.0.1/$g2") 2> /dev/null && break; sleep 0.1; done; "$prog" "$g1" "$g2" "$PGPORT" "$@"' x \
+    $((SRV_PORT + 1)) $((SRV_PORT + 2)) "$@" > "$log" 2>&1
 }
 
 SETUP="CREATE SEQUENCE table_seq; CREATE FUNCTION make_temp() RETURNS int LANGUAGE plpgsql AS \$f\$ BEGIN
@@ -122,7 +138,7 @@ for c in "$@"; do
           jobs=("$([[ $route == c ]] && echo 1 || echo 0)")
         else
           jobs=()
-          for seed in $(seq "$seeds"); do jobs+=("$seed $rounds 0" "$seed $rounds 1"); done
+          for seed in $(seq "$seeds"); do jobs+=("$seed $rounds 0 0" "$seed $rounds 1 0" "$seed $rounds 0 1"); done
         fi
         for job in "${jobs[@]}"; do
           tmo 600 tests/pg.sh bash -c '"$0" "$PGPORT" $1' "$D/$c/out/$c" "$job" > "$out/$c.log" 2>&1 \
@@ -142,6 +158,21 @@ for c in "$@"; do
       done
       for k in blocks crowd; do
         said=$(tests/pool.sh "$out/viac" $k) || { echo "$said"; echo "WRONG: tests/pool viac $k"; exit 1; }
+        echo "$said" | sed 's/^/via C: /'
+      done
+      unset FLAGS
+      ;;
+    viacage)
+      # the programs of these cases hold one form at a time, or say themselves which one
+      export FLAGS=--via-c
+      for form in 0 1; do
+        for k in age look; do
+          said=$(ASYNC=$form tests/pool.sh "$out/viac$form" $k) || { echo "$said"; echo "WRONG: tests/pool viacage $k"; exit 1; }
+          echo "$said" | sed "s/^/via C, $([[ $form == 1 ]] && echo suspended || echo blocking): /"
+        done
+      done
+      for k in tend once; do
+        said=$(ONCE="${ONCE:-6000 1}" tests/pool.sh "$out/viac" $k) || { echo "$said"; echo "WRONG: tests/pool viacage $k"; exit 1; }
         echo "$said" | sed 's/^/via C: /'
       done
       unset FLAGS
@@ -173,6 +204,39 @@ for c in "$@"; do
       tmo 300 tests/pg.sh "$D/cases/out/cases" "$PGPORT" > "$out/cases.log" 2>&1 || { cat "$out/cases.log"; echo "WRONG: tests/pool cases"; exit 1; }
       tail -1 "$out/cases.log"
       ;;
+    age)
+      build age
+      tmo 300 tests/pg.sh "$D/age/out/age" "$PGPORT" > "$out/age.log" 2>&1 || { grep -v ': ok$' "$out/age.log"; echo "WRONG: tests/pool age"; exit 1; }
+      tail -1 "$out/age.log"
+      ;;
+    look)
+      build look
+      scripted look 200 "$D/look/out/look" "$SRV_PORT"
+      ;;
+    tend)
+      build tend asis
+      for form in 0 1; do
+        behind "$out/tend$form.log" "$D/tend/out/tend" $form || { grep -v ': ok$' "$out/tend$form.log"; echo "WRONG: tests/pool tend ($form)"; exit 1; }
+        echo "$(grep '^pool tend: [0-9]* right' "$out/tend$form.log") ($([[ $form == 1 ]] && echo blocking || echo suspended))"
+      done
+      ;;
+    once)
+      # ONCE="MS SEEDS"; each seed with a short life and without one
+      read -r ms seeds <<< "${ONCE:-6000 2}"
+      build once asis
+      : > "$out/once.all"
+      for form in 0 1; do
+        for seed in $(seq "$seeds"); do
+          for life in 0 400; do
+            behind "$out/once.log" "$D/once/out/once" $form "$seed" "$ms" $life || { grep -v LOG: "$out/once.log" | tail -20; echo "WRONG: tests/pool once ($form $seed $life)"; exit 1; }
+            grep '^pool once: ' "$out/once.log" | sed "s/: 1\$/ ($([[ $form == 1 ]] && echo blocking || echo suspended), $seed, life $life): ok/" | tee -a "$out/once.all"
+          done
+        done
+      done
+      # runs in which nothing was silent, dead, too old or lost prove nothing
+      for w in 'too old' dead silent; do grep -qE ", $w [1-9]" "$out/once.all" || { echo "WRONG: tests/pool once: nothing was $w"; exit 1; }; done
+      grep -qE ' [1-9][0-9]* may have run' "$out/once.all" || { echo 'WRONG: tests/pool once: no call was lost'; exit 1; }
+      ;;
     reset)
       build reset
       scripted reset 200 "$D/reset/out/reset" "$SRV_PORT"
@@ -203,6 +267,10 @@ for c in "$@"; do
       all=0
       while IFS='|' read -r name file kase change; do
         [[ -z $name || $name == \#* ]] && continue
+        # PLANTS: only the ones whose name this pattern fits; PART="I N": the I-th of N parts
+        [[ -n ${PLANTS:-} && ! $name =~ $PLANTS ]] && continue
+        seen=$((${seen:-0} + 1))
+        [[ -n ${PART:-} && $((seen % ${PART#* } + 1)) != "${PART% *}" ]] && continue
         all=$((all + 1))
         rm -rf "$D/plant"
         cp -r src "$D/plant"

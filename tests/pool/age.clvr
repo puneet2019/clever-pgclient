@@ -1,0 +1,470 @@
+package pgclient
+
+// Age, another password and the figures, against the real server (tests/pool.sh age), blocking and suspended.
+// The lives here are short, so that a test ends; nothing is judged by a few milliseconds: where a machine that
+// stands still could spoil a step, the step is tried again, and nothing wrong may be seen in any.
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool age: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool age: $what: WRONG ($why)")
+  }
+}
+
+// a pause of this thread
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun int(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+// the sessions of this program's pools at the server, looked at until they are n (10 s)
+fun sessions(db: &mut Pg, net: &mut Net, clock: &mut Clock, n: U64): U64 {
+  var x = 999u64
+  for (i in 0u64 until 200u64) {
+    x = int(
+      db,
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'age'"
+    ).truncU64()
+    if (x == n) { break }
+    db.exec(net, clock, b"SELECT pg_sleep(0.05)", params())
+  }
+  x
+}
+fun shown(f: &PgPoolFigures): String =
+  "open ${f.open} rest ${f.resting} out ${f.out} logins ${f.logins} failed ${f.failedLogins} old ${f.tooOld} dead ${f.dead} silent ${f.silent} left ${f.left} shut ${f.byShut}"
+// what was opened is open or was closed for one of the reasons
+fun adds(f: &PgPoolFigures): Bool =
+  f.logins == f.open + f.tooOld + f.dead + f.silent + f.left + f.byShut &&
+  f.open == f.resting + f.out
+
+fun lives(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  t.want(out, "an hour, unless told otherwise", poolLives(poolOptions(o.share())) == 3600000u64, "")
+  for (k in 0u64 until 4u64) {
+    val l =
+      if (k == 0u64) { 0u64 } else if (k == 1u64) { 31536000001u64 } else if (k == 2u64) { 31536000000u64 } else { NO_LIMIT }
+    val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).life(l), b"")
+    var a: Pg = p.take(net, clock)
+    val e = a.err()
+    t.want(
+      out,
+      "life($l)",
+      if (k < 2u64) { e.kind == Fail.Config } else { !e.failed() },
+      e.describe()
+    )
+    p.give(net, clock, a)
+    p.shut(net, clock, 1000u64)
+  }
+
+  // 1 s: never in a user's hands, closed when it comes back, and that is no failure
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(3u64).life(1000u64), b"")
+  var a: Pg = p.take(net, clock)
+  val p1 = pgProcess(a)
+  nap(net, 1200u64)
+  val v = int(a, net, clock, b"SELECT 41::int8")
+  t.want(out, "too old in a user's hands: it goes on", v == 41i64 && pgProcess(a) == p1, "$v")
+  val e1 = p.give(net, clock, a)
+  val f1 = p.figures(clock)
+  t.want(
+    out,
+    "closed when it comes back, and give() says nothing",
+    !e1.failed() && f1.tooOld == 1u64 && f1.open == 0u64,
+    "${e1.describe()} ${shown(f1)}"
+  )
+  // a failure that nobody looked at is still said
+  var b: Pg = p.take(net, clock)
+  nap(net, 1200u64)
+  b.exec(net, clock, b"SELECT 1 / 0", params())
+  val e2 = p.give(net, clock, b)
+  val f2 = p.figures(clock)
+  t.want(
+    out,
+    "a failure that nobody looked at is said, whatever the age",
+    e2.sqlstate == "22012" && f2.tooOld == 2u64,
+    "${e2.describe()} ${shown(f2)}"
+  )
+  // before it is lent
+  var c: Pg = p.take(net, clock)
+  val p3 = pgProcess(c)
+  p.give(net, clock, c)
+  nap(net, 1200u64)
+  var d: Pg = p.take(net, clock)
+  val f3 = p.figures(clock)
+  t.want(
+    out,
+    "too old while it rested: the next one has a new one",
+    d.ok() && pgProcess(d) != p3 && f3.tooOld == 3u64 && f3.logins == 4u64,
+    shown(f3)
+  )
+  p.give(net, clock, d)
+  // three rest, and one is in use all the time: the others are closed all the same
+  var held = Buf<Pg>()
+  for (i in 0u64 until 3u64) { held.push(p.take(net, clock)) }
+  for (i in 0u64 until 3u64) {
+    val x: Pg = held[i].share()
+    p.give(net, clock, x)
+  }
+  held = Buf<Pg>()
+  nap(net, 1200u64)
+  // each round has one connection of its own; two give() are enough for the two that lie under it
+  for (i in 0u64 until 4u64) {
+    var x: Pg = p.take(net, clock)
+    p.give(net, clock, x)
+  }
+  val f4 = p.figures(clock)
+  t.want(
+    out,
+    "what lies under the one in use is closed too",
+    f4.open <= 1u64 && f4.tooOld >= 6u64 && adds(f4),
+    shown(f4)
+  )
+  val s4 = sessions(watch, net, clock, f4.open)
+  t.want(out, "and is gone from the server", s4 == f4.open, "$s4 ${shown(f4)}")
+  below(t, out, net, rng, clock, o)
+  p.shut(net, clock, 1000u64)
+}
+
+// whether made together, whether they end together: 30 ends, and what the book has for them
+fun spread(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).life(2000u64), b"")
+  var least = NEVER
+  var top = 0u64
+  for (i in 0u64 until 30u64) {
+    var a: Pg = p.take(net, clock)
+    var slot = 0u64
+    var ticket = 0u64
+    insideOf(a) { c -> slot = c.leaseSlot; ticket = c.leaseTicket }
+    var lo = 0u64
+    var hi = 4000000000u64
+    // the age at which the book would have it closed, by halving
+    val now = clock.now()
+    for (k in 0u64 until 32u64) {
+      val m = (lo + hi) / 2u64
+      if (poolOldAt(p, slot, ticket, now + m)) { hi = m } else { lo = m }
+    }
+    if (hi < least) { least = hi }
+    if (hi > top) { top = hi }
+    a.close(net)
+    p.give(net, clock, a)
+  }
+  t.want(
+    out,
+    "30 lives of 2 s end at 30 moments of the last eighth",
+    top <= 2000000000u64 && least > 1500000000u64 && top - least > 20000000u64,
+    "$least $top"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+fun passwords(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  watch: &mut Pg
+) {
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"app"
+  ).port(port).database(b"shop").plaintext().scram().set(b"application_name", b"age")
+  val p: PgPool = pgPool(net, rng, poolOptions(o).max(3u64).wait(20000u64), b"correct horse")
+  var a: Pg = p.take(net, clock)
+  watch.exec(net, clock, b"ALTER ROLE app PASSWORD 'battery staple'", params())
+  var b: Pg = p.take(net, clock)
+  val e1 = b.err()
+  p.give(net, clock, b)
+  t.want(
+    out,
+    "changed at the server only: a login is refused",
+    e1.sqlstate == "28P01",
+    e1.describe()
+  )
+  // too long: nothing changes
+  var long = Bytes()
+  for (i in 0u64 until 257u64) { long.push(120u8) }
+  val e2 = p.setPassword(net, clock, long)
+  t.want(out, "257 bytes are refused", e2.kind == Fail.Config && !e2.mayHaveRun, e2.describe())
+  val e9 = p.setPassword(net, clock, long.sub(0u64, 256u64))
+  t.want(out, "256 bytes are taken", !e9.failed(), e9.describe())
+  val e3 = p.setPassword(net, clock, b"battery staple")
+  // nobody waits for the end of the pause: this take would be told of the refusal
+  var c: Pg = p.take(net, clock)
+  val e4 = c.err()
+  t.want(
+    out,
+    "the new one is good at once",
+    !e3.failed() && c.ok(),
+    "${e3.describe()} ${e4.describe()}"
+  )
+  val v = int(a, net, clock, b"SELECT 7::int8")
+  t.want(out, "who was logged in goes on", v == 7i64, "$v")
+  p.give(net, clock, a)
+  p.give(net, clock, c)
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "two logins, one failed",
+    f.logins == 2u64 && f.failedLogins == 1u64 && adds(f),
+    shown(f)
+  )
+  // the present one is refused: that is said, and it is not the old refusal
+  val e5 = p.setPassword(net, clock, b"wrong again")
+  a = p.take(net, clock)
+  b = p.take(net, clock)
+  c = p.take(net, clock)
+  val e6 = c.err()
+  t.want(out, "a wrong new one is told", !e5.failed() && e6.sqlstate == "28P01", e6.describe())
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.give(net, clock, c)
+  watch.exec(net, clock, b"ALTER ROLE app PASSWORD 'correct horse'", params())
+  p.shut(net, clock, 1000u64)
+  val e7 = p.setPassword(net, clock, b"correct horse")
+  t.want(
+    out,
+    "after shut it is refused, and nothing is kept",
+    e7.kind == Fail.State && !poolHas(p),
+    e7.describe()
+  )
+  val bad: PgPool = pgPool(net, rng, poolOptions(pgOptions(b"127.0.0.1", b"x")), b"")
+  val e8 = bad.setPassword(net, clock, b"x")
+  t.want(out, "a pool that cannot be used says why", e8.kind == Fail.Config, e8.describe())
+  bad.shut(net, clock, 100u64)
+}
+
+// what lies below is closed although the one on top is young, and an old one that comes back does not rest again
+fun below(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(3u64).life(4000u64), b"")
+  var a: Pg = p.take(net, clock)
+  var b: Pg = p.take(net, clock)
+  // the third is 2.5 s younger, and is given back last
+  nap(net, 2500u64)
+  var c: Pg = p.take(net, clock)
+  val young = pgProcess(c)
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.give(net, clock, c)
+  nap(net, 1700u64)
+  var same = 0u64
+  for (i in 0u64 until 2u64) {
+    var x: Pg = p.take(net, clock)
+    if (pgProcess(x) == young) { same = same + 1u64 }
+    p.give(net, clock, x)
+  }
+  val f = p.figures(clock)
+  t.want(
+    out,
+    "each give() closes one that lies below and is too old",
+    same == 2u64 && f.open == 1u64 && f.tooOld == 2u64 && f.logins == 3u64,
+    "$same ${shown(f)}"
+  )
+  p.shut(net, clock, 1000u64)
+
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64).life(1000u64), b"")
+  a = q.take(net, clock)
+  b = q.take(net, clock)
+  q.give(net, clock, a)
+  nap(net, 1200u64)
+  q.give(net, clock, b)
+  val g = q.figures(clock)
+  t.want(
+    out,
+    "an old one that comes back does not rest, and takes one that rests with it",
+    g.open == 0u64 && g.tooOld == 2u64,
+    shown(g)
+  )
+  q.shut(net, clock, 1000u64)
+}
+
+// a refusal of an older password that comes after everything else is not what the others are told
+fun remembered(t: &mut T, out: &mut Out) {
+  val l = LastLogin(Said(Bytes(), Bytes()), 0u64).share()
+  var x = Said(Bytes(), Bytes())
+  l.note(Said(copyOf(b"28P01"), copyOf(b"old")), true, 0u64)
+  l.tell(x)
+  val s1 = textOf(x.message)
+  l.anew(1u64)
+  l.tell(x)
+  val s2 = textOf(x.message)
+  l.note(Said(copyOf(b"57P03"), copyOf(b"away")), false, 0u64)
+  l.note(Said(copyOf(b"28P01"), copyOf(b"old")), true, 0u64)
+  l.tell(x)
+  val s3 = textOf(x.message)
+  l.note(Said(copyOf(b"28P01"), copyOf(b"new")), true, 1u64)
+  l.tell(x)
+  val s4 = textOf(x.message)
+  t.want(
+    out,
+    "what is remembered of a failed login",
+    s1 == "old" && s2 == "" && s3 == "away" && s4 == "new",
+    "$s1 $s2 $s3 $s4"
+  )
+}
+
+// each number of figures() after steps that are known, and beside it the sessions at the server
+fun figured(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(3u64).wait(300u64), b"")
+  val f0 = p.figures(clock)
+  t.want(
+    out,
+    "a new pool has done nothing",
+    f0.open + f0.logins + f0.waiting + f0.timeouts + f0.longestWaitMs + f0.opening == 0u64,
+    shown(f0)
+  )
+  var a: Pg = p.take(net, clock)
+  nap(net, 50u64)
+  val f9 = p.figures(clock)
+  t.want(
+    out,
+    "one is out and nobody waited",
+    f9.longestOutMs >= 49u64 && f9.longestWaitMs == 0u64,
+    "wait ${f9.longestWaitMs} out ${f9.longestOutMs}"
+  )
+  var b: Pg = p.take(net, clock)
+  var c: Pg = p.take(net, clock)
+  var d: Pg = p.take(net, clock)
+  val e = d.err()
+  p.give(net, clock, d)
+  val f1 = p.figures(clock)
+  t.want(
+    out,
+    "three are out, one waited in vain",
+    e.kind == Fail.Timeout && f1.out == 3u64 && f1.logins == 3u64 && f1.timeouts == 1u64 &&
+      f1.waiting == 0u64 && f1.longestWaitMs >= 299u64 && f1.longestOutMs >= 299u64,
+    "${shown(f1)} timeouts ${f1.timeouts} wait ${f1.longestWaitMs} out ${f1.longestOutMs}"
+  )
+  p.give(net, clock, a)
+  // left: with a transaction open; closed by its user; ended by its user's own statement
+  b.begin()
+  b.exec(net, clock, b"SELECT 1", params())
+  p.give(net, clock, b)
+  c.close(net)
+  p.give(net, clock, c)
+  val f2 = p.figures(clock)
+  t.want(
+    out,
+    "two came back in no state to rest",
+    f2.left == 2u64 && f2.resting == 1u64 && adds(f2),
+    shown(f2)
+  )
+  // ended by the server while it rests
+  watch.exec(
+    net,
+    clock,
+    b"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'age'",
+    params()
+  )
+  a = p.take(net, clock)
+  val f3 = p.figures(clock)
+  t.want(out, "one was dead", a.ok() && f3.dead == 1u64 && f3.logins == 4u64 && adds(f3), shown(f3))
+  val s3 = sessions(watch, net, clock, f3.open)
+  t.want(out, "the server has as many", s3 == f3.open, "$s3")
+  p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+  val f4 = p.figures(clock)
+  t.want(
+    out,
+    "the last one was closed by shut",
+    f4.byShut == 1u64 && f4.open == 0u64 && adds(f4),
+    shown(f4)
+  )
+}
+
+// a limit that the server has for statements: neither the reset nor the question falls under it
+fun limited(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(
+    net,
+    rng,
+    askedAfter(poolOptions(o.share().set(b"statement_timeout", b"50")).max(1u64), 1u64),
+    b""
+  )
+  var a: Pg = p.take(net, clock)
+  val p1 = pgProcess(a)
+  a.exec(net, clock, b"SELECT 1", params())
+  p.give(net, clock, a)
+  for (i in 0u64 until 20u64) {
+    a = p.take(net, clock)
+    p.give(net, clock, a)
+  }
+  a = p.take(net, clock)
+  t.want(
+    out,
+    "a statement_timeout: 20 questions, the same connection",
+    a.ok() && pgProcess(a) == p1,
+    ""
+  )
+  p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num64(args.bytes(0u64))
+  val plain = pgOptions(b"127.0.0.1", b"postgres").port(port).database(b"shop").plaintext().trust()
+  val o = plain.share().set(b"application_name", b"age")
+  var watch: Pg = pgConnect(net, rng, clock, plain, b"")
+  var t = T(0u64, 0u64)
+  lives(t, out, net, rng, clock, o, watch)
+  spread(t, out, net, rng, clock, o)
+  passwords(t, out, net, rng, clock, port, watch)
+  remembered(t, out)
+  figured(t, out, net, rng, clock, o, watch)
+  limited(t, out, net, rng, clock, o)
+  watch.close(net)
+  out.println("pool age: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

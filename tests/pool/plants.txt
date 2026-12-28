@@ -21,7 +21,7 @@ begin() without a statement costs the connection|pool.clvr|table|s/  if \(c\.beg
 a cancel under way does not forbid resting|rest.clvr|strike|s/  gave == 0u64 && this\.cancel\.begun\.load\(\) == ended\n/  true\n/
 the random numbers stand still|vault.clvr|cases|s/    n = n \+ 1u64\n//
 a connection of another pool is taken|pool.clvr|cases|s/  if \(c\.leasePool != pool\.id\) \{\n[^\n]*\n  \}\n//
-a copy that is not in use gives back|pool.clvr|cases|s/ticket, c\.isCurrent\(\)\)/ticket, true)/
+a copy that is not in use gives back|pool.clvr|cases|s/ticket, c\.isCurrent\(\), /ticket, true, /
 a copy lives on after give|rest.clvr|cases|s/  this\.turns\.store\(GIVEN\)\n//
 the pins do not rest|rest.clvr|cases|s/this\.pins\.push\(b\[at\] == 1u8\)/this.pins.push(false)/
 the statements are forgotten with Never too|rest.clvr|cases|s/  this\.cache\.packInto\(b\)\n/  this.cache.clear()\n  this.cache.packInto(b)\n/
@@ -37,7 +37,7 @@ the first user finds the call of the learning|pool.clvr|learn|s/  c\.toRest\(w, 
 a failure while learning may have run|pool.clvr|learn|s/(on a new connection: \$\{e\.message\}", )false/$1true/
 a long password is not refused|pool.clvr|cases|s/password\.len > VAULT/false/
 a wait without a limit|pool.clvr|cases|s/o\.waits == 0u64 \|\| o\.waits > 86400000u64/false/
-the others do not learn why no login succeeds|pool.clvr|cases|s/  pool\.last\.note\(said\)\n//
+the others do not learn why no login succeeds|pool.clvr|cases|s/  pool\.last\.note\([^\n]*\n//
 given back after shut it stays open|pool.clvr|cases|s/  if \(rests\.yes && g == G_CLOSED\) \{/  if (false) {/
 shut leaves its own handles|pool.clvr|cases|s/      if \(hi != 0u64\) \{ net\.close\(hi\) \}\n//
 the socket is not looked at before it is lent|pool.clvr|cases|s/  if \(!c\.idleLook\(net\)\) \{ return RD_BAD \}\n//
@@ -51,9 +51,9 @@ notifications of the last user stay|pool.clvr|reset|s/  c\.nots = notsNew\(\)\n/
 a login has more time than the take|pool.clvr|reset|s/val limit = openLimit\(t0, dl, connect\)/val limit = connect/
 shut keeps the password|pool.clvr|memory|s/  this\.vault\.wipe\(\)\n//g
 a suspended login keeps the password|vault.clvr|memory|s/  pw = \[0; 256\]\n//g
-a type of the pool holds a secret|vault.clvr|ratio|s/locked class Vault\(var k: Array<U8, 256>/locked class Vault(var k: Array<Secret<U8>, 256>/
+a type of the pool holds a secret|vault.clvr|ratio|s/locked class Vault\(var k: Array<U8, 256>/locked class Vault(var k: Array<Secret<U8>, 256>/; s{    for \(i in 0u64 until VAULT\) \{ if \(k\[i\] != 0u8\) \{ any = true \} \}\n}{}
 nobody is rung for|pool.clvr|crowd|s/  net\.watch\(b, pool\.high\.load\(\), 2u64\)\n//
-a blocking take is not counted as one|pool.clvr|line|s/poolTake\(this, net, clock, true\)/poolTake(this, net, clock, false)/
+a blocking take is not counted as one|pool.clvr|line|s/poolTake\(this, net, clock, this\.waitNs, true\)/poolTake(this, net, clock, this.waitNs, false)/
 a pool without handles|pool.clvr|line|s/pr == 0u64 \|\| still == 0u64/false/
 an answer that lay in the socket is too late|rest.clvr|cases|s/if \(r == netAgain \|\| over == RESET_MORE\) \{ return RR_LATE \}/return RR_LATE/
 a server that never stops is read without end|rest.clvr|line|s/RESET_MORE: U64 = 16u64/RESET_MORE: U64 = 1000u64/
@@ -83,3 +83,49 @@ pgWith does not ask what the block stored before its last statement|api.clvr|blo
 pgWith does not ask what the block left unread|api.clvr|blocks|s{c\.unread\(\)}{false}
 the random blocks do not hear of use(): what was stored before the last statement|poolcalls.clvr|fuzz|s{c\.kept != loan\.kept}{false}
 the random blocks do not hear of pgWith(): what was stored before the last statement|api.clvr|fuzz|s{c\.kept != own\.kept}{false}
+no connection gets too old|pool.clvr|age|s/limitNs\(o\.lives\)/NEVER/
+any life is good|pool.clvr|age|s/  if \(o\.lives == 0u64 \|\| .*?\n  \}\n//s
+an old one is lent|pool.clvr|age|s/if \(what == K_OLD\) \{ RD_BAD \} else \{ poolReady/if (false) { RD_BAD } else { poolReady/g
+an old one that comes back rests again|pool.clvr|age|s/if \(rests && v == G_OLD\)/if (false)/
+the failure of an old one is not said|pool.clvr|age|s/(is asked before it is closed\n)    val e = c\.unseen\(\)/$1    val e = noError()/
+what lies below is never closed|pool.clvr|age|s/  poolSweep\(pool, net, clock\)\n//g
+a password that is too long is taken for a pool that is shut|pool.clvr|age|s/if \(password\.len > VAULT\)/if (false)/
+a new password after shut|vault.clvr|age|s/if \(!full \|\| p\.len > VAULT\)/if (p.len > VAULT)/
+the rest of the old password stays|vault.clvr|memory|s/    k = \[0; 256\]\n(    for \(i in 0u64 until p\.len\))/$1/
+the passwords are not counted|vault.clvr|age|s/    count = count \+ 1u64\n    count\n/    count + 1u64\n/
+a login does not say which password it had|pool.clvr|tend|s/  how\[1u64\] = had\[1u64\]\n/  how[1u64] = had[1u64] + 1u64\n/g
+an old refusal is what the others are told|pool.clvr|age|s/if \(!wrong \|\| used >= password\)/if (true)/
+a new password does not end what is remembered|pool.clvr|age|s/(      password = count\n)      said = Said\(Bytes\(\), Bytes\(\)\)\n/$1/
+he is told of the old refusal when his time ends|pool.clvr|tend|s/how\[0u64\] == O_WRONG && \(a != B_REFUSED \|\| how\[1u64\] < to\[TO_WHAT\]\)/false/g
+a new password rings no bell|pool.clvr|tend|s/(  this\.book\.anew\([^\n]*\n)  poolRing\(this, net, to\)\n/$1/
+nobody is asked|pool.clvr|look|s/dl, what\)/dl, K_LEND)/g
+the question has the time of the take|pool.clvr|look|s/(val r = c\.\w+\(net, clock, )now \+ limit\)/${1}dl)/g
+who does not answer the question is dead|pool.clvr|look|s/if \(r == RR_BAD\) \{ RD_BAD \} else \{ RD_SILENT \}/RD_BAD/g
+who does not answer the reset is dead|pool.clvr|look|s/(if \(r == RR_LATE && clock\.now\(\) >= sent \+ RESET_NS\) \{ return )RD_SILENT/${1}RD_BAD/g
+an answer to the question that is an error is a good one|rest.clvr|look|s/      if \(kind == MSG_ERROR\) \{ return RR_BAD \}\n//g
+tend does not ring when it leaves|pool.clvr|tend|s/(    \} else \{\n)      poolRing\(pool, net, to\)\n(      return\n)/$1$2/g
+tend does not say that the server was heard|pool.clvr|tend|s/if \(r == RD_WELL\) \{ clock\.now\(\) \} else \{ 0u64 \}/0u64/g
+tend does not wake for shut|pool.clvr|tend|s{(poolWait(?:Async)?\(pool, net, clock, )bell(, to\[TO_UNTIL\]\))}{${1}0u64$2}g
+the figures mix two reasons|pool.clvr|age|s/f\[9u64 \+ C_LEFT\]/f[9u64 + C_DEAD]/
+exec() on the pool sends its statement twice|poolcalls.clvr|once|s/(db\.exec(?:Async)?\(net, clock, sql, p\))/$1; $1/g
+he is told of the old refusal when he goes on and his time ends|pool.clvr|tend|s/\(a != B_REFUSED \|\| (how\[1u64\] < to\[TO_WHAT\])\)/$1/g
+he is told of the old refusal in the pause for another one|pool.clvr|tend|s/\((a != B_REFUSED) \|\| how\[1u64\] < to\[TO_WHAT\]\)/$1/g
+who hears a refusal does not tell the book of the new password|pool.clvr|tend|s/        pool\.book\.anew\(pool\.vault\.counted\(\), clock\.now\(\), to\)\n//g
+who is refused under the old password stays away|pool.clvr|tend|s/if \(count <= to\[TO_WHAT\]\)/if (true)/g
+only who is refused under the old password goes on|pool.clvr|tend|s/if \(a == B_REFUSED \|\| a == B_AWAY\)/if (a == B_REFUSED)/g
+who goes on does not tell the book|pool.clvr|tend|s/      pool\.book\.anew\(count, clock\.now\(\), to\)\n//g
+no words are told as if they were some|pool.clvr|tend|s/if \(said\.message\.len == 0u64\)/if (false)/
+an early refusal of the new password is erased|pool.clvr|tend|s/    if \(used > password\) \{ password = used \}\n//
+who had a connection too late is not counted|pool.clvr|look|s/        pool\.book\.late\(\)\n//g
+too little time for the question is no time at all|pool.clvr|look|s/if \(limit < NS_PER_MS && what == K_TEND\)/if (limit < NS_PER_MS \&\& what != K_LEND)/g
+too little time for the question, and it is asked|pool.clvr|look|s/if \(limit >= NS_PER_MS\)/if (what == K_ASK)/g
+tend takes too little time for an answer|pool.clvr|tend|s/if \(limit < NS_PER_MS && what == K_TEND\)/if (false)/g
+tend waits for two seconds|pool.clvr|tend|s/tendLimit\(pool\.waitNs\)/2u64 * ASK_NS/g
+give says that the server was heard now|pool.clvr|look|s/var heard = c\.mark/var heard = clock.now()/g
+a take without time left counts as an answer|pool.clvr|tend|s/poolLay\(pool, net, c, slot, 0u64\)/poolLay(pool, net, c, slot, clock.now())/g
+a new password of exactly 256 bytes is refused|pool.clvr|age|s/if \(password\.len > VAULT\) \{\n    return failed/if (password.len >= VAULT) {\n    return failed/g
+longestOutMs is the longest wait|pool.clvr|age|s/f\[5u64\] \/ NS_PER_MS\n  \)/f[14u64] \/ NS_PER_MS\n  )/
+a login without time says that the server is away|pool.clvr|look|s/how\[0u64\] = O_CUT/how[0u64] = O_AWAY/g
+too little time for a login is a server that is away|login.clvr|tend|s/Fail\.Timeout,\n(\s+"the time is too short)/Fail.Connect,\n$1/g
+a count that is not taken is a matter of time|rules.clvr|tend|s/if \(n < least \|\| n > most\) \{ ITER_REFUSED \} else //
+a login that gives up in good time says that the server is away|pool.clvr|tend|s/e\.kind == Fail\.Timeout \|\| clock/clock/g

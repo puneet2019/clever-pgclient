@@ -13,7 +13,8 @@ import kdf.{hmac_sha256}
 // the most bytes of a password that a pool keeps
 internal const VAULT: U64 = 256u64
 
-internal locked class Vault(var k: Array<U8, 256>, var n: U64, var full: Bool) {
+// count: how many times it was given another password
+internal locked class Vault(var k: Array<U8, 256>, var n: U64, var full: Bool, var count: U64) {
   // a longer one is refused by pgPool before this
   fun put(p: &Bytes) {
     if (p.len <= VAULT) {
@@ -22,11 +23,29 @@ internal locked class Vault(var k: Array<U8, 256>, var n: U64, var full: Bool) {
       full = true
     }
   }
-  // false: it was wiped
+  // another password (of VAULT bytes at the most) in the place of this one, which is wiped first. The count that
+  // it has now; 0 when the vault was wiped: then nothing is kept
+  fun renew(p: &Bytes): U64 {
+    if (!full || p.len > VAULT) { return 0u64 }
+    k = [0; 256]
+    for (i in 0u64 until p.len) { k[i] = p[i] }
+    n = p.len
+    count = count + 1u64
+    count
+  }
+  // len: its length and its count. false: it was wiped
   fun copyTo(o: &mut Array<Secret<U8>, 256>, len: &mut Slice<U64>): Bool {
     for (i in 0u64 until VAULT) { o[i] = k[i] }
     len[0u64] = n
+    len[1u64] = count
     full
+  }
+  fun counted(): U64 = count
+  // for the tests: is anything there, by its length and byte by byte
+  fun holds(): Bool {
+    var any = full || n != 0u64
+    for (i in 0u64 until VAULT) { if (k[i] != 0u8) { any = true } }
+    any
   }
   fun wipe() {
     k = [0; 256]
@@ -61,12 +80,13 @@ internal fun numberOf(k: &Array<U8, 32>, n: U64, o: &mut Array<U8, 32>) {
 }
 
 // One login with the password of the vault, within limitMs. A vault that was wiped (the pool is shut):
-// `had` is 0 and nothing is opened.
+// `had` is 0 and nothing is opened; else 1, and behind it the count of the password.
 internal fun vaultLogin(vault: &Locked<Vault>, net: &mut Net, clock: &mut Clock, options: &PgOptions,
   entropy: &Bytes, limitMs: U64, had: &mut Slice<U64>): Core {
   var pw: Array<Secret<U8>, 256> = [0; 256]
-  var len: Array<U64, 1> = [0; 1]
+  var len: Array<U64, 2> = [0; 2]
   had[0u64] = if (vault.copyTo(pw, len)) { 1u64 } else { 0u64 }
+  had[1u64] = len[1u64]
   if (had[0u64] == 0u64) { return coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>()) }
   val c = connectCore(net, clock, options, pw.sub(0u64, len[0u64]), entropy, limitMs)
   // the frame of a suspended function lies on the heap, and nobody else erases it
@@ -79,8 +99,9 @@ internal fun vaultLogin(vault: &Locked<Vault>, net: &mut Net, clock: &mut Clock,
 internal suspend fun vaultLoginAsync(vault: &Locked<Vault>, net: &mut Net, clock: &mut Clock, options: &PgOptions,
   entropy: &Bytes, limitMs: U64, had: &mut Slice<U64>): Core {
   var pw: Array<Secret<U8>, 256> = [0; 256]
-  var len: Array<U64, 1> = [0; 1]
+  var len: Array<U64, 2> = [0; 2]
   had[0u64] = if (vault.copyTo(pw, len)) { 1u64 } else { 0u64 }
+  had[1u64] = len[1u64]
   if (had[0u64] == 0u64) { return coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>()) }
   val c = connectCoreAsync(net, clock, options, pw.sub(0u64, len[0u64]), entropy, limitMs)
   // the frame of a suspended function lies on the heap, and nobody else erases it

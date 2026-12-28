@@ -500,7 +500,7 @@ fun thousand(
   val p: PgPool = pgPool(net, rng, poolOptions(o.share().cancelGrace(2000u64)).max(4u64), b"")
   for (i in 0u64 until 20u64) { use1(net, clock, p, i % 10u64) }
   // the first ones have opened what the pool opens once
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   poolFigures(p, clock.now(), f)
   val open1 = f[0u64]
   val s1 = sessions(watch, net, clock, open1)

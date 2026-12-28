@@ -14,6 +14,9 @@
 #   row       a statement is answered with a row (int8 41), and a notification follows its ReadyForQuery in the same write
 #   part      as row, but only the first half of the notification; the other half comes in front of the next answer
 #   gone      a statement is not answered: the end of the stream
+# The question (a simple query without a statement) is answered well, and each one of a scene ask-X as X says:
+#   well, never, error, block, cut as above             status   a ParameterStatus, a notice and a notification before and in the answer
+#   slow     after 300 ms
 # Database "deaf": the login is never answered; "mute": the first statement of all is not. LOG: "login N SCENE", "reset N SCENE", "end N".
 use strict; use warnings; use IO::Socket::INET; use IO::Select;
 $SIG{PIPE} = 'IGNORE';
@@ -35,6 +38,20 @@ my $notice = m1('N', "SNOTICE\0VNOTICE\0C00000\0Mfor the last user\0\0");
 my $notif = m1('A', pack('N', 4242) . "last\0user\0");
 my $rowdesc = m1('T', pack('n', 1) . "v\0" . pack('NnNnNn', 0, 0, 20, 8, 0xFFFFFFFF, 1));
 my $datarow = m1('D', pack('nN', 1, 8) . pack('NN', 0, 41));
+sub ask1 {
+  my $s = shift;
+  my $sc = $scene{$s};
+  print $LG "ask $num{$s} $sc\n";
+  my $k = $sc =~ /^ask-(.*)/ ? $1 : 'well';
+  my $i = m1('I', '');
+  if ($k eq 'error') { put($s, err('ERROR', '57014', 'canceling statement') . ready()) }
+  elsif ($k eq 'block') { put($s, $i . ready('T')) }
+  elsif ($k eq 'never') { }
+  elsif ($k eq 'cut') { drop($s) }
+  elsif ($k eq 'status') { put($s, status('application_name', 'x') . $notice . $i . $notif . status('TimeZone', 'UTC') . ready()) }
+  elsif ($k eq 'slow') { select(undef, undef, undef, 0.3); put($s, $i . ready()) }
+  else { put($s, $i . ready()) }
+}
 sub reset1 {
   my $s = shift;
   my $sc = $scene{$s};
@@ -85,7 +102,7 @@ while (1) {
       $buf{$s} = substr($buf{$s}, 1 + $len);
       if ($t eq 'P') { $o .= m1('1', '') } elsif ($t eq 'B') { $o .= m1('2', '') } elsif ($t eq 'D') { $o .= m1('t', pack('n', 0)) if $body =~ /^S/; $o .= $scene{$s} =~ /^(row|part)$/ ? $rowdesc : m1('n', '') } elsif ($t eq 'E') { $o .= $scene{$s} =~ /^(row|part)$/ ? $datarow . tag('SELECT 1') : tag('SET') } elsif ($t eq 'C') { $o .= m1('3', '') }
       elsif ($t eq 'S') { if ($scene{$s} eq 'mute' && !$done{mute}++) { $o = ''; next } if ($scene{$s} eq 'gone') { drop($s); last } put($s, $o . ready() . ($scene{$s} eq 'row' ? $notif : $scene{$s} eq 'part' ? substr($notif, 0, 9) : '')); $rest{$s} = substr($notif, 9) if $scene{$s} eq 'part'; $o = '' }
-      elsif ($t eq 'Q') { reset1($s); last if !exists $buf{$s} }
+      elsif ($t eq 'Q') { $body eq "\0" ? ask1($s) : reset1($s); last if !exists $buf{$s} }
       elsif ($t eq 'X') { drop($s); last }
     }
   }

@@ -295,7 +295,8 @@ partial fun scram(
     t.want(
       out,
       "a server that asks for $nm",
-      !db.ok() && e.kind == Fail.Connect && took < 10000u64 && has,
+      !db.ok() && e.kind == (if (c == 3u64) { Fail.Timeout } else { Fail.Connect }) &&
+        !e.mayHaveRun && took < 10000u64 && has,
       "$took ms, $d"
     )
     db.close(net)

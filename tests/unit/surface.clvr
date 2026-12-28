@@ -96,7 +96,8 @@ suspend fun connectedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64
 
 // a pool in both forms
 fun pooled(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
-  val o = poolOptions(options()).max(4u64).wait(1000u64).learnTypes().reset(PgReset.Always)
+  val o =
+    poolOptions(options()).max(4u64).wait(1000u64).life(NO_LIMIT).learnTypes().reset(PgReset.Always)
   val never = poolOptions(options()).reset(PgReset.Never)
   val p = pgPool(net, rng, o, b"pw")
   val q = pgPool(net, rng, never, b"pw")
@@ -109,6 +110,11 @@ fun pooled(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
   val u = p.use(net, clock) { c, n, k -> c.exec(n, k, b"SELECT 1", params()) }
   val t = p.transaction(net, clock) { c, n, k -> c.exec(n, k, b"SELECT 1", params()) }
   if (u.failed() || t.failed()) { return 2u64 }
+  val w = p.setPassword(net, clock, b"another")
+  val f = p.figures(clock)
+  val now = f.open + f.resting + f.out + f.opening + f.waiting
+  val gone = f.tooOld + f.dead + f.silent + f.left + f.byShut
+  if (w.failed() || now + gone + f.logins + f.failedLogins + f.timeouts + f.longestWaitMs + f.longestOutMs == 0u64) { return 3u64 }
   p.shut(net, clock, 100u64) + q.shut(net, clock, 100u64) + failure(e)
 }
 suspend fun pooledAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
@@ -119,5 +125,8 @@ suspend fun pooledAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
   val may = p.maybeAsync(net, clock, b"SELECT 1", params())
   val did = p.execAsync(net, clock, b"SELECT 1", params())
   if (one.ok() && may.found() && did.affected() == 1u64) { return 1u64 }
-  p.shutAsync(net, clock, 100u64) + failure(e)
+  val n = p.shutAsync(net, clock, 100u64) + failure(e)
+  p.tendAsync(net, clock)
+  p.tend(net, clock)
+  n
 }

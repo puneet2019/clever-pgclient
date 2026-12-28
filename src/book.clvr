@@ -23,13 +23,18 @@ package pgclient
 // What the book knows better than the caller it keeps: the turn stands with the slot, and a seat
 // answers only to the turn that sits in it.
 
-// where an answer of the book stands: five words
+// where an answer of the book stands: six words
 internal const TO_SLOT: U64 = 0u64    // the slot; the seat for B_WAIT; the bell for B_BELL
 internal const TO_TICKET: U64 = 1u64  // the number under which the slot is out
 internal const TO_TURN: U64 = 2u64    // his place among all that ever asked
 internal const TO_RING: U64 = 3u64    // the bell that he must ring, 0 for none
 internal const TO_UNTIL: U64 = 4u64   // for B_WAIT from look(): when to look again
-internal const TO_WORDS: U64 = 5u64
+// for a connection that rested: what to do before it is lent, K_; for B_REFUSED and B_AWAY: the count of the
+// password under which that was decided
+internal const TO_WHAT: U64 = 5u64
+internal const TO_WORDS: U64 = 6u64
+// the words of figures()
+internal const FIGURES: U64 = 15u64
 
 // a slot
 internal const S_EMPTY: U8 = 0u8
@@ -41,6 +46,7 @@ internal const W_FREE: U8 = 0u8
 internal const W_LINE: U8 = 1u8
 internal const W_HAS: U8 = 2u8
 internal const W_OPENS: U8 = 3u8
+internal const W_TENDS: U8 = 4u8    // tend(): not in line, and nothing is ever given to it
 
 // id: the number of the pool, in each lease. most, line, blocks: the limits.
 // Of a slot: state, ticket, since when it is out (or being opened), and the turn of who has it. stack: the idle slots,
@@ -48,17 +54,24 @@ internal const W_OPENS: U8 = 3u8
 // Of a seat: state, slot (when it has one), turn, deadline, when he looks again by himself, his
 // bell (0: none), whether he was called and has not looked since, whether he blocks a thread, and
 // the links of the line. ringing: bells that were handed out and not reported by rang().
+// Age and rest: life and after (bookrules.clvr); of a slot when it is too old (dies), when its server was heard, and the
+// number under which a user gave it back (laid, from lays): the stack is in that order. sat: since when a seat is in line. tender: the seat of tend().
+// Counts since the start: opened and failed logins, closings by reason, the longest wait in line.
+// password: the count of the one that is good now (vault.clvr).
 internal data Book(val id: U64, val most: U64, val line: U64, val blocks: U64, val closed: Bool,
   val slot: Array<U8, 64>, val ticket: Array<U64, 64>, val since: Array<U64, 64>,
   val place: Array<U64, 64>,
   val stack: Array<U8, 64>, val idle: U64, val used: U64, val opening: U64, val tickets: U64,
   val fails: U64, val pause: U64, val refused: Bool,
-  val seat: Array<U8, 320>, val given: Array<U8, 320>, val turn: Array<U64, 320>,
-  val dl: Array<U64, 320>, val wake: Array<U64, 320>, val bell: Array<U64, 320>,
-  val called: Array<Bool, 320>, val blocker: Array<Bool, 320>,
-  val next: Array<U16, 320>, val prev: Array<U16, 320>, val free: Array<U16, 320>, val nfree: U64,
+  val seat: Array<U8, 321>, val given: Array<U8, 321>, val turn: Array<U64, 321>,
+  val dl: Array<U64, 321>, val wake: Array<U64, 321>, val bell: Array<U64, 321>,
+  val called: Array<Bool, 321>, val blocker: Array<Bool, 321>,
+  val next: Array<U16, 321>, val prev: Array<U16, 321>, val free: Array<U16, 321>, val nfree: U64,
   val head: U64, val tail: U64, val waiting: U64, val blocking: U64, val turns: U64,
-  val ringing: U64, val timeouts: U64, val opened: U64)
+  val ringing: U64, val timeouts: U64, val opened: U64, val life: U64, val after: U64,
+  val dies: Array<U64, 64>, val heard: Array<U64, 64>, val laid: Array<U64, 64>,
+  val sat: Array<U64, 321>, val tender: U64, val failed: U64, val gone: Array<U64, 5>, val longest: U64,
+  val password: U64, val lays: U64)
 
 // ---- small steps -----------------------------------------------------------------------------
 
@@ -77,6 +90,11 @@ internal fun bookMayOpen(b: &Book, now: U64): Bool =
 internal fun bookLost(b: &Book, now: U64, dl: U64): Bool =
   hopeless(b.used, now, b.pause, dl, b.refused)
 
+// Who is sent away because of a pause learns under which password: with a newer one it is not true any more.
+internal fun bookUnder(b: &Book, k: U64, to: &mut Slice<U64>) {
+  if (k == B_REFUSED || k == B_AWAY) { to[TO_WHAT] = b.password }
+}
+
 // slot s goes out under a new ticket to the one with this turn (0: shut())
 internal fun bookOut(b: &mut Book, s: U64, turn: U64, now: U64, to: &mut Slice<U64>) {
   b.tickets = b.tickets + 1u64
@@ -85,6 +103,7 @@ internal fun bookOut(b: &mut Book, s: U64, turn: U64, now: U64, to: &mut Slice<U
   b.place[s] = turn
   b.slot[s] = S_OUT
   bookSay(to, s, b.tickets)
+  to[TO_WHAT] = restRule(now, b.dies[s], b.heard[s], b.after)
 }
 
 // the idle slot that was given back last goes out
@@ -92,6 +111,35 @@ internal fun bookIdleOut(b: &mut Book, turn: U64, now: U64, to: &mut Slice<U64>)
   b.idle = b.idle - 1u64
   val s = b.stack[b.idle].toU64()
   bookOut(b, s, turn, now, to)
+}
+
+// The idle slot s goes out to who tends, sweeps or shuts (turn 0), from wherever it lies.
+internal fun bookPick(b: &mut Book, s: U64, now: U64, to: &mut Slice<U64>) {
+  var found = false
+  for (i in 0u64 until b.idle) {
+    if (found) { b.stack[i - 1u64] = b.stack[i] }
+    if (b.stack[i].toU64() == s) { found = true }
+  }
+  b.idle = b.idle - 1u64
+  bookOut(b, s, 0u64, now, to)
+}
+
+// Slot s rests. A user has given it back: on top. Who had it with turn 0 did not use it: at its old place.
+internal fun bookLay(b: &mut Book, s: U64) {
+  b.slot[s] = S_IDLE
+  var i = b.idle
+  if (b.place[s] != 0u64) {
+    b.lays = b.lays + 1u64
+    b.laid[s] = b.lays
+  } else {
+    for (k in 0u64 until SLOTS) {
+      if (i == 0u64 || b.laid[b.stack[i - 1u64].toU64()] < b.laid[s]) { break }
+      b.stack[i] = b.stack[i - 1u64]
+      i = i - 1u64
+    }
+  }
+  b.stack[i] = s.truncU8()
+  b.idle = b.idle + 1u64
 }
 
 // an empty slot is taken for a login
@@ -105,8 +153,15 @@ internal fun bookOpen(b: &mut Book, turn: U64, now: U64, to: &mut Slice<U64>) {
   }
   bookOut(b, s, turn, now, to)
   b.slot[s] = S_OPENING
+  to[TO_WHAT] = K_LEND
   b.used = b.used + 1u64
   b.opening = b.opening + 1u64
+}
+
+// a connection was closed, and why
+internal fun bookCount(b: &mut Book, why: U64) {
+  val i = if (why < REASONS) { why } else { C_LEFT }
+  b.gone[i] = b.gone[i] + 1u64
 }
 
 // slot s is empty again
@@ -124,7 +179,14 @@ internal fun bookIs(b: &Book, s: U64, ticket: U64, st: U8): Bool =
 
 // A seat in line, at the place of his turn: behind everybody with an earlier one. Who asks for
 // the first time is the last; who comes back finds his place near the head.
-internal fun bookSit(b: &mut Book, turn: U64, dl: U64, blocks: Bool, to: &mut Slice<U64>) {
+internal fun bookSit(
+  b: &mut Book,
+  turn: U64,
+  now: U64,
+  dl: U64,
+  blocks: Bool,
+  to: &mut Slice<U64>
+) {
   b.nfree = b.nfree - 1u64
   val w = b.free[b.nfree].toU64()
   var p = b.tail
@@ -144,6 +206,7 @@ internal fun bookSit(b: &mut Book, turn: U64, dl: U64, blocks: Bool, to: &mut Sl
   if (p == NOSEAT) { b.head = w } else { b.next[p] = w.truncU16() }
   if (n == NOSEAT) { b.tail = w } else { b.prev[n] = w.truncU16() }
   b.seat[w] = W_LINE
+  b.sat[w] = now
   b.turn[w] = turn
   b.dl[w] = dl
   b.wake[w] = dl
@@ -156,7 +219,8 @@ internal fun bookSit(b: &mut Book, turn: U64, dl: U64, blocks: Bool, to: &mut Sl
 }
 
 // seat w leaves the line, not the seat
-internal fun bookLeave(b: &mut Book, w: U64) {
+internal fun bookLeave(b: &mut Book, w: U64, now: U64) {
+  if (now > b.sat[w] && now - b.sat[w] > b.longest) { b.longest = now - b.sat[w] }
   val p = b.prev[w].toU64()
   val n = b.next[w].toU64()
   if (p == NOSEAT) { b.head = n } else { b.next[p] = n.truncU16() }
@@ -189,9 +253,9 @@ internal fun bookNudge(b: &mut Book, now: U64): U64 {
   if (b.waiting == 0u64) { return 0u64 }
   val w = b.head
   if (bookMayOpen(b, now)) {
-    var to: Array<U64, 5> = [0; 5]
+    var to: Array<U64, 6> = [0; 6]
     bookOpen(b, b.turn[w], now, to)
-    bookLeave(b, w)
+    bookLeave(b, w, now)
     b.seat[w] = W_OPENS
     b.given[w] = to[TO_SLOT].truncU8()
     return bookCall(b, w)
@@ -213,8 +277,9 @@ internal fun bookAsk(b: &mut Book, now: U64, dl: U64, blocks: Bool, to: &mut Sli
     b.refused, b.waiting >= b.line, blocks && b.blocking >= b.blocks)
   if (k == B_HAVE) { bookIdleOut(b, b.turns, now, to) }
   if (k == B_OPENS) { bookOpen(b, b.turns, now, to) }
-  if (k == B_WAIT) { bookSit(b, b.turns, dl, blocks, to) }
+  if (k == B_WAIT) { bookSit(b, b.turns, now, dl, blocks, to) }
   if (k == B_LATE) { b.timeouts = b.timeouts + 1u64 }
+  bookUnder(b, k, to)
   to[TO_TURN] = b.turns
   k
 }
@@ -253,6 +318,7 @@ internal fun bookLook(b: &mut Book, w: U64, turn: U64, now: U64, to: &mut Slice<
     bookFree(b, w)
     val t = b.ticket[s]
     bookSay(to, s, t)
+    to[TO_WHAT] = restRule(now, b.dies[s], b.heard[s], b.after)
     // since he left the line another is the first, and may not know of a pause
     to[TO_RING] = bookNudge(b, now)
     return B_HAVE
@@ -280,25 +346,30 @@ internal fun bookLook(b: &mut Book, w: U64, turn: U64, now: U64, to: &mut Slice<
     to[TO_UNTIL] = b.wake[w]
     return k
   }
-  bookLeave(b, w)
+  bookLeave(b, w, now)
   bookFree(b, w)
   if (k == B_HAVE) { bookIdleOut(b, turn, now, to) }
   if (k == B_OPENS) { bookOpen(b, turn, now, to) }
   if (k == B_LATE) { b.timeouts = b.timeouts + 1u64 }
+  bookUnder(b, k, to)
   to[TO_RING] = bookNudge(b, now)
   k
 }
 
-// He had a slot, it is empty now, and he still wants a connection: at the place of his turn.
-internal fun bookAgain(b: &mut Book, turn: U64, now: U64, dl: U64, blocks: Bool,
+// He had a slot, it is empty now, and he still wants a connection: at the place of his turn. silent: its
+// server did not answer.
+internal fun bookAgain(b: &mut Book, turn: U64, now: U64, dl: U64, blocks: Bool, silent: Bool,
   to: &mut Slice<U64>): U64 {
   val first = b.waiting == 0u64 || b.turn[b.head] > turn
-  val k = lineRule(b.closed, b.idle, now >= dl, first, bookMayOpen(b, now), bookLost(b, now, dl),
-    b.refused)
+  val open = bookMayOpen(b, now)
+  val k =
+    lineRule(b.closed, idleFor(b.idle, silent, open), now >= dl, first, open, bookLost(b, now, dl),
+      b.refused)
   if (k == B_HAVE) { bookIdleOut(b, turn, now, to) }
   if (k == B_OPENS) { bookOpen(b, turn, now, to) }
-  if (k == B_WAIT) { bookSit(b, turn, dl, blocks, to) }
+  if (k == B_WAIT) { bookSit(b, turn, now, dl, blocks, to) }
   if (k == B_LATE) { b.timeouts = b.timeouts + 1u64 }
+  bookUnder(b, k, to)
   to[TO_TURN] = turn
   to[TO_RING] = bookNudge(b, now)
   k
@@ -313,23 +384,28 @@ internal fun bookRetry(b: &mut Book, s: U64, ticket: U64, gone: &Rests, now: U64
   if (gone.yes || !bookIs(b, s, ticket, S_OUT)) { return B_GONE }
   val turn = b.place[s]
   bookEmpty(b, s)
-  bookAgain(b, turn, now, dl, blocks, to)
+  bookCount(b, gone.why)
+  bookAgain(b, turn, now, dl, blocks, gone.why == C_SILENT, to)
 }
 
 // A login has ended (openEnd). B_HAVE: he keeps his connection. B_CLOSED after O_WELL: the pool
-// was shut meanwhile, he closes it. O_AWAY: he goes on waiting while his deadline allows it.
-internal fun bookOpened(b: &mut Book, s: U64, ticket: U64, how: U64, now: U64, dl: U64, blocks: Bool,
-  dice: U64, to: &mut Slice<U64>): U64 {
+// was shut meanwhile, he closes it. O_AWAY: he goes on waiting while his deadline allows it. O_WRONG: with
+// the count of the password that he used; when there is a newer one he goes on too, and there is no pause.
+internal fun bookOpened(b: &mut Book, s: U64, ticket: U64, how0: U64, used: U64, now: U64, dl: U64,
+  blocks: Bool, dice: U64, to: &mut Slice<U64>): U64 {
   if (to[TO_RING] != 0u64) { return B_UNRUNG }
+  val how = wrongEnd(how0, used, b.password)
   bookClear(to)
   if (!bookIs(b, s, ticket, S_OPENING)) { return B_GONE }
   val turn = b.place[s]
   to[TO_TURN] = turn
+  if (how == O_WELL) { b.opened = b.opened + 1u64 } else { b.failed = b.failed + 1u64 }
   if (how == O_WELL && !b.closed) {
     b.opening = b.opening - 1u64
     b.slot[s] = S_OUT
     b.since[s] = now
-    b.opened = b.opened + 1u64
+    b.dies[s] = lifeEnd(now, b.life, dice)
+    b.heard[s] = now
     b.fails = 0u64
     b.pause = 0u64
     b.refused = false
@@ -338,22 +414,29 @@ internal fun bookOpened(b: &mut Book, s: U64, ticket: U64, how: U64, now: U64, d
     return B_HAVE
   }
   bookEmpty(b, s)
+  if (how == O_WELL) { bookCount(b, C_SHUT) }
   if (how == O_AWAY) {
     val t = now + pauseAfter(b.fails, dice)
     if (t > b.pause) { b.pause = t }
     b.fails = b.fails + 1u64
     b.refused = false
-    return bookAgain(b, turn, now, dl, blocks, to)
+    return bookAgain(b, turn, now, dl, blocks, false, to)
   }
+  if (how == O_WRONG) { return bookAgain(b, turn, now, dl, blocks, false, to) }
   if (how == O_FINAL) {
     // it does not shorten a longer pause
     if (now + REFUSED_NS > b.pause) { b.pause = now + REFUSED_NS }
     b.refused = true
   }
-  if (how == O_CUT) { b.timeouts = b.timeouts + 1u64 }
+  val k = if (b.closed) { B_CLOSED } else if (how == O_FINAL) { B_REFUSED } else { B_LATE }
+  if (k == B_LATE) { b.timeouts = b.timeouts + 1u64 }
+  bookUnder(b, k, to)
   to[TO_RING] = bookNudge(b, now)
-  if (b.closed) { B_CLOSED } else if (how == O_FINAL) { B_REFUSED } else { B_LATE }
+  k
 }
+
+// The time of one who had a connection already was over before he could be lent it: he gives it back, and says so.
+internal fun bookLate(b: &mut Book) { b.timeouts = b.timeouts + 1u64 }
 
 // ---- giving back -----------------------------------------------------------------------------
 
@@ -362,9 +445,16 @@ internal fun bookOpened(b: &mut Book, s: U64, ticket: U64, how: U64, now: U64, d
 internal fun bookWhose(b: &mut Book, id: U64, s: U64, ticket: U64, current: Bool): U64 =
   whose(id == b.id, bookIs(b, s, ticket, S_OUT), current)
 
+// Asked by who gives back: G_OLD when it is his and its age is over.
+internal fun bookBack(b: &mut Book, id: U64, s: U64, ticket: U64, current: Bool, now: U64): U64 {
+  val v = bookWhose(b, id, s, ticket, current)
+  if (v == G_MINE && now >= b.dies[s]) { G_OLD } else { v }
+}
+
 // What became of a connection, the only thing that give() and retry() take for it. yes: it lies in its
-// slot (slotLay() makes that); no: it was closed (the function that closes makes that).
-internal data Rests(val yes: Bool)
+// slot (slotLay() makes that), and its server was heard at `heard` (0: nothing new is known); no: it was
+// closed because of `why`, C_ (the function that closes makes that).
+internal data Rests(val yes: Bool, val why: U64, val heard: U64)
 
 // The connection comes back. It rests in the slot and can be handed on, or it was closed. With
 // somebody in line it is his at once, whatever is still owed on it: he finds out.
@@ -374,26 +464,125 @@ internal fun bookGive(b: &mut Book, id: U64, s: U64, ticket: U64, current: Bool,
   bookClear(to)
   val v = bookWhose(b, id, s, ticket, current)
   if (v != G_MINE) { return v }
+  if (rests.yes && rests.heard > b.heard[s]) { b.heard[s] = rests.heard }
   if (!rests.yes || b.closed) {
     bookEmpty(b, s)
+    bookCount(b, if (rests.yes) { C_SHUT } else { rests.why })
     to[TO_RING] = bookNudge(b, now)
     return G_CLOSED
   }
   if (b.waiting > 0u64) {
     val w = b.head
-    bookLeave(b, w)
+    bookLeave(b, w, now)
     // the new lease is of the one who waits: the giver must not learn it, or he could give once more
-    var his: Array<U64, 5> = [0; 5]
+    var his: Array<U64, 6> = [0; 6]
     bookOut(b, s, b.turn[w], now, his)
     b.seat[w] = W_HAS
     b.given[w] = s.truncU8()
     to[TO_RING] = bookCall(b, w)
     return G_KEPT
   }
-  b.slot[s] = S_IDLE
-  b.stack[b.idle] = s.truncU8()
-  b.idle = b.idle + 1u64
+  bookLay(b, s)
+  // it can be due before tend() wakes: little is left of its age
+  val due = tendAt(b.dies[s], b.heard[s], tendAfter(b.after))
+  if (b.tender != NOSEAT && due < b.wake[b.tender]) { to[TO_RING] = bookCall(b, b.tender) }
   G_KEPT
+}
+
+// ---- what rests ------------------------------------------------------------------------------
+
+// The one that is due first among those that rest, NOSEAT for none that is due by now. after: how long its
+// server may not have been heard. when: the moment at which the next is due.
+internal fun bookDue(b: &Book, now: U64, after: U64, due: &mut Slice<U64>): U64 {
+  var best = NEVER
+  var s = NOSEAT
+  for (i in 0u64 until b.idle) {
+    val x = b.stack[i].toU64()
+    val t = tendAt(b.dies[x], b.heard[x], after)
+    if (t < best) {
+      best = t
+      s = x
+    }
+  }
+  due[0u64] = best
+  if (best <= now) { s } else { NOSEAT }
+}
+
+// After a give(): one that rests and is too old, for him to close and to give() back with rests false. The
+// takers see only the one on top. B_GONE: there is none.
+internal fun bookSweep(b: &mut Book, now: U64, to: &mut Slice<U64>): U64 {
+  if (to[TO_RING] != 0u64) { return B_UNRUNG }
+  bookClear(to)
+  if (b.life == NEVER || b.closed) { return B_GONE }
+  var due: Array<U64, 1> = [0; 1]
+  val s = bookDue(b, now, NEVER, due)
+  if (s == NOSEAT) { return B_GONE }
+  bookPick(b, s, now, to)
+  B_HAVE
+}
+
+// tend() begins: B_WAIT with a seat and a turn, B_GONE when there is one already.
+internal fun bookTender(b: &mut Book, to: &mut Slice<U64>): U64 {
+  if (to[TO_RING] != 0u64) { return B_UNRUNG }
+  bookClear(to)
+  if (b.closed) { return B_CLOSED }
+  if (b.tender != NOSEAT) { return B_GONE }
+  b.turns = b.turns + 1u64
+  b.nfree = b.nfree - 1u64
+  val w = b.free[b.nfree].toU64()
+  b.seat[w] = W_TENDS
+  b.turn[w] = b.turns
+  b.called[w] = true
+  b.blocker[w] = false
+  b.wake[w] = 0u64
+  b.tender = w
+  bookSay(to, w, 0u64)
+  to[TO_TURN] = b.turns
+  B_WAIT
+}
+
+// One step of tend(). B_HAVE: one that rests, too old (K_OLD) or not heard for tendAfter() (K_ASK), his until he
+// gives it back. B_WAIT: nothing is due before to[TO_UNTIL]. B_CLOSED: the pool is shut, and his seat is free.
+internal fun bookTend(b: &mut Book, w: U64, turn: U64, now: U64, to: &mut Slice<U64>): U64 {
+  if (to[TO_RING] != 0u64) { return B_UNRUNG }
+  bookClear(to)
+  if (!bookSits(b, w, turn) || b.seat[w] != W_TENDS) { return B_GONE }
+  if (b.closed) {
+    b.tender = NOSEAT
+    bookFree(b, w)
+    // shut() may have called him and not the line
+    to[TO_RING] = bookNudge(b, now)
+    return B_CLOSED
+  }
+  var due: Array<U64, 1> = [0; 1]
+  val after = tendAfter(b.after)
+  val s = bookDue(b, now, after, due)
+  if (s != NOSEAT) {
+    // he is awake, also when his time woke him and not his bell
+    b.called[w] = true
+    bookPick(b, s, now, to)
+    if (to[TO_WHAT] == K_LEND) { to[TO_WHAT] = K_ASK }
+    return B_HAVE
+  }
+  b.called[w] = false
+  // when something comes to rest that is due before that, he is called
+  val t = tendAt(due[0u64], now, after)
+  b.wake[w] = lookAgainAt(now, t, 0u64, false, b.bell[w] != 0u64)
+  to[TO_UNTIL] = b.wake[w]
+  B_WAIT
+}
+
+// There is a new password, the count-th: the pause after a login that failed is over, and the first in line
+// is called. What a login with an older one hears from the server says nothing any more.
+internal fun bookAnew(b: &mut Book, count: U64, now: U64, to: &mut Slice<U64>) {
+  if (to[TO_RING] != 0u64) { return }
+  bookClear(to)
+  if (count <= b.password) { return }
+  b.password = count
+  b.fails = 0u64
+  b.pause = 0u64
+  b.refused = false
+  to[TO_RING] = bookNudge(b, now)
 }
 
 // ---- the end ---------------------------------------------------------------------------------
@@ -401,7 +590,8 @@ internal fun bookGive(b: &mut Book, id: U64, s: U64, ticket: U64, current: Bool,
 // Shuts the pool, one thing at a time, called again until the answer is B_DONE or the caller's
 // patience ends. B_HAVE: an idle connection, his to close and to give() back with rests false.
 // B_BELL: a bell to close; that comes when no seat is taken and no ring is on its way, for a bell
-// must not be rung after it is closed. B_WAIT: to[TO_SLOT] slots are not empty yet.
+// must not be rung after it is closed; so tend(), which sits in one, is called and has left before it.
+// B_WAIT: to[TO_SLOT] slots are not empty yet.
 internal fun bookShut(b: &mut Book, now: U64, to: &mut Slice<U64>): U64 {
   if (to[TO_RING] != 0u64) { return B_UNRUNG }
   bookClear(to)
@@ -410,7 +600,8 @@ internal fun bookShut(b: &mut Book, now: U64, to: &mut Slice<U64>): U64 {
     bookIdleOut(b, 0u64, now, to)
     return B_HAVE
   }
-  to[TO_RING] = bookNudge(b, now)
+  if (b.tender != NOSEAT) { to[TO_RING] = bookCall(b, b.tender) }
+  if (to[TO_RING] == 0u64) { to[TO_RING] = bookNudge(b, now) }
   if (b.nfree == SEATS && b.ringing == 0u64) {
     for (w in 0u64 until SEATS) {
       if (b.bell[w] != 0u64) {
@@ -427,8 +618,10 @@ internal fun bookShut(b: &mut Book, now: U64, to: &mut Slice<U64>): U64 {
 
 // ---- what can be asked about it --------------------------------------------------------------
 
-// Seven words: open, idle, out, waiting, timeouts, how long the one that is out or being opened for the
-// longest time has been so, and how many are being opened. A login whose end nobody says is seen here.
+// FIGURES words: open, idle, out, waiting, timeouts, how long the one that is out or being opened for the
+// longest time has been so, and how many are being opened. A login whose end nobody says is seen here. Then the counts
+// since the start: logins, failed logins, closings by reason (C_, five words), and the longest wait in line, those who
+// wait now among them. Logins are always the open ones and all that were closed.
 internal fun bookFigures(b: &mut Book, now: U64, to: &mut Slice<U64>) {
   var oldest = now
   for (i in 0u64 until SLOTS) {
@@ -441,6 +634,16 @@ internal fun bookFigures(b: &mut Book, now: U64, to: &mut Slice<U64>) {
   to[4u64] = b.timeouts
   to[5u64] = now - oldest
   to[6u64] = b.opening
+  to[7u64] = b.opened
+  to[8u64] = b.failed
+  for (i in 0u64 until REASONS) { to[9u64 + i] = b.gone[i] }
+  var long = b.longest
+  if (b.waiting > 0u64) {
+    for (w in 0u64 until SEATS) {
+      if (b.seat[w] == W_LINE && now > b.sat[w] && now - b.sat[w] > long) { long = now - b.sat[w] }
+    }
+  }
+  to[14u64] = long
 }
 
 // ---- the locks -------------------------------------------------------------------------------
@@ -454,26 +657,34 @@ internal locked class PoolBook(var b: Book) {
   fun look(w: U64, turn: U64, now: U64, to: &mut Slice<U64>): U64 = bookLook(b, w, turn, now, to)
   fun retry(s: U64, ticket: U64, gone: &Rests, now: U64, dl: U64, blocks: Bool,
     to: &mut Slice<U64>): U64 = bookRetry(b, s, ticket, gone, now, dl, blocks, to)
-  fun opened(s: U64, ticket: U64, how: U64, now: U64, dl: U64, blocks: Bool, dice: U64,
-    to: &mut Slice<U64>): U64 = bookOpened(b, s, ticket, how, now, dl, blocks, dice, to)
+  fun opened(s: U64, ticket: U64, how: U64, used: U64, now: U64, dl: U64, blocks: Bool, dice: U64,
+    to: &mut Slice<U64>): U64 = bookOpened(b, s, ticket, how, used, now, dl, blocks, dice, to)
+  fun late() { bookLate(b) }
   fun whoseIs(id: U64, s: U64, ticket: U64, current: Bool): U64 =
     bookWhose(b, id, s, ticket, current)
   fun give(id: U64, s: U64, ticket: U64, current: Bool, rests: &Rests, now: U64,
     to: &mut Slice<U64>): U64 = bookGive(b, id, s, ticket, current, rests, now, to)
+  fun back(id: U64, s: U64, ticket: U64, current: Bool, now: U64): U64 =
+    bookBack(b, id, s, ticket, current, now)
+  fun sweep(now: U64, to: &mut Slice<U64>): U64 = bookSweep(b, now, to)
+  fun tender(to: &mut Slice<U64>): U64 = bookTender(b, to)
+  fun tend(w: U64, turn: U64, now: U64, to: &mut Slice<U64>): U64 = bookTend(b, w, turn, now, to)
+  fun anew(count: U64, now: U64, to: &mut Slice<U64>) { bookAnew(b, count, now, to) }
   fun shut(now: U64, to: &mut Slice<U64>): U64 = bookShut(b, now, to)
   fun figures(now: U64, to: &mut Slice<U64>) { bookFigures(b, now, to) }
 }
 
 // id: any number but 0, which is the lease of a connection that no pool has made (poolName). most: 0 is
-// taken as 1, for nobody would ever be served
-internal fun bookNew(id: U64, most: U64, line: U64, blocks: U64): Book {
-  var free: Array<U16, 320> = [0; 320]
+// taken as 1, for nobody would ever be served. life: NEVER for no age. after: when the server is to be asked
+internal fun bookNew(id: U64, most: U64, line: U64, blocks: U64, life: U64, after: U64): Book {
+  var free: Array<U16, 321> = [0; 321]
   for (i in 0u64 until SEATS) { free[i] = (SEATS - 1u64 - i).truncU16() }
   val m = if (most > SLOTS) { SLOTS } else if (most == 0u64) { 1u64 } else { most }
   val l = if (line > LINE_MOST) { LINE_MOST } else { line }
   Book(id, m, l, blocks, false, [0; 64], [0; 64], [0; 64], [0; 64], [0; 64], 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
-    [0; 320], [0; 320], [0; 320], [0; 320], [0; 320], [0; 320], [false; 320], [false; 320],
-    [0; 320], [0; 320], free, SEATS, NOSEAT, NOSEAT, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    [0; 321], [0; 321], [0; 321], [0; 321], [0; 321], [0; 321], [false; 321], [false; 321],
+    [0; 321], [0; 321], free, SEATS, NOSEAT, NOSEAT, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, life, after,
+    [0; 64], [0; 64], [0; 64], [0; 321], NOSEAT, 0u64, [0; 5], 0u64, 0u64, 0u64)
 }
 
 // What rests in one slot: the connection as words and as values that are moved (what they mean is the
@@ -506,7 +717,7 @@ internal locked class Slot(var words: Array<U64, 48>, var held: Held, var full: 
 
 // The one way into a slot: a member of a locked class returns scalars only, so its answer becomes a
 // Rests here.
-internal fun slotLay(s: &Locked<Slot>, w: &Array<U64, 48>, x: &mut Held): Rests {
+internal fun slotLay(s: &Locked<Slot>, w: &Array<U64, 48>, x: &mut Held, heard: U64): Rests {
   val laid = s.lay(w, x)
-  Rests(laid)
+  Rests(laid, C_LEFT, heard)
 }

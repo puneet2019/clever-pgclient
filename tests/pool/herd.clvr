@@ -150,7 +150,8 @@ suspend fun main(io: Io): U8 {
     b"postgres"
   ).port(num(args.bytes(0u64))).database(b"shop").plaintext().trust().statementCache(cache)
   val r = if (never) { PgReset.Never } else { PgReset.Always }
-  val pool: PgPool = pgPool(net, rng, poolOptions(o).max(8u64).wait(20000u64).reset(r), b"")
+  val pool: PgPool =
+    pgPool(net, rng, askedAfter(poolOptions(o).max(8u64).wait(20000u64).reset(r), 1u64), b"")
   val t = Tally(Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64))
   scope {
     for (i in 0u64 until TASKS) {

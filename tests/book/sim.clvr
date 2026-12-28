@@ -1,7 +1,8 @@
 package pgclient
 
 // The pool's book under the seeded scheduler of `clever sim`: seven tasks that take, wait, log in,
-// find dead connections and give back, one that shuts the pool, one that moves the time. The file is
+// find dead connections and give back, one that tends what rests, one that changes the password, one that
+// shuts the pool, one that moves the time. The file is
 // copied beside src/book.clvr and src/bookrules.clvr by tests/book.sh, which adds the member `audit`
 // to PoolBook. There is no socket here: a server that counts its connections, a clock that is a
 // number, and a channel for each bell.
@@ -16,6 +17,8 @@ const CONNECT: U64 = 50000000u64
 const POOL: U64 = 77u64
 const MOST: U64 = 3u64
 const TASKS: U64 = 7u64
+// a word behind the book's: the moment before the step
+const BEFORE: U64 = 6u64
 
 suspend fun y() { clvWaitTimer(0u64) }
 
@@ -74,6 +77,24 @@ fun bookAudit(b: &mut Book, now: U64): U64 {
     }
   }
   if (taken + b.nfree != SEATS) { return 12u64 }
+  // the resting ones lie in the order in which users gave them back
+  for (i in 1u64 until SLOTS) {
+    if (i < b.idle && b.laid[b.stack[i - 1u64].toU64()] >= b.laid[b.stack[i].toU64()]) { return 17u64 }
+  }
+  // what was opened is open or was closed
+  var gone = 0u64
+  for (i in 0u64 until REASONS) { gone = gone + b.gone[i] }
+  if (b.opened != b.used - b.opening + gone) { return 18u64 }
+  var tenders = 0u64
+  for (i in 0u64 until SEATS) { if (b.seat[i] == W_TENDS) { tenders = tenders + 1u64 } }
+  if (tenders != (if (b.tender == NOSEAT) { 0u64 } else { 1u64 })) { return 19u64 }
+  // nothing that rests is due before tend() wakes
+  if (b.tender != NOSEAT && !b.called[b.tender] && b.bell[b.tender] != 0u64) {
+    for (i in 0u64 until b.idle) {
+      val x = b.stack[i].toU64()
+      if (tendAt(b.dies[x], b.heard[x], tendAfter(b.after)) < b.wake[b.tender]) { return 20u64 }
+    }
+  }
   if (b.waiting > 0u64) {
     val h = b.head
     // nobody waits beside an idle connection
@@ -82,7 +103,9 @@ fun bookAudit(b: &mut Book, now: U64): U64 {
     if (!b.closed && b.used < b.most && b.opening < OPENERS && !given &&
         !stirs(b, h, if (b.pause > now) { b.pause } else { now })) { return 14u64 }
     // the first is told that the pool is shut, and that he waits in vain
-    if (b.closed && !stirs(b, h, now)) { return 15u64 }
+    // (tend() is called first, and calls him when he leaves)
+    val tends = b.tender != NOSEAT && b.called[b.tender]
+    if (b.closed && !tends && !stirs(b, h, now)) { return 15u64 }
     if (bookLost(b, now, b.dl[h]) && !stirs(b, h, now)) { return 16u64 }
   }
   0u64
@@ -96,7 +119,54 @@ fun bookAudit(b: &mut Book, now: U64): U64 {
 // timer: when channel i is to be woken, 0 for never. bad: the first thing that was wrong.
 locked class Lab(var conn: Array<U64, 32>, var rotten: Array<Bool, 32>, var conns: U64, var untold: U64,
   var unsaid: U64, var after: U64, var timer: Array<U64, 32>, var bellOpen: Array<Bool, 32>,
-  var bells: U64, var alive: U64, var forgotten: U64, var bad: U64, var seen: U64) {
+  var bells: U64, var alive: U64, var forgotten: U64, var bad: U64, var seen: U64,
+  var born: Array<U64, 64>, var heard: Array<U64, 64>, var logins: U64, var fails: U64,
+  var gone: Array<U64, 5>, var said: U64, var life: U64, var quiet: U64,
+  var lates: U64, var refusal: U64) {
+  // ---- age and rest, by slot: what the book was told
+  fun opened(s: U64, now: U64) {
+    born[s] = now
+    heard[s] = now
+    logins = logins + 1u64
+    said = 0u64
+  }
+  fun failed() { fails = fails + 1u64 }
+  // somebody was told that his time is over
+  fun late() { lates = lates + 1u64 }
+  // refusal: one more than the count of the newest password with which the server refused a login
+  fun refuse(count: U64) { if (count + 1u64 > refusal) { refusal = count + 1u64 } }
+  // and he who is told of a refusal for good is told of one of the password that the pool has now
+  fun final(
+    k: U64,
+    count: U64
+  ) { if (k == B_REFUSED && refusal <= count && bad == 0u64) { bad = 150u64 } }
+  fun hear(s: U64, t: U64) { if (t > heard[s]) { heard[s] = t } }
+  fun count(why: U64) { gone[why] = gone[why] + 1u64 }
+  fun counted(f: &Array<U64, 15>) {
+    var same = f[7u64] == logins && f[8u64] == fails && f[4u64] == lates
+    for (i in 0u64 until 5u64) { if (f[9u64 + i] != gone[i]) { same = false } }
+    if (!same && bad == 0u64) { bad = 130u64 }
+  }
+  // the book handed slot s out between `from` and `to1`, and said what is to be done with it
+  fun lent(s: U64, what: U64, from: U64, to1: U64) {
+    if (bad != 0u64) { return }
+    if (life != NEVER) {
+      if (from >= born[s] + life && what != K_OLD) { bad = 131u64 }
+      if (what == K_OLD && to1 < born[s] + life - life / 8u64) { bad = 132u64 }
+    } else if (what == K_OLD) { bad = 133u64 }
+    if (what == K_LEND && from > heard[s] && from - heard[s] >= quiet) { bad = 134u64 }
+    if (what == K_ASK && (to1 <= heard[s] || to1 - heard[s] < quiet)) { bad = 135u64 }
+  }
+  // the book has said that slot s is not too old
+  fun young(s: U64, now: U64) {
+    if (life != NEVER && now >= born[s] + life && bad == 0u64) { bad = 148u64 }
+  }
+  // the last thing that a login said about the server or the password: 1 it is away, 2 refused. Another password ends it
+  fun say(x: U64) { said = x }
+  fun told1(k: U64) {
+    if (k == B_REFUSED && said != 2u64 && bad == 0u64) { bad = 136u64 }
+    if (k == B_AWAY && said != 1u64 && bad == 0u64) { bad = 137u64 }
+  }
   fun wrong(code: U64) { if (bad == 0u64) { bad = code } }
   fun open(me: U64): U64 {
     var at = 31u64
@@ -164,12 +234,12 @@ locked class Lab(var conn: Array<U64, 32>, var rotten: Array<Bool, 32>, var conn
   fun get(k: U64): U64 =
     if (k == 0u64) { bad } else if (k == 1u64) { alive } else if (k == 2u64) { forgotten } else if (
       k == 3u64
-    ) { conns } else if (k == 4u64) { bells } else { seen }
+    ) { conns } else if (k == 4u64) { bells } else if (k == 6u64) { said } else { seen }
 }
 
 data World(val book: Locked<PoolBook>, val lab: Locked<Lab>, val slots: Buf<Locked<Slot>>,
   val c: Buf<Channel<U64>>, val time: Atomic<U64>, val dice: Atomic<U64>, val shut: Atomic<U64>,
-  val handles: U64)
+  val handles: U64, val good: Atomic<U64>, val vault: Atomic<U64>, val booked: Atomic<U64>)
 
 fun World.now(&this): U64 = this.time.load()
 fun World.roll(&this, n: U64): U64 {
@@ -184,20 +254,23 @@ fun World.see(&this, bit: U64) { this.lab.see(bit) }
 // after an answer: no login begins once the pool is shut
 fun World.say(&this, k: U64) {
   if (k == B_OPENS && this.shut.load() != 0u64) { this.lab.wrong(126u64) }
+  this.lab.told1(k)
+  if (k == B_LATE) { this.lab.late() }
 }
 
 fun World.check(&this) {
   val now = this.now()
   val a = this.book.audit(now)
   if (a != 0u64) { this.lab.wrong(a) }
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   this.book.figures(now, f)
   this.lab.weigh(f[0u64], this.shut.load() != 0u64)
+  this.lab.counted(f)
 }
 
 // ---- the client ------------------------------------------------------------------------------
 
-suspend fun ring(w: &World, to: &mut Array<U64, 5>) {
+suspend fun ring(w: &World, to: &mut Array<U64, 7>) {
   val b = to[TO_RING]
   if (b != 0u64) {
     // the next step before the ring does nothing
@@ -230,7 +303,7 @@ suspend fun wait(w: &World, i: U64, t: U64) {
 }
 suspend fun nap(w: &World, me: U64, ns: U64) { wait(w, 16u64 + me, w.now() + ns) }
 
-suspend fun line(w: &World, seat: U64, turn: U64, to: &mut Array<U64, 5>): U64 {
+suspend fun line(w: &World, seat: U64, turn: U64, to: &mut Array<U64, 7>): U64 {
   if (seat > 15u64) {
     w.lab.wrong(110u64)
     return B_GONE
@@ -246,13 +319,15 @@ suspend fun line(w: &World, seat: U64, turn: U64, to: &mut Array<U64, 5>): U64 {
   if (w.book.bellOf(seat, turn) == 0u64) { w.see(0u64) }
   for (i in 0u64 until 100000u64) {
     y()
-    val k = w.book.look(seat, turn, w.now(), to)
+    val t0 = w.now()
+    val k = w.book.look(seat, turn, t0, to)
     w.say(k)
+    if (k == B_HAVE) { w.lab.lent(to[TO_SLOT], to[TO_WHAT], t0, t0) }
     w.check()
     if (k != B_WAIT) {
       // the seat is somebody else's now, or nobody's: his number does not reach what lies there
       y()
-      var no: Array<U64, 5> = [0; 5]
+      var no: Array<U64, 7> = [0; 7]
       if (w.book.look(
         seat,
         turn,
@@ -270,43 +345,62 @@ suspend fun line(w: &World, seat: U64, turn: U64, to: &mut Array<U64, 5>): U64 {
 }
 
 // a connection for task me: B_HAVE with slot and ticket in `to` and the server's number in the result
-suspend fun take(w: &World, me: U64, dl: U64, blocks: Bool, to: &mut Array<U64, 5>): U64 {
-  var f: Array<U64, 7> = [0; 7]
+suspend fun take(w: &World, me: U64, dl: U64, blocks: Bool, to: &mut Array<U64, 7>): U64 {
+  var f: Array<U64, 15> = [0; 15]
   w.book.figures(w.now(), f)
   var k = w.book.ask(w.now(), dl, blocks, to)
   w.say(k)
+  if (k == B_HAVE) { w.lab.lent(to[TO_SLOT], to[TO_WHAT], w.now(), w.now()) }
   // figure 3: the tasks in line. Nobody passes them
   if (f[3u64] > 0u64 && (k == B_HAVE || k == B_OPENS)) { w.lab.wrong(125u64) }
   w.check()
-  val turn = to[TO_TURN]
+  var turn = to[TO_TURN]
+  // the newest password that the book has heard of from him
+  var knew = 0u64
   for (i in 0u64 until 100000u64) {
     ring(w, to)
     val s = to[TO_SLOT]
     val ticket = to[TO_TICKET]
+    // without that he would ask again and again until who changed the password comes to the book
+    if ((k == B_REFUSED || k == B_AWAY) && to[TO_WHAT] < knew) { w.lab.wrong(148u64) }
     if (k == B_HAVE) {
       y()
       var x: Array<U64, 48> = [0; 48]
       var h = heldNew()
       if (!w.slots[s].lift(x, h)) { w.lab.wrong(111u64) }
       val at = x[0u64]
+      val what = to[TO_WHAT]
       w.lab.claim(at, me)
-      y()
-      if (!w.lab.isRotten(at) && w.roll(6u64) != 0u64) {
+      var why = C_DEAD
+      if (what == K_OLD) {
+        w.see(20u64)
+        why = C_OLD
+      } else if (what == K_ASK) {
+        w.see(21u64)
+        nap(w, me, w.roll(3u64) * MS)
+        if (w.roll(3u64) == 0u64) { why = C_SILENT }
+      } else { y() }
+      if (why == C_DEAD && !w.lab.isRotten(at) && w.roll(6u64) != 0u64) {
         if (w.now() < dl || w.roll(2u64) == 0u64) { return at + 1u64 }
         // handed to him too late to hear what is still owed: he gives it back as it is
         w.see(1u64)
         w.lab.rest(at, me)
-        val laid = slotLay(w.slots[s], x, h)
+        val laid = slotLay(w.slots[s], x, h, 0u64)
         if (!laid.yes) { w.lab.wrong(112u64) }
         y()
         giveBack(w, me, s, ticket, laid, at, to)
+        w.book.late()
+        w.lab.late()
         return 0u64
       }
       w.see(2u64)
       w.lab.close(at, me, true)
       y()
-      k = w.book.retry(s, ticket, Rests(false), w.now(), dl, blocks, to)
+      k = w.book.retry(s, ticket, Rests(false, why, 0u64), w.now(), dl, blocks, to)
+      w.lab.count(why)
       w.say(k)
+      if (k == B_HAVE) { w.lab.lent(to[TO_SLOT], to[TO_WHAT], w.now(), w.now()) }
+      if (why == C_SILENT && k == B_OPENS) { w.see(22u64) }
       w.lab.said()
       if (k == B_OPENS) { w.see(3u64) }
       if (k == B_WAIT) { w.see(4u64) }
@@ -315,23 +409,45 @@ suspend fun take(w: &World, me: U64, dl: U64, blocks: Bool, to: &mut Array<U64, 
       w.check()
     } else if (k == B_OPENS) {
       val limit = openLimit(w.now(), dl, CONNECT)
+      val used = w.vault.load()
       y()
       val r = w.roll(8u64)
       var at = 0u64
       if (r == 0u64) { nap(w, me, limit) }
-      if (r > 2u64) { at = w.lab.open(me) }
+      // the server looks at the password when it comes to it
+      val fits = used == w.good.load()
+      if (r > 2u64 && fits) { at = w.lab.open(me) }
       // a server that is slow, not away
       if (r > 4u64) { nap(w, me, w.roll(1u64 + limit)) }
       y()
-      val how = openEnd(r > 2u64, r == 1u64 && w.roll(3u64) == 0u64, r == 0u64, limit, CONNECT)
+      val how =
+        if (r > 2u64 && !fits) { O_WRONG } else { openEnd(r > 2u64, r == 1u64 && w.roll(3u64) == 0u64,
+          r == 0u64, limit, CONNECT) }
+      // the book hears first which password is the pool's now
+      if (how == O_WRONG) { knew = w.vault.load() }
+      if (how == O_WRONG) { renew(w, w.vault.load(), to) }
+      val outdated = how == O_WRONG && used < w.booked.load()
+      if (how == O_FINAL) { w.lab.refuse(w.vault.load()) }
+      if (how == O_WRONG && !outdated) { w.lab.refuse(used) }
+      if (how == O_AWAY) { w.lab.say(1u64) }
+      if (how == O_FINAL || (how == O_WRONG && !outdated)) { w.lab.say(2u64) }
+      if (how != O_WELL) { w.lab.failed() } else { w.lab.opened(s, w.now()) }
       if (how == O_CUT) { w.see(7u64) }
       if (how == O_FINAL) { w.see(8u64) }
-      k = w.book.opened(s, ticket, how, w.now(), dl, blocks, w.roll(FAR), to)
+      val was = w.lab.get(6u64)
+      k = w.book.opened(s, ticket, how, used, w.now(), dl, blocks, w.roll(FAR), to)
       w.say(k)
+      if (k == B_HAVE && how != O_WELL) { w.lab.lent(to[TO_SLOT], to[TO_WHAT], w.now(), w.now()) }
+      if (outdated) {
+        w.see(26u64)
+        // nobody is told of it: he goes on, or his time is over, or another has said something of the new one
+        if (k == B_REFUSED && was != 2u64) { w.lab.wrong(138u64) }
+      }
       if (how == O_WELL) {
         w.lab.told()
         if (k == B_CLOSED) {
           w.see(9u64)
+          w.lab.count(C_SHUT)
           w.lab.later()
           w.check()
           y()
@@ -348,7 +464,20 @@ suspend fun take(w: &World, me: U64, dl: U64, blocks: Bool, to: &mut Array<U64, 
     } else if (k == B_WAIT) {
       k = line(w, s, turn, to)
       if (k == B_CLOSED) { w.see(11u64) }
+    } else if ((k == B_REFUSED || k == B_AWAY) && to[TO_WHAT] < w.vault.load()) {
+      // sent away under an older password: he tells the book, and asks once more
+      w.see(28u64)
+      y()
+      knew = w.vault.load()
+      renew(w, w.vault.load(), to)
+      y()
+      k = w.book.ask(w.now(), dl, blocks, to)
+      w.say(k)
+      if (k == B_HAVE) { w.lab.lent(to[TO_SLOT], to[TO_WHAT], w.now(), w.now()) }
+      w.check()
+      turn = to[TO_TURN]
     } else {
+      w.lab.final(k, w.vault.load())
       if (k == B_AWAY) { w.see(12u64) }
       if (k == B_REFUSED) { w.see(13u64) }
       if (k == B_FULL) { w.see(14u64) }
@@ -371,10 +500,12 @@ suspend fun giveBack(
   ticket: U64,
   laid: &Rests,
   at: U64,
-  to: &mut Array<U64, 5>
+  to: &mut Array<U64, 7>
 ) {
   val v = w.book.give(POOL, s, ticket, true, laid, w.now(), to)
+  w.lab.hear(s, laid.heard)
   if (v == G_CLOSED) {
+    w.lab.count(C_SHUT)
     // shut meanwhile: the slot is nobody's any more, so what lies there is his to close
     w.see(16u64)
     w.lab.later()
@@ -391,8 +522,133 @@ suspend fun giveBack(
   ring(w, to)
 }
 
+// after a give: one that is too old and rests under others
+suspend fun sweep(w: &World, me: U64) {
+  var to: Array<U64, 7> = [0; 7]
+  val k = w.book.sweep(w.now(), to)
+  if (k == B_HAVE) {
+    w.see(24u64)
+    if (to[TO_WHAT] != K_OLD) { w.lab.wrong(139u64) }
+    w.lab.lent(to[TO_SLOT], to[TO_WHAT], w.now(), w.now())
+    dropped(w, me, to, C_OLD)
+  }
+}
+
+// the slot that the book handed out to be closed
+suspend fun dropped(w: &World, me: U64, to: &mut Array<U64, 7>, why: U64) {
+  var x: Array<U64, 48> = [0; 48]
+  var h = heldNew()
+  if (!w.slots[to[TO_SLOT]].lift(x, h)) { w.lab.wrong(140u64) }
+  w.lab.claim(x[0u64], me)
+  y()
+  closed(w, me, x[0u64], to, why)
+}
+suspend fun closed(w: &World, me: U64, at: U64, to: &mut Array<U64, 7>, why: U64) {
+  w.lab.close(at, me, true)
+  y()
+  if (w.book.give(
+    POOL,
+    to[TO_SLOT],
+    to[TO_TICKET],
+    true,
+    Rests(false, why, 0u64),
+    w.now(),
+    to
+  ) != G_CLOSED) {
+    w.lab.wrong(141u64)
+  }
+  w.lab.count(why)
+  w.lab.said()
+  w.check()
+  ring(w, to)
+}
+
+suspend fun tender(w: &World, me: U64) {
+  var to: Array<U64, 7> = [0; 7]
+  for (i in 0u64 until w.roll(60u64)) { y() }
+  if (w.book.tender(to) != B_WAIT) {
+    // the pool is shut
+    if (w.shut.load() == 0u64) { w.lab.wrong(142u64) }
+    w.lab.left()
+    return
+  }
+  val seat = to[TO_SLOT]
+  val turn = to[TO_TURN]
+  if (w.handles != 2u64 && w.book.bellOf(seat, turn) == 0u64) {
+    w.lab.bellMade(seat + 1u64)
+    if (w.book.setBell(seat, turn, seat + 1u64) != B_WAIT) { w.lab.wrong(149u64) }
+  }
+  for (i in 0u64 until 100000u64) {
+    y()
+    var no: Array<U64, 7> = [0; 7]
+    if (w.roll(8u64) == 0u64 && w.book.tender(no) == B_WAIT) { w.lab.wrong(143u64) }
+    val t0 = w.now()
+    val k = w.book.tend(seat, turn, t0, to)
+    w.check()
+    if (k == B_HAVE) {
+      val s = to[TO_SLOT]
+      val what = to[TO_WHAT]
+      if (what == K_OLD) {
+        w.see(27u64)
+        w.lab.lent(s, what, t0, t0)
+        dropped(w, me, to, C_OLD)
+      } else {
+        w.see(25u64)
+        if (what != K_ASK) { w.lab.wrong(144u64) }
+        w.lab.lent(s, what, t0, t0)
+        var x: Array<U64, 48> = [0; 48]
+        var h = heldNew()
+        if (!w.slots[s].lift(x, h)) { w.lab.wrong(145u64) }
+        val at = x[0u64]
+        w.lab.claim(at, me)
+        nap(w, me, w.roll(3u64) * MS)
+        if (w.lab.isRotten(at)) { closed(w, me, at, to, C_DEAD) } else {
+          w.lab.rest(at, me)
+          val laid = slotLay(w.slots[s], x, h, w.now())
+          y()
+          giveBack(w, me, s, to[TO_TICKET], laid, at, to)
+        }
+      }
+    } else if (k == B_WAIT) {
+      if (to[TO_UNTIL] <= t0) { w.lab.wrong(146u64) }
+      y()
+      wait(w, seat, to[TO_UNTIL])
+    } else {
+      if (k != B_CLOSED) { w.lab.wrong(147u64) }
+      ring(w, to)
+      break
+    }
+  }
+  w.lab.left()
+}
+
+// the book is told of the password with this count, by who changed it or by who heard a refusal
+suspend fun renew(w: &World, n: U64, to: &mut Array<U64, 7>) {
+  if (n > w.booked.load()) {
+    w.booked.store(n)
+    w.lab.say(0u64)
+  }
+  w.book.anew(n, w.now(), to)
+  w.check()
+  ring(w, to)
+}
+
+// another password: first at the server, then in the vault, then in the book
+suspend fun changer(w: &World, me: U64) {
+  var to: Array<U64, 7> = [0; 7]
+  for (i in 0u64 until 4u64) {
+    nap(w, me, w.roll(120u64) * MS)
+    val n = w.good.fetchAdd(1u64) + 1u64
+    if (w.roll(2u64) == 0u64) { nap(w, me, w.roll(20u64) * MS) } else { y() }
+    w.vault.store(n)
+    y()
+    renew(w, n, to)
+  }
+  w.lab.left()
+}
+
 // He gives once more with the words that the last answer left: they are nobody's lease
-fun World.again(&this, to: &Array<U64, 5>) {
+fun World.again(&this, to: &Array<U64, 7>) {
   // a bell to ring: the connection went to one who waits
   if (to[TO_RING] != 0u64) { this.see(19u64) }
   this.wrongGive(to[TO_SLOT], to[TO_TICKET], POOL, true, G_GONE)
@@ -400,13 +656,13 @@ fun World.again(&this, to: &Array<U64, 5>) {
 
 // what a wrong connection or a wrong copy does: an answer of its own, and nothing else
 fun World.wrongGive(&this, s: U64, ticket: U64, id: U64, current: Bool, want: U64) {
-  var a: Array<U64, 7> = [0; 7]
-  var b: Array<U64, 7> = [0; 7]
-  var to: Array<U64, 5> = [0; 5]
+  var a: Array<U64, 15> = [0; 15]
+  var b: Array<U64, 15> = [0; 15]
+  var to: Array<U64, 7> = [0; 7]
   this.book.figures(this.now(), a)
-  val v = this.book.give(id, s, ticket, current, Rests(true), this.now(), to)
+  val v = this.book.give(id, s, ticket, current, Rests(true, C_LEFT, 0u64), this.now(), to)
   if (v != want) { this.lab.wrong(117u64) }
-  val u = this.book.give(id, s, ticket, current, Rests(false), this.now(), to)
+  val u = this.book.give(id, s, ticket, current, Rests(false, C_LEFT, 0u64), this.now(), to)
   if (u != want) { this.lab.wrong(118u64) }
   this.book.figures(this.now(), b)
   for (i in 0u64 until 6u64) { if (a[i] != b[i]) { this.lab.wrong(119u64) } }
@@ -415,7 +671,7 @@ fun World.wrongGive(&this, s: U64, ticket: U64, id: U64, current: Bool, want: U6
 }
 
 suspend fun client(w: &World, me: U64, turns: U64) {
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 7> = [0; 7]
   for (i in 0u64 until turns) {
     val dl = if (w.roll(3u64) == 0u64) { FAR } else { w.now() + w.roll(300u64) * MS }
     val got = take(w, me, dl, w.roll(3u64) == 0u64, to)
@@ -434,10 +690,17 @@ suspend fun client(w: &World, me: U64, turns: U64) {
         w.lab.left()
         return
       }
-      if (w.lab.isRotten(at) || w.roll(5u64) == 0u64) {
+      val old = w.book.back(POOL, s, ticket, true, w.now()) == G_OLD
+      if (old) {
+        w.see(23u64)
+        w.lab.lent(s, K_OLD, w.now(), w.now())
+      } else { w.lab.young(s, w.now()) }
+      if (old || w.lab.isRotten(at) || w.roll(5u64) == 0u64) {
         w.lab.close(at, me, true)
         y()
-        val v = w.book.give(POOL, s, ticket, true, Rests(false), w.now(), to)
+        val why = if (old) { C_OLD } else { C_LEFT }
+        val v = w.book.give(POOL, s, ticket, true, Rests(false, why, 0u64), w.now(), to)
+        w.lab.count(why)
         if (v != G_CLOSED) { w.lab.wrong(121u64) }
         w.lab.said()
         w.check()
@@ -447,10 +710,11 @@ suspend fun client(w: &World, me: U64, turns: U64) {
         x[0u64] = at
         w.lab.rest(at, me)
         var h = heldNew()
-        val laid = slotLay(w.slots[s], x, h)
+        val laid = slotLay(w.slots[s], x, h, w.now())
         if (!laid.yes) { w.lab.wrong(122u64) }
         y()
         giveBack(w, me, s, ticket, laid, at, to)
+        sweep(w, me)
       }
       w.wrongGive(s, ticket, POOL, true, G_GONE)
     }
@@ -461,7 +725,7 @@ suspend fun client(w: &World, me: U64, turns: U64) {
 
 // one round of shut(): false when it has nothing more to do
 suspend fun shutOnce(w: &World): U64 {
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 7> = [0; 7]
   w.shut.store(1u64)
   val k = w.book.shut(w.now(), to)
   w.check()
@@ -478,12 +742,13 @@ suspend fun shutOnce(w: &World): U64 {
       to[TO_SLOT],
       to[TO_TICKET],
       true,
-      Rests(false),
+      Rests(false, C_SHUT, 0u64),
       w.now(),
       to
     ) != G_CLOSED) {
       w.lab.wrong(124u64)
     }
+    w.lab.count(C_SHUT)
     w.lab.said()
     w.check()
   }
@@ -492,8 +757,15 @@ suspend fun shutOnce(w: &World): U64 {
   k
 }
 
+// at 0: when all but tend() have gone
 suspend fun shutter(w: &World, at: U64) {
   for (i in 0u64 until at) { y() }
+  if (at == 0u64) {
+    for (i in 0u64 until 100000u64) {
+      if (w.lab.get(1u64) <= 2u64) { break }
+      nap(w, 9u64, 5u64 * MS)
+    }
+  }
   for (i in 0u64 until 100000u64) {
     if (w.lab.get(1u64) <= 1u64) { break }
     val k = shutOnce(w)
@@ -529,13 +801,32 @@ suspend fun world(seed: U64, shuts: U64, handles: U64): U64 {
   for (i in 0u64 until 32u64) { c.push(Channel<U64>(8192u64)) }
   var slots = Buf<Locked<Slot>>()
   for (i in 0u64 until MOST) { slots.push(Slot([0; 48], heldNew(), false).share()) }
-  val alive = if (shuts == 0u64) { TASKS } else { TASKS + 1u64 }
+  // shutter, tender, changer
+  val alive = TASKS + 3u64
+  // four worlds: short lives, long ones, none with many questions, very short ones and no question
+  val way = seed % 4u64
+  val life =
+    if (way == 0u64) { 300u64 * MS } else if (way == 1u64) { 3000u64 * MS } else if (way == 2u64) { NEVER } else { 150u64 * MS }
+  val after =
+    if (way == 0u64) { 8u64 * MS } else if (way == 1u64) { 20u64 * MS } else if (way == 2u64) { 3u64 * MS } else { NEVER }
   val lab =
     Lab([0; 32], [false; 32], 0u64, 0u64, 0u64, 0u64, [0; 32], [false; 32], 0u64, alive, 0u64,
-      0u64, 0u64).share()
-  val book = PoolBook(bookNew(POOL, MOST, 5u64, 2u64)).share()
+      0u64, 0u64, [0; 64], [0; 64], 0u64, 0u64, [0; 5], 0u64, life, after, 0u64, 0u64).share()
+  val book = PoolBook(bookNew(POOL, MOST, 5u64, 2u64, life, after)).share()
   val dice = Atomic<U64>(seed *% 0xD134_2543_DE82_EF95u64)
-  val w = World(book, lab, slots, c, Atomic<U64>(1000u64), dice, Atomic<U64>(0u64), handles)
+  val w = World(
+    book,
+    lab,
+    slots,
+    c,
+    Atomic<U64>(1000u64),
+    dice,
+    Atomic<U64>(0u64),
+    handles,
+    Atomic<U64>(0u64),
+    Atomic<U64>(0u64),
+    Atomic<U64>(0u64)
+  )
   scope {
     spawn { client(w, 1u64, 5u64) }
     spawn { client(w, 2u64, 5u64) }
@@ -544,7 +835,9 @@ suspend fun world(seed: U64, shuts: U64, handles: U64): U64 {
     spawn { client(w, 5u64, 5u64) }
     spawn { client(w, 6u64, 5u64) }
     spawn { client(w, 7u64, 5u64) }
-    spawn { if (shuts != 0u64) { shutter(w, w.roll(shuts)) } }
+    spawn { shutter(w, if (shuts == 0u64) { 0u64 } else { 1u64 + w.roll(shuts) }) }
+    spawn { tender(w, 10u64) }
+    spawn { changer(w, 11u64) }
     spawn { keeper(w) }
   }
   w.check()

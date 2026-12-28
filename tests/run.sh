@@ -55,9 +55,10 @@
 #   twins        the suspended twins of the waiting calls are what tools/twins.pl derives (derived again, formatted, equal to src/), and the tool stops at an unknown receiver, a blocking
 #                primitive, a missing hand-written twin and a twin that would reach a call that has none
 #   book         the pool's book (src/book.clvr), which needs no server: the laws of src/booklaws.clvr proven and none vacuous, a lock inside a lock refused, single steps with their exact
-#                answers, `clever sim` over 28 ways to run seven tasks and a shut() (--full: three times the schedules), random worlds against a model in Perl, real threads, and a plant for each rule (tests/book/plants.txt), each red
+#                answers, `clever sim` over 28 ways to run seven tasks and a shut() (--full: three times the schedules), random worlds against a model in Perl, real threads; bookplants1, bookplants2: a plant for each rule (tests/book/plants.txt), each red
 #   pool         the pool against PostgreSQL 17 and a scripted server (tests/pool.sh): what a user leaves behind, what the server fixed when it parsed his statements, behind PgBouncer, whose connection it is, every answer to a reset, the line without handles, a cancel of
-#                the last user, 1,000 takes with failures, the memory, the cost of the suspended form; blocking and suspended; then a plant for each rule (tests/pool/plants.txt), each red
+#                the last user, 1,000 takes with failures, the memory, the cost of the suspended form; blocking and suspended; poolblocks (blocks, crowds, crashes, memory), poolage (ages, the question, tend(), shut(), passwords, a silent proxy) and
+#                poolplants1 to 3 (a plant for each rule, tests/pool/plants.txt, each red) are its other parts
 #   restlist     what becomes of every field of a connection in a pool is decided (tools/rest.list)
 #   scrub        what a login leaves in memory (Linux, /proc): the keys of the SCRAM exchange and the password forms in the dead stack and in the other writable memory, default and release
 #                build, and the plant (--release --no-zeroize-secrets) that must show them; refused where /proc cannot be read
@@ -142,8 +143,8 @@ default=0
 [[ $asynconly == 1 ]] && lanes=("${ASYNC_LANES[@]}")
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
-  # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side, before the suites of the pool had two lanes of their own: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1" "poolplants2 poolplants3" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1" "poolplants2 poolplants3" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -377,17 +378,15 @@ suite_restlist() {
 }
 
 suite_pool() {
-  step "pool: against the real server and a scripted one, blocking and suspended, and a plant for each rule"
+  step "pool: against the real server and a scripted one, blocking and suspended"
   local form cases="table types learn calls cases reset bouncer" log=$OUT/pool.log
   : > "$log"
-  export PGPORT=5533 SRV_PORT=6533 STRIKES=$([[ $full == 1 ]] && echo 800 || echo 300)
+  export PGPORT=5533 SRV_PORT=6533
   for form in 0 1; do
     ASYNC=$form tests/pool.sh "$OUT/pool$form" $cases >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool (ASYNC=$form)"; }
   done
-  # these hold both forms in themselves
-  CHAOS=$([[ $full == 1 ]] && echo 14 || echo 4) FUZZ=$([[ $full == 1 ]] && echo '900 6' || echo '150 2') tests/pool.sh "$OUT/pool0" line blocks swap fuzz viac crowd strike chaos memory ratio plants >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool"; }
-  unset PGPORT SRV_PORT STRIKES
-  grep -vE '^left |^   pool plant' "$log" | cut -c1-240 | sed 's/^/   /'
+  unset PGPORT SRV_PORT
+  grep -vE '^left ' "$log" | cut -c1-240 | sed 's/^/   /'
   need "$log" '^pool table: 68 rows ok' 2 "pool (the table)"
   need "$log" '^pool types: 116 right, 0 wrong' 2 "pool (what the server fixed for one user)"
   need "$log" '^pool bouncer: 12 right, 0 wrong' 2 "pool (behind PgBouncer that keeps statements)"
@@ -397,34 +396,83 @@ suite_pool() {
   need "$log" '^pool learn: 17 right, 0 wrong' 2 "pool (learnTypes)"
   need "$log" '^pool cases: 36 right, 0 wrong' 2 "pool (the cases)"
   need "$log" '^pool calls: 93 right, 0 wrong' 2 "pool (single calls)"
-  need "$log" '^pool blocks: 267 right, 0 wrong' 1 "pool (blocks)"
-  need "$log" '^pool swap: [0-9]+ blocks, 0 bad, .*: ok$' 2 "pool (another connection in the block's place)"
-  need "$log" '^pool fuzz: 0 bad, .*: ok$' 8 "pool (random blocks)"
-  need "$log" '^via C, (blocking|suspended): pool calls: 93 right, 0 wrong' 2 "pool (single calls through C)"
-  need "$log" '^via C, (blocking|suspended): pool cases: 36 right, 0 wrong' 2 "pool (the cases through C)"
-  need "$log" '^via C: pool blocks: 267 right, 0 wrong' 1 "pool (blocks through C)"
-  need "$log" '^via C: pool crowd (blocking|suspended).*: ok$' 2 "pool (the crowd through C)"
-  need "$log" '^pool chaos .*: ok$' 4 "pool (the chaos)"
   need "$log" '^pool reset: 75 right, 0 wrong' 2 "pool (the reset)"
-  need "$log" '^pool line: 5 right, 0 wrong' 1 "pool (the line)"
-  need "$log" '^pool crowd (blocking|suspended).*: ok$' 2 "pool (the crowd)"
-  need "$log" '^pool strike .*, 0 the next user.s, .*: ok$' 6 "pool (a cancel of the last user)"
-  need "$log" '^pool memory .*: ok$' 4 "pool (the memory)"
-  need "$log" '^pool ratio: .*: ok$' 1 "pool (the ratio)"
-  need "$log" '^   pool plant .*: red \(' 84 "pool (the plants)"
 }
+suite_poolblocks() {
+  step "poolblocks: blocks, random ones too, a crowd, cancels, crashes, the memory, the cost of the suspended form; both forms, by default and through C"
+  local log=$OUT/poolblocks.log
+  : > "$log"
+  export PGPORT=5534 SRV_PORT=6543 STRIKES=$([[ $full == 1 ]] && echo 800 || echo 300)
+  # these hold both forms in themselves
+  CHAOS=$([[ $full == 1 ]] && echo 14 || echo 4) FUZZ=$([[ $full == 1 ]] && echo '900 6' || echo '150 2') tests/pool.sh "$OUT/poolblocks" line blocks swap fuzz viac crowd strike chaos memory ratio >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool"; }
+  unset PGPORT SRV_PORT STRIKES
+  grep -vE '^left ' "$log" | cut -c1-240 | sed 's/^/   /'
+  need "$log" '^pool blocks: 267 right, 0 wrong' 1 "poolblocks (blocks)"
+  need "$log" '^pool swap: [0-9]+ blocks, 0 bad, .*: ok$' 2 "poolblocks (another connection in the block's place)"
+  need "$log" '^pool fuzz: 0 bad, .*: ok$' 12 "poolblocks (random blocks)"
+  need "$log" '^via C, (blocking|suspended): pool calls: 93 right, 0 wrong' 2 "poolblocks (single calls through C)"
+  need "$log" '^via C, (blocking|suspended): pool cases: 36 right, 0 wrong' 2 "poolblocks (the cases through C)"
+  need "$log" '^via C: pool blocks: 267 right, 0 wrong' 1 "poolblocks (blocks through C)"
+  need "$log" '^via C: pool crowd (blocking|suspended).*: ok$' 2 "poolblocks (the crowd through C)"
+  need "$log" '^pool chaos .*: ok$' 4 "poolblocks (the chaos)"
+  need "$log" '^pool line: 5 right, 0 wrong' 1 "poolblocks (the line)"
+  need "$log" '^pool crowd (blocking|suspended).*: ok$' 2 "poolblocks (the crowd)"
+  need "$log" '^pool strike .*, 0 the next user.s, .*: ok$' 6 "poolblocks (a cancel of the last user)"
+  need "$log" '^pool memory .*: ok$' 4 "poolblocks (the memory)"
+  need "$log" '^pool ratio: .*: ok$' 1 "poolblocks (the ratio)"
+}
+suite_poolage() {
+  step "poolage: ages, the question before lending, tend(), shut() at every moment, a password that changes, inserts through a proxy that goes silent; both forms, by default and through C"
+  local form log=$OUT/poolage.log
+  : > "$log"
+  export PGPORT=5535 SRV_PORT=6553
+  for form in 0 1; do
+    ASYNC=$form tests/pool.sh "$OUT/poolage$form" age look >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool (ASYNC=$form)"; }
+  done
+  ONCE=$([[ $full == 1 ]] && echo '15000 4' || echo '6000 2') tests/pool.sh "$OUT/poolage" tend once viacage >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool"; }
+  unset PGPORT SRV_PORT
+  cut -c1-300 "$log" | sed 's/^/   /'
+  need "$log" '^pool age: 32 right, 0 wrong' 2 "poolage (ages, figures, another password)"
+  need "$log" '^pool look: 44 right, 0 wrong' 2 "poolage (the question)"
+  need "$log" '^pool tend: 56 right, 0 wrong' 2 "poolage (tend and shut)"
+  need "$log" '^pool once: .*, 0 wrong; .*: ok$' 8 "poolage (each insert compared with the rows)"
+  need "$log" '^via C, (blocking|suspended): pool age: 32 right, 0 wrong' 2 "poolage (ages through C)"
+  need "$log" '^via C, (blocking|suspended): pool look: 44 right, 0 wrong' 2 "poolage (the question through C)"
+  need "$log" '^via C: pool tend: 56 right, 0 wrong' 2 "poolage (tend and shut through C)"
+  need "$log" '^via C: pool once: .*, 0 wrong; .*: ok$' 4 "poolage (inserts through C)"
+}
+# the plants of the pool in three parts: PART LINES
+poolplants() {
+  step "poolplants$1: each rule of the pool broken once, part $1 of 3"
+  local log=$OUT/poolplants$1.log
+  PART="$1 3" ONCE="4000 1" PGPORT=$((5535 + $1)) SRV_PORT=$((6553 + 10 * $1)) tests/pool.sh "$OUT/poolplants$1" plants > "$log" 2>&1 || { showred "$log" 60; fail "tests/pool plants"; }
+  grep '^   pool plants: ' "$log"
+  need "$log" '^   pool plant .*: red \(' "$2" "poolplants$1"
+}
+suite_poolplants1() { poolplants 1 43; }
+suite_poolplants2() { poolplants 2 44; }
+suite_poolplants3() { poolplants 3 43; }
 
 suite_book() {
-  step "book: the pool's book: laws, single steps, the simulation with $([[ $full == 1 ]] && echo 100 || echo 30) schedules in each of 28 ways, a model in another language, real threads, a plant for each rule"
-  BOOK_OUT=$OUT/book SEEDS=$([[ $full == 1 ]] && echo 100 || echo 30) MODEL_SECS=$([[ $full == 1 ]] && echo 20 || echo 4) THREADS_LONG=$full tests/book.sh > "$OUT/book.log" 2>&1 || { showred "$OUT/book.log" 40; fail "tests/book"; }
+  step "book: the pool's book: laws, single steps, the simulation with $([[ $full == 1 ]] && echo 100 || echo 30) schedules in each of 28 ways, a model in another language, real threads"
+  BOOK_OUT=$OUT/book SEEDS=$([[ $full == 1 ]] && echo 100 || echo 30) MODEL_SECS=$([[ $full == 1 ]] && echo 20 || echo 4) THREADS_LONG=$full tests/book.sh laws cases sim model threads > "$OUT/book.log" 2>&1 || { showred "$OUT/book.log" 40; fail "tests/book"; }
   grep "^   book" "$OUT/book.log"
-  need "$OUT/book.log" '^   book: [0-9]+ laws proven of [0-9]+' 1 "book (the laws)"
+  need "$OUT/book.log" '^   book: 58 laws proven of 58' 1 "book (the laws)"
   need "$OUT/book.log" '^   book cases: [0-9]+ checks, 0 wrong' 1 "book (single steps)"
   need "$OUT/book.log" '^   book sim: ([0-9]+ schedules in 28 ways|all [0-9]+ events)' 2 "book (the simulation)"
   need "$OUT/book.log" '^   book model: ([0-9]+ steps in|a ring that)' 2 "book (the model)"
   need "$OUT/book.log" '^   book threads: ([0-9]+ ways, nobody late|a bell that)' 2 "book (the threads)"
-  need "$OUT/book.log" '^   plant .*: red \(' 89 "book (the plants)"
 }
+# the plants of the book in two parts
+bookplants() {
+  step "bookplants$1: each rule of the book broken once, part $1 of 2"
+  local log=$OUT/bookplants$1.log
+  PART="$1 2" BOOK_OUT=$OUT/bookplants$1 tests/book.sh plants > "$log" 2>&1 || { showred "$log" 40; fail "tests/book plants"; }
+  grep '^   book plants: ' "$log"
+  need "$log" '^   plant .*: red \(' 76 "bookplants$1"
+}
+suite_bookplants1() { bookplants 1; }
+suite_bookplants2() { bookplants 2; }
 
 suite_closeonce() {
   step "closeonce: a socket is closed once, whichever copy of the connection closes it: 11 ways, by default and through C, blocking and suspended; without the repair other connections are hit"
@@ -1205,7 +1253,7 @@ suite_bench() {
 run_suite() {
   case $1 in
     a-*) ( export ASYNC=1; OUT=out/async; full=0; mkdir -p "$OUT"; run_suite "${1#a-}" ) ;;
-    obligations | secrets | gate | restlist | pool | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | book | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | restlist | pool | poolblocks | poolage | poolplants1 | poolplants2 | poolplants3 | bookplants1 | bookplants2 | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | book | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

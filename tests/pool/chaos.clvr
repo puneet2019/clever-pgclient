@@ -2,7 +2,8 @@ package pgclient
 
 // Many tasks over few connections, each of which misbehaves in its own way, in peace or while the server
 // crashes (tests/pool/chaos.sh). What must hold: no server process is with two users at once, no answer is
-// another one's, no copy gives back what was given, a take() ends, and the end is clean. A take() may last
+// another one's, no copy gives back what was given, a take() ends, the end is clean, and the figures add up. The connections
+// live for 150 ms, for ever, or as long as nobody says; they are asked after 5 ms; tend() runs beside; now and then somebody sets the password. A take() may last
 // 300 ms here; one that does not end costs the 30 s of a login, and 10 s are allowed.
 // Arguments: PORT HOLD(0 suspended, 1 blocking) WORLDS TASKS MS
 const TAB: U64 = 65536u64
@@ -89,6 +90,7 @@ suspend fun worker(
         b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'chaos' AND state = 'idle' AND pid <> pg_backend_pid() LIMIT 1",
         params()
       ) }
+      if (k == 11u64) { pool.setPassword(net, clock, b"") }
       if (k == 9u64) { a.execAsync(net, clock, b"SELECT pg_sleep(0.02)", params()) }
       out[pid].fetchSub(1u64)
       val e = pool.give(net, clock, a)
@@ -101,6 +103,13 @@ suspend fun worker(
       t.uses.fetchAdd(1u64)
     }
   }
+}
+
+suspend fun tender(pool: &PgPool, net0: Net, clock0: Clock, ended: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  pool.tendAsync(net, clock)
+  ended.fetchAdd(1u64)
 }
 
 suspend fun main(io: Io): U8 {
@@ -133,12 +142,20 @@ suspend fun main(io: Io): U8 {
       Atomic<U64>(0u64),
       Atomic<U64>(0u64)
     )
-    val pool: PgPool =
-      pgPool(net, rng, poolOptions(o.share()).max(1u64 + w % 5u64).wait(300u64), b"")
+    val po = poolOptions(o.share()).max(1u64 + w % 5u64).wait(300u64)
+    val po2 =
+      if (w % 3u64 == 0u64) { po.life(150u64) } else if (w % 3u64 == 1u64) { po } else { po.life(NO_LIMIT) }
+    val pool: PgPool = pgPool(net, rng, askedAfter(po2, 5000000u64), b"")
+    val ended = Atomic<U64>(0u64)
     val start = clock.now()
     var left = 0u64
     var shutNs = 0u64
     scope {
+      val (n0, r0) = net.split()
+      val (c0, q0) = clock.split()
+      net = r0
+      clock = q0
+      spawn { tender(pool, n0, c0, ended) }
       for (i in 0u64 until tasks) {
         val (n1, r1) = net.split()
         val (c1, q1) = clock.split()
@@ -161,18 +178,25 @@ suspend fun main(io: Io): U8 {
         val s0 = clock.now()
         left = pool.shutAsync(net, clock, w % 4u64 * 100u64)
         shutNs = clock.now() - s0
+      } else {
+        // tend() ends with the pool; the tasks have come to their end
+        clock.sleepMs(400u64)
+        left = pool.shutAsync(net, clock, 5000u64)
       }
     }
     var z: Pg = pool.takeAsync(net, clock)
     val e = z.err()
-    if (w % 2u64 == 1u64 && e.kind != Fail.State) { bad = bad + 1u64; out.println("WRONG: a take after shut: ${e.describe()}") }
+    if (e.kind != Fail.State) { bad = bad + 1u64; out.println("WRONG: a take after shut: ${e.describe()}") }
     pool.give(net, clock, z)
     val last = pool.shutAsync(net, clock, 2000u64)
     val after = lowest(net)
+    val f = pool.figures(clock)
+    val sum = f.tooOld + f.dead + f.silent + f.left + f.byShut
+    val adds = f.logins == sum && f.open + f.opening + f.waiting == 0u64 && ended.load() == 1u64
     val lg = t.longest.load() / 1000000u64
     val r =
-      if (last == 0u64 && before == after && t.twice.load() == 0u64 && t.alien.load() == 0u64 && t.given.load() == 0u64 && lg < 10000u64) { "ok" } else { bad = bad + 1u64; "WRONG" }
-    out.println("$r world $w: ${t.uses.load()} uses, ${t.none.load()} without a connection, ${t.twice.load()} twice, ${t.alien.load()} alien, ${t.given.load()} given twice, longest take $lg ms, shut left $left in ${shutNs / 1000000u64} ms, at the end $last, handles $before $after")
+      if (last == 0u64 && before == after && adds && t.twice.load() == 0u64 && t.alien.load() == 0u64 && t.given.load() == 0u64 && lg < 10000u64) { "ok" } else { bad = bad + 1u64; "WRONG" }
+    out.println("$r world $w: ${t.uses.load()} uses, ${t.none.load()} without a connection, ${t.twice.load()} twice, ${t.alien.load()} alien, ${t.given.load()} given twice, longest take $lg ms, shut left $left in ${shutNs / 1000000u64} ms, at the end $last, handles $before $after, logins ${f.logins} failed ${f.failedLogins} old ${f.tooOld} dead ${f.dead} silent ${f.silent} left ${f.left} by shut ${f.byShut}, tend ended ${ended.load()}")
   }
   out.println("bad worlds: $bad")
   if (bad == 0u64) { 0u8 } else { 1u8 }

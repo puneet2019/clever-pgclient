@@ -38,7 +38,7 @@ my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each',
 # the interface the twins are made for: a twin is made of what these reach, nothing else
 my @ENTRIES = ('pgConnect', 'Pg.query', 'Pg.next', 'Pg.skip', 'Pg.one', 'Pg.maybe', 'Pg.exec', 'Pg.commit', 'Pg.rollback',
   'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
-  'poolTake', 'PgPool.shut', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
+  'poolTake', 'PgPool.shut', 'PgPool.tend', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
 # receivers: the type of what stands left of the dot (`this` is the owner of the function)
 my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core', 'z' => 'Core', 'pool' => 'PgPool');
 # the pool's locked objects: their members never wait

@@ -445,6 +445,7 @@ The rules:
 - No cancel is sent, and the connection is closed at the limit, for a statement that ends a transaction (COMMIT, END, PREPARE TRANSACTION, ROLLBACK), a statement whose bytes have not all left, and a login. It is closed too when no proof of an end came within the grace time, when the cancel connection did not end cleanly, and when a FATAL or a malformed message was read. In a transaction block a connection that is closed this way takes the open transaction with it: `status()` is `Tx.None`, the next call says `Fail.Closed`.
 - A 57014 that nobody asked for (the session's `statement_timeout`) stays a `Server` failure. A limit reached while the statement waits in a pooler's queue closes the connection after the grace time, and the statement may still run later.
 - The look-up of a host name is the system's (`getaddrinfo`) and has no limit: give the host as an address (`b"127.0.0.1"`) when that matters. Connecting and the login have a limit of their own, `connectTimeout(ms)`.
+- **A login with `scram()` needs some time of its own.** The server says how many iterations the password has (4,096 as PostgreSQL makes it), nothing can interrupt their calculation, and so it is not begun when less than 1 ms is left for each 250 of them: 17 ms for 4,096, 4 s for 1,000,000 (it takes about a quarter of that). `pgConnect` answers `Fail.Timeout` then, "the time is too short for the login", as for any other end of `connectTimeout`, and `mayHaveRun` is false. A count outside `scramIterations(least, most)` (4,096 to 1,000,000 unless told otherwise) is refused as `Fail.Connect`, however much time there is.
 
 ## Cancelling from another task
 
@@ -897,21 +898,97 @@ hello, app
 | | |
 |---|---|
 | `max(n)` | connections at the most, 1 to 64; 10 unless told otherwise |
-| `wait(ms)` | how long a `take` lasts at the most, whatever it does: wait in line, log in, read the answer to a reset. 1 ms to one day; 5,000 unless told otherwise |
+| `wait(ms)` | how long a `take` lasts at the most, whatever it does: wait in line, log in, read the answer to a reset. 1 ms to one day; 5,000 unless told otherwise. It must be longer than a login needs, see below |
 | `reset(..)` | `PgReset.Always` (the default) or `Never`, see below |
+| `life(ms)` | how old a connection gets: 1 ms to 365 days, or `NO_LIMIT` for never; one hour unless told otherwise. See "A pool that runs for long" |
 | `learnTypes()` | each connection learns the types of your database (enums, `citext`, domains) when it is opened, see below; off unless told |
 
 - **Who asks first is served first**, blocking or suspended. At most 256 wait; the next one gets `Fail.Busy` at once. At most two logins run at the same time, so a burst on a pool that is still empty meets the limit early: with `max(64)` and 320 tasks at the same moment, those behind the line of 256 are refused while the first logins are under way.
-- **After a failed login** nobody tries again for a short time (33 to 67 ms, twice as long after each further failure, 2.1 s at the most; 1 s when the server refused the password, the role, the database or a right). When no connection is open and none can be opened in time, a `take` fails at once and does not wait for nothing. Of those who are in line already only the first one learns it at once; one behind him with a shorter time learns it when his time is over, as a `Fail.Timeout`.
-- **The password** is kept in the pool as bytes, 256 at the most: a longer one is refused by every `take` with `Fail.Config`, and never cut. `shut` erases it. In between whoever can read the memory of the process can read it; the client erases every other copy that it makes.
-- **Handles.** A pool holds three of the system's handles for itself, two for each connection, and one for each place in the line that was ever used at the same time (320 at the most), until `shut`. When there is none left for a place in the line, that task looks every 5 ms and is served all the same.
-- **`shut(net, clock, ms)`** gives nothing out any more, tells all who wait, closes what rests, and waits up to `ms` for the connections that are out; the answer is how many still are. They are closed when they are given back.
-- **Idle connections stay open** until `shut`. One that the server ended meanwhile is found at the next `take`, which goes on with another or with a new login. Nothing is sent to test a connection before it is lent: one that a firewall dropped without a word is found by your first statement, which fails when its time limit is over.
+- **`wait` must be longer than a login needs.** With `scram()` that is, beside the round trips, the server's count of iterations divided by 250, in milliseconds: 17 ms for the 4,096 of PostgreSQL, 400 ms for 100,000, 4 s for 1,000,000. A `take` that comes to log in with less time left than that ends at once, and does not wait for a connection that comes back. With such a `wait` every one of these `take`s is a login at the server that comes to nothing.
+- **After a failed login** nobody tries again for a short time (33 to 67 ms, twice as long after each further failure, 2.1 s at the most; 1 s when the server refused the password, the role, the database or a right). A login that ends because the `take` had no more time for it (with `scram()` it needs 17 ms at the least) says nothing of the server: that `take` gets a `Fail.Timeout`, and nobody pauses. When no connection is open and none can be opened in time, a `take` fails at once and does not wait for nothing. Of those who are in line already only the first one learns it at once; one behind him with a shorter time learns it when his time is over, as a `Fail.Timeout`.
+- **The password** is kept in the pool as bytes, 256 at the most: a longer one is refused by every `take` with `Fail.Config`, and never cut. `setPassword` replaces it and `shut` erases it. In between whoever can read the memory of the process can read it; the client erases every other copy that it makes.
+- **Handles.** A pool holds three of the system's handles for itself, two for each connection, and one for each place in the line that was ever used at the same time (320 at the most, and one more for `tend`), until `shut`. When there is none left for a place in the line, that task looks every 5 ms and is served all the same.
+- **`shut(net, clock, ms)`** ends the pool, see "The end of a pool".
 - **Types of your own.** Without `learnTypes()` among the options, what a user learned with `db.learnTypes(..)` ends with his `give`: otherwise it would depend on the connection you happen to get whether `text()` can read an enum. So turn the option on, or call it after each `take`, or write `::text` in the SQL. With the option each login asks for the types once, within the time of the `take` that opens the connection; if that fails, the login has failed. A type that is made later is known to the connections that are opened later, and to one where somebody calls `db.learnTypes(..)` again.
 
+### A pool that runs for long
+
+- **No connection gets older than `life`** in the pool, one hour unless told otherwise. So a change at the server (a setting of the role, a new address behind the name, memory that a session has gathered) reaches every connection in the end. Each one ends at a moment of its own in the last eighth of that time, so that connections made together do not all end together. It is closed when it comes back or before it is lent, never in a user's hands: whoever keeps a connection longer than that keeps it. The user whose connection is closed at `give` hears nothing of it, for nothing has failed. The clock for this and for the rest below cannot be set, and on Linux it stands still while the machine is suspended: that time does not count.
+- **One that has rested for a second is asked before it is lent**, with an empty query, one round trip (22 microseconds where the server is on the same machine). A connection whose session was ended, or whose server was restarted, is found by a look at the socket or by the question, and the `take` goes on with another one or with a new login. The question has a second for its answer, and never more than half of what is left of `wait`, whatever `timeout` or `statement_timeout` say; so give `wait` room for several round trips. When less than 2 ms of `wait` are left, as always with a `wait` of 2 ms or less, there is no time for a question, and the connection is lent after the look at its socket alone. Who meets a server that does not answer (a firewall or a proxy that drops everything without a word) closes that connection and logs in, when `max` allows it, and does not try the next one, which probably lies behind the same silence. Nothing of yours is on its way at that time, so nothing of yours is ever sent twice. A connection that rested for less than a second is lent without a question; when it dies in that second, your first statement fails and says so.
+- **`log_statement = 'all'`** writes a line for each question, with an empty statement, and for each reset, with `DISCARD ALL`.
+- **A pool has no thread of its own.** What rests is looked at when somebody calls the pool: each `give` also closes one connection that rests and is too old. In a pool that nobody calls, the connections stay open past their age until the next call or `shut`, and a firewall may forget them. When that matters, leave `tend` running:
+
+<!-- program: 15 -->
+```clever
+package p15
+
+import pgclient.*
+
+suspend fun tender(pool: &PgPool, net0: Net, clock0: Clock) {
+  var net = net0
+  var clock = clock0
+  // comes back when the pool is shut
+  pool.tendAsync(net, clock)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  // a connection lives for half an hour at the most
+  val pool = pgPool(net, rng, poolOptions(options).max(4u64).life(1800000u64), password)
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { tender(pool, n1, c1) }
+
+    // here the program does its work
+    var a = pool.oneAsync(net, clock, b"SELECT 6 * 7", params())
+    if (a.ok()) { out.println("the answer is ${a.int8(0u64)}") }
+
+    val f = pool.figures(clock)
+    out.println("${f.open} open, ${f.resting} at rest, ${f.logins} login, ${f.failedLogins} failed")
+    pool.shutAsync(net, clock, 1000u64)
+  }
+  0u8
+}
+```
+
+```text
+the answer is 42
+1 open, 1 at rest, 1 login, 0 failed
+```
+
+- **`tend(net, clock)`** and `tendAsync` run until the pool is shut. They close what rests and is too old, ask each connection that was not heard for 30 seconds, and sleep in between. One call is enough; a second one returns at once. They open nothing: the pool logs in when somebody needs a connection. While it asks, nobody can have that connection, so it waits for the answer for half of `wait` and for a second at the most (and for 2 ms at least); a server that needs longer counts as silent. `tend` holds its thread, `tendAsync` is for a task.
+- **`setPassword(net, clock, password)`** is for a password that changes while the program runs. Every login from now on uses the new one; the connections that are open stay open, as the server leaves them. The old one is erased. It answers with a `PgError`: `Fail.Config` for more than 256 bytes, and the pool keeps the one it has; `Fail.State` when the pool is shut. It ends the pause after a refused login, and the old password does no harm any more: a `take` that still has time is not refused because of it, but tries again with the new one, also when its login was under way or when it asks in the middle of the change. Whose own login was refused keeps his place in line; who was sent away because of another's refusal stands at its end again.
+- **`figures(clock)`** says how the pool is doing. It costs one look at the pool's own numbers, and no connection:
+
+| | |
+|---|---|
+| `open`, `resting`, `out`, `opening`, `waiting` | now: connections open, of these at rest and in use; logins under way; tasks in line |
+| `logins`, `failedLogins` | since the start: logins that went well, and that did not; also one for which no time was left, so that nothing was sent |
+| `tooOld`, `dead`, `silent`, `left`, `byShut` | since the start, connections closed: at the end of their age; found dead before they were lent; without an answer to a question or a reset; given back in no state to rest (an open transaction, closed by the user); by `shut` |
+| `timeouts` | since the start: `take`s whose own time (`wait`) ended before they had a connection. One that got its `Fail.Timeout` from its login, because `connectTimeout` was over or too short, counts in `failedLogins` and not here |
+| `longestWaitMs`, `longestOutMs` | the longest time that somebody stood in the line, since the start; how long the longest one is out now |
+
+`open` is always `logins` less the five reasons together. A `silent` that grows says that something between the program and the server drops connections; a `longestOutMs` that grows, that somebody did not give one back.
+
+### The end of a pool
+
+`shut(net, clock, ms)` gives nothing out any more, erases the password, tells all who wait (`Fail.State`), ends `tend`, closes what rests, and waits up to `ms` for the connections that are out and for the logins and questions that are under way. The answer is how many are still out; 0 means that every connection and every handle of the pool is closed.
+
+- **A connection that is out is not taken from its user.** He can use it to the end; it is closed when he gives it back, also when `shut` has returned long before. A connection that is never given back stays open, and with it the handles that the pool has for itself. Call `shut` again to learn whether all have come back and to close them.
+- **It may be called twice, and from two tasks at once.** Each call waits for the same end, for as long as its own `ms` says.
+- **A `take` that is logging in, or is asking a connection, when the pool is shut** comes to its end: what it opened is closed, and it answers `Fail.State`.
+- **A `take`, a call or a `tend` after `shut`** gets its answer at once, without a connection. `figures` still answers.
 ### In tasks
 
-`takeAsync` and `shutAsync` are the suspended forms, as in "Suspended calls, for tasks"; `give` never waits for the server and has one form. A pool is lent to the tasks, a connection is not: each task takes its own.
+`takeAsync`, `tendAsync` and `shutAsync` are the suspended forms, as in "Suspended calls, for tasks"; `give` never waits for the server and has one form. A pool is lent to the tasks, a connection is not: each task takes its own.
 
 <!-- program: 13 -->
 ```clever
@@ -958,12 +1035,13 @@ suspend fun main(io: Io): U8 {
 the sum is 10100
 ```
 
-**Use `takeAsync` in tasks.** A `take` that waits holds its thread, and the 129th that waits at the same time is refused with `Fail.Busy`. **With `--via-c` a program uses either `take` or `takeAsync` on a pool, not both:** there a thread that blocks can keep a task from running that is ready, and that may be the one that holds the connection; everybody then waits until his time is over. The default build has no such limit.
+**Use `takeAsync` in tasks.** A `take` that waits holds its thread, and the 129th that waits at the same time is refused with `Fail.Busy`. **Built with `--via-c`, a program that uses the blocking calls must not wait suspended anywhere,** with a pool or without one: no `takeAsync` or other suspended call, and no `clock.sleepMs` in a task. There a single task that has slept suspended and then blocks keeps the sleep of every other task from ending until it is done, however many threads there are (measured: a sleep of 6 ms took 311 ms, 60 times of 60). In a pool that other task may be the one that holds the connection, and everybody waits until his time is over. So choose one form for the whole program: `take`, `give`, `tend` and `shut`, or `takeAsync`, `give`, `tendAsync` and `shutAsync`. A suspended wait is looked at every 5 ms there, so a pool with a `wait` of 5 ms or less may never log in with `takeAsync`. The default build has no such limit.
 
 ### What the next user finds
 
-`give` sends a reset behind the last statement and does not wait for it; the next `take` reads the answer. A reset that fails, or has no answer within a second (that time is fixed: a server that is slower for a while costs new logins), closes the connection, and that `take` goes on with another one and keeps its place in line. Without a statement since the `take` no reset is sent. So the next user finds no setting, role, temporary table, advisory lock, `LISTEN`, cursor or sequence value of the last one, none of his notices, failures or time limits, and no cancel handle of his reaches the connection any more.
+`give` sends a reset behind the last statement and does not wait for it; the next `take` reads the answer. A reset that fails, or has no answer within a second of `give`, closes the connection, and that `take` goes on with another one and keeps its place in line. Without a statement since the `take` no reset is sent. So the next user finds no setting, role, temporary table, advisory lock, `LISTEN`, cursor or sequence value of the last one, none of his notices, failures or time limits, and no cancel handle of his reaches the connection any more.
 
+- **The second for the reset is fixed.** Resetting took less than 0.1 ms after an ordinary user, 18 ms after a temporary table of 270 MB and 113 ms after a thousand temporary tables; beside 16 busy sessions 0.1, 105 and 1,404 ms. So only the last of these costs a new login on a server that is overloaded, and that login is all it costs: no call fails for it while there is time left in `wait`. (Measured in a container with 4 processors and `fsync` off; on a slow disk, dropping many files takes longer.)
 - **The connection is closed, and not reset**, when a transaction or a result is open, when a cancel is under way or its outcome is not known, or when the connection is dead. An open transaction or result is also a failure that `give` returns. `begin()` alone, with no statement after it, has sent nothing: the connection stays.
 - **The reset is `DISCARD ALL`, and no prepared statement outlives `give`**, not even one of `prepare()`: the server reads a text in the types, tables and settings of the session that parses it, and keeps what it read. The price with the statement cache on: a text is parsed at its first use in each `take`, and once more, under a name, when the same `take` uses it again; that adds no round trip.
 - **What the reset does not undo:** a custom setting (`app.tenant`) that was never set before reads as an empty text and not as NULL; `setseed`; what an extension keeps for the session (`dblink` connections); a replication origin (`pg_replication_origin_session_setup`), which stays the session's; and a PL/pgSQL function that was called in the session, which keeps what it was compiled with: types by `%TYPE` found under another `search_path` or in a temporary table that hid another one, and `standard_conforming_strings`. If you change the `search_path` or hide a table and call such functions, close the connection before you give it back: `db.close(net)`, then `give`; the next user gets a new login.
@@ -1019,10 +1097,10 @@ tests/run.sh --suite NAME
 | `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk`, `serieswk`, `serieswall` | the cutting, killing and walking suites again with a window of 56 statements (`tests/seriessmall.sh`); random walks over the whole API, also with the wall of the loops raised |
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
-| `book`, `pool`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
+| `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings` and `pool`) on Linux was tested. This version, the first one with a pool, ran on ARM64 with every suite of `tests/run.sh` and with the gate, but without the rest of `--full`; the version before it, without the pool, ran there with the gate too, and the one before that with all of `--full`, and on x86-64 with a part of the suites. Nothing of the pool has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings` and `pool`) on Linux was tested. This version ran on ARM64 with every suite of `tests/run.sh` and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool yet. Nothing of the pool has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

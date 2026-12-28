@@ -26,25 +26,42 @@ package pgclient
 enum PgReset { Always, Never }
 
 data PgPoolOptions(private val options: PgOptions, private val most: U64, private val waits: U64,
-  private val reset: PgReset, private val learns: Bool)
+  private val reset: PgReset, private val learns: Bool, private val lives: U64, private val asks: U64)
 
-// a pool of connections made with these options: 10 at the most, 5 s for a take(), a reset after every use
+// a pool of connections made with these options: 10 at the most, 5 s for a take(), a reset after every use,
+// each connection for an hour
 fun poolOptions(options: PgOptions): PgPoolOptions =
-  PgPoolOptions(options, 10u64, 5000u64, PgReset.Always, false)
+  PgPoolOptions(options, 10u64, 5000u64, PgReset.Always, false, 3600000u64, ASK_AFTER_NS)
 // the most connections at one time: 1 to 64
 fun PgPoolOptions.max(this, n: U64): PgPoolOptions =
-  PgPoolOptions(this.options.share(), n, this.waits, this.reset, this.learns)
+  PgPoolOptions(this.options.share(), n, this.waits, this.reset, this.learns, this.lives, this.asks)
 // how long a take() may last, whatever it does: wait in line, log in, reset. NO_LIMIT is refused
 fun PgPoolOptions.wait(this, ms: U64): PgPoolOptions =
-  PgPoolOptions(this.options.share(), this.most, ms, this.reset, this.learns)
+  PgPoolOptions(this.options.share(), this.most, ms, this.reset, this.learns, this.lives, this.asks)
 // Always: what a user left in the session (settings, role, temporary tables, locks, LISTEN) is undone
 // before the next one has it. Never: only when the program changes nothing of it
 fun PgPoolOptions.reset(this, r: PgReset): PgPoolOptions =
-  PgPoolOptions(this.options.share(), this.most, this.waits, r, this.learns)
+  PgPoolOptions(this.options.share(), this.most, this.waits, r, this.learns, this.lives, this.asks)
 // Each connection learns the types of the database (Pg.learnTypes) when it is opened, within the time of
 // the take() that opens it, and keeps them. Without it what somebody learned ends with his give().
 fun PgPoolOptions.learnTypes(this): PgPoolOptions =
-  PgPoolOptions(this.options.share(), this.most, this.waits, this.reset, true)
+  PgPoolOptions(
+    this.options.share(),
+    this.most,
+    this.waits,
+    this.reset,
+    true,
+    this.lives,
+    this.asks
+  )
+
+// How old a connection gets: it is closed in the last eighth of this time, when it comes back or before it is
+// lent, never while a user has it. NO_LIMIT: never because of its age
+fun PgPoolOptions.life(this, ms: U64): PgPoolOptions =
+  PgPoolOptions(this.options.share(), this.most, this.waits, this.reset, this.learns, ms, this.asks)
+// for the tests: after how many nanoseconds the server is asked before a connection is lent
+internal fun askedAfter(o: PgPoolOptions, ns: U64): PgPoolOptions =
+  PgPoolOptions(o.options.share(), o.most, o.waits, o.reset, o.learns, o.lives, ns)
 
 // "" when the pool can be used, else why every take() fails
 internal fun poolProblem(o: &PgPoolOptions): String {
@@ -52,6 +69,9 @@ internal fun poolProblem(o: &PgPoolOptions): String {
   if (why != "") { return why }
   if (o.most == 0u64 || o.most > SLOTS) { return "a pool has 1 to 64 connections" }
   if (o.waits == 0u64 || o.waits > 86400000u64) { return "wait() of a pool is 1 ms to one day" }
+  if (o.lives == 0u64 || (o.lives > 31536000000u64 && o.lives != NO_LIMIT)) {
+    return "life() of a pool is 1 ms to 365 days, or NO_LIMIT"
+  }
   ""
 }
 
@@ -59,8 +79,20 @@ internal fun poolProblem(o: &PgPoolOptions): String {
 
 // what the server said to it, for the others who get no connection because of it; and why a pool cannot be used at all
 internal data Said(val sqlstate: Bytes, val message: Bytes)
-internal locked class LastLogin(var said: Said) {
-  fun note(x: &Said) { said = Said(x.sqlstate.share(), x.message.share()) }
+// password: the count of the pool's password. A refusal of an older one is not noted, for it says nothing of this one
+internal locked class LastLogin(var said: Said, var password: U64) {
+  // used: the count of the password of that login. One with a newer password than this one knows of is news of that
+  // one, and the anew() that is still to come does not erase it
+  fun note(x: &Said, wrong: Bool, used: U64) {
+    if (!wrong || used >= password) { said = Said(x.sqlstate.share(), x.message.share()) }
+    if (used > password) { password = used }
+  }
+  fun anew(count: U64) {
+    if (count > password) {
+      password = count
+      said = Said(Bytes(), Bytes())
+    }
+  }
   fun tell(x: &mut Said) { x = Said(said.sqlstate.share(), said.message.share()) }
 }
 internal fun textOf(b: &Bytes): String = String.fromUtf8(b.toBuf()) ?: "(not UTF-8)"
@@ -103,14 +135,14 @@ fun pgPool(net: &mut Net, rng: &mut Rng, o: PgPoolOptions, password: &Bytes): Pg
     if (still != 0u64) { net.close(still) }
     problem = "no handle was left when the pool was made"
   }
-  val vault = Vault([0; 256], 0u64, false).share()
+  val vault = Vault([0; 256], 0u64, false, 0u64).share()
   if (problem == "") { vault.put(password) }
   PgPool(
     id,
-    PoolBook(bookNew(id, most, LINE_MOST, BLOCKS_MOST)).share(),
+    PoolBook(bookNew(id, most, LINE_MOST, BLOCKS_MOST, limitNs(o.lives), o.asks)).share(),
     slots,
     vault,
-    LastLogin(Said(Bytes(), copyOf(problem.utf8))).share(),
+    LastLogin(Said(Bytes(), copyOf(problem.utf8)), 0u64).share(),
     o.options.share(),
     limitNs(o.waits),
     o.reset == PgReset.Always,
@@ -132,6 +164,12 @@ internal fun poolNumber(pool: &PgPool): Bytes {
   b
 }
 internal fun poolFigures(pool: &PgPool, now: U64, f: &mut Slice<U64>) { pool.book.figures(now, f) }
+internal fun poolLives(o: &PgPoolOptions): U64 = o.lives
+// would this lease be too old at that moment?
+internal fun poolOldAt(pool: &PgPool, slot: U64, ticket: U64, at: U64): Bool =
+  pool.book.back(pool.id, slot, ticket, true, at) == G_OLD
+// is there a password in the vault?
+internal fun poolHas(pool: &PgPool): Bool = pool.vault.holds()
 
 // ---- answers without a connection ------------------------------------------------------------
 
@@ -149,7 +187,7 @@ internal fun poolNothing(pool: &PgPool, e: PgError): Core {
 }
 
 // Why there is no connection: `a` is the book's answer, `mine` the failure of the caller's own login.
-internal fun poolWhy(pool: &PgPool, a: U64, mine: &PgError, now: U64): PgError {
+internal fun poolWhy(pool: &PgPool, a: U64, mine: &PgError, now: U64, waitNs: U64): PgError {
   if (a == B_CLOSED) { return failed(Fail.State, "the pool is shut", false) }
   if (a == B_CROWD) {
     return failed(
@@ -163,15 +201,22 @@ internal fun poolWhy(pool: &PgPool, a: U64, mine: &PgError, now: U64): PgError {
     if (mine.kind != Fail.None) { return mine.share() }
     var said = Said(Bytes(), Bytes())
     pool.last.tell(said)
+    if (said.message.len == 0u64) {
+      return failed(
+        Fail.Connect,
+        "no connection: the pool was given another password at this moment",
+        false
+      )
+    }
     val m = textOf(said.message)
     var e = failed(Fail.Connect, "no connection, and the last login failed a moment ago: $m", false)
     e.sqlstate = textOf(said.sqlstate)
     return e
   }
   if (a == B_LATE) {
-    var f: Array<U64, 7> = [0; 7]
+    var f: Array<U64, 15> = [0; 15]
     pool.book.figures(now, f)
-    val ms = pool.waitNs / NS_PER_MS
+    val ms = waitNs / NS_PER_MS
     val out = f[5u64] / NS_PER_MS
     var t = "no connection within $ms ms: ${f[0u64]} open, ${f[3u64]} others wait"
     if (f[6u64] > 0u64) { t = "$t, ${f[6u64]} log in" }
@@ -268,26 +313,38 @@ internal fun poolWake(pool: &PgPool, slot: U64): Core {
 internal const RD_WELL: U64 = 0u64
 internal const RD_BAD: U64 = 1u64     // it is dead or its reset failed: to be closed
 internal const RD_LATE: U64 = 2u64    // his time is up: it can rest as it is
+internal const RD_SILENT: U64 = 3u64  // the server does not answer: to be closed
 
-// Before a connection that rested is handed out: the answer to its reset is read, and its socket is
-// looked at once. What came meanwhile (notices, notifications) was not for him.
+// Before a connection that rested is handed out: the answer to its reset is read, its socket is looked at
+// once, and with `ask` the server is asked whether it is there. A question without an answer leaves a connection
+// that nobody can use. What came meanwhile (notices, notifications) was not for him. Nothing of his is sent yet.
 internal fun poolReady(
   pool: &PgPool,
   net: &mut Net,
   clock: &mut Clock,
   c: &mut Core,
-  dl: U64
+  dl: U64,
+  what: U64
 ): U64 {
   val sent = c.resetAt
   if (sent != 0u64) {
     val r = c.resetRead(net, clock, if (sent + RESET_NS < dl) { sent + RESET_NS } else { dl })
-    if (r == RR_BAD || (r == RR_LATE && clock.now() >= sent + RESET_NS)) {
-      return RD_BAD
-    }
+    if (r == RR_BAD) { return RD_BAD }
+    if (r == RR_LATE && clock.now() >= sent + RESET_NS) { return RD_SILENT }
     if (r == RR_LATE) { return RD_LATE }
     c.resetAt = 0u64
   }
   if (!c.idleLook(net)) { return RD_BAD }
+  val now = clock.now()
+  val limit = askTime(what, now, dl)
+  // Less than 1 ms is too short for an answer. A taker has the connection unasked then, the look at its socket is
+  // all; tend() has learned nothing
+  if (limit < NS_PER_MS && what == K_TEND) { return RD_LATE }
+  if (limit >= NS_PER_MS) {
+    if (!c.askSend(net)) { return RD_BAD }
+    val r = c.resetRead(net, clock, now + limit)
+    if (r != RR_WELL) { return if (r == RR_BAD) { RD_BAD } else { RD_SILENT } }
+  }
   c.notes = notesNew()
   c.nots = notsNew()
   if (clock.now() >= dl) { RD_LATE } else { RD_WELL }
@@ -295,12 +352,12 @@ internal fun poolReady(
 
 // What becomes of a connection, and then the book is told: poolReturn() and retry() take the Rests that
 // one of these two makes, so the order cannot be another one.
-// The connection into its slot.
-internal fun poolLay(pool: &PgPool, net: &mut Net, c: &mut Core, slot: U64): Rests {
+// The connection into its slot. heard: when its server is known to have answered, 0 for nothing new
+internal fun poolLay(pool: &PgPool, net: &mut Net, c: &mut Core, slot: U64, heard: U64): Rests {
   var w: Array<U64, 48> = [0; 48]
   var x = heldNew()
   c.toRest(w, x)
-  val r = slotLay(pool.slots[slot], w, x)
+  val r = slotLay(pool.slots[slot], w, x, heard)
   if (!r.yes) {
     // the slot is full, which the book rules out: the connection is still here
     var z = wakeCore(pool.options, w, x)
@@ -308,10 +365,10 @@ internal fun poolLay(pool: &PgPool, net: &mut Net, c: &mut Core, slot: U64): Res
   }
   r
 }
-// The connection is closed; quiet: at once, without a word to the server.
-internal fun poolClosed(net: &mut Net, c: &mut Core, quiet: Bool): Rests {
-  if (quiet) { c.drop(net) } else { c.shut(net) }
-  Rests(false)
+// The connection is closed because of `why` (C_); one that is dead or silent at once, without a word to the server.
+internal fun poolClosed(net: &mut Net, c: &mut Core, why: U64): Rests {
+  if (why == C_DEAD || why == C_SILENT) { c.drop(net) } else { c.shut(net) }
+  Rests(false, why, 0u64)
 }
 // The connection of a block that used it through a copy, or put another in its place (poolcalls.clvr): its
 // socket is closed once, unless a copy has closed it, and every copy learns it.
@@ -323,7 +380,7 @@ internal fun poolCut(net: &mut Net, l: &Loan): Rests {
   }
   l.live.store(0u64)
   l.running.store(0u64)
-  Rests(false)
+  Rests(false, C_LEFT, 0u64)
 }
 // Whose connection is that of this lease? current: the copy that asks was used last. G_ (bookrules.clvr)
 internal fun poolWhose(pool: &PgPool, l: &Loan, current: Bool): U64 =
@@ -332,7 +389,7 @@ internal fun poolWhose(pool: &PgPool, l: &Loan, current: Bool): U64 =
 // connection out of its slot any more, so it is closed here.
 internal fun poolReturn(pool: &PgPool, net: &mut Net, clock: &mut Clock, slot: U64, ticket: U64,
   rests: &Rests) {
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 6> = [0; 6]
   val g = pool.book.give(pool.id, slot, ticket, true, rests, clock.now(), to)
   poolRing(pool, net, to)
   if (rests.yes && g == G_CLOSED) {
@@ -392,7 +449,11 @@ internal fun poolLearn(
   z
 }
 
-// One login within the time that is left. how[0]: O_ (bookrules.clvr); dice[0]: a random number for the pause.
+// the server refused the password (or what it stands for)
+internal fun loginWrong(e: &PgError): Bool = e.sqlstate == "28P01" || e.sqlstate == "28000"
+
+// One login within the time that is left. how[0]: O_ (bookrules.clvr), how[1]: the count of the password that it
+// used; dice[0]: a random number for the pause and for its age.
 internal fun poolOpen(pool: &PgPool, net: &mut Net, clock: &mut Clock, dl: U64,
   how: &mut Slice<U64>, dice: &mut Slice<U64>): Core {
   val t0 = clock.now()
@@ -407,8 +468,9 @@ internal fun poolOpen(pool: &PgPool, net: &mut Net, clock: &mut Clock, dl: U64,
   var entropy = Bytes()
   for (i in 0u64 until 24u64) { entropy.push(num[i]) }
   dice[0u64] = num.loadBe64(24u64)
-  var had: Array<U64, 1> = [0; 1]
+  var had: Array<U64, 2> = [0; 2]
   var c = vaultLogin(pool.vault, net, clock, pool.options, entropy, limit / NS_PER_MS, had)
+  how[1u64] = had[1u64]
   if (had[0u64] == 0u64) {
     how[0u64] = O_CUT
     return poolNothing(pool, failed(Fail.State, "the pool is shut", false))
@@ -420,57 +482,79 @@ internal fun poolOpen(pool: &PgPool, net: &mut Net, clock: &mut Clock, dl: U64,
   }
   val e = c.errNow()
   val struck = e.kind == Fail.Timeout || clock.now() - t0 >= limit - NS_PER_MS
-  how[0u64] = openEnd(false, loginFinal(e), struck, limit, connect)
+  val wrong = loginWrong(e)
+  how[0u64] = if (wrong) { O_WRONG } else { openEnd(false, loginFinal(e), struck, limit, connect) }
   val said = Said(copyOf(e.sqlstate.utf8), copyOf(e.message.utf8))
-  pool.last.note(said)
+  pool.last.note(said, wrong, had[1u64])
   poolNothing(pool, e)
 }
+
+// why one that rested is closed and not lent
+internal fun badWhy(what: U64, ready: U64): U64 =
+  if (what == K_OLD) { C_OLD } else if (ready == RD_SILENT) { C_SILENT } else { C_DEAD }
 
 // ---- take ------------------------------------------------------------------------------------
 
 // A connection for the caller alone, until give(). It waits in line, logs in or reads the answer to a
 // reset, all within wait(); when there is none, err() of what it returns says why. In a task use
 // takeAsync(): a waiting take() holds its thread, and the 129th is refused.
-fun PgPool.take(&this, net: &mut Net, clock: &mut Clock): Pg = poolTake(this, net, clock, true)
+fun PgPool.take(&this, net: &mut Net, clock: &mut Clock): Pg =
+  poolTake(this, net, clock, this.waitNs, true)
 suspend fun PgPool.takeAsync(&this, net: &mut Net, clock: &mut Clock): Pg =
-  poolTakeAsync(this, net, clock, false)
+  poolTakeAsync(this, net, clock, this.waitNs, false)
 
-internal fun poolTake(pool: &PgPool, net: &mut Net, clock: &mut Clock, blocks: Bool): Pg {
+internal fun poolTake(
+  pool: &PgPool,
+  net: &mut Net,
+  clock: &mut Clock,
+  waitNs: U64,
+  blocks: Bool
+): Pg {
   if (pool.broken) {
     var said = Said(Bytes(), Bytes())
     pool.last.tell(said)
     return poolRefused(pool, failed(Fail.Config, textOf(said.message), false))
   }
-  var to: Array<U64, 5> = [0; 5]
-  var how: Array<U64, 1> = [0; 1]
+  var to: Array<U64, 6> = [0; 6]
+  var how: Array<U64, 2> = [0; 2]
   var dice: Array<U64, 1> = [0; 1]
   var mine = noError()
   val t0 = clock.now()
-  val dl = t0 + pool.waitNs
+  val dl = t0 + waitNs
   var a = pool.book.ask(t0, dl, blocks, to)
   for (k in 0u64 until FOREVER) {
     poolRing(pool, net, to)
     val slot = to[TO_SLOT]
     val ticket = to[TO_TICKET]
     if (a == B_HAVE) {
+      val what = to[TO_WHAT]
       var c = poolWake(pool, slot)
-      val r = poolReady(pool, net, clock, c, dl)
+      val r =
+        if (what == K_OLD) { RD_BAD } else { poolReady(pool, net, clock, c, dl, what) }
       if (r == RD_WELL) { return poolLend(pool, c, slot, ticket) }
       if (r == RD_LATE) {
-        val laid = poolLay(pool, net, c, slot)
+        val laid = poolLay(pool, net, c, slot, 0u64)
         poolReturn(pool, net, clock, slot, ticket, laid)
+        pool.book.late()
         a = B_LATE
         break
       }
-      // it was dead, or its reset failed: he keeps his place
-      val gone = poolClosed(net, c, true)
+      // it was too old, dead or silent, or its reset failed: he keeps his place
+      val gone = poolClosed(net, c, badWhy(what, r))
       a = pool.book.retry(slot, ticket, gone, clock.now(), dl, blocks, to)
     } else if (a == B_OPENS) {
       var c = poolOpen(pool, net, clock, dl, how, dice)
+      if (how[0u64] == O_WRONG) {
+        // The book hears first which password is the pool's now, also when setPassword() is not that far yet: with a
+        // newer one than his he goes on at his place, and nobody pauses for the old one
+        pool.book.anew(pool.vault.counted(), clock.now(), to)
+        poolRing(pool, net, to)
+      }
       a = pool.book.opened(
         slot,
         ticket,
         how[0u64],
+        how[1u64],
         clock.now(),
         dl,
         blocks,
@@ -484,14 +568,29 @@ internal fun poolTake(pool: &PgPool, net: &mut Net, clock: &mut Clock, blocks: B
         c.shut(net)
         break
       }
-      mine = c.unseen()
+      // his refusal is his answer when the book took it for one: not that of a password which was changed meanwhile
+      mine =
+        if (how[0u64] == O_WRONG && (a != B_REFUSED || how[1u64] < to[TO_WHAT])) { noError() } else {
+          c.unseen()
+        }
     } else if (a == B_WAIT) {
       a = poolLine(pool, net, clock, to)
+    } else if (a == B_REFUSED || a == B_AWAY) {
+      // the words first, then the count: a newer password erases them after it has its count
+      val e = poolWhy(pool, a, mine, clock.now(), waitNs)
+      val count = pool.vault.counted()
+      if (count <= to[TO_WHAT]) { return poolRefused(pool, e) }
+      // The pool has a newer password than the one under which he was sent away. That is no answer: he tells the
+      // book, and asks once more
+      mine = noError()
+      pool.book.anew(count, clock.now(), to)
+      poolRing(pool, net, to)
+      a = pool.book.ask(clock.now(), dl, blocks, to)
     } else {
       break
     }
   }
-  poolRefused(pool, poolWhy(pool, a, mine, clock.now()))
+  poolRefused(pool, poolWhy(pool, a, mine, clock.now(), waitNs))
 }
 
 // ---- give ------------------------------------------------------------------------------------
@@ -514,7 +613,7 @@ internal fun poolGive(pool: &PgPool, net: &mut Net, clock: &mut Clock, c: &mut C
   if (c.leaseSlot == NOSLOT) { return c.unseen() }
   val slot = c.leaseSlot
   val ticket = c.leaseTicket
-  val v = pool.book.whoseIs(pool.id, slot, ticket, c.isCurrent())
+  val v = pool.book.back(pool.id, slot, ticket, c.isCurrent(), clock.now())
   if (v == G_COPY) {
     return failed(
       Fail.State,
@@ -522,7 +621,7 @@ internal fun poolGive(pool: &PgPool, net: &mut Net, clock: &mut Clock, c: &mut C
       false
     )
   }
-  if (v != G_MINE) {
+  if (v != G_MINE && v != G_OLD) {
     return failed(Fail.State, "this connection was given back before", false)
   }
   // begin() and then no statement: nothing was sent, no transaction is open at the server
@@ -532,36 +631,161 @@ internal fun poolGive(pool: &PgPool, net: &mut Net, clock: &mut Clock, c: &mut C
   // learned types belong to the pool or to nobody, so that no text() depends on which connection one got
   if (!pool.learns) { rowUnlearn(c.row) }
   var rests = c.mayRest() && rowLearnt(c.row) == pool.learns
+  if (rests && v == G_OLD) {
+    // its age is over: that is no failure, so what nobody has looked at is asked before it is closed
+    val e = c.unseen()
+    val gone = poolClosed(net, c, C_OLD)
+    c.turns.store(GIVEN)
+    poolReturn(pool, net, clock, slot, ticket, gone)
+    poolSweep(pool, net, clock)
+    return e
+  }
+  // the last moment that a call of his looked at the clock, or the reset's send
+  var heard = c.mark
   if (rests && pool.clean && c.used()) {
     c.resetAt = clock.now()
+    heard = c.resetAt
     rests = c.resetSend(net)
     // cut in the middle: nothing may follow
     if (!rests) { c.drop(net) }
   }
   if (!rests) {
     // closed first: what the closing finds (a transaction, a result) is a failure that give() returns
-    val gone = poolClosed(net, c, false)
+    val gone = poolClosed(net, c, C_LEFT)
     c.turns.store(GIVEN)
     val e = c.unseen()
     poolReturn(pool, net, clock, slot, ticket, gone)
+    poolSweep(pool, net, clock)
     return e
   }
-  val laid = poolLay(pool, net, c, slot)
+  val laid = poolLay(pool, net, c, slot, heard)
   val e = c.unseen()
   poolReturn(pool, net, clock, slot, ticket, laid)
+  poolSweep(pool, net, clock)
   e
+}
+
+// One that rests and is too old is closed: a taker sees only the one that was given back last.
+internal fun poolSweep(pool: &PgPool, net: &mut Net, clock: &mut Clock) {
+  var to: Array<U64, 6> = [0; 6]
+  if (pool.book.sweep(clock.now(), to) == B_HAVE) {
+    val slot = to[TO_SLOT]
+    var c = poolWake(pool, slot)
+    val gone = poolClosed(net, c, C_OLD)
+    poolReturn(pool, net, clock, slot, to[TO_TICKET], gone)
+  }
+}
+
+// ---- a pool that nobody calls ----------------------------------------------------------------
+
+// Looks after what rests, until the pool is shut: closes what is too old, and asks the server of what was not
+// heard for 30 s, so that a dead one is found and a firewall does not forget the others. It opens nothing. A
+// program that leaves its pool alone for long runs it once, in a task of its own (tendAsync) or in a thread
+// (tend holds it); a second one returns at once.
+fun PgPool.tend(&this, net: &mut Net, clock: &mut Clock) { poolTend(this, net, clock) }
+
+internal fun poolTend(pool: &PgPool, net: &mut Net, clock: &mut Clock) {
+  if (pool.broken) { return }
+  var to: Array<U64, 6> = [0; 6]
+  if (pool.book.tender(to) != B_WAIT) { return }
+  val seat = to[TO_SLOT]
+  val turn = to[TO_TURN]
+  val bell = poolBell(pool, net, seat, turn)
+  for (k in 0u64 until FOREVER) {
+    // as in poolLine: off before he looks
+    if (bell != 0u64) { net.watch(bell, pool.high.load(), 0u64) }
+    val a = pool.book.tend(seat, turn, clock.now(), to)
+    val slot = to[TO_SLOT]
+    val ticket = to[TO_TICKET]
+    if (a == B_HAVE) {
+      val what = to[TO_WHAT]
+      var c = poolWake(pool, slot)
+      val dl = clock.now() + tendLimit(pool.waitNs)
+      val r = if (what == K_OLD) { RD_BAD } else { poolReady(pool, net, clock, c, dl, K_TEND) }
+      if (r == RD_WELL || r == RD_LATE) {
+        val laid = poolLay(pool, net, c, slot, if (r == RD_WELL) { clock.now() } else { 0u64 })
+        poolReturn(pool, net, clock, slot, ticket, laid)
+      } else {
+        val gone = poolClosed(net, c, badWhy(what, r))
+        poolReturn(pool, net, clock, slot, ticket, gone)
+      }
+    } else if (a == B_WAIT) {
+      poolWait(pool, net, clock, bell, to[TO_UNTIL])
+    } else {
+      poolRing(pool, net, to)
+      return
+    }
+  }
+}
+
+// ---- another password, and what the pool can say of itself -----------------------------------
+
+// The password for the logins to come, in the place of the old one, which is wiped. Connections that are open
+// stay open. None: it is taken. A failure: it is longer than 256 bytes, or the pool is shut, and nothing has changed.
+fun PgPool.setPassword(&this, net: &mut Net, clock: &mut Clock, password: &Bytes): PgError {
+  if (this.broken) {
+    var said = Said(Bytes(), Bytes())
+    this.last.tell(said)
+    return failed(Fail.Config, textOf(said.message), false)
+  }
+  if (password.len > VAULT) {
+    return failed(
+      Fail.Config,
+      "the password has more than 256 bytes: the pool keeps the one it has",
+      false
+    )
+  }
+  val count = this.vault.renew(password)
+  if (count == 0u64) { return failed(Fail.State, "the pool is shut", false) }
+  // from here on nobody is sent away because of the old one: whoever is told of a refusal compares its count (poolTake)
+  var to: Array<U64, 6> = [0; 6]
+  this.book.anew(count, clock.now(), to)
+  poolRing(this, net, to)
+  this.last.anew(count)
+  noError()
+}
+
+// What a pool is and what it has done. Now: open connections, of them the ones that rest and the ones that are out
+// (one that tend() looks at is out), logins under way, and who waits in line. Since the start: logins, failed logins,
+// closed connections by reason, take() calls whose time was over, and the longest time that one stood in line.
+// logins == open + tooOld + dead + silent + left + byShut, always.
+data PgPoolFigures(val open: U64, val resting: U64, val out: U64, val opening: U64, val waiting: U64,
+  val logins: U64, val failedLogins: U64, val tooOld: U64, val dead: U64, val silent: U64, val left: U64,
+  val byShut: U64, val timeouts: U64, val longestWaitMs: U64, val longestOutMs: U64)
+
+// one look at the pool's book: no connection, nothing sent, less than a microsecond
+fun PgPool.figures(&this, clock: &mut Clock): PgPoolFigures {
+  var f: Array<U64, 15> = [0; 15]
+  this.book.figures(clock.now(), f)
+  PgPoolFigures(
+    f[0u64],
+    f[1u64],
+    f[2u64],
+    f[6u64],
+    f[3u64],
+    f[7u64],
+    f[8u64],
+    f[9u64 + C_OLD],
+    f[9u64 + C_DEAD],
+    f[9u64 + C_SILENT],
+    f[9u64 + C_LEFT],
+    f[9u64 + C_SHUT],
+    f[4u64],
+    f[14u64] / NS_PER_MS,
+    f[5u64] / NS_PER_MS
+  )
 }
 
 // ---- the end ---------------------------------------------------------------------------------
 
 // Shuts the pool: the password is wiped, nobody gets a connection any more, who waits is told so, and
 // the connections at rest are closed. Waits up to `ms` for the ones that are out, which are closed when
-// they are given back; the answer is how many are still out. It may be called again.
+// they are given back; the answer is how many are still out. It may be called again, and from two tasks at once.
 fun PgPool.shut(&this, net: &mut Net, clock: &mut Clock, ms: U64): U64 {
   this.vault.wipe()
   this.numbers.wipe()
   if (this.broken) { return 0u64 }
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 6> = [0; 6]
   val dl = wakeAt(clock.now(), limitNs(ms))
   for (k in 0u64 until FOREVER) {
     val now = clock.now()
@@ -571,7 +795,7 @@ fun PgPool.shut(&this, net: &mut Net, clock: &mut Clock, ms: U64): U64 {
     if (a == B_HAVE) {
       val ticket = to[TO_TICKET]
       var c = poolWake(this, slot)
-      val gone = poolClosed(net, c, false)
+      val gone = poolClosed(net, c, C_SHUT)
       poolReturn(this, net, clock, slot, ticket, gone)
     } else if (a == B_BELL) {
       net.close(slot)
@@ -619,18 +843,28 @@ internal suspend fun poolReadyAsync(
   net: &mut Net,
   clock: &mut Clock,
   c: &mut Core,
-  dl: U64
+  dl: U64,
+  what: U64
 ): U64 {
   val sent = c.resetAt
   if (sent != 0u64) {
     val r = c.resetReadAsync(net, clock, if (sent + RESET_NS < dl) { sent + RESET_NS } else { dl })
-    if (r == RR_BAD || (r == RR_LATE && clock.now() >= sent + RESET_NS)) {
-      return RD_BAD
-    }
+    if (r == RR_BAD) { return RD_BAD }
+    if (r == RR_LATE && clock.now() >= sent + RESET_NS) { return RD_SILENT }
     if (r == RR_LATE) { return RD_LATE }
     c.resetAt = 0u64
   }
   if (!c.idleLook(net)) { return RD_BAD }
+  val now = clock.now()
+  val limit = askTime(what, now, dl)
+  // Less than 1 ms is too short for an answer. A taker has the connection unasked then, the look at its socket is
+  // all; tend() has learned nothing
+  if (limit < NS_PER_MS && what == K_TEND) { return RD_LATE }
+  if (limit >= NS_PER_MS) {
+    if (!c.askSend(net)) { return RD_BAD }
+    val r = c.resetReadAsync(net, clock, now + limit)
+    if (r != RR_WELL) { return if (r == RR_BAD) { RD_BAD } else { RD_SILENT } }
+  }
   c.notes = notesNew()
   c.nots = notsNew()
   if (clock.now() >= dl) { RD_LATE } else { RD_WELL }
@@ -681,8 +915,9 @@ internal suspend fun poolOpenAsync(pool: &PgPool, net: &mut Net, clock: &mut Clo
   var entropy = Bytes()
   for (i in 0u64 until 24u64) { entropy.push(num[i]) }
   dice[0u64] = num.loadBe64(24u64)
-  var had: Array<U64, 1> = [0; 1]
+  var had: Array<U64, 2> = [0; 2]
   var c = vaultLoginAsync(pool.vault, net, clock, pool.options, entropy, limit / NS_PER_MS, had)
+  how[1u64] = had[1u64]
   if (had[0u64] == 0u64) {
     how[0u64] = O_CUT
     return poolNothing(pool, failed(Fail.State, "the pool is shut", false))
@@ -694,9 +929,10 @@ internal suspend fun poolOpenAsync(pool: &PgPool, net: &mut Net, clock: &mut Clo
   }
   val e = c.errNow()
   val struck = e.kind == Fail.Timeout || clock.now() - t0 >= limit - NS_PER_MS
-  how[0u64] = openEnd(false, loginFinal(e), struck, limit, connect)
+  val wrong = loginWrong(e)
+  how[0u64] = if (wrong) { O_WRONG } else { openEnd(false, loginFinal(e), struck, limit, connect) }
   val said = Said(copyOf(e.sqlstate.utf8), copyOf(e.message.utf8))
-  pool.last.note(said)
+  pool.last.note(said, wrong, had[1u64])
   poolNothing(pool, e)
 }
 
@@ -704,6 +940,7 @@ internal suspend fun poolTakeAsync(
   pool: &PgPool,
   net: &mut Net,
   clock: &mut Clock,
+  waitNs: U64,
   blocks: Bool
 ): Pg {
   if (pool.broken) {
@@ -711,36 +948,46 @@ internal suspend fun poolTakeAsync(
     pool.last.tell(said)
     return poolRefused(pool, failed(Fail.Config, textOf(said.message), false))
   }
-  var to: Array<U64, 5> = [0; 5]
-  var how: Array<U64, 1> = [0; 1]
+  var to: Array<U64, 6> = [0; 6]
+  var how: Array<U64, 2> = [0; 2]
   var dice: Array<U64, 1> = [0; 1]
   var mine = noError()
   val t0 = clock.now()
-  val dl = t0 + pool.waitNs
+  val dl = t0 + waitNs
   var a = pool.book.ask(t0, dl, blocks, to)
   for (k in 0u64 until FOREVER) {
     poolRing(pool, net, to)
     val slot = to[TO_SLOT]
     val ticket = to[TO_TICKET]
     if (a == B_HAVE) {
+      val what = to[TO_WHAT]
       var c = poolWake(pool, slot)
-      val r = poolReadyAsync(pool, net, clock, c, dl)
+      val r =
+        if (what == K_OLD) { RD_BAD } else { poolReadyAsync(pool, net, clock, c, dl, what) }
       if (r == RD_WELL) { return poolLend(pool, c, slot, ticket) }
       if (r == RD_LATE) {
-        val laid = poolLay(pool, net, c, slot)
+        val laid = poolLay(pool, net, c, slot, 0u64)
         poolReturn(pool, net, clock, slot, ticket, laid)
+        pool.book.late()
         a = B_LATE
         break
       }
-      // it was dead, or its reset failed: he keeps his place
-      val gone = poolClosed(net, c, true)
+      // it was too old, dead or silent, or its reset failed: he keeps his place
+      val gone = poolClosed(net, c, badWhy(what, r))
       a = pool.book.retry(slot, ticket, gone, clock.now(), dl, blocks, to)
     } else if (a == B_OPENS) {
       var c = poolOpenAsync(pool, net, clock, dl, how, dice)
+      if (how[0u64] == O_WRONG) {
+        // The book hears first which password is the pool's now, also when setPassword() is not that far yet: with a
+        // newer one than his he goes on at his place, and nobody pauses for the old one
+        pool.book.anew(pool.vault.counted(), clock.now(), to)
+        poolRing(pool, net, to)
+      }
       a = pool.book.opened(
         slot,
         ticket,
         how[0u64],
+        how[1u64],
         clock.now(),
         dl,
         blocks,
@@ -754,21 +1001,76 @@ internal suspend fun poolTakeAsync(
         c.shut(net)
         break
       }
-      mine = c.unseen()
+      // his refusal is his answer when the book took it for one: not that of a password which was changed meanwhile
+      mine =
+        if (how[0u64] == O_WRONG && (a != B_REFUSED || how[1u64] < to[TO_WHAT])) { noError() } else {
+          c.unseen()
+        }
     } else if (a == B_WAIT) {
       a = poolLineAsync(pool, net, clock, to)
+    } else if (a == B_REFUSED || a == B_AWAY) {
+      // the words first, then the count: a newer password erases them after it has its count
+      val e = poolWhy(pool, a, mine, clock.now(), waitNs)
+      val count = pool.vault.counted()
+      if (count <= to[TO_WHAT]) { return poolRefused(pool, e) }
+      // The pool has a newer password than the one under which he was sent away. That is no answer: he tells the
+      // book, and asks once more
+      mine = noError()
+      pool.book.anew(count, clock.now(), to)
+      poolRing(pool, net, to)
+      a = pool.book.ask(clock.now(), dl, blocks, to)
     } else {
       break
     }
   }
-  poolRefused(pool, poolWhy(pool, a, mine, clock.now()))
+  poolRefused(pool, poolWhy(pool, a, mine, clock.now(), waitNs))
+}
+
+suspend fun PgPool.tendAsync(
+  &this,
+  net: &mut Net,
+  clock: &mut Clock
+) { poolTendAsync(this, net, clock) }
+
+internal suspend fun poolTendAsync(pool: &PgPool, net: &mut Net, clock: &mut Clock) {
+  if (pool.broken) { return }
+  var to: Array<U64, 6> = [0; 6]
+  if (pool.book.tender(to) != B_WAIT) { return }
+  val seat = to[TO_SLOT]
+  val turn = to[TO_TURN]
+  val bell = poolBell(pool, net, seat, turn)
+  for (k in 0u64 until FOREVER) {
+    // as in poolLine: off before he looks
+    if (bell != 0u64) { net.watch(bell, pool.high.load(), 0u64) }
+    val a = pool.book.tend(seat, turn, clock.now(), to)
+    val slot = to[TO_SLOT]
+    val ticket = to[TO_TICKET]
+    if (a == B_HAVE) {
+      val what = to[TO_WHAT]
+      var c = poolWake(pool, slot)
+      val dl = clock.now() + tendLimit(pool.waitNs)
+      val r = if (what == K_OLD) { RD_BAD } else { poolReadyAsync(pool, net, clock, c, dl, K_TEND) }
+      if (r == RD_WELL || r == RD_LATE) {
+        val laid = poolLay(pool, net, c, slot, if (r == RD_WELL) { clock.now() } else { 0u64 })
+        poolReturn(pool, net, clock, slot, ticket, laid)
+      } else {
+        val gone = poolClosed(net, c, badWhy(what, r))
+        poolReturn(pool, net, clock, slot, ticket, gone)
+      }
+    } else if (a == B_WAIT) {
+      poolWaitAsync(pool, net, clock, bell, to[TO_UNTIL])
+    } else {
+      poolRing(pool, net, to)
+      return
+    }
+  }
 }
 
 suspend fun PgPool.shutAsync(&this, net: &mut Net, clock: &mut Clock, ms: U64): U64 {
   this.vault.wipe()
   this.numbers.wipe()
   if (this.broken) { return 0u64 }
-  var to: Array<U64, 5> = [0; 5]
+  var to: Array<U64, 6> = [0; 6]
   val dl = wakeAt(clock.now(), limitNs(ms))
   for (k in 0u64 until FOREVER) {
     val now = clock.now()
@@ -778,7 +1080,7 @@ suspend fun PgPool.shutAsync(&this, net: &mut Net, clock: &mut Clock, ms: U64): 
     if (a == B_HAVE) {
       val ticket = to[TO_TICKET]
       var c = poolWake(this, slot)
-      val gone = poolClosed(net, c, false)
+      val gone = poolClosed(net, c, C_SHUT)
       poolReturn(this, net, clock, slot, ticket, gone)
     } else if (a == B_BELL) {
       net.close(slot)

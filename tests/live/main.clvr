@@ -132,9 +132,20 @@ partial fun login(
   t.want(
     out,
     "1,000,000 iterations with 1 s left",
-    e2.kind == Fail.Connect && took2 < 10000u64 && !s2.alive() &&
-      contains(e2.message, b"SCRAM iterations"),
+    e2.kind == Fail.Timeout && !e2.mayHaveRun && took2 < 10000u64 && !s2.alive() &&
+      contains(e2.message, b"the time is too short for the login"),
     "$took2 ms, ${e2.describe()}"
+  )
+  // the count is not one that the options take: that is said, and not the time
+  var s3 =
+    pgConnect(net, rng, clock, slowNo.share().scramIterations(4096u64, 5000u64), b"many rounds")
+  val e3 = s3.err()
+  t.want(
+    out,
+    "1,000,000 iterations over the cap, with 1 s left",
+    e3.kind == Fail.Connect && !e3.mayHaveRun &&
+      contains(e3.message, b"1000000 SCRAM iterations: not taken"),
+    e3.describe()
   )
 
   // the wrong way to ask: no plaintext(), no way to log in

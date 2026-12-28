@@ -21,12 +21,12 @@ fun num64(b: &Bytes): U64 {
 }
 // connections open, and out
 fun openNow(p: &PgPool, clock: &mut Clock): U64 {
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   poolFigures(p, clock.now(), f)
   f[0u64]
 }
 fun outNow(p: &PgPool, clock: &mut Clock): U64 {
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   poolFigures(p, clock.now(), f)
   f[2u64]
 }

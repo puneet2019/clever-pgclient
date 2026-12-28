@@ -31,7 +31,7 @@ fun has(s: &String, w: &Bytes): Bool {
   false
 }
 fun outNow(p: &PgPool, clock: &mut Clock): U64 {
-  var f: Array<U64, 7> = [0; 7]
+  var f: Array<U64, 15> = [0; 15]
   poolFigures(p, clock.now(), f)
   f[2u64]
 }
@@ -456,7 +456,9 @@ fun wholeRan(k: U64): Bool =
 fun wholeAgain(k: U64): Bool = k == 3u64 || k == 4u64 || k == 9u64 || k == 10u64 || k == 15u64
 
 fun whole(db: &mut Pg, n: &mut Net, c: &mut Clock, k: U64) {
-  val ins = b"INSERT INTO whole VALUES (1)"
+  // each block has a row of its own: what 12, 13, 16 and 17 left behind can be stored when the next one is under way already
+  val own = "INSERT INTO whole VALUES ($k)"
+  val ins = own.utf8
   val again = b"SELECT whole_again()"
   if (k == 8u64) {
     db.exec(n, c, again, params())
@@ -494,7 +496,8 @@ fun whole(db: &mut Pg, n: &mut Net, c: &mut Clock, k: U64) {
   }
   if (k == 8u64) { db.close(n) }
   if (k == 12u64 || k == 17u64) {
-    db.query(n, c, b"INSERT INTO whole VALUES (1) RETURNING id", params())
+    val told = "$own RETURNING id"
+    db.query(n, c, told.utf8, params())
   }
   // the failure that stays is this one's, Busy, and it says that it did not run: only what was left unread tells of the INSERT
   if (k == 17u64) { db.exec(n, c, b"SELECT 1", params()) }
@@ -541,7 +544,8 @@ fun wholes(
         pgWith(net, rng, clock, o, b"") { db, n, c -> whole(db, n, c, k) }
       }
       var stored = -1i64
-      if (w.one(net, clock, b"SELECT count(*) FROM whole", params())) { stored = w.int8(0u64) }
+      val mine = "SELECT count(*) FROM whole WHERE id = $k"
+      if (w.one(net, clock, mine.utf8, params())) { stored = w.int8(0u64) }
       w.exec(net, clock, b"TRUNCATE whole", params())
       // 12, 13, 16, 17: the server may still be at it, so the table is not asked
       val holds =

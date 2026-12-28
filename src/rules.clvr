@@ -251,6 +251,25 @@ internal const ITER_PER_MS: U64 = 250u64
 internal fun iterOk(n: U64, least: U64, most: U64, leftMs: U64): Bool =
   n >= least && n <= most && (leftMs >= 8000000000000000u64 || n <= ITER_PER_MS * leftMs)
 
+// What becomes of a server's count: it is taken; refused, whatever the time, because it lies outside the options; or it
+// is a good one and only the time is too short for it, which says nothing about the server.
+internal const ITER_TAKEN: U64 = 0u64
+internal const ITER_REFUSED: U64 = 1u64
+internal const ITER_LATE: U64 = 2u64
+internal fun iterRule(n: U64, least: U64, most: U64, leftMs: U64): U64 =
+  if (n < least || n > most) { ITER_REFUSED } else if (iterOk(
+    n,
+    least,
+    most,
+    leftMs
+  )) { ITER_TAKEN } else {
+    ITER_LATE
+  }
+
+// how many milliseconds must be left for n iterations
+internal fun iterMs(n: U64): U64 =
+  n / ITER_PER_MS + (if (n % ITER_PER_MS == 0u64) { 0u64 } else { 1u64 })
+
 // ---- buffers and rows ------------------------------------------------------------------------
 
 // how many rows one read of the buffer takes: at most 64 and 4,096 values, but one at least

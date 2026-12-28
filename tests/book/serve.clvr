@@ -1,7 +1,7 @@
 package pgclient
 
 // The book behind a socket, for tests/book/model.pl, which sends a step as ten little-endian words and gets
-// the answer and the seven words of the step. Nothing is decided here.
+// the answer and the fifteen words of the step. Nothing is decided here.
 
 fun numOf(b: &Bytes): U64 {
   var x = 0u64
@@ -15,14 +15,14 @@ fun wordOf(b: &Array<U8, 80>, i: U64): U64 {
   x
 }
 
-fun putWord(b: &mut Array<U8, 64>, i: U64, v: U64) {
+fun putWord(b: &mut Array<U8, 128>, i: U64, v: U64) {
   for (k in 0u64 until 8u64) { b[i * 8u64 + k] = ((v >> (k * 8u64).truncU32()) & 255u64).truncU8() }
 }
 
-fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 7>): U64 {
+fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 15>): U64 {
   val op = w[0u64]
   if (op == 0u64) {
-    b = bookNew(w[1u64], w[2u64], w[3u64], w[4u64])
+    b = bookNew(w[1u64], w[2u64], w[3u64], w[4u64], w[5u64], w[6u64])
     return 0u64
   }
   if (op == 1u64) { return bookAsk(b, w[1u64], w[2u64], w[3u64] != 0u64, to) }
@@ -34,14 +34,25 @@ fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 7>): U64 {
     b,
     w[1u64],
     w[2u64],
-    Rests(false),
+    Rests(false, w[6u64], 0u64),
     w[3u64],
     w[4u64],
     w[5u64] != 0u64,
     to
   ) }
   if (op == 5u64) {
-    return bookOpened(b, w[1u64], w[2u64], w[3u64], w[4u64], w[5u64], w[6u64] != 0u64, w[7u64], to)
+    return bookOpened(
+      b,
+      w[1u64],
+      w[2u64],
+      w[3u64],
+      w[4u64],
+      w[5u64],
+      w[6u64],
+      w[7u64] != 0u64,
+      w[8u64],
+      to
+    )
   }
   if (op == 6u64) {
     return bookGive(
@@ -50,7 +61,7 @@ fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 7>): U64 {
       w[2u64],
       w[3u64],
       w[4u64] != 0u64,
-      Rests(w[5u64] != 0u64),
+      Rests(w[5u64] != 0u64, w[7u64], w[8u64]),
       w[6u64],
       to
     )
@@ -66,6 +77,20 @@ fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 7>): U64 {
   }
   if (op == 10u64) { return bookWhose(b, w[1u64], w[2u64], w[3u64], w[4u64] != 0u64) }
   if (op == 11u64) { return bookBellOf(b, w[1u64], w[2u64]) }
+  if (op == 12u64) {
+    return bookBack(b, w[1u64], w[2u64], w[3u64], w[4u64] != 0u64, w[5u64])
+  }
+  if (op == 13u64) { return bookSweep(b, w[1u64], to) }
+  if (op == 14u64) { return bookTender(b, to) }
+  if (op == 15u64) { return bookTend(b, w[1u64], w[2u64], w[3u64], to) }
+  if (op == 16u64) {
+    bookAnew(b, w[1u64], w[2u64], to)
+    return 0u64
+  }
+  if (op == 17u64) {
+    bookLate(b)
+    return 0u64
+  }
   99u64
 }
 
@@ -76,9 +101,9 @@ fun main(io: Io): U8 {
   val h = net.connectTimeout(b"127.0.0.1", port, 5000u64)
   if (h == 0u64) { return 2u8 }
   net.setNoDelay(h, 1u64)
-  var b = bookNew(1u64, 1u64, 1u64, 1u64)
+  var b = bookNew(1u64, 1u64, 1u64, 1u64, NEVER, ASK_AFTER_NS)
   var buf: Array<U8, 80> = [0; 80]
-  var ans: Array<U8, 64> = [0; 64]
+  var ans: Array<U8, 128> = [0; 128]
   for (n in 0u64 until 1000000000000u64) {
     var have = 0u64
     for (i in 0u64 until 100u64) {
@@ -89,11 +114,11 @@ fun main(io: Io): U8 {
     }
     var w: Array<U64, 10> = [0; 10]
     for (i in 0u64 until 10u64) { w[i] = wordOf(buf, i) }
-    var to: Array<U64, 7> = [0; 7]
+    var to: Array<U64, 15> = [0; 15]
     val k = step(b, w, to)
     putWord(ans, 0u64, k)
-    for (i in 0u64 until 7u64) { putWord(ans, i + 1u64, to[i]) }
-    if (net.send(h, ans) != 64u64) { return 3u8 }
+    for (i in 0u64 until 15u64) { putWord(ans, i + 1u64, to[i]) }
+    if (net.send(h, ans) != 128u64) { return 3u8 }
   }
   0u8
 }

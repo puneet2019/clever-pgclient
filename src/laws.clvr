@@ -125,6 +125,18 @@ law iterations_in_range_and_time_are_taken(n: U64, l: U64, m: U64, ms: U64):
   n < l || n > m || ms >= 8000000000000000u64 || n > 250u64 * ms || iterOk(n, l, m, ms)
   proof by bv
 
+law a_count_outside_the_options_is_refused_at_any_time(n: U64, l: U64, m: U64, ms: U64):
+  (n >= l && n <= m) == (iterRule(n, l, m, ms) != ITER_REFUSED)
+  proof by bv
+
+law only_a_good_count_can_be_late(n: U64, l: U64, m: U64, ms: U64):
+  (iterRule(n, l, m, ms) == ITER_LATE) == (n >= l && n <= m && !iterOk(n, l, m, ms))
+  proof by bv
+
+law what_is_taken_is_what_the_rule_takes(n: U64, l: U64, m: U64, ms: U64):
+  (iterRule(n, l, m, ms) == ITER_TAKEN) == iterOk(n, l, m, ms)
+  proof by bv
+
 // ---- buffers ---------------------------------------------------------------------------------
 
 law the_tail_keeps_its_bytes(at: U64, end: U64): at > end || tailEnd(at, end) + at == end
