@@ -161,8 +161,12 @@ fun Core.txFinish(
   if (this.h == 0u64 && this.ghost != 0u64) {
     // what the copy did, a COMMIT too, is not known here
     this.mayHave()
-    net.close(this.ghostPoll)
-    net.close(this.ghost)
+    // closed once, and every copy learns it
+    if (this.turns.load() < ENDED) {
+      net.close(this.ghostPoll)
+      net.close(this.ghost)
+      this.turns.store(ENDED)
+    }
     // the session is gone: the handle sends nothing and says false
     this.cancel.live.store(0u64)
     this.cancel.running.store(0u64)

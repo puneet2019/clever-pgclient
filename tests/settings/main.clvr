@@ -1,0 +1,175 @@
+package settings
+
+// What a cached statement keeps of the settings in which the server read it (tests/settings.sh): the README says it, and this program says when it is no longer so.
+//   settings one PORT        one connection: a text is used three times, then a setting changes, and it is used three times more; the answers against those of a connection that was made in the new setting, without the cache
+//   settings two PORT        behind PgBouncer in transaction mode with ONE server connection: one client uses the text after SET LOCAL in a transaction, another one outside
+// Exits 1 if a check fails.
+import pgclient.*
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: &String, good: Bool, seen: &String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  if (good) { out.println("ok    $name: $seen") } else { out.println("WRONG $name: $seen") }
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+const ROWS: U64 = 9u64
+fun rowName(k: U64): String =
+  if (k == 0u64) { "DateStyle, a literal" }
+else if (k == 1u64) { "TimeZone, a literal" }
+else if (k == 2u64) { "IntervalStyle, a literal" }
+else if (k == 3u64) { "search_path, the type of a parameter" }
+else if (k == 4u64) { "a temporary table is dropped, the type of a parameter" }
+else if (k == 5u64) { "search_path, a table without a parameter" }
+else if (k == 6u64) { "DateStyle, a parameter" }
+else if (k == 7u64) { "TimeZone, a parameter" }
+else { "DateStyle by SET LOCAL, a literal" }
+fun textOfRow(k: U64): Bytes =
+  if (k == 0u64 || k == 8u64) { b"SELECT extract(month from '01/02/2026'::date)::text" }
+else if (k == 1u64) { b"SELECT extract(epoch from '2026-01-02 10:00'::timestamptz)::int8::text" }
+else if (k == 2u64) { b"SELECT extract(epoch from '-1 2:03:04'::interval)::int8::text" }
+else if (k == 5u64) { b"SELECT owner FROM acc" }
+else if (k == 6u64) { b"SELECT extract(month from $1::date)::text" }
+else if (k == 7u64) { b"SELECT extract(epoch from $1::timestamptz)::int8::text" }
+else { b"SELECT count(*)::text FROM ev WHERE at <= $1" }
+fun parOf(k: U64): Params =
+  if (k == 3u64 || k == 4u64) { params().text("2026-01-02 10:00:00") }
+else if (k == 6u64) { params().text("01/02/2026") }
+else if (k == 7u64) { params().text("2026-01-02 10:00") }
+else { params() }
+fun change(k: U64): Bytes =
+  if (k == 0u64 || k == 6u64) { b"SET DateStyle = 'ISO, DMY'" }
+else if (k == 1u64 || k == 7u64) { b"SET TimeZone = 'Asia/Tokyo'" }
+else if (k == 2u64) { b"SET IntervalStyle = sql_standard" }
+else if (k == 4u64) { b"DROP TABLE IF EXISTS pg_temp.ev" }
+else if (k == 8u64) { b"SET LOCAL DateStyle = 'ISO, DMY'" }
+else if (k == 3u64) { b"SET search_path = public" }
+else { b"SET search_path = mine" }
+// what is there before the first use
+fun first(k: U64): Bytes =
+  if (k == 3u64) { b"SET search_path = mine" } else if (k == 4u64) { b"CREATE TEMP TABLE ev AS SELECT at::date AS at FROM public.ev" } else { b"SELECT 1" }
+// is the answer another one than in a session that was always so? As PostgreSQL 17 does it: it reads the text again when the search_path or a table changes, but the types of the parameters stay
+fun keeps(k: U64): Bool = k <= 4u64 || k == 8u64
+
+fun ask(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64): String {
+  if (!db.one(net, clock, textOfRow(k), parOf(k))) {
+    val e = db.err()
+    return e.describe()
+  }
+  db.text(0u64)
+}
+// the row 8 changes the setting inside a transaction: the caller ends it
+fun setIt(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64) {
+  if (k == 8u64) { db.begin() }
+  db.exec(net, clock, change(k), params())
+}
+
+fun one(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, o: &PgOptions) {
+  for (k in 0u64 until ROWS) {
+    // what is due after the change: a connection that never saw the old setting, without the cache
+    var c: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    c.exec(net, clock, first(k), params())
+    val old = ask(c, net, clock, k)
+    setIt(c, net, clock, k)
+    val due = ask(c, net, clock, k)
+    c.rollback(net, clock)
+    c.close(net)
+    for (cache in 0u64 until 2u64) {
+      var db: Pg = pgConnect(net, rng, clock, o.share().statementCache(16u64 * cache), b"")
+      db.exec(net, clock, first(k), params())
+      for (i in 0u64 until 3u64) { ask(db, net, clock, k) }
+      setIt(db, net, clock, k)
+      val got = ask(db, net, clock, k)
+      ask(db, net, clock, k)
+      val last = ask(db, net, clock, k)
+      db.uncached()
+      val un = ask(db, net, clock, k)
+      if (k == 8u64) { db.rollback(net, clock) }
+      // all is forgotten, the settings too: they are set again
+      val did = db.exec(net, clock, b"DISCARD ALL", params())
+      setIt(db, net, clock, k)
+      ask(db, net, clock, k)
+      ask(db, net, clock, k)
+      val after = ask(db, net, clock, k)
+      if (k == 8u64) { db.rollback(net, clock) }
+      db.close(net)
+      val name = "one connection, cache ${cache == 1u64}, ${rowName(k)}"
+      val seen =
+        "before [$old], due [$due], got [$got] and [$last], uncached() [$un], after DISCARD ALL [$after]"
+      val stale = cache == 1u64 && keeps(k)
+      // rows whose two readings are the same would show nothing (6 and 7 read their parameter anew each time)
+      val reading = if (stale) { got != due && last != due } else { got == due && last == due }
+      t.want(out, name, old != due && reading && un == due && after == due && did, seen)
+    }
+  }
+}
+
+fun two(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, o: &PgOptions) {
+  for (cache in 0u64 until 2u64) {
+    for (j in 0u64 until 2u64) {
+      val k = if (j == 0u64) { 8u64 } else { 3u64 }
+      var a: Pg = pgConnect(net, rng, clock, o.share().statementCache(16u64 * cache), b"")
+      var b: Pg = pgConnect(net, rng, clock, o.share().statementCache(16u64 * cache), b"")
+      // nothing of an earlier case is left at the pooler: a text of its own for each (a comment with the case)
+      val sql =
+        if (j == 0u64) { b"SELECT extract(month from '01/02/2026'::date)::text" } else { b"SELECT count(*)::text FROM ev WHERE at <= $1" }
+      a.begin()
+      a.exec(
+        net,
+        clock,
+        if (j == 0u64) { b"SET LOCAL DateStyle = 'ISO, DMY'" } else { b"SET LOCAL search_path = mine" },
+        params()
+      )
+      var his = ""
+      for (i in 0u64 until 3u64) { his = if (a.one(
+        net,
+        clock,
+        sql,
+        parOf(k)
+      )) { a.text(0u64) } else { "failed" } }
+      val done = a.commit(net, clock)
+      var got = ""
+      for (i in 0u64 until 3u64) { got = if (b.one(
+        net,
+        clock,
+        sql,
+        parOf(k)
+      )) { b.text(0u64) } else { "failed" } }
+      b.uncached()
+      val due = if (b.one(net, clock, sql, parOf(k))) { b.text(0u64) } else { "failed" }
+      a.close(net)
+      b.close(net)
+      val wrong = cache == 1u64
+      t.want(
+        out,
+        "two clients behind PgBouncer, cache $wrong, ${rowName(k)}",
+        done && his != due && (got == due) == !wrong,
+        "the first client [$his], the second one [$got], due [$due]"
+      )
+    }
+  }
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(1u64))).database(b"shop").plaintext().trust().timeout(20000u64)
+  var t = T(0u64, 0u64)
+  if (num(args.bytes(0u64)) == 1u64) { one(
+    t,
+    out,
+    net,
+    rng,
+    clock,
+    o
+  ) } else { two(t, out, net, rng, clock, o) }
+  out.println("settings: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

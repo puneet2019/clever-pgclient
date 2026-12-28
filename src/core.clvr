@@ -359,6 +359,11 @@ fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
 
 // ---- which calls start -----------------------------------------------------------------------
 
+// What the counter of the turns holds once the socket is closed: whoever closes it writes this, and no copy
+// uses or closes the handle after that. The number of a closed handle can be another connection's a moment
+// later (built with --via-c it is).
+internal const ENDED: U64 = 0xFFFF_FFFF_FFFF_FFFDu64
+
 // Is this the copy of the connection that was used last? A stale one gives up: the socket is
 // the other's. The counter is an Atomic that all copies of the record share.
 fun Core.current(&mut this): Bool {
@@ -368,6 +373,7 @@ fun Core.current(&mut this): Bool {
     // (also a result of its own that is not read to its end, `inside`: the flight can be over, its ReadyForQuery parsed, while the rows are still the program's; and a series that is over but whose failure or late error was not said, `serInDoubt`.
     // Not in doubt, so false: a single() whose row is held (the statement's outcome was parsed and a failure of it is set), a BEGIN that has not gone (`begun`: nothing was sent), a COMMIT that failed (its failure is the news).)
     val sentOwn = this.open || this.serOpen() || this.inside || this.serInDoubt()
+    val over = this.turns.load() == ENDED
     this.ghost = this.h
     this.ghostPoll = this.poll
     this.h = 0u64
@@ -377,7 +383,12 @@ fun Core.current(&mut this): Bool {
     this.i = 0u64
     // a stale copy gives out nothing any more: what it kept was given out by the copy that took over (or can be), and a second giving out is a duplicate
     this.nots = notsNew()
-    this.fail(failed(Fail.Closed, "the connection was used through a copy of it (share)", sentOwn))
+    val how = if (over) {
+      "the connection is closed: a copy of it was used and closed (share)"
+    } else {
+      "the connection was used through a copy of it (share)"
+    }
+    this.fail(failed(Fail.Closed, how, sentOwn))
     return false
   }
   this.turn = this.turn + 1u64

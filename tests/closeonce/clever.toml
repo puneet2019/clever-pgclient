@@ -1,0 +1,9 @@
+[package]
+name = "closeonce"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "closeonce"
+entry = "main.clvr"

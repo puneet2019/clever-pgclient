@@ -1,0 +1,222 @@
+package closeonce
+
+// A socket is closed once, whichever copy of the connection closes it (tests/closeonce.sh, against PostgreSQL 17): PGPORT. Built with --via-c the number of a closed handle is given to the next connection at once, so
+// a second close, or one more statement, of a copy would hit a connection that has nothing to do with it. Each way a copy can come behind the closing is tried; in each another connection is opened as soon as the
+// numbers are free, and it must still answer at the end. The program is built by default and through C, blocking and suspended (what stands in a block stays blocking). Exits 1 if a check fails.
+import pgclient.*
+
+data T(val bad: U64, val total: U64, val sessions: U64)
+fun T.want(&mut this, out: &mut Out, name: &String, good: Bool, seen: &String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  if (good) { out.println("ok    $name") } else { out.println("WRONG $name: $seen") }
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+// the process that answers; 0: nobody
+fun pidOf(db: &mut Pg, net: &mut Net, clock: &mut Clock): I64 {
+  if (!db.one(net, clock, b"SELECT pg_backend_pid()::int8", params())) { return 0i64 }
+  db.int8(0u64)
+}
+// the session is gone at the server (looked at for 20 s at the most)
+fun gone(w: &mut Pg, net: &mut Net, clock: &mut Clock, pid: I64): Bool {
+  val t0 = clock.now()
+  for (k in 0u64 until 1000000u64) {
+    if (w.one(
+      net,
+      clock,
+      b"SELECT count(*)::int8 FROM pg_stat_activity WHERE pid = $1",
+      params().int8(pid)
+    ) && w.int8(0u64) == 0i64) { return true }
+    if (clock.now() - t0 > 20000000000u64) { return false }
+    w.exec(net, clock, b"SELECT pg_sleep(0.01)", params())
+  }
+  false
+}
+
+const WAYS: U64 = 11u64
+fun wayName(k: U64): String =
+  if (k == 0u64) { "transaction(): a copy is used and closed in the block" }
+else if (k == 1u64) { "transaction(): a copy is used in the block, and closed after it" }
+else if (k == 2u64) { "transaction(): a copy is used in the block, and runs a statement after it" }
+else if (k == 3u64) { "transaction(): the session of a copy ends in the block" }
+else if (k == 4u64) { "transaction(): a copy leaves a result open in the block, and reads on after it" }
+else if (k == 5u64) { "transaction(): a copy is used and closed in the block, then the original is asked, rolled back and closed" }
+else if (k == 6u64) { "transaction(): a copy is used in the block, and rolled back after it" }
+else if (k == 7u64) { "transaction(): a copy is used in the block, and its handle cancels after it" }
+else if (k == 8u64) { "no block: a copy is used and closed, then the original is asked, rolled back and closed" }
+else if (k == 9u64) { "pgWith(): a copy is used and closed in the block" }
+else { "begin(): a copy is used and closed, then the original commits and closes" }
+
+const USED: Bytes = b"the connection was used through a copy of it (share)"
+const OVER: Bytes = b"the connection is closed: a copy of it was used and closed (share)"
+
+fun way(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  rng2: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  k: U64
+) {
+  val name = wayName(k)
+  var others = Buf<Pg>()
+  var pid = 0i64
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  var x: Pg = db.share()
+  t.sessions = t.sessions + 1u64
+  if (k != 9u64) { pid = pidOf(db, net, clock) }
+  if (k < 8u64) {
+    val done = db.transaction(net, clock) { tx, n, c ->
+        x = tx.share()
+      if (k == 4u64) {
+        x.query(n, c, b"SELECT generate_series(1, 100000)", params())
+        x.next(n, c)
+      } else if (k == 3u64) {
+        x.exec(n, c, b"SELECT pg_terminate_backend(pg_backend_pid())", params())
+      } else {
+        x.exec(n, c, b"SELECT 1", params())
+      }
+      if (k == 0u64 || k == 5u64) { x.close(n) }
+      if (k == 0u64 || k == 3u64 || k == 5u64) {
+        others.push(pgConnect(n, rng, c, o, b""))
+        t.sessions = t.sessions + 1u64
+      }
+      true
+    }
+    val e = db.err()
+    val due = if (k == 0u64 || k == 3u64 || k == 5u64) { OVER } else { USED }
+    t.want(
+      out,
+      "$name: false, and why",
+      !done && e.kind == Fail.Closed && e.mayHaveRun && has(e.message, due),
+      "$done ${e.describe()}"
+    )
+  }
+  if (k == 8u64 || k == 10u64) {
+    if (k == 10u64) {
+      db.begin()
+      db.exec(net, clock, b"SELECT 1", params())
+    }
+    x = db.share()
+    x.exec(net, clock, b"SELECT 1", params())
+    x.close(net)
+    x.err()
+  }
+  if (k == 9u64) {
+    // the connection made above is not used
+    db.close(net)
+    val e = pgWith(net, rng, clock, o, b"") { c1, n, c ->
+        c1.one(n, c, b"SELECT pg_backend_pid()::int8", params())
+      pid = c1.int8(0u64)
+      x = c1.share()
+      x.exec(n, c, b"SELECT 1", params())
+      x.close(n)
+      others.push(pgConnect(n, rng2, c, o, b""))
+    }
+    t.sessions = t.sessions + 2u64
+    t.want(out, "$name: its answer", e.kind == Fail.Closed && has(e.message, OVER), e.describe())
+  }
+  // the first connection behind the end: through C it has the numbers that were just closed
+  others.push(pgConnect(net, rng, clock, o, b""))
+  t.sessions = t.sessions + 1u64
+
+  // whoever comes late is refused, and touches nothing
+  var late = false
+  if (k == 2u64) {
+    late = x.exec(net, clock, b"SELECT 1", params())
+    val e = x.err()
+    t.want(
+      out,
+      "$name: refused, nothing was sent",
+      !late && e.kind == Fail.Closed && !e.mayHaveRun && has(e.message, OVER),
+      "$late ${e.describe()}"
+    )
+  }
+  if (k == 4u64) {
+    // the rows that had come are given out: then it must read, and is refused
+    late = true
+    for (i in 0u64 until 100001u64) { if (late) { late = x.next(net, clock) } }
+    val e = x.err()
+    t.want(
+      out,
+      "$name: refused, and the statement may have run",
+      !late && e.kind == Fail.Closed && e.mayHaveRun && has(e.message, OVER),
+      "$late ${e.describe()}"
+    )
+  }
+  if (k == 6u64) { late = x.rollback(net, clock) }
+  if (k == 7u64) {
+    val h = x.canceller()
+    late = h.cancel(net, clock, 2000u64)
+  }
+  if (k == 5u64 || k == 8u64 || k == 10u64) {
+    late =
+      if (k == 10u64) { db.commit(net, clock) } else { db.exec(net, clock, b"SELECT 1", params()) }
+    val e = db.err()
+    t.want(
+      out,
+      "$name: the original is refused",
+      !late && e.kind == Fail.Closed,
+      "$late ${e.describe()}"
+    )
+    late = db.rollback(net, clock)
+  }
+  x.close(net)
+  db.close(net)
+  t.want(out, "$name: who comes late gets false", !late, "")
+
+  // the others have not noticed anything
+  var alive = 0u64
+  for (i in 0u64 until others.len) {
+    var y: Pg = others[i].share()
+    val p = pidOf(y, net, clock)
+    if (p != 0i64 && p != pid) { alive = alive + 1u64 }
+    y.close(net)
+  }
+  t.want(out, "$name: the other connections work", alive == others.len, "$alive of ${others.len}")
+  t.want(out, "$name: its own session has ended", gone(w, net, clock, pid), "$pid is still there")
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  // pgWith() has the one while its block opens another connection
+  val (ra, rb) = rng.split()
+  var rng1 = ra
+  var rng2 = rb
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  // the server logs the end of each session of this program: tests/closeonce.sh counts them
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(20000u64).set(b"log_disconnections", b"on")
+  var t = T(0u64, 0u64, 1u64)
+  var w: Pg = pgConnect(net, rng1, clock, o, b"")
+  for (round in 0u64 until 3u64) {
+    for (k in 0u64 until WAYS) { way(t, out, net, rng1, rng2, clock, o, w, k) }
+  }
+  val fine = w.ok()
+  w.close(net)
+  t.want(out, "the connection that watched", fine, "")
+  out.println("closeonce: ${t.sessions} sessions")
+  out.println("closeonce: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

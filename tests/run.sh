@@ -50,6 +50,8 @@
 #   typesti      time and interval as values (PgTime, PgInterval): the server as the oracle both ways in a New York session and each IntervalStyle, the places, the edges, the infinities, a scripted server
 #   susp         the suspended calls of one connection, built by default and with --via-c: a call ends when the server answers (not at its time limit), a limit strikes, a cancel by the handle of
 #                another task (and its last receive, ordered by events, on one thread: tests/hold), a notification, 16 MiB sent, 16 tasks with a connection each
+#   closeonce    a socket is closed once, whichever copy of the connection closes it: by default and with --via-c, blocking and suspended, each with other connections opened at that moment; red without the repair
+#   settings     what a cached text keeps when a setting, the search_path or a temporary table changes: on one connection, and between two clients of PgBouncer (README, "The statement cache, and poolers")
 #   twins        the suspended twins of the waiting calls are what tools/twins.pl derives (derived again, formatted, equal to src/), and the tool stops at an unknown receiver, a blocking
 #                primitive, a missing hand-written twin and a twin that would reach a call that has none
 #   scrub        what a login leaves in memory (Linux, /proc): the keys of the SCRAM exchange and the password forms in the dead stack and in the other writable memory, default and release
@@ -136,7 +138,7 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -353,6 +355,24 @@ suite_susp() {
   grep "susp" "$OUT/susp.log"
   need "$OUT/susp.log" '^   susp \((default|via-c)\): susp: [0-9]+ checks, 0 wrong' 2 "susp (by default and through C)"
   need "$OUT/susp.log" "^   susp \\(hold\\): hold: [0-9]+ checks, 0 wrong" 1 "susp (the last receive of a cancel, one thread)"
+}
+
+suite_closeonce() {
+  step "closeonce: a socket is closed once, whichever copy of the connection closes it: 11 ways, by default and through C, blocking and suspended; without the repair other connections are hit"
+  PGPORT=5570 tests/pg.sh tests/closeonce.sh > "$OUT/closeonce.log" 2>&1 || { showred "$OUT/closeonce.log" 60; fail "tests/closeonce"; }
+  grep "^   closeonce" "$OUT/closeonce.log"
+  need "$OUT/closeonce.log" '^   closeonce \[(default|via-c), (blocking|suspended)\]: 142 checks, 0 wrong; [0-9]+ sessions were opened, the server saw [0-9]+ end: ok$' 4 "closeonce"
+  PGPORT=5571 tests/pg.sh tests/closeonce.sh nofix > "$OUT/closeonce.nofix.log" 2>&1 || { showred "$OUT/closeonce.nofix.log" 40; fail "tests/closeonce nofix: other connections must be hit without the repair"; }
+  grep "^   closeonce" "$OUT/closeonce.nofix.log"
+  need "$OUT/closeonce.nofix.log" '^   closeonce nofix \[(settle|transaction), (blocking|suspended)\]: in (9|15) of 33 cases another connection was hit$' 4 "closeonce nofix (red without the repair)"
+}
+
+suite_settings() {
+  step "settings: what a cached text keeps when a setting changes, on one connection and between two clients of PgBouncer (as README says it)"
+  build settings
+  PGPORT=5572 tests/pg.sh tests/settings.sh "$OUT/settings/settings" > "$OUT/settings.log" 2>&1 || { showred "$OUT/settings.log" 60; fail "tests/settings"; }
+  grep "settings: " "$OUT/settings.log"
+  need "$OUT/settings.log" '^   settings: (18|4) checks, 0 wrong$' 2 "settings (one connection, two clients)"
 }
 
 suite_twins() {
@@ -1116,7 +1136,7 @@ suite_bench() {
 run_suite() {
   case $1 in
     a-*) ( export ASYNC=1; OUT=out/async; full=0; mkdir -p "$OUT"; run_suite "${1#a-}" ) ;;
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

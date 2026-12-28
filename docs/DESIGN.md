@@ -46,6 +46,7 @@ rules, in the order in which a call that starts something asks them (`Core.guard
 1. An unseen failure: the call returns false and sends nothing. The first failure is kept.
 2. A copy: if the connection was used through a copy (`share()`) since, this one is refused and gives
    up (its `h` is 0; the socket is the other's). An `Atomic<U64>` that all copies share counts the calls.
+   Whoever closes the socket writes `ENDED` into it, so that no copy is the current one any more.
 3. Closed: `Closed`, no I/O.
 4. An open result: `Busy`, nothing sent.
 5. Then the call begins, and a failure that was seen is forgotten.
@@ -222,7 +223,10 @@ src/tx.clvr has the work on `Core`; src/api.clvr has `begin`, `commit`, `rollbac
   ROLLBACK, status T). When `ended` changed, `txFinish` always fails (`State` unless a failure is unseen) and `mayHave` sets
   `mayHaveRun` on it, also when the connection is closed; a COMMIT that failed with the transaction still open is followed by
   `txRollback`; a closed connection or another connection in the block's place is `State`. The socket a copy took over is kept
-  as `ghost` when `current()` gives it up, and `transaction()` closes it (the copy finds it closed). The tag COMMIT seen
+  as `ghost` when `current()` gives it up, and `transaction()` closes it, unless the counter says `ENDED`: then a copy has closed it.
+  A socket is closed in two places, `settle` and here, both write `ENDED`, and here it is asked first. That matters because the number
+  of a closed handle can be the next connection's at once (with `--via-c` it is): a second close, or a statement of a copy that still
+  took itself for the current one, would hit that connection (`closeonce`: 9 and 15 of 33 cases without the one or the other). The tag COMMIT seen
   (`committed`) makes every later failure of the flight `mayHaveRun`. `int8()` reads the oid (unsigned, in the slow path).
 - **`kept`.** `kept` counts the flights that may have kept something: a statement outside a transaction that ran or whose
   error says it may have (`MSG_READY`), a COMMIT that was taken, and a lost connection with the flight open (`noteLost`: a statement outside
@@ -410,6 +414,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 | a cancel connection that was given up counts as not begun; the next flight does not wait for a request under way | `canceller` |
 | no call numbers; the request is sent to whichever call runs after a delay; `rollback()` takes no number; a refused call takes a number | `cancelrace`, `cancelgap`, `canceller`, `cancelmodel` |
 | a stale copy ends the flight of the live one, or gives out what it had kept; the socket of a copy is closed and the handle still sends | `canceller`, `listen` |
+| the copies do not learn that the socket was closed, by `settle` or by `transaction()` | `closeonce` |
 | a struck block is called Open instead of Failed | `cancel`, `cancelmodel` |
 | the statement is sent again after the limit struck, after a late look, or after the server's own 57014; a 57014 at Bind forgets the entry or makes the next text a new one | `cancel` |
 | a DISCARD or DEALLOCATE that fails (single call, series, script) does not make the client forget its entries; the tag DEALLOCATE ALL does not | `cancel`, `notsleak` |

@@ -265,11 +265,13 @@ partial fun rowsAround(
   var failed = 0u64
   var nextWrong = 0u64
   var slowest = 0u64
-  var db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
+  // the limit strikes where the first statement ends: a cancel that reaches the server between two statements is ignored by it, and a batch sends one only, so such a round takes the whole grace time and the
+  // connection is closed. A grace of 2 s keeps that round apart from one that hangs (SOON)
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 2000u64), b"")
   for (i in 0u64 until rounds) {
     if (!db.alive()) {
       db.err()
-      db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
+      db = pgConnect(net, rng, clock, opts(p, 100u64, 2000u64), b"")
     }
     val us = 95000u64 + (i % 40u64) * 250u64
     val sql = "SELECT g::int8 FROM (SELECT pg_sleep($us / 1000000.0)) s, generate_series(1, $n) g"
