@@ -504,6 +504,94 @@ the connection is there: 42
 - **A request that is under way when the next call starts holds that call back** (up to its limit) until it has ended, so it cannot hit it; a request that was given up closes the connection at the next call. A request is sent only to the call that was running when it was entered. **No promise** is made for a proxy that closes the cancel connection before it has passed the cancel on, nor for a pool that shares one server connection between clients (a request can then hit another client's statement).
 - The key of the session is in no string, no failure and no log.
 
+## Suspended calls, for tasks
+
+A call that waits holds its thread. In a program that runs many tasks (`spawn` in a `scope`), a call of the client that waits for the server should hold the task and not the thread, so that a few threads serve many connections.
+Every call of one connection that waits has a suspended twin with the same name and `Async` after it, that only a `suspend fun` can call:
+
+| blocking | suspended |
+|---|---|
+| `pgConnect` | `pgConnectAsync` |
+| `db.one`, `maybe`, `exec` | `oneAsync`, `maybeAsync`, `execAsync` |
+| `db.query`, `next`, `skip` | `queryAsync`, `nextAsync`, `skipAsync` |
+| `db.commit`, `rollback` | `commitAsync`, `rollbackAsync` |
+| `db.prepare`, `queryPrepared` | `prepareAsync`, `queryPreparedAsync` |
+| `db.listen`, `unlisten`, `notify`, `notification` | `listenAsync`, `unlistenAsync`, `notifyAsync`, `notificationAsync` |
+| `db.learnTypes` | `learnTypesAsync` |
+| `handle.cancel` (a `PgCancel`) | `handle.cancelAsync` |
+
+The twin does what its original does, call by call: the same failures in the same order (a failure that nobody has looked at is still reported by the next call), `mayHaveRun`, the time limit and the cancel at its end, the grace time, the cache. It is derived
+from the original by a tool, not written twice (docs/DESIGN.md, "Suspended calls"), and the suites of the calls that have a twin run through the twins as well: `ASYNC=1 tests/run.sh --suite NAME` makes the test programs of a suite suspended with the same tool. The list that `--full` runs (and `--async` runs alone) is live, tx, cache, cancel, canceller, faults, listen, notices, getters, nullpar, kill, rows, bytes, cancelkill, cachekill, pooler, model, cancelmodel, many, cachetx, the type suites (typesuuid, typestime, typesnum, typesti, typespar, typesarr, typeslearn), cancelkey, cancelrace and notsleak; the suites of `batch`, `pipeline` and `script` (the series suites) do not and cannot. A call that does not wait has no twin: the getters, `begin`, `close`
+(it sends nothing and waits for nothing), `closePrepared`, `err`, `ok`.
+
+**Not suspended** in this version: `batch`, `pipeline`, `script`, `nextResult`, `endResult`, `finish`, `each`, `transaction` and `pgWith`. `each`, `transaction` and `pgWith` take a block, and a block cannot suspend; the other six (`batch`, `pipeline`, `script`, `nextResult`, `endResult`, `finish`) are
+not derived yet. In a task, a transaction is written with `begin()`, the suspended calls and `commitAsync()` or `rollbackAsync()`; what `transaction()` does for you at the end of its block (the commit, or the rollback when the block failed) is then yours to do. Calling a blocking
+call in a task works in the default build, and holds its thread until it returns; with `--via-c` do not mix a blocking and a suspended call on one connection (a blocking call right after a cancelled suspended one waits for the thread that the task of the cancel needs, and its connection is lost).
+
+**A host name is looked up blocking.** `pgConnectAsync` makes the connection without holding a thread, but the look-up of a name (`connectStart` of the runtime) blocks the thread for as long as the resolver takes: give an address where that matters. A name with more than one address (`localhost` is often 127.0.0.1 and ::1): `connectStart` of the C route starts the first address only (the default runtime goes on to the next address when one fails at once), so when it fails at once the suspended call asks `connectTimeout` once, with the time that is left, which tries every address in turn and **holds the thread** for that time at the most; a first address that never answers has used up the limit before the second is tried (the blocking call gives each address its share). The same words of the server come from both calls (`tests/susp`, with a server on ::1 only; where the container has no ::1 it says NOT TESTED).
+
+**A connection belongs to one task.** A `Pg` is not sent from one task to another (the compiler refuses it); a task that needs a connection makes its own, as the program below does. The cancel by the handle is the way across: `db.canceller()` is a plain value that another
+task uses with its own `Net` and `Clock` (`cancelAsync`). Four tasks, a connection each:
+
+<!-- program: 11 -->
+```clever
+package p11
+
+import pgclient.*
+
+// one task: a connection of its own, one statement, and what it found is added to `found`
+suspend fun lookup(found: &Atomic<U64>, failed: &Atomic<U64>, net0: Net, rng0: Rng, clock0: Clock, password: Bytes, id: I64) {
+  var net = net0
+  var rng = rng0
+  var clock = clock0
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  var db = pgConnectAsync(net, rng, clock, options, password)
+  if (db.oneAsync(net, clock, b"SELECT count(*) FROM accounts WHERE id = $1", params().int8(id))) {
+    found.fetchAdd(db.int8(0u64).truncU64())
+  } else {
+    failed.fetchAdd(1u64)
+  }
+  db.close(net)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val found = Atomic<U64>(0u64)
+  val failed = Atomic<U64>(0u64)
+  scope {
+    for (i in 0u64 until 4u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      val (g1, h1) = rng.split()
+      net = r1
+      clock = q1
+      rng = h1
+      val password = args.env(b"PGPASSWORD") ?: b""
+      val id = if (i == 3u64) { 99i64 } else { i.truncI64() + 1i64 }
+      spawn { lookup(found, failed, n1, g1, c1, password, id) }
+    }
+  }
+  if (failed.load() > 0u64) {
+    out.println("${failed.load()} of 4 tasks failed (the password? db.err().describe() in the task says why)")
+    return 1u8
+  }
+  out.println("${found.load()} of 4 accounts found by 4 tasks")
+  0u8
+}
+```
+
+```text
+3 of 4 accounts found by 4 tasks
+```
+
+**The time of a wait counts as the server's.** A task that waits for a thread (the other tasks hold them all, or one computes for a long time) counts that time against the limit of its call, as it counts the server's: with fewer threads than busy tasks a statement can strike its limit that the server had answered in time, and `cancelAsync` can, rarely, say false for a cancel that the server took when its own end comes after the limit (the call then ended with 57014 and the next call finds the connection closed). With enough threads neither happens.
+
+Two things to know. A suspended function that holds many connections builds slowly and needs much memory in the compiler (every `Pg` is a large value in its frame): one connection to a function, as above. And the time of a wait on the C route (`clever build --via-c`) is looked at again every 5 ms by the client, so a
+call ends when the server answers and not at its time limit (tests/susp.sh builds it both ways).
+
 ## Notices and LISTEN
 
 What the server says that is no failure (`RAISE NOTICE`, a WARNING) is kept for you: `db.notice()` gives the oldest as a `PgNotice` (`severity`, `sqlstate`, `message`) or null, at any time; the newest 64 are kept, `noticesLost()` counts the ones that were dropped. A notice never makes `ok()` false.
@@ -747,13 +835,14 @@ tests/run.sh --suite NAME
 | `kill`, `serieskill`, `serieskept`, `seriesclose`, `cancelkill` | `mayHaveRun` against the table: the connection cut after every byte, or the server session killed; `cancelkill` cuts the cancel connection and the first connection while the limit strikes |
 | `cache`, `cachekill`, `pooler` | the statement cache, with the cache on in the kill suites, and behind PgBouncer |
 | `series*` | batches, pipelines and scripts: sizes up to 100,000, large pieces that wait while the connection ends, failures at every place, the cache in a series |
-| `cancel`, `canceller`, `cancelser`, `cancelkey`, `cancelrace`, `cancelgap` | the time limit with a cancel for a statement and for a series, the handle of another task and its race against the next call (exact by the number of the call), the key of the session |
+| `cancel`, `canceller`, `cancelser`, `cancelkey`, `cancelrace`, `cancelgap`, `sendgap` | the time limit with a cancel for a statement and for a series, the handle of another task and its race against the next call (exact by the number of the call), the key of the session, the clock that runs from the moment bytes leave (a delay planted between the send and the first look) |
 | `notices`, `listen`, `notsleak` | notices; LISTEN/NOTIFY (quoting, the room of 1 MiB, the order of `notification()`, bytes, a result open); the queue of notifications does not grow for good |
 | `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk`, `serieswk`, `serieswall` | the cutting, killing and walking suites again with a window of 56 statements (`tests/seriessmall.sh`); random walks over the whole API, also with the wall of the loops raised |
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
+| `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with sixteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`) on Linux was tested, on ARM64 and on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`) on Linux was tested: this version with every suite on ARM64, and with a part of them on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

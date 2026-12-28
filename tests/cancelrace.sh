@@ -17,10 +17,10 @@ tar -C "$here" --exclude=./out -cf - . | tar -C "$D/pkg" -xf -
 ln -s "$deps" "$D/deps"
 cd "$D/pkg"
 if [[ $mode == gap ]]; then
-  perl -e '$f = "src/cancel.clvr"; open(F, "<", $f) or exit 1; local $/; $s = <F>; close F; $n = () = $s =~ /  pc\.begun\.fetchAdd\(1u64\)\n/g; exit 1 unless $n == 1; $s =~ s/  pc\.begun\.fetchAdd\(1u64\)\n/  plantSpin(clock, 4000u64)\n  pc.begun.fetchAdd(1u64)\n/; $s .= "\ninternal fun plantSpin(clock: &mut Clock, us: U64) {\n  val t0 = clock.now()\n  for (k in 0u64 until 4000000000u64) { if (clock.now() - t0 >= us * 1000u64) { break } }\n}\n"; open(F, ">", $f) or exit 1; print F $s; close F' \
+  perl -e '$f = "src/cancel.clvr"; open(F, "<", $f) or exit 1; local $/; $s = <F>; close F; $n = () = $s =~ /  pc\.begun\.fetchAdd\(1u64\)\n/g; exit 1 unless $n == 2; $s =~ s/  pc\.begun\.fetchAdd\(1u64\)\n/  plantSpin(clock, 4000u64)\n  pc.begun.fetchAdd(1u64)\n/g; $s .= "\ninternal fun plantSpin(clock: &mut Clock, us: U64) {\n  val t0 = clock.now()\n  for (k in 0u64 until 4000000000u64) { if (clock.now() - t0 >= us * 1000u64) { break } }\n}\n"; open(F, ">", $f) or exit 1; print F $s; close F' \
     || { echo "   WRONG: cancelrace: the delay could not be planted (the text of the handle is not what the copy expects)"; exit 1; }
 fi
-cp tests/cancelrace/main.clvr src/cancelrace.clvr
+tests/asyncmain.sh tests/cancelrace/main.clvr src/cancelrace.clvr
 cat > clever.toml << TOML
 [package]
 name = "pgclient"

@@ -115,7 +115,8 @@ partial fun oneCase(
   if (there && !e.mayHaveRun) { good = false }
   // a cancel connection that was reset is not an orderly end: whether the request reached the server is not known, and a late one could hit the next statement, so the connection is closed
   if (mustClose && alive) { good = false }
-  if (took > 3000u64 + 600u64 + 1500u64) { good = false }
+  // a cancel that was cut leaves the client waiting for the statement through the grace time (600 ms, a constant of the client: no limit can tell it from a call that waits for less); a call that waits for the statement itself (20 s) is the wrong one: 10 s are allowed
+  if (took > 10000u64) { good = false }
   if (!good) {
     out.println("cancelkill $tag $app ${kindName(kind)}: WRONG r=$r ${e.describe()} mayHaveRun ${e.mayHaveRun} alive $alive next $next closed-ok $nextKind row $there took $took ms (the next call: $nextWhy)")
   }

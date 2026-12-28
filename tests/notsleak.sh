@@ -6,12 +6,12 @@ cd "$(dirname "$0")/.."
 here=$PWD
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 D=$(mktemp -d)
-trap 'rm -rf "$D"' EXIT
+trap 'rc=$?; if [[ $rc == 0 ]]; then rm -rf "$D"; else echo "   (red: the logs stay in $D)"; fi' EXIT
 mkdir -p "$D/pkg"
 tar -C "$here" --exclude=./out -cf - . | tar -C "$D/pkg" -xf -
 ln -s "$deps" "$D/deps"
 cd "$D/pkg"
-cp tests/notsleak/main.clvr src/notsleak.clvr
+tests/asyncmain.sh tests/notsleak/main.clvr src/notsleak.clvr
 cat > clever.toml << TOML
 [package]
 name = "pgclient"

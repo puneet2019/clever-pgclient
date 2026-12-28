@@ -173,17 +173,19 @@ partial fun main(io: Io): U8 {
   twin2.close(net)
 
   // a query inside a big result
-  var y = open(net, rng, clock, port, 5000u64)
+  var y = open(net, rng, clock, port, 20000u64)
   y.query(net, clock, b"SELECT generate_series(1, 5000000), repeat('x', 100)", params())
   y.next(net, clock)
   val t0 = clock.now()
   val s7 = y.exec(net, clock, b"SELECT 1", params())
+  // refused at once in the program, nothing sent: the result goes on (a call that went to the server, or waited for the end of the result, would not leave the next row to read; 20 s limit, 10 s allowed)
+  val refusedErr = y.err()
   val ms = (clock.now() - t0) / 1000000u64
   t.want(
     out,
     "a query inside a big result",
-    !s7 && ms < 5u64 && y.err().kind == Fail.Busy && y.alive(),
-    "refused after $ms ms"
+    !s7 && ms < 10000u64 && refusedErr.kind == Fail.Busy && y.alive() && y.next(net, clock),
+    "refused after $ms ms, the next row is still there"
   )
   y.close(net)
   // leaving a result that goes on past the time limit
@@ -191,7 +193,7 @@ partial fun main(io: Io): U8 {
   y8.query(
     net,
     clock,
-    b"SELECT g::int8, pg_sleep(0.01), repeat('x', 8000) FROM generate_series(1, 1000) g",
+    b"SELECT g::int8, pg_sleep(0.01), repeat('x', 8000) FROM generate_series(1, 5000) g",
     params()
   )
   y8.next(net, clock)
@@ -203,7 +205,7 @@ partial fun main(io: Io): U8 {
     out,
     "skip() beyond the time limit: the statement is cancelled, Timeout, the connection stays",
     !s8 && e8.kind == Fail.Timeout && e8.sqlstate == "57014" && y8.alive() && ms8 >= 400u64 &&
-      ms8 < 700u64,
+      ms8 < 10000u64,
     "$ms8 ms, ${e8.describe()}"
   )
   y8.close(net)
@@ -293,13 +295,13 @@ partial fun main(io: Io): U8 {
   // time limits and the end
   var z = open(net, rng, clock, port, 200u64)
   val t3 = clock.now()
-  z.exec(net, clock, b"SELECT pg_sleep(1)", params())
+  z.exec(net, clock, b"SELECT pg_sleep(30)", params())
   val ms3 = (clock.now() - t3) / 1000000u64
   val e3b = z.err()
   t.want(
     out,
     "time out: cancelled, Timeout, a plain statement that the server aborted (mayHaveRun false), the connection stays",
-    e3b.kind == Fail.Timeout && !e3b.mayHaveRun && z.alive() && ms3 < 400u64,
+    e3b.kind == Fail.Timeout && !e3b.mayHaveRun && z.alive() && ms3 < 10000u64,
     "$ms3 ms, mayHaveRun ${e3b.mayHaveRun}"
   )
   z.close(net)

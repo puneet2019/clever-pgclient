@@ -10,6 +10,6 @@ bad=0
 tmo 170 "$bin" > "$out/seriesnn.log" 2>&1 < /dev/null || bad=1
 h=$(grep -ac '^HIDDEN' "$out/seriesnn.log")
 echo "   seriesnn: $(grep -ac '^k \|^HIDDEN' "$out/seriesnn.log") cases, HIDDEN $h"
-grep -a '^HIDDEN' "$out/seriesnn.log" | head -5 | cut -c1-250 | sed 's/^/   /'
+grep -a '^HIDDEN' "$out/seriesnn.log" | sed 's/^/   /'
 [[ $h == 0 ]] || bad=1
 [[ $bad == 0 ]] || exit 1

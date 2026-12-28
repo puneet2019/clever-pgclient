@@ -7,15 +7,15 @@ out=$1
 bad=0
 for s in 1 2 3 4; do
   c=$(( (s - 1) % 3 + 1 ))
-  tmo 120 "$out/model/model" "$s" 6000 0 "$c" > "$out/cache.model.$s.log" 2>&1 || { bad=1; grep -v '^seed' "$out/cache.model.$s.log" | head -5; }
-  echo "   model seed $s, $c entries: $(tail -1 "$out/cache.model.$s.log" | cut -c1-100)"
+  tmo 120 "$out/model/model" "$s" 6000 0 "$c" > "$out/cache.model.$s.log" 2>&1 || { bad=1; grep -v '^seed' "$out/cache.model.$s.log"; }
+  echo "   model seed $s, $c entries: $(tail -1 "$out/cache.model.$s.log")"
 done
-tmo 120 "$out/model/model" 5 4000 0 256 > "$out/cache.model.5.log" 2>&1 || { bad=1; grep -v '^seed' "$out/cache.model.5.log" | head -5; }
-echo "   model seed 5, 256 entries: $(tail -1 "$out/cache.model.5.log" | cut -c1-100)"
-tmo 100 "$out/table/table" > "$out/cache.table.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.table.log" | head -5; }
+tmo 120 "$out/model/model" 5 4000 0 256 > "$out/cache.model.5.log" 2>&1 || { bad=1; grep -v '^seed' "$out/cache.model.5.log"; }
+echo "   model seed 5, 256 entries: $(tail -1 "$out/cache.model.5.log")"
+tmo 100 "$out/table/table" > "$out/cache.table.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.table.log"; }
 echo "   table: $(tail -1 "$out/cache.table.log")"
-tmo 200 "$out/fixes/fixes" all > "$out/cache.fixes.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.fixes.log" | head -5; }
+tmo 200 "$out/fixes/fixes" all > "$out/cache.fixes.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.fixes.log"; }
 echo "   fixes: $(tail -1 "$out/cache.fixes.log")"
-tmo 200 "$out/second/second" > "$out/cache.second.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.second.log" | head -5; }
+tmo 200 "$out/second/second" > "$out/cache.second.log" 2>&1 || { bad=1; grep -v '^ok ' "$out/cache.second.log"; }
 echo "   second: $(tail -1 "$out/cache.second.log")"
 exit $bad

@@ -25,7 +25,7 @@ for p in "${pids[@]}"; do
   i=$((i + 1))
   wait "$p" || bad=1
   echo "   getters $i: $(tail -1 "$(dirname "$bin")/getters.$i.log")"
-  grep '^WRONG' "$(dirname "$bin")/getters.$i.log" | head -5
+  grep '^WRONG' "$(dirname "$bin")/getters.$i.log"
 done
 gone "$srv"
 exit $bad

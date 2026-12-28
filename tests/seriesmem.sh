@@ -7,13 +7,13 @@ out=$(dirname "$bin")
 tmo 300 "$bin" 100000 > "$out/seriesmem.run.log" 2>&1
 s=$?
 echo "   seriesmem: $(tail -1 "$out/seriesmem.run.log")"
-grep -a '^WRONG' "$out/seriesmem.run.log" | head -3
+grep -a '^WRONG' "$out/seriesmem.run.log"
 h=0
 for w in 0 1 2 3 4; do
   tmo 300 "$bin" held $w > "$out/seriesmem.held.$w.log" 2>&1
   hw=$?
   echo "   seriesmem held way $w: $(tail -1 "$out/seriesmem.held.$w.log")"
-  grep -a '^WRONG' "$out/seriesmem.held.$w.log" | head -3
+  grep -a '^WRONG' "$out/seriesmem.held.$w.log"
   [[ $hw == 0 ]] || h=1
 done
 [[ $s == 0 && $h == 0 ]]

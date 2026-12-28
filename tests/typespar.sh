@@ -10,9 +10,9 @@ src=src
 mode=new
 if [[ ${1:-} == old ]]; then mode=old; src=$2; fi
 D=$(mktemp -d)
-trap 'rm -rf "$D"' EXIT
+trap 'rc=$?; if [[ $rc == 0 ]]; then rm -rf "$D"; else echo "   (red: the logs stay in $D)"; fi' EXIT
 cp -r "$src" "$D/src"
-cp tests/typespar/main.clvr "$D/src/typespar.clvr"
+tests/asyncmain.sh tests/typespar/main.clvr "$D/src/typespar.clvr"
 if [[ $mode == old ]]; then
   perl -e 'local $/; open(F, "<", $ARGV[0]) or exit 1; $s = <F>; close F; $n = ($s =~ s/= parChecked\(params\(\), k, v\)/= params().text(v)/); exit 1 unless $n == 1; $s =~ s/builtinArray\(o\)/false/g; open(F, ">", $ARGV[0]); print F $s; close F' "$D/src/typespar.clvr" \
     || { echo "WRONG: typespar: the old form of mk could not be made"; exit 1; }

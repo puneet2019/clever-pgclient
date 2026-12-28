@@ -16,6 +16,6 @@ for s in "$@"; do
   if bash tests/run.sh --suite "$s" > "out/sabotage.$mode.$s.log" 2>&1; then
     echo "sabotage $mode: $s STAYS GREEN: a hole"
   else
-    echo "sabotage $mode: $s turns red: $(grep -a 'WRONG\|FAIL' "out/sabotage.$mode.$s.log" | head -1 | cut -c1-140)"
+    echo "sabotage $mode: $s turns red: $(grep -a 'WRONG\|FAIL' "out/sabotage.$mode.$s.log" | head -1)"
   fi
 done

@@ -12,6 +12,10 @@ fun num(b: &Bytes): U64 {
   for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
   x
 }
+// 3 s where the call must wait it out; 30 s where the wall must end it (a build that does not reach the wall would sit through all of them: 30 s against 10 s allowed)
+fun sleepSql(wall: Bool): Bytes =
+  if (wall) { b"SELECT pg_sleep(30)" } else { b"SELECT pg_sleep(3)" }
+
 partial fun main(io: Io): U8 {
   val (out, _, _, _, clock, rng, net, args) = io
   val o = pgOptions(
@@ -25,13 +29,13 @@ partial fun main(io: Io): U8 {
     val t0 = clock.now()
     var r = false
     if (kind == 0u64) {
-      r = db.exec(net, clock, b"SELECT pg_sleep(3)", params())
+      r = db.exec(net, clock, sleepSql(wantWall), params())
     } else if (kind == 3u64) {
-      r = db.script(net, clock, b"SELECT pg_sleep(3)")
+      r = db.script(net, clock, sleepSql(wantWall))
       if (r) { r = db.finish(net, clock) }
     } else {
       var q = queries()
-      q.add(b"SELECT pg_sleep(3)", params())
+      q.add(sleepSql(wantWall), params())
       r = if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
       if (r) { r = db.finish(net, clock) }
     }
@@ -39,7 +43,8 @@ partial fun main(io: Io): U8 {
     val ms = (clock.now() - t0) / 1000000u64
     val walled = e.message.contains("no progress")
     // IDLE_WALL=1 (a build in which every wait returns at once): the call must end by the wall, quickly
-    val good = if (wantWall) { !r && walled && ms < 2500u64 } else { r && ms >= 2900u64 && !walled }
+    val good =
+      if (wantWall) { !r && walled && ms < 10000u64 } else { r && ms >= 2900u64 && !walled }
     if (!good) { bad = bad + 1u64 }
     out.println("idle: kind $kind: $ms ms, result $r, walled $walled [${e.describe()}]")
     db.close(net)

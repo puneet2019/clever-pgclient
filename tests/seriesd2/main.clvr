@@ -77,7 +77,7 @@ partial fun call(p: &mut Pg, n: &mut Net, c: &mut Clock, k: U64, ee: U64, w: &mu
   val name = nm(k)
   if (!r && fine && k != 4u64 && k != 6u64) { val b = "${w.bad} EMPTY($name)"
     w.bad = b }
-  if (ms > 2000u64) { val b = "${w.bad} SLOW($name $ms ms)"
+  if (ms > 10000u64) { val b = "${w.bad} SLOW($name $ms ms)"
     w.bad = b }
   if (k == 0u64 && r) { w.okd = true }
   if ((k == 5u64 || k == 7u64) && r) { w.good = w.good + 1i64 }
@@ -104,11 +104,11 @@ partial fun main(io: Io): U8 {
   val o = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(3000u64)
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(20000u64)
   val px = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(3000u64)
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(20000u64)
   val from = num(args.bytes(1u64))
   val to = num(args.bytes(2u64))
   val most = num(args.env(b"MOST") ?: b"6")

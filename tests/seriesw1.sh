@@ -8,6 +8,6 @@ out=$(dirname "$bin")
 bad=0
 tmo 280 "$bin" > "$out/seriesw1.log" 2>&1 < /dev/null || bad=1
 grep -a '^w1:' "$out/seriesw1.log" | sed 's/^w1:/   seriesw1:/'
-grep -a '^case ' "$out/seriesw1.log" | grep -aE ' in [0-9]{4,} ms' | head -6 | cut -c1-300 | sed 's/^/   SLOW /'
+grep -a '^case ' "$out/seriesw1.log" | grep -aE ' in [0-9]{4,} ms' | sed 's/^/   SLOW /'
 grep -aq '^w1: 40 cases, 0 calls of 1 s or more' "$out/seriesw1.log" || bad=1
 [[ $bad == 0 ]] || exit 1

@@ -121,7 +121,7 @@ mix() { # PORT CACHE ROUNDS NAME [MODE]: prints the totals, sets bad
   # the bound: the console renews the server connections 33 times a second, and a run of 640 calls has had 0 to 29 calls ended by it (more when the machine is busy with other suites); above 60 something else is wrong (a client that sends a message that the server refuses ended 199 of 600), and the run is red
   if [[ $port == 6502 ]]; then [[ $pend -le 60 ]] || { echo "   WRONG: $name: $pend calls ended by the pooler on port 6502 (at most 60 are due)"; st=1; }; failed=$((failed - pend)); else [[ $pend == 0 ]] || { echo "   WRONG: $name: $pend calls ended by the pooler on port $port, where nothing renews the server connections"; st=1; }; fi
   [[ $MISSING == 0 ]] || { st=1; echo "   WRONG: $name: a client's summary line is missing or not of the expected form"; }
-  timeout 30 "$bin" final 0 0 "${spec[@]}" > "$out/pooler.$name.final.log" 2>&1 || { st=1; cat "$out/pooler.$name.final.log" | head -5; }
+  timeout 30 "$bin" final 0 0 "${spec[@]}" > "$out/pooler.$name.final.log" 2>&1 || { st=1; cat "$out/pooler.$name.final.log"; }
   echo "   $name: 4 clients x $rounds rounds, $failed failed calls ($f26 of them 26000), $pend ended by the pooler (6502 only: not counted as failed), $reps repeats hid a 0A000 or 26000, $recon connections lost, the table agrees with the clients: $([[ $st == 0 ]] && echo yes || echo NO)"
   FAILED_LAST=$failed
   F26_LAST=$f26
@@ -160,7 +160,7 @@ for spec in "6501 4" "6502 4" "6503 4" "6502 0"; do
   pg -c "DROP TABLE IF EXISTS dt; CREATE TABLE dt (a int8); INSERT INTO dt VALUES (7)" > /dev/null
   timeout 30 "$bin" ddl "$1" "$2" > "$out/pooler.ddl.$1.$2.log" 2>&1
   s=$?
-  echo "   $(tail -1 "$out/pooler.ddl.$1.$2.log" | cut -c1-260) [exit $s]"
+  echo "   $(tail -1 "$out/pooler.ddl.$1.$2.log") [exit $s]"
   # after DISCARD ALL and DEALLOCATE ALL everything must work, and so must the new shape after a DDL that changes the result's type: the repeat
   # parses a text of its own (a line comment after it), so that PgBouncer, which keeps a statement by its text, cannot find the stale one
   if [[ $s != 0 ]]; then bad=1; fi
@@ -172,7 +172,7 @@ for spec in "6501 4" "6501 256" "6503 4"; do
   set -- $spec
   timeout 60 "$bin" ddltx "$1" "$2" > "$out/pooler.ddltx.$1.$2.log" 2>&1
   s=$?
-  echo "   $(tail -1 "$out/pooler.ddltx.$1.$2.log" | cut -c1-330) [exit $s]"
+  echo "   $(tail -1 "$out/pooler.ddltx.$1.$2.log") [exit $s]"
   [[ $s == 0 ]] || bad=1
 done
 # a column changes its type under a cached INSERT with a parameter of open type: the value is stored changed, no error (psql's PREPARE does the same).
@@ -204,7 +204,7 @@ for spec in "6501 4" "6501 256" "6503 4"; do
   set -- $spec
   timeout 60 "$bin" ddlp "$1" "$2" > "$out/pooler.ddlp.$1.$2.log" 2>&1
   s=$?
-  echo "   $(tail -1 "$out/pooler.ddlp.$1.$2.log" | cut -c1-330) [exit $s]"
+  echo "   $(tail -1 "$out/pooler.ddlp.$1.$2.log") [exit $s]"
   [[ $s == 0 ]] || bad=1
 done
 # the sessions behind the pooler killed, and the pooler killed and started again
@@ -224,7 +224,7 @@ for spec in "6501 256" "6502 0" "6503 2"; do
   tmo 100 "$bin" killed "$1" "$2" 300 > "$out/pooler.killed.$1.$2.log" 2>&1
   s=$?
   : > "$stop"; wait $k 2> /dev/null
-  echo "   sessions killed behind port $1, cache $2: $(tail -1 "$out/pooler.killed.$1.$2.log" | cut -c1-200) [exit $s]"
+  echo "   sessions killed behind port $1, cache $2: $(tail -1 "$out/pooler.killed.$1.$2.log") [exit $s]"
   [[ $s == 0 ]] || bad=1
 done
 # the client side cut: PgBouncer's console drops every client and server connection of the database (KILL, then RESUME: a killed database takes no new client until then) every 40 ms; the rounds of `killed` are transaction(), exec(), a batch, a pipeline, a script and a batch with a large statement: nothing is hidden (a row behind a failure with mayHaveRun false), no success with rows missing
@@ -244,7 +244,7 @@ for spec in "6501 256" "6502 0" "6503 2"; do
   tmo 100 "$bin" killed "$1" "$2" 3000 > "$out/pooler.cut.$1.$2.log" 2>&1
   s=$?
   : > "$stop"; wait $k 2> /dev/null
-  echo "   client side cut behind port $1, cache $2: $(tail -1 "$out/pooler.cut.$1.$2.log" | cut -c1-200) [exit $s]"
+  echo "   client side cut behind port $1, cache $2: $(tail -1 "$out/pooler.cut.$1.$2.log") [exit $s]"
   [[ $s == 0 ]] || bad=1
 done
 # the pooler itself killed and started again, twice
@@ -254,6 +254,6 @@ k=$!
 tmo 100 "$bin" killed 6501 256 300 > "$out/pooler.killed.pb.log" 2>&1
 s=$?
 wait $k 2> /dev/null
-echo "   PgBouncer killed and started again, twice: $(tail -1 "$out/pooler.killed.pb.log" | cut -c1-200) [exit $s]"
+echo "   PgBouncer killed and started again, twice: $(tail -1 "$out/pooler.killed.pb.log") [exit $s]"
 [[ $s == 0 ]] || bad=1
 exit $bad

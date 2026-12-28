@@ -132,7 +132,8 @@ partial fun login(
   t.want(
     out,
     "1,000,000 iterations with 1 s left",
-    e2.kind == Fail.Connect && took2 < 1100u64 && !s2.alive(),
+    e2.kind == Fail.Connect && took2 < 10000u64 && !s2.alive() &&
+      contains(e2.message, b"SCRAM iterations"),
     "$took2 ms, ${e2.describe()}"
   )
 

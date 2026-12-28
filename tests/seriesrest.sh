@@ -15,7 +15,7 @@ cutter=$!
 for c in limit kill skip finish rollback endtx; do
   tmo 100 "$bin" 6192 $c > "$out/seriesrest.$c.log" 2>&1 < /dev/null
   rc=$?
-  grep -a '^seriesrest' "$out/seriesrest.$c.log" | cut -c1-260 | sed 's/^/   /'
+  grep -a '^seriesrest' "$out/seriesrest.$c.log" | sed 's/^/   /'
   [[ $rc == 0 ]] || { echo "   WRONG: seriesrest $c: exit $rc"; bad=1; }
 done
 gone "$cutter"

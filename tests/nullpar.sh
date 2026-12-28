@@ -9,7 +9,7 @@ log=$(dirname "$bin")
 bad=0
 gone() { "$(dirname "$0")/gone.sh" "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 tmo 600 "$bin" real "${PGPORT:-5432}" > "$log/nullpar.real.log" 2>&1 || bad=1
-grep -v '^ok' "$log/nullpar.real.log" | head -20
+grep -v '^ok' "$log/nullpar.real.log"
 echo "   $(tail -1 "$log/nullpar.real.log")"
 port=${NULLPAR_PORT:-5871}
 perl "$(dirname "$0")/bytes/srv9.pl" "$port" > "$log/nullpar.dump" 2> "$log/nullpar.err" < /dev/null &

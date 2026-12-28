@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 D=$(mktemp -d)
 cp -r src "$D/src"
-cp tests/cancelkey/main.clvr "$D/src/cancelkey.clvr"
+tests/asyncmain.sh tests/cancelkey/main.clvr "$D/src/cancelkey.clvr"
 cat > "$D/clever.toml" << TOML
 [package]
 name = "pgclient"

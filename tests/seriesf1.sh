@@ -11,6 +11,6 @@ tmo 280 "$bin" > "$out/seriesf1.log" 2>&1 < /dev/null || bad=1
 n=$(grep -ac '^case ' "$out/seriesf1.log")
 slow=$(grep -a '^case ' "$out/seriesf1.log" | grep -aoE ' in [0-9]+ ms' | awk '$2 >= 1000' | wc -l | tr -d ' ')
 echo "   seriesf1: $n cases, $slow calls of 1 s or more"
-grep -a '^case ' "$out/seriesf1.log" | awk '{ if (match($0, / in [0-9]+ ms/)) print }' | grep -aE ' in [0-9]{4,} ms' | head -4 | cut -c1-300 | sed 's/^/   SLOW /'
+grep -a '^case ' "$out/seriesf1.log" | awk '{ if (match($0, / in [0-9]+ ms/)) print }' | grep -aE ' in [0-9]{4,} ms' | sed 's/^/   SLOW /'
 [[ $n == 35 && $slow == 0 ]] || bad=1
 [[ $bad == 0 ]] || exit 1

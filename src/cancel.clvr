@@ -134,6 +134,38 @@ fun Core.cancelsQuiet(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   false
 }
 
+// The suspended form of cancelsQuiet (by hand: its wait is a wait): the same gate, the same failures; the millisecond it waits between two looks is a timer of the runtime, not a thread.
+suspend fun Core.cancelsQuietAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  for (k in 0u64 until FOREVER) {
+    val g = this.cancel.gave.load()
+    val e = this.cancel.ended.load()
+    val gate = cancelGate(this.cancel.begun.load(), e, g)
+    if (gate == 2u64) {
+      this.fail(failed(
+        Fail.Closed,
+        "a cancel of the canceller was given up: whether it reached the server is not known, so the connection is closed (nothing was sent)",
+        false
+      ))
+      this.dead = true
+      this.settle(net)
+      return false
+    }
+    if (gate == 0u64) { return true }
+    this.charge(clock)
+    if (this.timeLeft(this.mark) == 0u64) {
+      this.lose(
+        net,
+        Fail.Timeout,
+        "the time limit struck while a cancel of another task was still under way: nothing was sent"
+      )
+      return false
+    }
+    clvWaitTimer(clock.now() + NS_PER_MS)
+    this.ticks = this.ticks + 1u64
+  }
+  false
+}
+
 // ---- the handle for another task ---------------------------------------------------------------------------------------------------------------------------------------------------
 
 // A plain value with which another part of the program cancels the call that is running on a connection. It holds the address of the server, the process and the key (private: in no string, no failure, no log) and the atomics that
@@ -236,3 +268,47 @@ internal const WAIT_READY: U64 = 0u64
 internal const WAIT_TIME: U64 = 1u64
 internal const WAIT_LOST: U64 = 2u64
 internal const WAIT_WALL: U64 = 3u64
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun PgCancel.cancelAsync(&this, net: &mut Net, clock: &mut Clock, ms: U64): Bool {
+  var sentNo = 0u64
+  cancelWithNoAsync(this, net, clock, ms, sentNo)
+}
+
+internal suspend fun cancelWithNoAsync(
+  pc: &PgCancel,
+  net: &mut Net,
+  clock: &mut Clock,
+  ms: U64,
+  sentNo: &mut U64
+): Bool {
+  sentNo = 0u64
+  if (pc.live.load() == 0u64) { return false }
+  // The number of the call that is running comes FIRST, right after `live` and before anything that can take time: the request is for that call. The exact test of the race (tests/cancelrace.sh) names the number read here and
+  // cannot see a delay put before this line, so nothing is to be put in front of it. Then `begun`: a call that starts from here on waits for this request to end (cancelsQuiet). Then the number again: only if the same call is still running
+  // is the request sent; otherwise the call it was entered for has ended and nothing is sent (a request that waited before `begun` cannot hit a later call)
+  val r0 = pc.running.load()
+  pc.begun.fetchAdd(1u64)
+  if (!cancelStillSame(pc.live.load(), r0, pc.running.load())) {
+    pc.ended.fetchAdd(1u64)
+    return false
+  }
+  sentNo = r0
+  val t0 = clock.now()
+  val c = cancelOnAsync(
+    net,
+    clock,
+    hostBytes(pc.host, pc.hostLen),
+    pc.port,
+    pc.pid,
+    pc.key,
+    t0 + cancelWaitMs(ms) * NS_PER_MS
+  )
+  if (cancelGivenUp(c)) {
+    pc.gave.fetchAdd(1u64)
+    return false
+  }
+  pc.ended.fetchAdd(1u64)
+  c == CR_CLEAN
+}

@@ -36,6 +36,12 @@ fun Core.charge(&mut this, clock: &mut Clock) {
   this.mark = t
 }
 
+// From the moment bytes of a call leave, the clock runs until the call returns or gives a row: a call that sends first after `begin` starts its count here, not at its first look (a process that is stopped or not
+// scheduled between the send and that look would lose the whole time, and the limit would be overrun). What the client needs to build a message stays uncounted (`begin` leaves the mark at 0 until here).
+fun Core.leaving(&mut this, clock: &mut Clock) {
+  if (this.mark == 0u64) { this.mark = clock.now() }
+}
+
 // a new count: the program has had its time since the last call
 fun Core.begin(&mut this, clock: &mut Clock) {
   this.mark = 0u64
@@ -93,6 +99,52 @@ fun Core.waitFor(&mut this, net: &mut Net, clock: &mut Clock, interest: U64, ns:
   if (this.wallTurn()) { return WAIT_WALL }
   if (r == fsFail) { return WAIT_LOST }
   if (r == 0u64) { WAIT_TIME } else { WAIT_READY }
+}
+
+// A wait on a poller of ours (the connection's own, or a cancel's) in a suspended function: nothing at once; else until the reactor says that the poller is ready, or `dl` (looked at again every 5 ms, see pollAt). 0: nothing
+// came, fsFail: the wait failed, else the number of events. The only place besides waitForAsync, dialAsync and cancelsQuietAsync that calls the runtime's waits.
+internal suspend fun pollerWaitAsync(net: &mut Net, clock: &mut Clock, p: U64, dl: U64): U64 {
+  var evs: Array<U8, 16> = [0; 16]
+  var r = net.wait(p, evs, 0u64)
+  if (r == 0u64) {
+    val now = clock.now()
+    if (now < dl) {
+      clvWaitReadUntil(p -% 1u64, dl, pollAt(now, dl))
+      r = net.wait(p, evs, 0u64)
+    }
+  }
+  r
+}
+
+// The suspended form of waitFor (by hand, as every wait is: nothing derives it), with the same answers. A wait for "readable" is a wait of the runtime on the socket itself (edge triggered, registered once for the life of the socket); for
+// "writable" and "readable or writable" it is a wait on the connection's own poller, which the reactor accepts as a handle. It ends at `ns` from now at the latest, and looks again every 5 ms (pollAt).
+suspend fun Core.waitForAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  interest: U64,
+  ns: U64
+): U64 {
+  val w0 = clock.now()
+  val dl = wakeAt(w0, ns)
+  var ready = true
+  if (interest == 1u64) {
+    clvWaitReadUntil(this.h -% 1u64, dl, pollAt(w0, dl))
+    ready = clock.now() < dl
+  } else {
+    if (this.watching != interest) {
+      net.watch(this.poll, this.h, interest)
+      this.watching = interest
+    }
+    val r = pollerWaitAsync(net, clock, this.poll, dl)
+    if (waitCounts(clock.now() - w0)) { this.ticks = this.ticks + 1u64 }
+    if (this.wallTurn()) { return WAIT_WALL }
+    if (r == fsFail) { return WAIT_LOST }
+    return if (r == 0u64) { WAIT_TIME } else { WAIT_READY }
+  }
+  if (waitCounts(clock.now() - w0)) { this.ticks = this.ticks + 1u64 }
+  if (this.wallTurn()) { return WAIT_WALL }
+  if (ready) { WAIT_READY } else { WAIT_TIME }
 }
 
 // ---- ending ----------------------------------------------------------------------------------
@@ -208,6 +260,7 @@ fun Core.fill(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   for (k in 0u64 until FOREVER) {
     var want = 1u64
     if (this.serRestWaits()) {
+      this.leaving(clock)
       if (!this.serKick(net)) { return false }
       // the rest went out whole: that is progress by sending, and what is to be built next (a Sync after a failed batch, the next piece) is built by serTop(), which every series loop reaches
       // after this return; waiting for readable alone here would wait for an answer that only the next piece or the Sync can bring
@@ -323,6 +376,91 @@ fun Core.pumpOpen(&mut this, net: &mut Net, clock: &mut Clock, host: &Bytes, por
   this.wall = true
   this.deadline = if (ms == NO_LIMIT) { NO_LIMIT } else { t0 + limitNs(ms) }
   val h = net.connectTimeout(host, port, if (ms > MS_CAP) { MS_CAP } else { ms })
+  if (h == 0u64) {
+    val hs = String.fromUtf8(host.toBuf()) ?: "the host"
+    this.fail(failed(Fail.Connect, "cannot connect to $hs:$port", false))
+    return false
+  }
+  this.h = h
+  net.setNoDelay(h, 1u64)
+  val p = net.poller()
+  if (p == 0u64 || net.watch(p, h, 1u64) == fsFail) {
+    this.fail(failed(Fail.Connect, "cannot watch the socket", false))
+    if (p != 0u64) { net.close(p) }
+    net.close(h)
+    this.h = 0u64
+    return false
+  }
+  this.poll = p
+  this.watching = 1u64
+  true
+}
+
+// Is the host a name (not an address)? A name can have more than one address.
+internal fun hostIsName(host: &Bytes): Bool {
+  var letter = false
+  for (b in host) {
+    if (b == 58u8) { return false }
+    if (b != 46u8 && (b < 48u8 || b > 57u8)) { letter = true }
+  }
+  letter
+}
+
+// A connection made without blocking a thread: the socket is started, and the reactor is asked to wake the task when it is writable (the connection is made) or at `dl`. 0 when there is none by `dl` or at all.
+// The look-up of a host name is NOT suspended: connectStart blocks the thread for it (the runtime has no look-up that does not), so a host given as a name can hold a thread for as long as the resolver takes; an address does not.
+// connectStart starts the first address of a name and sees only a failure that the kernel reports at once: a name whose first address failed is tried once more by connectTimeout, with the time that is left, which tries every
+// address in turn and HOLDS THE THREAD for that time at the most (a first address that never answers has used up the limit by then, where the blocking call gives it half of it).
+// When connectStart gives 0 (an unknown name, or every address failed at once; through C also when only the first one failed) the look-up is made again by connectTimeout, and that look-up is not bounded by the time that is left: with a resolver that is slow to fail the thread is held up to twice as long.
+internal suspend fun dialAsync(
+  net: &mut Net,
+  clock: &mut Clock,
+  host: &Bytes,
+  port: U64,
+  dl: U64
+): U64 {
+  var got = 0u64
+  val c = net.connectStart(host, port)
+  if (c != 0u64) {
+    val p = net.poller()
+    if (p != 0u64) {
+      net.watch(p, c, 2u64)
+      for (k in 0u64 until NO_PROGRESS_MAX) {
+        val st = net.connectCheck(c)
+        if (st == 0u64) {
+          got = c
+          break
+        }
+        if (st != netAgain || clock.now() >= dl) { break }
+        val now = clock.now()
+        clvWaitReadUntil(p -% 1u64, dl, pollAt(now, dl))
+      }
+      net.close(p)
+    }
+    if (got == 0u64) { net.close(c) }
+  }
+  if (got == 0u64) {
+    val now = clock.now()
+    if (hostIsName(host) && now < dl) {
+      val left = waitMs(dl - now)
+      got = net.connectTimeout(host, port, if (left > MS_CAP) { MS_CAP } else { left })
+    }
+  }
+  got
+}
+// The suspended form of pumpOpen (by hand): the same fields, the same failures.
+suspend fun Core.pumpOpenAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  host: &Bytes,
+  port: U64,
+  ms: U64
+): Bool {
+  val t0 = clock.now()
+  this.wall = true
+  this.deadline = if (ms == NO_LIMIT) { NO_LIMIT } else { t0 + limitNs(ms) }
+  val h =
+    dialAsync(net, clock, host, port, wakeAt(t0, limitNs(if (ms > MS_CAP) { MS_CAP } else { ms })))
   if (h == 0u64) {
     val hs = String.fromUtf8(host.toBuf()) ?: "the host"
     this.fail(failed(Fail.Connect, "cannot connect to $hs:$port", false))
@@ -477,6 +615,7 @@ fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Pa
   val n = this.build(sql, p)
   if (n == 0u64) { return false }
   this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
   val ok = this.sendOut(net, clock, n)
   if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
   ok
@@ -700,4 +839,404 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
   this.serFree()
   rowNone(this.row)
   !unseen
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.expiredAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.charge(clock)
+  if (this.timeLeft(this.mark) != 0u64) { return false }
+  // the limit is reached: strike.clvr decides (a last look, a cancel, or close as before); a look that brought bytes is `cancel.got`, and the caller goes on
+  this.atLimitAsync(net, clock) == STRIKE_ENDED
+}
+
+suspend fun Core.pauseAsync(&mut this, net: &mut Net, clock: &mut Clock, interest: U64): Bool {
+  this.charge(clock)
+  val left = this.timeLeft(this.mark)
+  if (left == 0u64) {
+    return this.atLimitAsync(net, clock) == STRIKE_GOON
+  }
+  val w = this.waitForAsync(net, clock, interest, left)
+  if (w == WAIT_WALL) {
+    // the wall fired: the connection is dead and its failure is set; this ends as lose() does: the failure lands, the socket is settled, the loop is told, and it does not go on waiting for bytes that may never come
+    this.land()
+    this.settle(net)
+    return false
+  }
+  this.charge(clock)
+  if (w == WAIT_LOST) {
+    this.lose(net, Fail.Closed, "waiting for the connection failed")
+    return false
+  }
+  true
+}
+
+suspend fun Core.fillAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  for (k in 0u64 until FOREVER) {
+    var want = 1u64
+    if (this.serRestWaits()) {
+      this.leaving(clock)
+      if (!this.serKick(net)) { return false }
+      // the rest went out whole: that is progress by sending, and what is to be built next (a Sync after a failed batch, the next piece) is built by serTop(), which every series loop reaches
+      // after this return; waiting for readable alone here would wait for an answer that only the next piece or the Sync can bring
+      if (!this.serRestWaits()) { return true }
+      want = 3u64
+    }
+    if (this.short) {
+      // the last receive emptied the socket: wait for more instead of asking and being told no
+      this.short = false
+      if (!this.pauseAsync(net, clock, want)) { return false }
+    } else if (this.expiredAsync(net, clock)) {
+      return false
+    }
+    // the limit was reached and the last look brought bytes: the caller parses them
+    if (this.cancel.got) {
+      this.cancel.got = false
+      return true
+    }
+    val r = this.recvSome(net)
+    if (r == netAgain) {
+      if (!this.pauseAsync(net, clock, want)) { return false }
+      if (this.cancel.got) {
+        this.cancel.got = false
+        return true
+      }
+    } else if (r == NOROOM) {
+      this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+      return false
+    } else if (r == 0u64 || r == fsFail) {
+      this.lose(net, Fail.Closed, "the connection ended")
+      return false
+    } else {
+      return true
+    }
+  }
+  false
+}
+
+suspend fun Core.eventAsync(&mut this, net: &mut Net, clock: &mut Clock, ev: &mut Array<U64, 12>,
+  cols: &mut Slice<U64>): U64 {
+  for (k in 0u64 until FOREVER) {
+    val m = this.peek(ev, cols)
+    if (m != 0u64) { return m }
+    if (!this.fillAsync(net, clock)) { return 0u64 }
+  }
+  0u64
+}
+
+suspend fun Core.sendOutAsync(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
+  var at = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (at >= n) { return true }
+    val r = net.send(this.h, this.out.sub(at, n - at))
+    if (r == netAgain) {
+      if (this.open && this.n == 0u64) {
+        val g = this.recvSome(net)
+        if (g == netAgain || g == NOROOM) {
+          if (!this.pauseAsync(net, clock, 3u64)) { return false }
+        } else if (g == 0u64 || g == fsFail) {
+          this.lose(net, Fail.Closed, "the connection ended while sending")
+          return false
+        } else {
+          this.parse(ROWS_MAX)
+          if (this.dead) {
+            this.land()
+            this.settle(net)
+            return false
+          }
+          if (this.expiredAsync(net, clock)) { return false }
+        }
+      } else if (!this.pauseAsync(net, clock, if (this.n > 0u64) { 2u64 } else { 3u64 })) {
+        return false
+      }
+    } else if (r == 0u64 || r == fsFail) {
+      this.lose(net, Fail.Closed, "the connection ended while sending")
+      return false
+    } else {
+      at = at + r
+      this.pushed = at
+      this.ticks = this.ticks + 1u64
+    }
+  }
+  false
+}
+
+suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.open || this.dead || this.h == 0u64) {
+    this.cache.dropRepeat()
+    return false
+  }
+  val m = this.cache.mode
+  val st = this.pend.step
+  val is0A = this.pend.sqlstate == "0A000"
+  val is26 = this.pend.sqlstate == "26000"
+  // a cancelled statement (57014: our cancel, or the server's own) says nothing of the entry, as the failed transaction (25P02) does
+  val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
+  // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe)
+  val ours = this.srvErr && this.n == 0u64 &&
+    ((m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
+  if (!ours) {
+    this.cache.dropRepeat()
+    return false
+  }
+  // any server error at Bind of a hit or of a new entry (at the Describe of a prepare()) says the entry is wrong for these values or this schema
+  // (22P02, 22003, 42804 after a column changed its type, 0A000, 26000): it is forgotten, whether the repeat is allowed or not (a pinned one
+  // leaves its mark); its Close is owed. 25P02 (the transaction had failed already) says nothing of it
+  val ix = this.cache.findName(this.cache.fname)
+  if (ix != NONE && says) { this.cache.forget(ix) }
+  this.cache.mode = 0u64
+  // the repeat stays for 0A000 and 26000 only, outside a transaction, once
+  // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
+  this.charge(clock)
+  val timeLeft = this.timeLeft(this.mark) != 0u64
+  val canRepeat = (is0A || is26) && this.cache.rOk && !this.cache.repeated && timeLeft
+  // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
+  // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
+  if (m == 1u64 && st == 66u64 && !is0A && !is26 && says) {
+    this.cache.last = this.cache.last + 1u64
+    this.cache.cur = this.cache.last
+  }
+  // where no repeat is allowed the next text is a new one at once (a repeat that meets 0A000 again leaves the current text: the entry was not at fault)
+  if (is0A && !canRepeat && !this.cache.repeated) {
+    this.cache.last = this.cache.last + 1u64
+    this.cache.cur = this.cache.last
+  }
+  if (!canRepeat) {
+    this.cache.dropRepeat()
+    return false
+  }
+  this.pend = noError()
+  this.pendLoss = false
+  this.srvErr = false
+  val sql = this.cache.rsql.share()
+  val p = this.cache.rpar.share()
+  this.cache.dropRepeat()
+  // an uncached() that the program said after query() is for its next statement, not for this repeat
+  val nc = this.cache.noCache
+  this.cache.noCache = false
+  this.cache.repeating = true
+  this.cache.force = true
+  this.cache.healNew = is0A
+  this.flightAsync(net, clock, sql, p)
+  this.cache.healNew = false
+  this.cache.force = false
+  this.cache.repeating = false
+  this.cache.noCache = nc
+  this.cache.repeated = true
+  this.cache.repeats = this.cache.repeats + 1u64
+  true
+}
+
+suspend fun Core.flightAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  this.trim()
+  this.flight = 0u64
+  this.pushed = 0u64
+  this.noFlight()
+  this.wall = false
+  // a new flight has its own last look at the limit
+  this.cancel.looked = false
+  this.cancel.serSent = false
+  this.cancel.seen57 = false
+  this.cancel.finAfter = false
+  this.cancel.got = false
+  // the repeat of a cached statement has what is left of the caller's own limit, not a new one
+  if (!this.cache.repeating) {
+    this.spent = 0u64
+    this.limit = if (this.callOnce != 0u64) { this.callOnce } else { this.dflt }
+    this.callOnce = 0u64
+  }
+  this.begin(clock)
+  // a DISCARD or DEALLOCATE before this call (it may have failed half way: the server dropped the prepared statements first): the entries are forgotten before anything is built; and this statement may be one
+  if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
+  this.cache.discards =
+    if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
+  if (!this.idleLook(net)) { return false }
+  // no cancel of a PgCancel may be under way when the statement goes out
+  if (!this.cancelsQuietAsync(net, clock)) { return false }
+  val n = this.build(sql, p)
+  if (n == 0u64) { return false }
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  val ok = this.sendOutAsync(net, clock, n)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  ok
+}
+
+suspend fun Core.drainAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  this.hold = false
+  // the second round is the repeat of a cached statement, if the server asked for it (tryRepeat)
+  for (round in 0u64 until 2u64) {
+    for (k in 0u64 until FOREVER) {
+      if (!this.open) { break }
+      this.n = 0u64
+      this.i = 0u64
+      this.parse(ROWS_MAX)
+      if (!this.open) { break }
+      // fill() only when the parse stopped for want of bytes (`need`), never because of its own limit
+      if (this.n == 0u64 && this.need > 0u64) {
+        if (!this.fillAsync(net, clock)) { break }
+      }
+    }
+    this.n = 0u64
+    this.i = 0u64
+    if (!this.tryRepeatAsync(net, clock)) { break }
+  }
+  this.land()
+  this.inside = false
+  rowNone(this.row)
+  this.settle(net)
+  this.trim()
+}
+
+suspend fun Core.stepAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  if (this.serOpen()) { return this.serStepAsync(net, clock) }
+  this.begin(clock)
+  if (this.blocked()) {
+    this.drainAsync(net, clock)
+    return false
+  }
+  if (!this.inside) {
+    if (this.h == 0u64) {
+      this.fail(failed(Fail.Closed, "the connection is closed", false))
+    } else {
+      this.fail(failed(Fail.State, "no result is open: start one with query()", false))
+    }
+    return false
+  }
+  if (this.failure.kind != Fail.None) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  if (this.i < this.n) {
+    rowAt(this.row, this.i)
+    this.i = this.i + 1u64
+    return true
+  }
+  this.n = 0u64
+  this.i = 0u64
+  // the second round is the repeat of a cached statement, if the server asked for it (tryRepeat)
+  for (round in 0u64 until 2u64) {
+    for (k in 0u64 until FOREVER) {
+      if (!this.open) { break }
+      this.parse(ROWS_MAX)
+      if (this.blocked()) {
+        // a failure that came before the first row (Untyped): no row of it is given out
+        this.drainAsync(net, clock)
+        return false
+      }
+      if (this.n > 0u64) {
+        rowAt(this.row, 0u64)
+        this.i = 1u64
+        return true
+      }
+      if (!this.open) { break }
+      if (this.need > 0u64 && !this.fillAsync(net, clock)) { break }
+    }
+    if (!this.tryRepeatAsync(net, clock)) { break }
+  }
+  this.land()
+  this.inside = false
+  rowNone(this.row)
+  this.settle(net)
+  this.trim()
+  false
+}
+
+suspend fun Core.runQueryAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  if (!this.guard()) { return false }
+  val ok = this.flightAsync(net, clock, sql, p)
+  this.inside = ok
+  ok
+}
+
+suspend fun Core.runExecAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  if (!this.guard()) { return false }
+  if (!this.flightAsync(net, clock, sql, p)) { return false }
+  this.drainAsync(net, clock)
+  !this.blocked()
+}
+
+suspend fun Core.singleAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): U64 {
+  if (!this.runQueryAsync(net, clock, sql, p)) { return 9u64 }
+  this.singleReadAsync(net, clock)
+}
+
+suspend fun Core.singleReadAsync(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  for (round in 0u64 until 2u64) {
+    var more = false
+    for (k in 0u64 until FOREVER) {
+      if (!this.open) { break }
+      this.parse(2u64)
+      this.hold = this.n > 0u64
+      if (this.n >= 2u64) {
+        more = true
+        break
+      }
+      if (!this.open) { break }
+      if (this.need > 0u64 && !this.fillAsync(net, clock)) { break }
+    }
+    if (more) {
+      this.drainAsync(net, clock)
+      this.fail(failed(Fail.Count, "the statement gave more than one row", true))
+      return 9u64
+    }
+    // the second round is the repeat of a cached statement, if the server asked for it (tryRepeat)
+    if (!this.tryRepeatAsync(net, clock)) { break }
+  }
+  this.land()
+  this.inside = false
+  this.settle(net)
+  if (this.blocked()) {
+    this.n = 0u64
+    rowNone(this.row)
+    return 9u64
+  }
+  if (this.n == 0u64) {
+    rowNone(this.row)
+    this.hold = false
+    return 0u64
+  }
+  this.hold = true
+  rowAt(this.row, 0u64)
+  this.i = 1u64
+  1u64
+}
+
+suspend fun Core.skipAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.current()) {
+    this.begin(clock)
+    if (this.serOpen()) {
+      // a series: the rest of this result only
+      if (this.inside) { this.serDropRowsAsync(net, clock) }
+    } else {
+      this.drainAsync(net, clock)
+    }
+  }
+  !this.blocked()
 }

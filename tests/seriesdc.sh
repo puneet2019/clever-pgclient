@@ -16,9 +16,9 @@ tmo 280 "$bin" 6391 > "$out/seriesdc.log" 2>&1 < /dev/null || bad=1
 n=$(grep -a '^BAD\|^HIDDEN\|^EMPTY\| HIDDEN$' "$out/seriesdc.log" | grep -avc 'way 3 commit(): false \[busy:')
 e=$(grep -ac "the BEGIN of begin() failed" "$out/seriesdc.log")
 echo "   seriesdc: $(grep -ac '^ok \|^BAD\|^HIDDEN\|^EMPTY' "$out/seriesdc.log") tagged lines, $n BAD, HIDDEN or EMPTY; sections: $(grep -ac '^== [0-9]' "$out/seriesdc.log") of 7, end line $(grep -ac '^== end' "$out/seriesdc.log")"
-grep -a '^BAD\|^HIDDEN\|^EMPTY\| HIDDEN$' "$out/seriesdc.log" | head -8 | cut -c1-300 | sed 's/^/   /'
+grep -a '^BAD\|^HIDDEN\|^EMPTY\| HIDDEN$' "$out/seriesdc.log" | sed 's/^/   /'
 # section 5 (the low finding): the PREPARE TRANSACTION that failed was not a BEGIN that failed
-awk '/^== 5/{f=1;next} /^== 6/{f=0} f' "$out/seriesdc.log" | grep -a "BEGIN of begin() failed" | head -3 | cut -c1-300 | sed 's/^/   WRONG (section 5): /'
+awk '/^== 5/{f=1;next} /^== 6/{f=0} f' "$out/seriesdc.log" | grep -a "BEGIN of begin() failed" | sed 's/^/   WRONG (section 5): /'
 [[ $n == 0 ]] || bad=1
 [[ $(grep -ac '^== end' "$out/seriesdc.log") == 1 ]] || bad=1
 if awk '/^== 5/{f=1;next} /^== 6/{f=0} f' "$out/seriesdc.log" | grep -aq "BEGIN of begin() failed"; then bad=1; fi

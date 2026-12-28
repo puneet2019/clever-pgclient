@@ -19,6 +19,6 @@ s2=$?
 [[ $s2 == 0 ]] || s=1
 tail -1 "$out/seriesfr.small.log" | sed 's/^seriesfr:/seriesfr small socket:/; s/^/   /'
 tail -1 "$out/seriesfr.log" | sed 's/^/   /'
-grep -a '^WRONG' "$out/seriesfr.log" | head -6 | cut -c1-300
+grep -a '^WRONG' "$out/seriesfr.log"
 echo "   seriesfr: exit $s"
 exit $s

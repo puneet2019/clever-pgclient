@@ -21,6 +21,9 @@ fun opts(p: U64, limitMs: U64, graceMs: U64): PgOptions =
   ).port(p).plaintext().trust().timeout(limitMs).cancelGrace(graceMs).statementCache(0u64)
 fun ms(a: U64, b: U64): U64 = (b - a) / 1000000u64
 
+// Where the grace time must not be spent it is 20 s and the call may take 10 s: whoever waits through the grace, or through a statement that sleeps 30 s, is found, and a slow machine is not
+const SOON: U64 = 10000u64
+
 fun has(s: &String, w: &Bytes): Bool {
   val b = s.utf8
   if (w.len > b.len) { return false }
@@ -118,6 +121,19 @@ fun nap(net: &mut Net, ms: U64) {
   net.close(p)
 }
 
+// waits for the event (a new session sees synchronous_standby_names as `want`: a reload reaches the sessions that start after the postmaster has it), up to 20 s; no guess of how long a reload takes
+partial fun settingIs(net: &mut Net, rng: &mut Rng, clock: &mut Clock, p: U64, want: String): Bool {
+  for (k in 0u64 until 400u64) {
+    var d = pgConnect(net, rng, clock, opts(p, 20000u64, 800u64), b"")
+    val ok = d.one(net, clock, b"SELECT current_setting('synchronous_standby_names')", params()) &&
+      d.text(0u64) == want
+    d.close(net)
+    if (ok) { return true }
+    nap(net, 50u64)
+  }
+  false
+}
+
 partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, args: &Args): U8 {
   val p = port(args)
   var bad = 0u64
@@ -125,7 +141,7 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
   a.exec(net, clock, b"DROP TABLE IF EXISTS cs_t", params())
   a.exec(net, clock, b"CREATE TABLE cs_t (x int8)", params())
   // 1: a pipeline, the second statement is slow: exactly one is unanswered at the limit, the connection stays, the first result is right, the second is a Timeout (57014)
-  var db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  var db = pgConnect(net, rng, clock, opts(p, 150u64, 20000u64), b"")
   var q1 = queries()
   q1.add(b"SELECT 7::int8", params())
   q1.add(b"SELECT pg_sleep(30)", params())
@@ -141,14 +157,14 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
       db,
       net,
       clock
-    ) && took1 < 150u64 + 800u64 + 500u64
+    ) && took1 < SOON
   val dbg1 =
     "ok0 ${okAt(s1, 0)} ok1 ${okAt(s1, 1)} kind1 ${kindAt(s1, 1)} ran1 ${ranAt(s1, 1)} fin $fin1 err ${e1.describe()} next ${db.alive()}"
   out.println("cancelser: a pipeline with the second statement slow ($dbg1): results ${s1.rows.len}, the first right ${valueAt(s1, 0) == 7i64}, the second Timeout 57014 ${kindAt(s1, 1) == 1u64 && is57At(s1, 1)}, took $took1 ms, alive ${db.alive()}: ${mark(good1)}")
   if (!good1) { bad = bad + 1u64 }
   db.close(net)
   // 2: a pipeline whose first statement is slow and which has two more behind it: more than one unanswered, one cancel, then closed as a lost series (the first result is the Timeout)
-  db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  db = pgConnect(net, rng, clock, opts(p, 150u64, 20000u64), b"")
   var q2 = queries()
   q2.add(b"INSERT INTO cs_t SELECT 1 FROM pg_sleep(30)", params())
   q2.add(b"INSERT INTO cs_t VALUES (2)", params())
@@ -174,7 +190,7 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
   if (!good2) { bad = bad + 1u64 }
   db.err()
   // 3: a batch, the second statement slow: its Sync has left, the connection stays; one failure (57014, Timeout), the first statement is undone with the batch
-  db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  db = pgConnect(net, rng, clock, opts(p, 150u64, 20000u64), b"")
   var q3 = queries()
   q3.add(b"INSERT INTO cs_t VALUES (10)", params())
   q3.add(b"SELECT pg_sleep(30)", params())
@@ -192,7 +208,7 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
   if (!good3) { bad = bad + 1u64 }
   db.close(net)
   // 4: a script: a statement that is slow; no COMMIT, END or PREPARE in its text: cancelled, the connection stays
-  db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  db = pgConnect(net, rng, clock, opts(p, 150u64, 20000u64), b"")
   var s4 = saidNew()
   db.script(net, clock, b"SELECT 1; SELECT pg_sleep(30)")
   readSeries(db, net, clock, s4, true)
@@ -208,7 +224,7 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
   if (!(good4 && anyTimeout4)) { bad = bad + 1u64 }
   db.close(net)
   // 5: a batch of 2,000 slow statements: the window is full and the Sync is not built when the limit strikes, no rest of a piece waits: one cancel, and then closed (the server waits for a Sync that will never be sent)
-  db = pgConnect(net, rng, clock, opts(p, 150u64, 800u64), b"")
+  db = pgConnect(net, rng, clock, opts(p, 150u64, 20000u64), b"")
   var q5 = queries()
   for (i in 0u64 until 2000u64) { q5.add(b"SELECT pg_sleep(1)", params()) }
   val t5 = clock.now()
@@ -218,7 +234,7 @@ partial fun real(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net,
   db.finish(net, clock)
   val e5 = db.err()
   val took5 = ms(t5, clock.now())
-  val good5 = !db.alive() && took5 < 150u64 + 800u64 + 500u64
+  val good5 = !db.alive() && took5 < SOON
   out.println("cancelser: a batch of 2,000 statements whose Sync is not built at the limit: results ${s5.rows.len}, closed ${!db.alive()}, took $took5 ms, ${e5.describe()}: ${mark(good5)}")
   if (!good5) { bad = bad + 1u64 }
   db.close(net)
@@ -249,11 +265,11 @@ partial fun rowsAround(
   var failed = 0u64
   var nextWrong = 0u64
   var slowest = 0u64
-  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
   for (i in 0u64 until rounds) {
     if (!db.alive()) {
       db.err()
-      db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+      db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
     }
     val us = 95000u64 + (i % 40u64) * 250u64
     val sql = "SELECT g::int8 FROM (SELECT pg_sleep($us / 1000000.0)) s, generate_series(1, $n) g"
@@ -288,7 +304,7 @@ partial fun rowsAround(
     if (db.alive() && !next42(db, net, clock)) { nextWrong = nextWrong + 1u64 }
     db.err()
   }
-  val good = silent == 0u64 && nextWrong == 0u64 && slowest < 100u64 + 800u64 + 500u64
+  val good = silent == 0u64 && nextWrong == 0u64 && slowest < SOON
   val kname = if (kind == 1u64) { "batch" } else { "pipeline" }
   out.println("cancelser rows $n $kname: $rounds rounds, first result given whole $delivered (of them after the limit $lateDelivered), the series failed $failed, lost in silence $silent, next query wrong $nextWrong, slowest $slowest ms: ${mark(good)}")
   if (!good) { bad = bad + 1u64 }
@@ -304,7 +320,7 @@ partial fun model(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net
   val rounds = num(args.bytes(1u64))
   val seed = num(args.bytes(2u64))
   val p = port(args)
-  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
   var wrong = 0u64
   var cancelled = 0u64
   var closed = 0u64
@@ -314,7 +330,7 @@ partial fun model(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net
   for (i in 0u64 until rounds) {
     if (!db.alive()) {
       db.err()
-      db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+      db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
     }
     x = x *% 6364136223846793005u64 +% 1442695040888963407u64
     val kind = 1u64 + (x >> 33u64) % 3u64
@@ -409,10 +425,19 @@ partial fun standby(
   a.exec(net, clock, b"CREATE TABLE cs_sb (x int8)", params())
   a.exec(net, clock, b"ALTER SYSTEM SET synchronous_standby_names = 'nobody'", params())
   a.exec(net, clock, b"SELECT pg_reload_conf()", params())
-  nap(net, 700u64)
+  if (!settingIs(net, rng, clock, p, "nobody")) {
+    out.println("cancelser standby: WRONG the setting did not reach a new session in 20 s")
+    return 1u8
+  }
   for (kind in 1u64 until 5u64) {
     var db =
-      pgConnect(net, rng, clock, opts(p, 150u64, 800u64).set(b"client_min_messages", b"error"), b"")
+      pgConnect(
+        net,
+        rng,
+        clock,
+        opts(p, 150u64, 20000u64).set(b"client_min_messages", b"error"),
+        b""
+      )
     val v = 100u64 + kind
     var s = saidNew()
     val t0 = clock.now()
@@ -452,7 +477,7 @@ partial fun standby(
       0
     ) && okAt(s, 1) && !okAt(s, 2) && placeAt(s, 2) == 1u64 }
     if (kind == 4u64) { shapeOk = s.rows.len >= 1u64 && !okAt(s, s.rows.len - 1u64) }
-    val good = anyT && shapeOk && rows == 1i64 && took < 150u64 + 800u64 + 500u64 + 400u64
+    val good = anyT && shapeOk && rows == 1i64 && took < SOON
     var shape = ""
     for (i in 0u64 until s.ok.len) {
       val k1 = kindAt(s, i)
@@ -495,7 +520,7 @@ partial fun twice(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net
   if (good) { 0u8 } else { 1u8 }
 }
 
-// `later PROXYPORT X`: our cancel finds the server at a LATER statement than the first one that has no answer at the strike (tests/cancel/slowcancel.pl holds the request for 900 ms: the statement that sleeps 600 ms ends by itself first, even when the client is late to the limit by a few hundred ms). Pipeline: SELECT 1, SELECT pg_sleep(0.6), X, SELECT 4, limit 200. X = "sleep": a statement that sleeps 3 s: the 57014 is its, a Timeout, never a Server error; X = "standby": an INSERT that waits for a standby that never comes: every statement from the sleeping one on is a Timeout that says it may have run, and the row is there
+// `later PROXYPORT X`: our cancel finds the server at a LATER statement than the first one that has no answer at the strike (tests/cancel/slowcancel.pl holds the request for 400 ms, and keeps the connection of the cancel open for 3 s after the server closed it: the statement that sleeps 0.3 s ends by itself first, and the 57014 of the statement behind it is on its way 600 ms before the client has read for a whole second after the strike, which is what it may do (closeWaitMs), however slow the machine is; a client that is late to the limit by seconds still has X to cancel). Pipeline: SELECT 1, SELECT pg_sleep(0.3), X, SELECT 4, limit 200. X = "sleep": a statement that sleeps 3 s: the 57014 is its, a Timeout, never a Server error; X = "standby": an INSERT that waits for a standby that never comes: every statement from the sleeping one on is a Timeout that says it may have run, and the row is there
 partial fun later(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net, args: &Args): U8 {
   val pp = num(args.bytes(1u64))
   val standby = args.bytes(2u64) == b"standby"
@@ -506,13 +531,16 @@ partial fun later(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut Net
   if (standby) {
     a.exec(net, clock, b"ALTER SYSTEM SET synchronous_standby_names = 'nobody'", params())
     a.exec(net, clock, b"SELECT pg_reload_conf()", params())
-    nap(net, 700u64)
+    if (!settingIs(net, rng, clock, p, "nobody")) {
+      out.println("cancelser later: WRONG the setting did not reach a new session in 20 s")
+      return 1u8
+    }
   }
   var db =
     pgConnect(net, rng, clock, opts(pp, 200u64, 4000u64).set(b"client_min_messages", b"error"), b"")
   var q = queries()
   q.add(b"SELECT 1", params())
-  q.add(b"SELECT pg_sleep(0.6)", params())
+  q.add(b"SELECT pg_sleep(0.3)", params())
   if (standby) { q.add(
     b"INSERT INTO cs_lt VALUES (7)",
     params()
@@ -609,7 +637,7 @@ partial fun scripted(
     opts(
       p,
       300u64,
-      if (kase == "hangbig" || kase == "hangpipe") { 5000u64 } else if (kase == "slowbatch") { 4000u64 } else { 800u64 }
+      if (kase == "commitscript" || kase == "endscript" || kase == "prepscript" || kase == "commitbatch" || kase == "commitpipe" || kase == "hangbig" || kase == "hangpipe") { 20000u64 } else if (kase == "slowbatch") { 12000u64 } else { 800u64 }
     ),
     b""
   )
@@ -738,14 +766,14 @@ partial fun scripted(
   val took = ms(t0, clock.now())
   var good = false
   if (kase == "commitscript" || kase == "endscript" || kase == "prepscript" || kase == "commitbatch" || kase == "commitpipe") {
-    good = e.failed() && !db.alive() && took < 300u64 + 400u64
+    good = e.failed() && !db.alive() && took < SOON
   } else if (kase == "plainscript") {
     good = e.failed() && !db.alive() && took >= 300u64 + 800u64 - 60u64 &&
-      took < 300u64 + 800u64 + 500u64
+      took < 300u64 + 800u64 + SOON
   } else if (kase == "uncleanbatch") {
-    good = !db.alive() && took < 300u64 + 400u64
+    good = !db.alive() && took < SOON
   } else if (kase == "fintx") {
-    good = !txRes && db.alive() && took < 300u64 + 400u64
+    good = !txRes && db.alive() && took < SOON
   } else if (kase == "finseq") {
     good = !seqFirst && finRes && !e.failed() && db.alive() && s.rows.len == 2u64 && okAt(s, 1)
   } else if (kase == "own23") {
@@ -756,7 +784,7 @@ partial fun scripted(
     // results: 0 good, then Timeout (57014), a good statement between (the server says it), Timeout (57014): none is a Server error
     good = s.rows.len == 4u64 && okAt(s, 0) && kindAt(s, 1) == 1u64 && is57At(s, 1) && okAt(s, 2) &&
       kindAt(s, 3) == 1u64 && is57At(s, 3) && countKind(s, 2u64) == 0u64 &&
-      took < 300u64 + 400u64
+      took < SOON
   } else if (kase == "ownbatch" || kase == "ownpipe" || kase == "ownscript") {
     // the server's own error 23505 is the failure, a Server error; no Timeout, nothing about a finished statement
     var anyTimeout = e.kind == Fail.Timeout
@@ -767,14 +795,14 @@ partial fun scripted(
     ) + (if (s.kinds.len > 0u64 && kindAt(s, 0) == 2u64) { 1u64 } else { 0u64 }) >= 1u64 &&
       (kase == "ownpipe" || !finRes) &&
       db.alive() &&
-      took < 300u64 + 400u64
+      took < SOON
   } else if (kase == "slowbatch") {
     // it stays (usable, a Timeout that says the statement finished), and the call took as long as the cancel connection did
     var anyT = e.kind == Fail.Timeout && e.mayHaveRun
     for (i in 0u64 until s.kinds.len) { if (kindAt(s, i) == 1u64 && ranAt(s, i)) { anyT = true } }
-    good = anyT && db.alive() && took >= 1400u64 && took < 300u64 + 4000u64
+    good = anyT && db.alive() && took >= 1400u64 && took < 8000u64
   } else if (kase == "hangpipe") {
-    good = e.failed() && !db.alive() && took < 300u64 + 1000u64 + 700u64
+    good = e.failed() && !db.alive() && took < SOON
   } else if (kase == "late57" || kase == "lateok") {
     // the first result is right; the three that were unanswered at the strike are all a Timeout with mayHaveRun true (the 57014 at the last of them is ours, never a Server error: nobody else cancelled)
     var nT = 0u64
@@ -785,7 +813,7 @@ partial fun scripted(
     }
     good =
       s.rows.len >= 1u64 && okAt(s, 0) && nT >= 1u64 && nSrv == 0u64 && nT + 1u64 == s.rows.len &&
-      e.kind != Fail.Server && took < 300u64 + 400u64
+      e.kind != Fail.Server && took < SOON
   } else if (kase == "finbatch" || kase == "finscript" || kase == "finpipe") {
     // the results before the end are as they are; the end (the second statement of the pipeline, the end of the batch or script) is a Timeout with mayHaveRun true; the connection stays
     var anyT = e.kind == Fail.Timeout && e.mayHaveRun
@@ -795,12 +823,12 @@ partial fun scripted(
     var shape = true
     if (kase == "finpipe") { shape = s.rows.len == 2u64 && okAt(s, 0) && !okAt(s, 1) }
     // finish() is false after such a Timeout, seen or not: a transaction() whose block returns finish() rolls back
-    good = anyT && shape && !finRes && db.alive() && took < 300u64 + 400u64
+    good = anyT && shape && !finRes && db.alive() && took < SOON
   } else if (kase == "hangbig") {
     // the cancel connection never ends and the grace time is 5,000: a series that cannot stay waits for the end of the cancel connection for a second at most (a wide bound: the limit, a second, and what the machine adds)
-    good = e.failed() && !db.alive() && took < 300u64 + 1000u64 + 700u64
+    good = e.failed() && !db.alive() && took < SOON
   } else {
-    good = e.failed() && !db.alive() && took < 300u64 + 400u64
+    good = e.failed() && !db.alive() && took < SOON
   }
   val k0 = if (s.kinds.len > 0u64) { kindAt(s, 0) } else { 9u64 }
   out.println("cancelser script $kase: took $took ms, first result kind $k0, finish $finRes, results ${s.rows.len} (timeouts after the first: ${countKind(s, 1u64)}, server errors ${countKind(s, 2u64)}), ${e.describe()}, alive ${db.alive()}: ${mark(good)}")

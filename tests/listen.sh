@@ -37,7 +37,7 @@ for kase in "notbad bad8" "poolT pool" "poolS pool" "plain refuse" "not57 single
   tmo 60 "$bin" script $sp $k > "$out/listen.script.$smode.$k.log" 2>&1 < /dev/null || bad=1
   grep -a '^listen script' "$out/listen.script.$smode.$k.log" | sed "s/^/   [$smode] /"
   [[ $(grep -ac "^listen script $k: .*: ok$" "$out/listen.script.$smode.$k.log") == 1 ]] || { echo "   WRONG: listen script $smode $k: no line of ok"; bad=1; }
-  sleep 0.3
+  "$dir/srvsync.sh" $sp "$lg" $s || bad=1
   kill $s 2> /dev/null || true
   wait $s 2> /dev/null || true
   queries=$(grep -ac '^query ' "$lg")

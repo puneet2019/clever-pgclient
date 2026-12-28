@@ -17,9 +17,9 @@ for s in "$@"; do
   for m in 0 c s n; do
     tmo ${K2_LIMIT:-700} "$bin" $s $rounds $cp $m > "$out/seriesk2.$s.$m.log" 2>&1 < /dev/null
     rc=$?
-    echo "   seriesk2 mode $m: $(grep -a '^seed' "$out/seriesk2.$s.$m.log" | cut -c1-230)"
-    grep -a '^  kind' "$out/seriesk2.$s.$m.log" | sed 's/^/   seriesk2 mode '$m' seed '$s':/' | cut -c1-200
-    grep -a '^HIDDEN\|^RETRY\|^HIDDENRB' "$out/seriesk2.$s.$m.log" | head -3 | cut -c1-300 | sed 's/^/   /'
+    echo "   seriesk2 mode $m: $(grep -a '^seed' "$out/seriesk2.$s.$m.log")"
+    grep -a '^  kind' "$out/seriesk2.$s.$m.log" | sed 's/^/   seriesk2 mode '$m' seed '$s':/'
+    grep -a '^HIDDEN\|^RETRY\|^HIDDENRB' "$out/seriesk2.$s.$m.log" | sed 's/^/   /'
     [[ $rc == 0 ]] || bad=1
   done
 done

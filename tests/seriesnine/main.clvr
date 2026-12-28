@@ -61,7 +61,7 @@ partial fun main(io: Io): U8 {
   val o = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(8000u64)
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(30000u64)
   var ck = pgConnect(net, rng, clock, o.share(), b"")
   ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS nine (id int8)", params())
   if (!ck.ok()) { out.println("WRONG setup ${ck.err().describe()}"); return 1u8 }
@@ -120,15 +120,12 @@ partial fun main(io: Io): U8 {
     }
     db.close(net)
   }
-  // 3 (the bound is the server's own sleep measured in this run, not a fixed 700 ms: a loaded machine makes both longer)
-  val sl0 = clock.now()
-  ck.exec(net, clock, b"SELECT pg_sleep(1.5)", params())
-  val sleepMs = (clock.now() - sl0) / 1000000u64
+  // 3 (the server sleeps 10 s in the second statement: a call that waits for it costs 10 s, one that does not, a moment; the bound is 5 s)
   for (w in 0u64 until 2u64) {
     var db = pgConnect(net, rng, clock, o.share(), b"")
     var q = queries()
     q.add(b"SELECT generate_series(1, 300)", params())
-    q.add(b"SELECT pg_sleep(1.5)", params())
+    q.add(b"SELECT pg_sleep(10)", params())
     q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(9000000u64)))
     db.pipeline(net, clock, q)
     db.nextResult(net, clock)
@@ -138,7 +135,7 @@ partial fun main(io: Io): U8 {
     val ms = (clock.now() - t0) / 1000000u64
     val f = db.finish(net, clock)
     cases = cases + 1u64
-    if (!r || !f || ms > sleepMs / 2u64) {
+    if (!r || !f || ms > 5000u64) {
       bad = bad + 1u64
       out.println("WRONG waited: way $w $r after $ms ms, finish $f [${db.err().describe()}]")
     }

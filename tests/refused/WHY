@@ -17,3 +17,7 @@ begin_net too many arguments for `pgclient::Pg$begin`
 db_in_tx `db` is passed as `&mut`
 prepared_private is private
 build_numeric cannot build, copy or destructure `pgclient::PgNumeric`
+cancel_key is private
+cancel_pid is private
+cancel_host is private
+queries_private is private

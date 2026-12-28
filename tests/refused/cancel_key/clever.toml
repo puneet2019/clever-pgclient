@@ -1,0 +1,9 @@
+[package]
+name = "cancel_key"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "cancel_key"
+entry = "main.clvr"

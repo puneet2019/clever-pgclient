@@ -9,6 +9,6 @@ bad=0
 for m in ${TX_MODES:-ways rulings}; do
   tmo 280 "$bin" $m > "$out/seriestx.$m.log" 2>&1 || bad=1
   echo "   seriestx $m: $(tail -1 "$out/seriestx.$m.log")"
-  grep -a '^WRONG' "$out/seriestx.$m.log" | head -6 | cut -c1-300
+  grep -a '^WRONG' "$out/seriestx.$m.log"
 done
 exit $bad

@@ -24,6 +24,6 @@ for c in 0 4; do
   [[ $rc == 0 ]] || { echo "   WRONG: bytes cache $c: the program exited $rc"; bad=1; }
   grep -q '^[0-9][0-9]* calls ok$' "$out/bytes.run$c" || { echo "   WRONG: bytes cache $c: the program did not say that its calls were ok"; bad=1; }
   [[ $n -ge 100 && $n == "$want" ]] || { echo "   WRONG: bytes cache $c: $n messages, the kept dump has $want"; bad=1; }
-  cmp -s "$out/bytes.dump$c" "$dir/bytes/dump$c.txt" || { echo "   WRONG: bytes cache $c: the dump differs from the kept one (tests/bytes/dump$c.txt):"; diff "$out/bytes.dump$c" "$dir/bytes/dump$c.txt" | head -10; bad=1; }
+  cmp -s "$out/bytes.dump$c" "$dir/bytes/dump$c.txt" || { echo "   WRONG: bytes cache $c: the dump differs from the kept one (tests/bytes/dump$c.txt):"; diff "$out/bytes.dump$c" "$dir/bytes/dump$c.txt"; bad=1; }
 done
 exit $bad

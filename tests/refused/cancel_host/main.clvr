@@ -1,0 +1,11 @@
+package cancel_host
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val h = db.canceller()
+  val n = h.hostLen
+  0u8
+}

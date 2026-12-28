@@ -1,0 +1,306 @@
+package susp
+
+// The suspended calls of one connection, against PostgreSQL 17 (tests/pg.sh): `susp PORT`. Each is the suspended twin of a call and ends when the server answers, not when its time limit does (a
+// wait that did not look again every 5 ms would take the whole limit on the C route: tests/susp.sh builds this program with --via-c as well): a call with a limit of 20 s that the server answers in 0.2 s;
+// a limit that strikes (Timeout, the cancel and the grace time); a cancel by the handle of another task; a notification that arrives while notificationAsync() waits and one that does not;
+// a send of 16 MiB, which fills the socket and waits for it to be writable; sixteen tasks with a connection each. Exits 1 if a check fails. The existing suites run through the twins too (ASYNC=1 tests/run.sh).
+import pgclient.*
+
+@limits(heap = 512 MiB)
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun opts(port: U64): PgOptions = pgOptions(
+  b"127.0.0.1",
+  b"postgres"
+).port(port).plaintext().trust().timeout(20000u64).maxMessage(33554432u64)
+
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun ms(clock: &mut Clock, t0: U64): U64 = (clock.now() - t0) / 1000000u64
+
+// a task of its own: a connection, three statements that take 1 s each; the number of right answers goes into `done`
+suspend fun sleeper(done: &Atomic<U64>, net0: Net, rng0: Rng, clock0: Clock, port: U64) {
+  var net = net0
+  var rng = rng0
+  var clock = clock0
+  var db = pgConnectAsync(net, rng, clock, opts(port), b"")
+  for (i in 0u64 until 3u64) {
+    if (db.oneAsync(
+      net,
+      clock,
+      b"SELECT pg_sleep(1), 7::int8",
+      params()
+    ) && db.int8(1u64) == 7i64) { done.fetchAdd(1u64) }
+  }
+  db.close(net)
+}
+
+// the task that cancels, after 150 ms, the call that runs on the connection of the handle
+suspend fun canceller(h: &PgCancel, net0: Net, clock0: Clock, said: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  clock.sleepMs(150u64)
+  if (h.cancelAsync(net, clock, 3000u64)) { said.store(1u64) }
+}
+
+// the task that notifies, after 150 ms
+suspend fun notifier(net0: Net, rng0: Rng, clock0: Clock, port: U64) {
+  var net = net0
+  var rng = rng0
+  var clock = clock0
+  var db = pgConnectAsync(net, rng, clock, opts(port), b"")
+  clock.sleepMs(150u64)
+  db.notifyAsync(net, clock, "susp_ch", "hello")
+  db.close(net)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var t = T(0u64, 0u64)
+
+  // 1. a call that the server answers in 0.2 s, with a limit of 20 s: it ends then
+  var db = pgConnectAsync(net, rng, clock, opts(port), b"")
+  val t1 = clock.now()
+  val ok1 = db.oneAsync(net, clock, b"SELECT pg_sleep(0.2)::text || 'x'", params())
+  val d1 = ms(clock, t1)
+  t.want(
+    out,
+    "a statement of 0.2 s with a limit of 20 s ends in 0.2 s",
+    ok1 && db.text(0u64) == "x" && d1 >= 150u64 && d1 < 10000u64,
+    "$ok1 $d1 ms"
+  )
+  val ok1b = db.oneAsync(net, clock, b"SELECT 1::int8 + $1", params().int8(41i64))
+  t.want(
+    out,
+    "the next call on the same connection",
+    ok1b && db.int8(0u64) == 42i64,
+    "${db.err().describe()}"
+  )
+  db.close(net)
+
+  // 2. the time limit strikes: Timeout, in about the limit and the grace time, not the 30 s of the statement
+  var dt = pgConnectAsync(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(400u64),
+    b""
+  )
+  val t2 = clock.now()
+  val ok2 = dt.oneAsync(net, clock, b"SELECT pg_sleep(30)", params())
+  val d2 = ms(clock, t2)
+  val e2 = dt.err()
+  t.want(
+    out,
+    "a limit of 400 ms strikes a statement of 30 s",
+    !ok2 && e2.kind == Fail.Timeout && d2 >= 350u64 && d2 < 10000u64,
+    "$ok2 $d2 ms ${e2.kind == Fail.Timeout} ${e2.sqlstate}"
+  )
+  dt.close(net)
+
+  // 3. a cancel by the handle, from a task of its own, with its own Net and Clock
+  var dc = pgConnectAsync(net, rng, clock, opts(port), b"")
+  val said = Atomic<U64>(0u64)
+  val t3 = clock.now()
+  var ok3 = true
+  val h = dc.canceller()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { canceller(h, n1, c1, said) }
+    ok3 = dc.oneAsync(net, clock, b"SELECT pg_sleep(30)", params())
+  }
+  val d3 = ms(clock, t3)
+  val e3 = dc.err()
+  t.want(
+    out,
+    "a cancel by the handle from another task ends the statement",
+    !ok3 && e3.sqlstate == "57014" && said.load() == 1u64 && d3 < 10000u64,
+    "$ok3 ${e3.sqlstate} said ${said.load()} $d3 ms"
+  )
+  dc.close(net)
+
+  // 4. a notification that arrives while notificationAsync() waits, and one that does not
+  var dn = pgConnectAsync(net, rng, clock, opts(port), b"")
+  dn.listenAsync(net, clock, "susp_ch")
+  var got = false
+  var payload = ""
+  val t4 = clock.now()
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    val (g1, h1) = rng.split()
+    net = r1
+    clock = q1
+    rng = h1
+    spawn { notifier(n1, g1, c1, port) }
+    val n = dn.notificationAsync(net, clock, 20000u64)
+    if (n != null) {
+      got = true
+      payload = n.payload.share()
+    }
+  }
+  val d4 = ms(clock, t4)
+  t.want(
+    out,
+    "a notification that is sent while notificationAsync() waits is given at once",
+    got && payload == "hello" && d4 < 10000u64,
+    "$got $payload $d4 ms"
+  )
+  val t5 = clock.now()
+  val n5 = dn.notificationAsync(net, clock, 300u64)
+  val d5 = ms(clock, t5)
+  t.want(
+    out,
+    "notificationAsync(300) with nothing sent ends after 300 ms with no notification and no failure",
+    n5 == null && dn.ok() && d5 >= 250u64 && d5 < 10000u64,
+    "${n5 == null} $d5 ms"
+  )
+  dn.close(net)
+
+  // 5. 16 MiB sent in one parameter: the socket fills, the send waits until it is writable
+  var big = Bytes()
+  for (i in 0u64 until 16777216u64) { big.push(97u8) }
+  val bigs = String.fromUtf8(big) ?: ""
+  var ds = pgConnectAsync(net, rng, clock, opts(port), b"")
+  val t6 = clock.now()
+  val ok6 = ds.oneAsync(net, clock, b"SELECT length($1::text)::int8", params().text(bigs))
+  val d6 = ms(clock, t6)
+  t.want(
+    out,
+    "16 MiB in a parameter are sent and the answer is right",
+    ok6 && ds.int8(0u64) == 16777216i64,
+    "$ok6 $d6 ms ${ds.err().describe()}"
+  )
+  ds.close(net)
+
+  // 6. sixteen tasks with a connection each, three statements of 1 s each (done one after the other the 16 tasks would need 48 s; 10 s are allowed)
+  val done = Atomic<U64>(0u64)
+  val t7 = clock.now()
+  scope {
+    for (i in 0u64 until 16u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      val (g1, h1) = rng.split()
+      net = r1
+      clock = q1
+      rng = h1
+      spawn { sleeper(done, n1, g1, c1, port) }
+    }
+  }
+  val d7 = ms(clock, t7)
+  t.want(
+    out,
+    "16 tasks, a connection each: 48 right answers",
+    done.load() == 48u64 && d7 < 10000u64,
+    "${done.load()} answers $d7 ms"
+  )
+
+  // 7. a connection that is refused: the same failure, in the same words, as the blocking call gives (port 1 on this machine is closed)
+  val closed =
+    pgOptions(b"127.0.0.1", b"postgres").port(1u64).plaintext().trust().connectTimeout(3000u64)
+  var rf = pgConnectAsync(net, rng, clock, closed, b"")
+  var rb = pgConnect(net, rng, clock, closed, b"")
+  val ef = rf.err()
+  val eb = rb.err()
+  t.want(
+    out,
+    "a refused connection: the suspended call and the blocking one give the same failure",
+    ef.kind == Fail.Connect && eb.kind == Fail.Connect && ef.message == eb.message &&
+      has(ef.message, b"cannot connect to 127.0.0.1:1") && !rf.alive(),
+    ef.message.share()
+  )
+
+  // 8. a name with two addresses of which only the second has a server (tests/susp/six.pl, a server on ::1 only): connectTimeout tries both, and so must the suspended call
+  val sixp = num(args.env(b"SIXPORT") ?: b"0")
+  if (sixp == 0u64) {
+    out.println("susp six: NOT TESTED, no ::1 in this container: not an ok")
+  } else {
+    val so =
+      pgOptions(b"localhost", b"postgres").port(sixp).plaintext().trust().connectTimeout(3000u64)
+    var xb = pgConnect(net, rng, clock, so, b"")
+    var xa = pgConnectAsync(net, rng, clock, so, b"")
+    val exb = xb.err()
+    val exa = xa.err()
+    if (!has(exb.message, b"this is the server on ::1")) {
+      out.println("susp six: NOT TESTED, localhost does not reach ::1 in this container (${exb.message.share()}): not an ok")
+    } else {
+      t.want(
+        out,
+        "a name whose first address has no server: the suspended call tries the next one, as the blocking call does",
+        exa.kind == Fail.Connect && exb.kind == Fail.Connect &&
+          has(exa.message, b"this is the server on ::1"),
+        exa.message.share()
+      )
+    }
+  }
+
+  // 9. what a thread that is not held does not do: through a proxy (tests/susp/slow.pl) that stops reading for 2.5 s once and closes the connection of a cancel 1.5 s late. A wait on a poller that comes back
+  // at once is not only a loss of processor time: the wall of the loops counts such turns and ends the call (100,000 of them take about 0.1 s)
+  val slowp = num(args.env(b"SLOWPORT") ?: b"0")
+  if (slowp == 0u64) {
+    out.println("susp slow: NOT TESTED, no proxy: not an ok")
+  } else {
+    var dsl = pgConnectAsync(net, rng, clock, opts(slowp), b"")
+    val ts = clock.now()
+    val oks = dsl.oneAsync(net, clock, b"SELECT length($1::text)::int8", params().text(bigs))
+    val dds = ms(clock, ts)
+    t.want(
+      out,
+      "16 MiB to a server that stops reading for 2.5 s: the send waits and succeeds",
+      oks && dsl.int8(0u64) == 16777216i64 && dds >= 2000u64,
+      "$oks $dds ms ${dsl.err().describe()}"
+    )
+    dsl.close(net)
+    var dcu = pgConnectAsync(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).port(slowp).plaintext().trust().timeout(300u64).cancelGrace(20000u64),
+      b""
+    )
+    val okc = dcu.oneAsync(net, clock, b"SELECT pg_sleep(8)", params())
+    val ecu = dcu.err()
+    t.want(
+      out,
+      "the limit strikes and the connection of the cancel ends 1.5 s late: Timeout, and the connection stays",
+      !okc && ecu.kind == Fail.Timeout && dcu.alive(),
+      "$okc ${ecu.kind == Fail.Timeout} alive ${dcu.alive()} ${ecu.message.share()}"
+    )
+    dcu.close(net)
+  }
+
+  out.println("susp: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

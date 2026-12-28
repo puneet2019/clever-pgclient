@@ -334,3 +334,129 @@ fun Core.nothingRan(&mut this) {
     this.failure = e
   }
 }
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.waitNotificationAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  ms0: U64
+): PgNotification? {
+  val ms = if (ms0 > MS_CAP) { MS_CAP } else { ms0 }
+  this.callStart()
+  this.callOnce = 0u64
+  this.callUnc = false
+  if (this.ser.phase == PH_LOSS) { this.serEndNoIo() }
+  if (!this.serOpen()) {
+    if (this.serOwes()) { return null }
+    this.serOver()
+  }
+  if (this.blocked()) { return null }
+  if (!this.current()) { return null }
+  // a result or a series that is open is touched by NOTHING of this call: not its row, not its buffer, not `affected`, not its failure state: a kept notification is given, else the number that is missing, else Busy, and
+  // the result goes on as if the call had not been made
+  val open = this.inside || this.serOpen()
+  if (!open) {
+    this.failure = noError()
+    this.seen = false
+    this.affected = 0u64
+  }
+  val k = this.takeNot()
+  if (k != null) {
+    if (!open) { this.letGoOfRow() }
+    return k
+  }
+  if (this.nots.lost > 0u64) {
+    val lossE = this.notLoss()
+    this.fail(lossE)
+    return null
+  }
+  if (this.inside) {
+    this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    return null
+  }
+  if (this.serOpen()) {
+    this.fail(failed(
+      Fail.Busy,
+      "a batch, pipeline or script is open: read it with nextResult() or finish()",
+      false
+    ))
+    return null
+  }
+  if (this.beginFailed || (this.aliveNow() && this.txLive())) {
+    this.fail(failed(
+      Fail.State,
+      "in a transaction: the server delivers no notification before its end",
+      false
+    ))
+    return null
+  }
+  if (!this.aliveNow()) {
+    var e = failed(Fail.Closed, "the connection is closed", false)
+    e.sqlstate = this.nots.deadCode.share()
+    this.fail(e)
+    return null
+  }
+  this.letGoOfRow()
+  this.begin(clock)
+  this.trim()
+  var left = ms
+  val t0 = clock.now()
+  for (z in 0u64 until 1000000000u64) {
+    if (!this.idleLook(net)) {
+      this.nothingRan()
+      return null
+    }
+    if (this.notsKept() > 0u64 || ms == 0u64) { break }
+    val now = clock.now()
+    val used = if (now > t0) { (now - t0) / NS_PER_MS } else { 0u64 }
+    if (used >= ms) { break }
+    left = ms - used
+    val w = this.waitForAsync(net, clock, 1u64, left * NS_PER_MS)
+    if (w == WAIT_WALL) {
+      this.land()
+      this.settle(net)
+      return null
+    }
+    if (w == WAIT_LOST) {
+      this.lose(net, Fail.Closed, "waiting for the connection failed")
+      this.nothingRan()
+      return null
+    }
+  }
+  this.takeNot()
+}
+
+suspend fun Core.listenCallAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  verb: &Bytes,
+  channel: &String,
+  listening: Bool
+): Bool {
+  this.cache.noCache = true
+  if (!this.guard()) { return false }
+  val name = channel.utf8
+  if (!channelOk(name)) {
+    this.failWith(
+      Fail.Config,
+      "a channel is 1 to 63 bytes with no zero byte: nothing was sent",
+      false
+    )
+    return false
+  }
+  if (listening && this.poolTx) {
+    this.failWith(
+      Fail.Config,
+      "listen() through a pooler in transaction or statement mode would never be delivered: nothing was sent",
+      false
+    )
+    return false
+  }
+  val sql = listenSql(verb, name)
+  if (!this.flightAsync(net, clock, sql, params())) { return false }
+  this.drainAsync(net, clock)
+  !this.blocked()
+}

@@ -714,7 +714,7 @@ partial fun rowsOf(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, s
   n
 }
 
-partial fun live(
+partial fun live0(
   out: &mut Out,
   t: &mut T,
   net: &mut Net,
@@ -738,6 +738,16 @@ partial fun live(
   adm.exec(net, clock, b"INSERT INTO sb.sp VALUES (2)", params())
   adm.close(net)
 
+}
+
+partial fun live1(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 2: the answer is the same with and without the cache: six statements, four values, three entries at most
   var c = open(net, rng, clock, port, 3u64)
   var u = open(net, rng, clock, port, 0u64)
@@ -785,6 +795,16 @@ partial fun live(
   c.close(net)
   u.close(net)
 
+}
+
+partial fun live2(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 8: DDL changes the shape of the result: the old shape is never used
   var d = open(net, rng, clock, port, 4u64)
   for (i in 0u64 until 3u64) { d.one(net, clock, b"SELECT * FROM t3", params()) }
@@ -810,6 +830,16 @@ partial fun live(
   )
   adm2.close(net)
 
+}
+
+partial fun live3(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 4: an INSERT is never doubled
   var di = open(net, rng, clock, port, 4u64)
   for (i in 0u64 until 3u64) { di.exec(
@@ -831,6 +861,16 @@ partial fun live(
   )
   adm3.close(net)
 
+}
+
+partial fun live4(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 4: DEALLOCATE by name: 26000 at Bind, repeated; DISCARD ALL and DEALLOCATE ALL empty the cache
   var dd = open(net, rng, clock, port, 4u64)
   for (i in 0u64 until 3u64) { dd.exec(net, clock, b"SELECT 11", params()) }
@@ -903,6 +943,16 @@ partial fun live(
   )
   sp.close(net)
 
+}
+
+partial fun live5(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 3: a transaction that is rolled back, a savepoint: the entry stays, client and server agree
   var tr = open(net, rng, clock, port, 4u64)
   tr.begin()
@@ -926,6 +976,16 @@ partial fun live(
   )
   tr.close(net)
 
+}
+
+partial fun live6(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 3: an error in Parse makes no entry
   var pe = open(net, rng, clock, port, 4u64)
   for (i in 0u64 until 3u64) { pe.exec(net, clock, b"SELEC 1", params()) }
@@ -940,6 +1000,16 @@ partial fun live(
   )
   pe.close(net)
 
+}
+
+partial fun live7(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 5: the key
   var k = open(net, rng, clock, port, 8u64)
   for (i in 0u64 until 3u64) {
@@ -985,6 +1055,16 @@ partial fun live(
   )
   k.close(net)
 
+}
+
+partial fun live8(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 5: a forced hash collision
   var col = pgConnect(net, rng, clock, opts(port, 4u64).cacheHashMask(0u64), b"")
   var ok5 = true
@@ -1001,6 +1081,16 @@ partial fun live(
   )
   col.close(net)
 
+}
+
+partial fun live9(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 6: limits
   var lim = open(net, rng, clock, port, 4096u64)
   var pad = Bytes()
@@ -1048,6 +1138,16 @@ partial fun live(
   )
   un.close(net)
 
+}
+
+partial fun live10(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 4: a statement used only inside transactions: 0A000 at Bind forgets the entry although no repeat is allowed there; the next transaction prepares again
   var dt = open(net, rng, clock, port, 4u64)
   var okt = true
@@ -1074,6 +1174,16 @@ partial fun live(
   )
   dt.close(net)
 
+}
+
+partial fun live11(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 12: prepare() never sends an Execute: an INSERT prepared as an entry, with no room, after uncached(): no row
   var pq = open(net, rng, clock, port, 4u64)
   pq.exec(net, clock, b"INSERT INTO tp VALUES ($1)", params().int8(1i64))
@@ -1105,6 +1215,16 @@ partial fun live(
   pf.close(net)
   pu.close(net)
 
+}
+
+partial fun live12(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 12: prepare() after begin(): the transaction is open at the server, and rolled back, the entry stays
   var pb = open(net, rng, clock, port, 4u64)
   pb.begin()
@@ -1118,6 +1238,16 @@ partial fun live(
     say(pb.err())
   )
   pb.close(net)
+}
+
+partial fun live13(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 13: the pin belongs to the key: after DISCARD ALL the next use of a prepared statement enters at once, pinned, and churn keeps it
   var pm = open(net, rng, clock, port, 2u64)
   val pk = pm.prepare(net, clock, b"SELECT 70 + $1::int8", params().int8(0i64))
@@ -1152,6 +1282,16 @@ partial fun live(
   )
   pm.close(net)
 
+}
+
+partial fun live14(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 14: transaction control is never an entry: the server loses statements (DEALLOCATE ALL inside a DO) and every transaction still commits
   var tc = open(net, rng, clock, port, 4u64)
   var okc = true
@@ -1175,6 +1315,16 @@ partial fun live(
   )
   tc.close(net)
 
+}
+
+partial fun live15(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 15: more than three Closes owed: the server ends up holding what the client holds (nothing), none forgotten
   var cq = open(net, rng, clock, port, 8u64)
   var okq = true
@@ -1199,6 +1349,16 @@ partial fun live(
   )
   cq.close(net)
 
+}
+
+partial fun live16(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 16: a prepare() that fails (a float for a text parameter) leaves no pin and no mark, and fails again the same way; the one place is free
   var pr16 = open(net, rng, clock, port, 1u64)
   val u1 = pr16.prepare(net, clock, b"SELECT $1::text", params().float8(1.5f64))
@@ -1214,6 +1374,16 @@ partial fun live(
   )
   pr16.close(net)
 
+}
+
+partial fun live17(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 17: after a 0A000 the Parses carry a comment: a syntax error at the end of the text is at the place the uncached statement reports (characters, not bytes)
   ddlSetup(net, rng, clock, port)
   var ph = open(net, rng, clock, port, 4u64)
@@ -1237,6 +1407,16 @@ partial fun live(
   )
   ph.close(net)
 
+}
+
+partial fun live18(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 18: a parameter of open type is fixed when the statement is parsed: when the column's type changes while the statement is cached, a later INSERT
   // stores a changed value and no error comes (psql's PREPARE does the same). The remedies: name the type in the SQL; DISCARD ALL or a new connection.
   var sa = open(net, rng, clock, port, 0u64)
@@ -1287,6 +1467,16 @@ partial fun live(
   cn.close(net)
   sa.close(net)
 
+}
+
+partial fun live19(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 19: the same with a timestamp that becomes timestamptz: the zone is read in the old type and the time is stored five hours wrong
   var ta = open(net, rng, clock, port, 0u64)
   ta.exec(net, clock, b"SET TIME ZONE 'UTC'", params())
@@ -1342,6 +1532,16 @@ partial fun live(
   tc2.close(net)
   ta.close(net)
 
+}
+
+partial fun live20(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 20: a marked key enters a full cache (size 1): prepare, DISCARD ALL, queryPrepared, then other statements twice each: it is still an entry
   var m20 = open(net, rng, clock, port, 1u64)
   val a20 = m20.prepare(net, clock, b"SELECT 501", params())
@@ -1372,6 +1572,16 @@ partial fun live(
   )
   m20.close(net)
 
+}
+
+partial fun live21(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 21: the bytes of marks are given back: a 16 KB text, 90 times DISCARD ALL and queryPrepared, then one more prepare() still works
   var big21 = Bytes()
   big21.append(b"SELECT 1 /* ")
@@ -1396,6 +1606,16 @@ partial fun live(
   )
   m21.close(net)
 
+}
+
+partial fun live22(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 22: prepare() of an entry pins it: size 2, A used twice, prepare(A), three others twice each: A is still there
   var m22 = open(net, rng, clock, port, 2u64)
   var ok22 = m22.exec(net, clock, b"SELECT 601", params())
@@ -1423,6 +1643,16 @@ partial fun live(
   )
   m22.close(net)
 
+}
+
+partial fun live23(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 23: an entry without parameter types and a float parameter: the first Bind fails for another parameter (22P02), then the same statement with the float: Untyped, no trap
   var m23 = open(net, rng, clock, port, 4u64)
   val s23 = b"SELECT $1::text, $2::int4"
@@ -1440,6 +1670,16 @@ partial fun live(
   )
   m23.close(net)
 
+}
+
+partial fun live24(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 24: an open parameter compared with such a column (WHERE t = $1) is read in the old type too: after timestamp becomes timestamptz a row is found with the
   // cache off and not with it on
   var wa = open(net, rng, clock, port, 0u64)
@@ -1482,6 +1722,16 @@ partial fun live(
   woff.close(net)
   wa.close(net)
 
+}
+
+partial fun live25(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 25: a prepare() that fails takes away only the pin it made itself: an earlier Prepared of the same key stays pinned (size 1: its mark keeps the room)
   var m25 = open(net, rng, clock, port, 1u64)
   val s25 = b"SELECT $1::text"
@@ -1500,6 +1750,16 @@ partial fun live(
   )
   m25.close(net)
 
+}
+
+partial fun live26(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
   // 12: prepare, queryPrepared, closePrepared
   var pp = open(net, rng, clock, port, 2u64)
   val ps = pp.prepare(net, clock, b"SELECT $1::int8 + 40", params().int8(0i64))
@@ -1539,6 +1799,43 @@ partial fun live(
     "held $hp1"
   )
   pp.close(net)
+}
+
+partial fun live(
+  out: &mut Out,
+  t: &mut T,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64
+) {
+  live0(out, t, net, rng, clock, port)
+  live1(out, t, net, rng, clock, port)
+  live2(out, t, net, rng, clock, port)
+  live3(out, t, net, rng, clock, port)
+  live4(out, t, net, rng, clock, port)
+  live5(out, t, net, rng, clock, port)
+  live6(out, t, net, rng, clock, port)
+  live7(out, t, net, rng, clock, port)
+  live8(out, t, net, rng, clock, port)
+  live9(out, t, net, rng, clock, port)
+  live10(out, t, net, rng, clock, port)
+  live11(out, t, net, rng, clock, port)
+  live12(out, t, net, rng, clock, port)
+  live13(out, t, net, rng, clock, port)
+  live14(out, t, net, rng, clock, port)
+  live15(out, t, net, rng, clock, port)
+  live16(out, t, net, rng, clock, port)
+  live17(out, t, net, rng, clock, port)
+  live18(out, t, net, rng, clock, port)
+  live19(out, t, net, rng, clock, port)
+  live20(out, t, net, rng, clock, port)
+  live21(out, t, net, rng, clock, port)
+  live22(out, t, net, rng, clock, port)
+  live23(out, t, net, rng, clock, port)
+  live24(out, t, net, rng, clock, port)
+  live25(out, t, net, rng, clock, port)
+  live26(out, t, net, rng, clock, port)
 }
 
 // 6: memory over 100,000 different statements on a heap of 8 MiB

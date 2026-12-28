@@ -11,8 +11,8 @@ perl "$dir/seriesdc/px.pl" 6394 "$PGPORT" > /dev/null 2>&1 &
 c=$!
 "$dir/waitport.sh" 6394 $c || exit 1
 tmo 50 "$bin" 6394 > "$out/seriesbf.log" 2>&1 < /dev/null || bad=1
-echo "   $(grep -a '^bf:' "$out/seriesbf.log" | sed 's/^bf:/seriesbf:/' | cut -c1-200)"
-grep -a '^WRONG' "$out/seriesbf.log" | head -6 | cut -c1-300 | sed 's/^/   /'
+echo "   $(grep -a '^bf:' "$out/seriesbf.log" | sed 's/^bf:/seriesbf:/')"
+grep -a '^WRONG' "$out/seriesbf.log" | sed 's/^/   /'
 grep -aq '^bf: 12 cases, 0 wrong' "$out/seriesbf.log" || bad=1
 "$dir/gone.sh" "$c" || { echo "   WRONG: the proxy is still there"; bad=1; }
 [[ $bad == 0 ]] || exit 1

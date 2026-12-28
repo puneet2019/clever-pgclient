@@ -9,6 +9,6 @@ out=$(dirname "$bin")
 tmo 120 "$bin" > "$out/seriesend.log" 2>&1 < /dev/null
 s=$?
 tail -1 "$out/seriesend.log" | sed 's/^/   /'
-grep -a '^WRONG\|^setup' "$out/seriesend.log" | head -8 | cut -c1-360
+grep -a '^WRONG\|^setup' "$out/seriesend.log"
 echo "   seriesend: exit $s"
 exit $s

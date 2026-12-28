@@ -54,7 +54,7 @@ partial fun main(io: Io): U8 {
     net,
     rng,
     clock,
-    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(9000u64),
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(20000u64),
     b""
   )
   ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS hg (k int8 PRIMARY KEY)", params())
@@ -76,7 +76,7 @@ partial fun main(io: Io): U8 {
             val o = pgOptions(
               b"127.0.0.1",
               b"postgres"
-            ).port(if (via > 0u64) { via } else { port }).plaintext().trust().timeout(10000u64).set(
+            ).port(if (via > 0u64) { via } else { port }).plaintext().trust().timeout(20000u64).set(
               b"application_name",
               if (via > 0u64) { b"p0" } else { b"hg" }
             )
@@ -121,7 +121,7 @@ partial fun main(io: Io): U8 {
             val good = db.one(net, clock, b"SELECT 42", params())
             val ms = (clock.now() - t0) / 1000000u64
             if (ms > slowest) { slowest = ms }
-            if (!good || ms > 6000u64) {
+            if (!good || ms > 10000u64) {
               wrong = wrong + 1u64
               if (bad + wrong <= 12u64) { out.println("WRONG size ${sizes[si]} kind $kind position $pos way $way: $ms ms, $note, ${e.describe()}; next call $good, alive ${db.alive()}") }
               // a hang turns the suite red by its own bound, soon: a case over 6 s is wrong (the limit of the connection is 10 s; 20 MB took 2.4 s on a busy machine), and the third wrong case ends the run

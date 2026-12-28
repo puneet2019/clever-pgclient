@@ -27,6 +27,6 @@ s2=$?
 tmo 60 "$bin" kill > "$out/seriescut.kill.log" 2>&1
 s3=$?
 (cat "$out"/seriescut.cut.log; sed 's/^seriescut cut/seriescut smallcut/' "$out"/seriescut.cutsmall.log; cat "$out"/seriescut.slow.log "$out"/seriescut.kill.log) | grep -a '^seriescut' | sed 's/^/   /'
-grep -a '^SHORT\|^SILENT\|^FIN\|^no login' "$out"/seriescut.*.log | head -6 | cut -c1-300
+grep -a '^SHORT\|^SILENT\|^FIN\|^no login' "$out"/seriescut.*.log
 echo "   seriescut: exits $s1 $s4 $s2 $s3"
 [[ $bad == 0 && $s1 == 0 && $s4 == 0 && $s2 == 0 && $s3 == 0 ]] || exit 1

@@ -299,39 +299,33 @@ partial fun floats(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock
 // The time limit counts the waiting of every query, and each query has the whole of it
 partial fun clockwork(out: &mut Out, t: &mut T, net: &mut Net, rng: &mut Rng, clock: &mut Clock,
   port: U64) {
-  // Eight queries of 150 ms under a limit of 600 ms: 1,200 ms in all, none over the limit
-  var db = pgConnect(net, rng, clock, opts(port, 600u64), b"")
+  // Ten queries of 0.7 s under a limit of 5 s: 7 s in all, none near the limit (a limit that counted over the calls would strike at the eighth; a call that is late by 4 s is a slow machine)
+  var db = pgConnect(net, rng, clock, opts(port, 5000u64), b"")
   var done = 0u64
-  for (i in 0u64 until 8u64) {
-    if (db.exec(net, clock, b"SELECT pg_sleep(0.15)", params())) { done = done + 1u64 }
+  for (i in 0u64 until 10u64) {
+    if (db.exec(net, clock, b"SELECT pg_sleep(0.7)", params())) { done = done + 1u64 }
   }
   val e7 = db.err()
   t.want(
     out,
-    "eight queries of 150 ms under a limit of 600 ms each: the time of one is not the time of the next",
-    done == 8u64 && e7.kind == Fail.None,
-    "$done of 8, ${e7.describe()}"
+    "ten queries of 0.7 s under a limit of 5 s each: the time of one is not the time of the next",
+    done == 10u64 && e7.kind == Fail.None,
+    "$done of 10, ${e7.describe()}"
   )
   db.close(net)
-  // A query of 900 ms under a limit of 500 ms: cut at about 500 ms, whatever the waiting before
+  // A query of 30 s under a limit of 500 ms: cut at about 500 ms, whatever the waiting before (the limit that did not count the first wait would let it run its 30 s)
   var d5 = pgConnect(net, rng, clock, opts(port, 500u64), b"")
   val t0 = clock.now()
-  val ok5 = d5.exec(net, clock, b"SELECT pg_sleep(0.9)", params())
+  val ok5 = d5.exec(net, clock, b"SELECT pg_sleep(30)", params())
   val ms = (clock.now() - t0) / 1000000u64
   val e5 = d5.err()
   t.want(
     out,
-    "the first wait of a call counts: 900 ms under a limit of 500 ms is a Timeout, cut before the 900 ms of the query",
-    !ok5 && e5.kind == Fail.Timeout && ms >= 400u64 && ms < 1500u64,
+    "the first wait of a call counts: 30 s under a limit of 500 ms is a Timeout, cut long before the query ends",
+    !ok5 && e5.kind == Fail.Timeout && ms >= 400u64 && ms < 10000u64,
     "$ms ms ${e5.describe()}"
   )
   d5.close(net)
-  // the server notices the closed socket when its sleep ends: let it say so before live.sh counts the
-  // sessions that ended without Terminate
-  var evs: Array<U8, 16> = [0; 16]
-  val p = net.poller()
-  net.wait(p, evs, 1500u64)
-  net.close(p)
 }
 
 partial fun main(io: Io): U8 {

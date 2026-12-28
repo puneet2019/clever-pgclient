@@ -1,0 +1,9 @@
+package queries_private
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  var q = queries()
+  val a = q.a
+  0u8
+}

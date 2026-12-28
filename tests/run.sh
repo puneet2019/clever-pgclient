@@ -48,9 +48,14 @@
 #   typestime    date, timestamp, timestamptz and DateTime both ways: the server as the oracle for the numbers, four TimeZone and DateStyle settings, every day of a window (--full: of the whole range)
 #   typeslearn   learnTypes(): the catalogue read once; text() and the list getters for an enum, citext, a domain over text; a list refused for a learned scalar place; the failure texts by what a type is over
 #   typesti      time and interval as values (PgTime, PgInterval): the server as the oracle both ways in a New York session and each IntervalStyle, the places, the edges, the infinities, a scripted server
+#   susp         the suspended calls of one connection, built by default and with --via-c: a call ends when the server answers (not at its time limit), a limit strikes, a cancel by the handle of
+#                another task (and its last receive, ordered by events, on one thread: tests/hold), a notification, 16 MiB sent, 16 tasks with a connection each
+#   twins        the suspended twins of the waiting calls are what tools/twins.pl derives (derived again, formatted, equal to src/), and the tool stops at an unknown receiver, a blocking
+#                primitive, a missing hand-written twin and a twin that would reach a call that has none
 #   scrub        what a login leaves in memory (Linux, /proc): the keys of the SCRAM exchange and the password forms in the dead stack and in the other writable memory, default and release
 #                build, and the plant (--release --no-zeroize-secrets) that must show them; refused where /proc cannot be read
 #   typesnum     numeric as a value (PgNumeric): the server as the oracle both ways, units() and pgNumeric(), every malformed form against the scripted server
+#   a-NAME       the suite NAME with its test programs made suspended (ASYNC=1, tools/twins.pl --program): the lanes ASYNC_LANES, run after the others by --full and alone by --async
 #   Every suite that counts cases fails when it saw fewer lines of the expected form than it should (`need`).
 #   model        random calls against a model of the state table and of the data, 4 seeds;
 #                `ok()` looks at nothing, a misfit after a seen failure is a new failure
@@ -87,6 +92,7 @@ cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 C=tools/clever.sh
 OUT=out/test
+[[ ${ASYNC:-0} == 1 ]] && OUT=out/async
 mkdir -p "$OUT"
 # a generated *.proofs.json in src/ makes `clever test` skip the laws it lists: it must not be there
 if ls src/*.proofs.json > /dev/null 2>&1; then echo "FAIL: src/ holds a generated proofs file ($(ls src/*.proofs.json | tr '\n' ' ')): remove it"; exit 1; fi
@@ -102,7 +108,7 @@ keeplogs() {
 showred() {
   head -"$2" "$1"
   echo "   (every line with WRONG or FAIL:)"
-  grep -aE 'WRONG|FAIL' "$1" | head -60 || true
+  grep -aE 'WRONG|FAIL' "$1" || true
 }
 fail() { echo "FAIL: $*"; keeplogs; exit 1; }
 # need FILE REGEX MIN WHAT: a suite that ran fewer cases than it should is red (a count that decides something comes from lines that were really there)
@@ -112,20 +118,25 @@ lap() { echo "   [${SECONDS}s since the start]"; }
 full=0
 suites=()
 lanes=()
+asynconly=0
+# the suites that run through the suspended twins as well (ASYNC=1: tools/twins.pl --program makes their programs suspended): in --full, and alone with --async. A suite a-NAME is NAME in that form.
+ASYNC_LANES=("a-live a-tx a-cache a-cancel a-canceller a-faults a-listen" "a-notices a-getters a-nullpar a-kill a-rows a-bytes a-cancelkill a-cachekill" "a-typesuuid a-typestime a-typesnum a-typesti a-typespar a-typesarr a-typeslearn a-cancelkey a-cancelrace a-notsleak" "a-pooler a-model a-cancelmodel a-many a-cachetx")
 while [[ $# -gt 0 ]]; do
   case $1 in
     --full) full=1 ;;
+    --async) asynconly=1 ;;
     --suite) shift; suites+=("${1:?a suite name}") ;;
     --lane) shift; lanes+=("${1:?suite names}") ;;
-    *) fail "usage: tests/run.sh [--full] [--suite NAME]... [--lane \"NAME NAME..\"]..." ;;
+    *) fail "usage: tests/run.sh [--full] [--async] [--suite NAME]... [--lane \"NAME NAME..\"]..." ;;
   esac
   shift
 done
 default=0
+[[ $asynconly == 1 ]] && lanes=("${ASYNC_LANES[@]}")
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -138,6 +149,15 @@ build() { # DIR [--release]: a test program of tests/DIR, built into out/test/DI
   local d=$1 o=${BOUT:-$OUT}
   shift
   mkdir -p "$o"
+  if [[ ${ASYNC:-0} == 1 ]]; then
+    # the same program with every waiting call of the client made suspended (tools/twins.pl --program): the suite then runs the program of the same name
+    local a="$o/async/$d"
+    mkdir -p "$a"
+    perl tools/twins.pl --program "tests/$d/main.clvr" "$a/main.clvr" src/*.clvr > "$a/twins.log" 2>&1 || { cat "$a/twins.log"; fail "tools/twins.pl --program tests/$d"; }
+    sed "s#path = \"../..\"#path = \"$PWD\"#" "tests/$d/clever.toml" > "$a/clever.toml"
+    (cd "$a" && "$OLDPWD/$C" build --no-lock "$@" -o "$OLDPWD/$o/$d") > "$o/$d.build.log" 2>&1 || { cat "$o/$d.build.log"; fail "clever build tests/$d, suspended"; }
+    return 0
+  fi
   (cd "tests/$d" && "../../$C" build --no-lock "$@" -o "../../$o/$d") > "$o/$d.build.log" 2>&1 \
     || { cat "$o/$d.build.log"; fail "clever build tests/$d"; }
 }
@@ -324,6 +344,25 @@ suite_typesnum() {
   need "$OUT/typesnum.log" '^   typesnum: [0-9]+ checks, 0 wrong' 2 "typesnum (the scripted server)"
 }
 
+suite_susp() {
+  step "susp: the suspended calls of one connection against PostgreSQL 17, built by default and through C: a call ends when the server answers, a limit strikes, a cancel from another task, a notification, 16 MiB sent, 16 tasks"
+  build susp
+  BOUT="$OUT/viac" build susp --via-c
+  build hold
+  PGPORT=5563 tests/pg.sh tests/susp.sh "$OUT/susp/susp" "$OUT/viac/susp/susp" "$OUT/hold/hold" > "$OUT/susp.log" 2>&1 || { showred "$OUT/susp.log" 40; fail "tests/susp"; }
+  grep "susp" "$OUT/susp.log"
+  need "$OUT/susp.log" '^   susp \((default|via-c)\): susp: [0-9]+ checks, 0 wrong' 2 "susp (by default and through C)"
+  need "$OUT/susp.log" "^   susp \\(hold\\): hold: [0-9]+ checks, 0 wrong" 1 "susp (the last receive of a cancel, one thread)"
+}
+
+suite_twins() {
+  step "twins: the suspended calls are what tools/twins.pl derives from the blocking ones, and the tool stops at what it does not know"
+  tests/twins.sh > "$OUT/twins.log" 2>&1 || { showred "$OUT/twins.log" 40; fail "tests/twins"; }
+  grep "twins" "$OUT/twins.log"
+  need "$OUT/twins.log" '^   twins: [0-9]+ functions in [0-9]+ files, derived again' 1 "twins (derived again, byte for byte)"
+  need "$OUT/twins.log" '^   twins control (changed|receiver|blocking|missing|notwin|helper|othername|notcore|instring|indented|public|digest|capname|innerbrace|handcall|handwait)' 16 "twins (the sixteen controls)"
+}
+
 suite_scrub() {
   step "scrub: what a login leaves in memory: the keys of the SCRAM exchange and the password forms, in the dead stack and in the other writable memory, in the default and the release build; the plant (--release --no-zeroize-secrets) must show them"
   PGPORT=5562 SCRUB_OUT="$OUT/scrub" tests/pg.sh tests/scrub.sh > "$OUT/scrub.log" 2>&1 || { showred "$OUT/scrub.log" 40; fail "tests/scrub"; }
@@ -443,7 +482,7 @@ suite_serieswk() {
   : > "$OUT/serieswk.sh.log"
   for m in "${modes[@]}"; do cat "$OUT/serieswk.sh.$m.log" >> "$OUT/serieswk.sh.log"; done
   grep -a "^   serieswk" "$OUT/serieswk.sh.log" | grep -v "^   serieswk mode [0-9a-z]: $" || true
-  grep -a "STOPPED\|NO SUMMARY\|WRONG" "$OUT/serieswk.sh.log" | head -10 || true
+  grep -a "STOPPED\|NO SUMMARY\|WRONG" "$OUT/serieswk.sh.log" || true
   for m in "${modes[@]}"; do grep -aq "^   serieswk: " "$OUT/serieswk.sh.$m.log" || { showred "$OUT/serieswk.sh.$m.log" 30; bad=1; }; done
   [[ $bad == 0 ]] || fail "tests/serieswk"
   if grep -aq "NO SUMMARY\|STOPPED" "$OUT/serieswk.sh.log"; then fail "tests/serieswk: a run was stopped"; fi
@@ -773,6 +812,17 @@ suite_cancelgap() {
   need "$OUT/cancelgap.sh.log" '^   cancelrace \(gap, in a transaction: 0\): 4 of 4 clients ok, .* B hit by a request that was not for it 0 times' 1 "cancelgap"
 }
 
+suite_sendgap() {
+  step "sendgap: a delay planted between the send and the first look: from the moment bytes of a call leave, the clock runs (a single statement, a series, lateA and lateB, in both forms); without the repair every check is red"
+  PGPORT=5520 tests/pg.sh tests/sendgap.sh > "$OUT/sendgap.sh.log" 2>&1 || { showred "$OUT/sendgap.sh.log" 40; fail "tests/sendgap"; }
+  grep "^   \[" "$OUT/sendgap.sh.log"
+  need "$OUT/sendgap.sh.log" '^   \[(sync|suspended)\] sendgap (flight|series): .*: ok$' 4 "sendgap (the spent time)"
+  need "$OUT/sendgap.sh.log" '^   sendgap \[(sync|suspended)\] late[AB]: the server saw 5 queries$' 4 "sendgap (lateA and lateB)"
+  PGPORT=5521 tests/pg.sh tests/sendgap.sh nofix > "$OUT/sendgap.nofix.log" 2>&1 || { showred "$OUT/sendgap.nofix.log" 40; fail "tests/sendgap nofix: the checks must be red without the repair"; }
+  grep "^   sendgap nofix" "$OUT/sendgap.nofix.log"
+  need "$OUT/sendgap.nofix.log" '^   sendgap nofix: [6-8] checks are red' 1 "sendgap nofix (red without the repair)"
+}
+
 suite_seriesmem() {
   step "seriesmem: 100,000 statements in one batch on a heap of 8 MiB"
   build seriesmem
@@ -925,7 +975,7 @@ suite_seriesrev2() {
   step "seriesrev2: programs of the series suites (a result cut in its rows, places and effects of cuts, single cases, unread rows, the cache in a mix), and seriesrq, seriescache and seriesend"
   build seriescut & build seriesplace & build seriesn3 & build seriesfr & build seriesmx & wait
   PGPORT=5451 tests/pg.sh tests/seriescut.sh "$OUT/seriescut/seriescut" > "$OUT/seriescut.log" 2>&1 || { showred "$OUT/seriescut.log" 60; fail "tests/seriescut"; }
-  grep "^   seriescut" "$OUT/seriescut.log" | cut -c1-200
+  grep "^   seriescut" "$OUT/seriescut.log" 
   PGPORT=5452 tests/pg.sh tests/seriesplace.sh "$OUT/seriesplace/seriesplace" > "$OUT/seriesplace.log" 2>&1 || { showred "$OUT/seriesplace.log" 60; fail "tests/seriesplace"; }
   grep "^   seriesplace" "$OUT/seriesplace.log"
   PGPORT=5453 tests/pg.sh tests/seriesn3.sh "$OUT/seriesn3/seriesn3" > "$OUT/seriesn3.log" 2>&1 || { showred "$OUT/seriesn3.log" 60; fail "tests/seriesn3"; }
@@ -1029,7 +1079,7 @@ suite_faults() {
   build fake & build faults & wait
   [[ -x $OUT/fake/fake && -x $OUT/faults/faults ]] || fail "the fault programs did not build"
   tests/faults.sh "$OUT/fake/fake" "$OUT/faults/faults" > "$OUT/faults.log" 2>&1 \
-    || { grep -v '^ok ' "$OUT/faults.log" | head -60; fail "the faults suite"; }
+    || { grep -v '^ok ' "$OUT/faults.log"; fail "the faults suite"; }
   grep -E '^(ok|==)' "$OUT/faults.log" | grep -c '^== .*: ok' | sed 's/^/   modes ok: /'
   grep -E '^checks|^[0-9]+ checks' "$OUT/faults.log" | awk '{ n += $1 } END { print "   " n " checks" }'
 }
@@ -1038,7 +1088,7 @@ suite_model() {
   step "model: random calls against a model of the state table and the data"
   build model
   PGPORT=5435 tests/pg.sh bash -c "source tests/limit.sh; for s in 1 2 3 4; do tmo 130 \"$OUT/model/model\" \$s 8000 || exit 1; done" > "$OUT/model.log" 2>&1 \
-    || { grep -v "^seed" "$OUT/model.log" | head -20; fail "tests/model"; }
+    || { grep -v "^seed" "$OUT/model.log"; fail "tests/model"; }
   echo "   $(grep -c '^seed' "$OUT/model.log") seeds, $(sed -n 's/^seed [0-9]*: \([0-9]*\) rows checked.*/\1/p' "$OUT/model.log" | awk '{ s += $1 } END { print s }') rows compared, 0 wrong"
 }
 
@@ -1065,7 +1115,8 @@ suite_bench() {
 
 run_suite() {
   case $1 in
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    a-*) ( export ASYNC=1; OUT=out/async; full=0; mkdir -p "$OUT"; run_suite "${1#a-}" ) ;;
+    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }
@@ -1073,6 +1124,8 @@ run_suite() {
 # Lanes side by side. Each lane is a subshell with its output in a file of its own and its exit code kept: a lane that
 # fails turns the run red, and its log is shown. Nothing a lane prints is lost or mixed with another's.
 reds=""
+LP=""
+run_lanes() {
 if [[ ${#lanes[@]} -gt 0 ]]; then
   pids=()
   i=0
@@ -1080,7 +1133,7 @@ if [[ ${#lanes[@]} -gt 0 ]]; then
     i=$((i + 1))
     # a red suite does not end its lane: the suites behind it run, and the lane ends red with the list of the red ones (each keeps its logs). The suite runs in the background and is waited for: in `( .. ) || ..` bash
     # ignores `set -e` in all of it, and a suite that fails without a word of its own would be green
-    ( reds=""; for s in $l; do ( run_suite "$s" ) & wait $! || reds="$reds $s"; done; if [[ -n $reds ]]; then echo "RED SUITES IN THE LANE:$reds"; exit 1; fi ) > "$OUT/lane.$i.log" 2>&1 &
+    ( reds=""; for s in $l; do ( run_suite "$s" ) & wait $! || reds="$reds $s"; done; if [[ -n $reds ]]; then echo "RED SUITES IN THE LANE:$reds"; exit 1; fi ) > "$OUT/lane.$LP$i.log" 2>&1 &
     pids+=($!)
   done
   red=0
@@ -1090,12 +1143,15 @@ if [[ ${#lanes[@]} -gt 0 ]]; then
     st=0
     wait "$p" || st=$?
     echo "== lane $i (${lanes[$((i - 1))]}): exit $st"
-    cat "$OUT/lane.$i.log"
+    cat "$OUT/lane.$LP$i.log"
     [[ $st == 0 ]] || red=1
   done
-  [[ $red == 0 ]] || reds=$(grep -h "^RED SUITES IN THE LANE" "$OUT"/lane.*.log | sed 's/^[^:]*://' | tr '\n' ' ' || true)
+  [[ $red == 0 ]] || reds="$reds $(grep -h "^RED SUITES IN THE LANE" "$OUT"/lane.$LP*.log | sed 's/^[^:]*://' | tr '\n' ' ' || true)"
   [[ $red == 0 || -n $reds ]] || reds="(a lane that ended without a list)"
 fi
+}
+run_lanes
 for s in "${suites[@]}"; do ( run_suite "$s" ) & wait $! || reds="$reds $s"; done
+if [[ $default == 1 && $full == 1 ]]; then lanes=("${ASYNC_LANES[@]}"); LP=a; run_lanes; fi
 [[ -z $reds ]] || fail "red suites:$reds"
 echo "== ok"

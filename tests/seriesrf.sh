@@ -8,7 +8,7 @@ out=$(dirname "$bin")
 bad=0
 tmo 60 "$bin" > "$out/seriesrf.log" 2>&1 < /dev/null || bad=1
 echo "   seriesrf: $(grep -ac '^ok ' "$out/seriesrf.log") cases ok, $(grep -ac '^EMPTY ' "$out/seriesrf.log") EMPTY"
-grep -a '^EMPTY' "$out/seriesrf.log" | head -5 | cut -c1-400 | sed 's/^/   /'
+grep -a '^EMPTY' "$out/seriesrf.log" | sed 's/^/   /'
 [[ $(grep -ac '^ok \|^EMPTY ' "$out/seriesrf.log") == 27 ]] || bad=1
 grep -aq '^EMPTY ' "$out/seriesrf.log" && bad=1
 [[ $bad == 0 ]] || exit 1

@@ -269,3 +269,109 @@ fun Core.txFinish0(
   this.txRollback(net, clock)
   false
 }
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.txCommitAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  // the BEGIN of begin() failed: commit() is false, as for a failed transaction, and leads out
+  val bf = this.beginFailed
+  this.beginFailed = false
+  if (!this.guard()) {
+    this.beginFailed = bf
+    return false
+  }
+  if (bf) {
+    this.fail(failed(
+      Fail.Aborted,
+      "the BEGIN of begin() had failed: the block was not opened, nothing was committed",
+      false
+    ))
+    return false
+  }
+  if (this.begun) {
+    this.begun = false
+    this.ended = this.ended + 1u64
+    return true
+  }
+  if (!this.txLive()) {
+    this.fail(failed(Fail.State, "commit(): no transaction is open", false))
+    return false
+  }
+  this.isCommit = true
+  val sent = this.flightAsync(net, clock, b"COMMIT", params())
+  if (sent) { this.drainAsync(net, clock) }
+  this.isCommit = false
+  // the tag COMMIT belongs to this COMMIT only
+  val seenTag = this.committed
+  this.committed = false
+  val took = sent && !this.blocked() && seenTag && this.h != 0u64 && !this.txLive()
+  if (sent && !this.blocked() && !took) {
+    this.fail(failed(Fail.Protocol, "the server did not answer COMMIT with COMMIT", true))
+  }
+  took
+}
+
+suspend fun Core.txRollbackAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val had = this.blocked()
+  val r = this.txRollback1Async(net, clock)
+  // a failure of the ROLLBACK itself (the flight was lost) next to a series whose claim holds and that kept something: it must not say that nothing ran. The claim of a series ends with the next call that starts something
+  // (an old series that worked says nothing about a later ROLLBACK).
+  if (!had && this.failure.kind != Fail.None && !this.failure.mayHaveRun && this.ser.claim && this.kept != this.ser.kept0) {
+    var f = this.failure.share()
+    f.mayHaveRun = true
+    this.failure = f
+  }
+  r
+}
+
+suspend fun Core.txRollback1Async(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.serEndAsync(net, clock)
+  this.beginFailed = false
+  if (!this.aliveNow()) {
+    // lost or closed: false, and never with an empty err(); what the series still owes comes first
+    this.serOwes()
+    if (!this.blocked()) {
+      this.fail(failed(
+        Fail.Closed,
+        "the connection is closed",
+        this.ser.claim && this.kept != this.ser.kept0
+      ))
+    }
+    return false
+  }
+  this.begin(clock)
+  if (this.inside) { this.drainAsync(net, clock) }
+  val unseen = this.blocked()
+  if (this.begun || !this.txLive()) {
+    if (this.begun) {
+      this.begun = false
+      this.ended = this.ended + 1u64
+    }
+    if (!unseen) {
+      this.failure = noError()
+      this.seen = false
+    }
+    return this.aliveNow()
+  }
+  if (!unseen) {
+    this.failure = noError()
+    this.seen = false
+  }
+  this.takeCallNo()
+  val sent = this.flightAsync(net, clock, b"ROLLBACK", params())
+  if (sent) { this.drainAsync(net, clock) }
+  if (this.aliveNow() && !this.txLive()) { return true }
+  // the ROLLBACK did not lead out: the connection goes, and the first failure stays
+  if (this.h != 0u64) {
+    this.endForGood(false, false)
+    this.inside = false
+    this.settle(net)
+  }
+  this.fail(failed(
+    Fail.Closed,
+    "the connection was closed: ROLLBACK did not end the transaction",
+    false
+  ))
+  false
+}

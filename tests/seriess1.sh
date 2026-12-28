@@ -7,7 +7,7 @@ bin=$1
 out=$(dirname "$bin")
 bad=0
 tmo 60 "$bin" > "$out/seriess1.log" 2>&1 < /dev/null || bad=1
-grep -a '^kind' "$out/seriess1.log" | cut -c1-400 | sed 's/^/   seriess1: /'
+grep -a '^kind' "$out/seriess1.log" | sed 's/^/   seriess1: /'
 [[ $(grep -ac '^kind [012] ' "$out/seriess1.log") == 3 ]] || bad=1
 for k in 0 1 2; do grep -a "^kind $k " "$out/seriess1.log" | grep -aq 'first handle false \[[^]]*ran true\]' || { echo "   WRONG: kind $k: the first handle does not say ran true"; bad=1; }; done
 for k in 1 2; do grep -a "^kind $k " "$out/seriess1.log" | grep -aq 'close false \[[^]]*ran true\]' || { echo "   WRONG: kind $k: close() does not say ran true"; bad=1; }; done

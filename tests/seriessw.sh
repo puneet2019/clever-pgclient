@@ -12,6 +12,6 @@ n=$(grep -ac '^ok \|^TRUE BUT\|^EMPTY\|^HIDDEN' "$out/seriessw.log")
 # not counted: way 3 (finish() true, then commit() fails): the server's failure comes at the COMMIT (a deferred constraint, or the transaction that a statement of the pipeline aborted), which commit() reports; a pipeline says it per statement
 w=$(grep -a '^TRUE BUT\|^EMPTY\|^HIDDEN' "$out/seriessw.log" | grep -avc ' way 3: ')
 echo "   seriessw: $n cases, $w TRUE BUT NOTHING KEPT, EMPTY or HIDDEN"
-grep -a '^TRUE BUT\|^EMPTY\|^HIDDEN' "$out/seriessw.log" | head -6 | cut -c1-300 | sed 's/^/   /'
+grep -a '^TRUE BUT\|^EMPTY\|^HIDDEN' "$out/seriessw.log" | sed 's/^/   /'
 [[ $w == 0 && $n -gt 0 ]] || bad=1
 [[ $bad == 0 ]] || exit 1

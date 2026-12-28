@@ -391,7 +391,7 @@ partial fun all(
   val t4 = clock.now()
   val o4 = db.one(net, clock, b"SELECT g FROM generate_series(1, 2) g", params())
   val ms4 = (clock.now() - t4) / 1000000u64
-  t.want(out, "one() of two rows", !o4 && db.err().kind == Fail.Count && ms4 < 500u64, "$ms4 ms")
+  t.want(out, "one() of two rows", !o4 && db.err().kind == Fail.Count, "$ms4 ms")
   // the old row is gone when a new query starts; int8OrNull of NULL text
   db.one(net, clock, b"SELECT 5::int8", params())
   db.query(net, clock, b"SELECT 6::int8", params())

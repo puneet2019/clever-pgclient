@@ -12,7 +12,7 @@ run() { # NAME ARG..
   local name=$1
   shift
   tmo 300 "$bin" "$@" > "$out/seriesx.$name.log" 2>&1 || bad=1
-  echo "   seriesx $name: $(tail -1 "$out/seriesx.$name.log") $(grep -a '^WRONG' "$out/seriesx.$name.log" | head -2 | cut -c1-200)"
+  echo "   seriesx $name: $(tail -1 "$out/seriesx.$name.log") $(grep -a '^WRONG' "$out/seriesx.$name.log")"
 }
 for n in 1 10 100 1000 100000; do run "sizes$n" sizes $n; done
 run bigrows bigrows
@@ -27,7 +27,7 @@ for m in batch pipeline; do
   srv=$!
   "$dir/waitport.sh" $port $srv || exit 1
   tmo 120 "$bin" piece5 $port $m > "$out/seriesx.piece5.$m.log" 2>&1 || bad=1
-  echo "   seriesx piece5 $m: $(tail -1 "$out/seriesx.piece5.$m.log") $(grep -a '^WRONG' "$out/seriesx.piece5.$m.log" | head -2 | cut -c1-250)"
+  echo "   seriesx piece5 $m: $(tail -1 "$out/seriesx.piece5.$m.log") $(grep -a '^WRONG' "$out/seriesx.piece5.$m.log")"
   gone "$srv"
 done
 # a FATAL and the end of the connection while later pieces are sent, and a BEGIN that fails in a pipeline
@@ -37,7 +37,7 @@ for m in fatal fatalrst beginfail eof3 eof3err eof3part eof2; do
   srv=$!
   "$dir/waitport.sh" $port $srv || exit 1
   tmo 120 "$bin" $m $port > "$out/seriesx.$m.log" 2>&1 || bad=1
-  echo "   seriesx $m: $(tail -1 "$out/seriesx.$m.log") $(grep -a '^WRONG' "$out/seriesx.$m.log" | head -2 | cut -c1-250)"
+  echo "   seriesx $m: $(tail -1 "$out/seriesx.$m.log") $(grep -a '^WRONG' "$out/seriesx.$m.log")"
   gone "$srv"
 done
 # a server that sends nothing: the scripted server of tests/cache in its silent mode
@@ -45,7 +45,7 @@ perl "$dir/cache/srv6.pl" 5840 silent > /dev/null 2>&1 &
 srv=$!
 "$dir/waitport.sh" 5840 $srv || exit 1
 PGPORT=5840 tmo 60 "$bin" silent 5840 > "$out/seriesx.silent.log" 2>&1 || bad=1
-echo "   seriesx silent: $(tail -1 "$out/seriesx.silent.log") $(grep -a '^WRONG' "$out/seriesx.silent.log" | head -2 | cut -c1-200)"
+echo "   seriesx silent: $(tail -1 "$out/seriesx.silent.log") $(grep -a '^WRONG' "$out/seriesx.silent.log")"
 gone "$srv"
 echo "   seriesx: done, bad=$bad"
 exit $bad

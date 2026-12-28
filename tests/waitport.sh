@@ -8,6 +8,7 @@
 #   PGPORT        5432 and the fixed 5433 to 5492 of tests/run.sh: one PostgreSQL of one suite; the proxies of a suite are PGPORT + 200, + 300, + 301, + 302 (seriesk2, seriesd2, seriesfp, seriesal, serieswk, seriesexits' own are fixed below)
 #   5600 to 5715  serieswk, six runs side by side: PGPORT 5600 + 5 * i and its +300, +301, +302; 5700 to 5715 the same for the repeated runs of script
 #   5510 to 5514  seriespieces, seriesfail, cancelkey, notices (one PostgreSQL each); 6171 the scripted server of notices (login), 6174 that of cancelkey, 6172 and 6173 its proxy for the shapes (PGPORT + 659, also 6156 under serieswall); 5515 cancel, whose scripted servers are 6740 to 6759 the scripted servers of canceller (PGPORT 5516), 6760 and 6761 its PgBouncers, 6770 to 6773 the scripted servers of cancelser (PGPORT 5517); 6700 to 6730 the scripted servers of cancel, 6731 its PgBouncer, 6732 and 6733 the servers of cancelkey block (none of them in the range of the series suites, which run beside)
+#   5563 susp (PostgreSQL), 5763 its proxy tests/susp/slow.pl, 5863 its server on ::1 tests/susp/six.pl, 5764 and 5864 (the program and its control) tests/susp/hold.pl
 #   5499 and 5799 the second server and proxy of seriesd2 (phase 6)
 #   5701 to 5710  tx, 5801 to 5838 cache, 5840 to 5850 seriesx and bytes (5845 to 5849 seriesx servers, 5850 + c bytes), 5900 serieswk px (old)
 #   6000 to 6122  tx and serieskill servers (6101, 6110, 6120, 6122)
@@ -19,6 +20,7 @@
 #   6300 to 6399  seriesnet (counts up from 6300); 6391 seriesdc, 6392 seriesexits, 6394 seriesbf are fixed ports inside this range that seriesnet does not reach (it uses fewer than 91 ports)
 #   6398, 6399   seriesnine (its proxies: dr.pl and px.pl); seriesnet, seriesrq and seriesclose stop with a WRONG line when their counter would reach another suite's port
 #   6400 to 6499  seriesclose (6401 to 6498, round and round); 6499 getters (it was 6410, inside the range that seriesclose counts through: the guard found it); 6501 to 6504 the PgBouncers of pooler
+#   6840 to 6843  sendgap (the scripted servers of lateA and lateB, in two forms); its PostgreSQL is PGPORT 5520
 set -u
 port=$1
 pid=${2:-}

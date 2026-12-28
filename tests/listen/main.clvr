@@ -361,19 +361,19 @@ partial fun order(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net
   if (bad == 0u64) { 0u8 } else { 1u8 }
 }
 
-// the wake: a wait of up to 20 s is ended by a notification that another process sends a second and a half later (tests/listen.sh); and a copy made by share(): the copy gives the kept ones in order, the first copy is
+// the wake: a wait of up to 30 s is ended by a notification that another process sends a second and a half later (a wait that did not wake would last 30 s; 10 s allowed) (tests/listen.sh); and a copy made by share(): the copy gives the kept ones in order, the first copy is
 // stale and says Closed
 partial fun wake(out: &mut Out, rng: &mut Rng, clock: &mut Clock, net: &mut Net, p: U64): U8 {
   var bad = 0u64
-  var a = pgConnect(net, rng, clock, opts(p, 20000u64), b"")
+  var a = pgConnect(net, rng, clock, opts(p, 40000u64), b"")
   a.listen(net, clock, "wk")
   // the notifier of tests/listen.sh starts when it sees this line
   out.println("listening wk")
   val t0 = clock.now()
-  val k = a.notification(net, clock, 20000u64)
+  val k = a.notification(net, clock, 30000u64)
   val took = (clock.now() - t0) / 1000000u64
-  val g1 = k != null && k.channel == "wk" && k.payload == "woken" && took < 18000u64
-  out.println("listen: a wait of up to 20 s ends when a notification comes ($took ms): ${mark(g1)}")
+  val g1 = k != null && k.channel == "wk" && k.payload == "woken" && took < 10000u64
+  out.println("listen: a wait of up to 30 s ends when a notification comes ($took ms): ${mark(g1)}")
   if (!g1) { bad = bad + 1u64 }
   a.notify(net, clock, "wk", "c1")
   a.notify(net, clock, "wk", "c2")

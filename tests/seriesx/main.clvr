@@ -147,7 +147,7 @@ partial fun stop(
   t.want(
     out,
     "stop: a program that stops reading in the middle of 2,000 statements of 100 KB and closes: close() returns at once, says the series was not read",
-    ok && first && !closed && e.kind == Fail.State && ms < 5000u64,
+    ok && first && !closed && e.kind == Fail.State && ms < 10000u64,
     "$ms ms, ${say(e)}"
   )
 }
@@ -595,7 +595,7 @@ partial fun silent(
   t.want(
     out,
     "silent: a server that sends nothing: the batch is sent, nextResult() ends in Timeout at the limit (700 ms), not before and not long after",
-    ok && !got && e.kind == Fail.Timeout && ms >= 600u64 && ms < 3000u64,
+    ok && !got && e.kind == Fail.Timeout && ms >= 600u64 && ms < 10000u64,
     "$ms ms, ${say(e)}"
   )
 }

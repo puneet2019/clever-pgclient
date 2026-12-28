@@ -32,7 +32,7 @@ scen() {
     echo "   cache $name: WRONG [exit $s, wanted $# flights]"
     echo "   wanted:"; printf '     %s\n' "$@"
     echo "   got:"; sed 's/^/     /' "$out/cache.$name.trace"
-    head -5 "$out/cache.$name.log"
+    cat "$out/cache.$name.log"
     bad=1
   fi
 }
@@ -63,7 +63,7 @@ scen prep-begun plain 5820 'P[](BEGIN) B[>] E P[c1](SELECT 1) DS[c1] S'
 perl "$dir/srv6.pl" 5821 slowrep > /dev/null 2>&1 &
 srvx=$!
 "$(dirname "$0")/waitport.sh" 5821 $srvx || exit 1
-timeout 30 "$bin" wire timeout-repeat 5821 > "$out/cache.timeout-repeat.log" 2>&1 && echo "   cache timeout-repeat: ok" || { echo "   cache timeout-repeat: WRONG"; head -3 "$out/cache.timeout-repeat.log"; bad=1; }
+timeout 30 "$bin" wire timeout-repeat 5821 > "$out/cache.timeout-repeat.log" 2>&1 && echo "   cache timeout-repeat: ok" || { echo "   cache timeout-repeat: WRONG"; cat "$out/cache.timeout-repeat.log"; bad=1; }
 gone "$srvx"
 # an error at Bind of a hit that is not 0A000 or 26000 (here 22012, as 22P02 after a changed parameter type) raises the number: the next named Parse carries it
 scen other other 5815 "$U1" 'P[c1](SELECT 1) B[>c1] DS[c1] E S' 'B[>c1] DP[] E S' 'CS[c1] P[c2](SELECT 1\n-- rP_1) B[>c2] DS[c2] E S'
@@ -107,6 +107,6 @@ for m in "live" "types" "mem 20000"; do
   tmo 200 "$bin" $m > "$out/cache.${m%% *}.log" 2>&1
   s=$?
   echo "   cache ${m%% *}: $(tail -1 "$out/cache.${m%% *}.log") [exit $s]"
-  if [[ $s != 0 ]]; then grep -v '^ok ' "$out/cache.${m%% *}.log" | head -20; bad=1; fi
+  if [[ $s != 0 ]]; then grep -v '^ok ' "$out/cache.${m%% *}.log"; bad=1; fi
 done
 exit $bad

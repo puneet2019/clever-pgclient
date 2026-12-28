@@ -17,7 +17,7 @@ group=$1
 full=${2:-}
 here=$(pwd)
 D=$(mktemp -d)
-trap 'rm -rf "$D"' EXIT
+trap 'rc=$?; if [[ $rc == 0 ]]; then rm -rf "$D"; else echo "   (red: the logs stay in $D)"; fi' EXIT
 mkdir -p "$D/pkg"
 tar -C "$here" --exclude=./out -cf - . | tar -C "$D/pkg" -xf -
 if [[ -e /deps ]]; then ln -s /deps "$D/deps"; else ln -s "$(readlink -f "$here/../deps")" "$D/deps"; fi
@@ -55,11 +55,11 @@ run() { # SUITE: the suite of tests/run.sh in the copy (SMALL_ONLY=NAME: that on
   [[ -z ${SMALL_ONLY:-} || $SMALL_ONLY == "$1" ]] || return 0
   local log="$D/$1.log" rc=0
   bash tests/run.sh --suite "$1" > "$log" 2>&1 || rc=$?
-  grep -a "^   series\|^   WRONG\|^FAIL\|^[A-Za-z]" "$log" | grep -av "^==\|^built" | cut -c1-220 | head -${SMALL_LINES:-14} | sed "s/^   /   seriessmall $group: /"
+  grep -a "^   series\|^   WRONG\|^FAIL\|^[A-Za-z]" "$log" | grep -av "^==\|^built" | head -${SMALL_LINES:-14} | sed "s/^   /   seriessmall $group: /"
   if [[ $rc != 0 ]]; then
     echo "   seriessmall $group: $1 is RED (rc $rc)"
     # every line of the nested suite that says WRONG or FAIL (the filter above shows the first lines only), and its logs are kept in the package's out/red as those of any red suite
-    grep -aE 'WRONG|FAIL' "$log" | head -40 | cut -c1-260 | sed "s/^   /   seriessmall $group: /"
+    grep -aE 'WRONG|FAIL' "$log" | sed "s/^   /   seriessmall $group: /"
     keep="$here/out/red/small-$group-$1.$$"
     mkdir -p "$keep" 2> /dev/null && cp "$log" "$keep/" 2> /dev/null && { cp -r out/red/. "$keep/" 2> /dev/null || true; cp -r out/test/*.log "$keep/" 2> /dev/null || true; echo "   seriessmall $group: the logs of $1 are kept in $keep"; }
     bad=1

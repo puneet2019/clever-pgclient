@@ -138,6 +138,8 @@ internal fun pgKeyKept(db: &Pg): Bool = db.core.cancel.known
 internal fun pgKeyValue(db: &Pg): U64 = db.core.cancel.key
 // the number of the last call of the program that started (for the tests of the handle: a request is sent to one number)
 internal fun pgCallNo(db: &Pg): U64 = db.core.cancel.callNo
+// the nanoseconds that the call has spent against its limit (for tests/sendgap: from the moment bytes leave, the clock runs)
+internal fun pgSpent(db: &Pg): U64 = db.core.spent
 // whether a transaction is live at the server and has been begun (rollback() sends a ROLLBACK, and so takes a number, exactly then: for the tests of the handle)
 internal fun pgTxLive(db: &Pg): Bool = db.core.txLive() && !db.core.begun
 // the length of the queue of notifications, empty places in front included (for the test that it does not grow while one is always left behind)
@@ -233,6 +235,34 @@ fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   if (!ok || !this.core.row.ok()) {
     // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+    if (this.core.cancel.calls.load() != started) { rowUnlearn(this.core.row) }
+    return false
+  }
+  rowLearn(this.core.row, lt, lc, lr)
+  true
+}
+
+// The suspended form of learnTypes (by hand: the original reads its rows with each, which takes a lambda, and a lambda cannot suspend): the same query, the same rows, the same outcomes.
+suspend fun Pg.learnTypesAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  var lt = Buf<U64>()
+  var lc = Buf<U8>()
+  var lr = Buf<U64>()
+  this.uncached()
+  val started = this.core.cancel.calls.load()
+  var ok = this.queryAsync(net, clock, LEARN_SQL, params())
+  if (ok) {
+    for (k in 0u64 until 0xFFFF_FFFF_FFFF_FFFFu64) {
+      if (!this.nextAsync(net, clock)) { break }
+      val o = this.core.row.int8(0u64)
+      val kd = this.core.row.int8(1u64)
+      val r = this.core.row.int8(2u64)
+      lt.push(o.truncU64())
+      lc.push(kd.truncU8())
+      lr.push(r.truncU64())
+    }
+    ok = this.core.look()
+  }
+  if (!ok || !this.core.row.ok()) {
     if (this.core.cancel.calls.load() != started) { rowUnlearn(this.core.row) }
     return false
   }
@@ -497,3 +527,233 @@ fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNot
 // the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those
 private const LEARN_SQL: Bytes =
   b"WITH sc AS (SELECT t.oid, t.typtype, t.typbasetype FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE 1 END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc) ORDER BY 1"
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun pgConnectAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions,
+  password: &Bytes): Pg {
+  var core = coreNew(optMaxMessage(options), optQueryMs(options))
+  val why = optProblem(options)
+  if (why != "") {
+    core.failWith(Fail.Config, why, false)
+    core.logging = false
+    return Pg(core)
+  }
+  val host = optHost(options)
+  if (!core.pumpOpenAsync(net, clock, host, optPort(options), optConnectMs(options))) {
+    core.logging = false
+    return Pg(core)
+  }
+  var st = core.st
+  var q = core.q.share()
+  core.q = Buf<U64>()
+  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
+  core.st = st
+  core.q = q
+  if (started != 0u64) {
+    core.failWith(Fail.Config, "the options are refused by pgwire", false)
+    core.dead = true
+    core.settle(net)
+    core.logging = false
+    return Pg(core)
+  }
+  var entropy = Bytes.zeros(24u64)
+  rng.fill(entropy)
+  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
+  core.asked = optCache(options)
+  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
+  core.cache.hmask = optHashMask(options)
+  core.cancel.grace = optGrace(options)
+  var hex = Bytes()
+  for (i in 0u64 until 8u64) {
+    val b = entropy[i].toU64()
+    val hi = b / 16u64
+    val lo = b % 16u64
+    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
+    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
+  }
+  core.cache.prefix = hex
+  val user = optUser(options)
+  val database = optDatabase(options)
+  val startup = optStartup(options)
+  loginAsync(core, net, clock, user, database, startup, entropy, password, optLeast(options),
+    optMost(options))
+  core.logging = false
+  core.wall = false
+  Pg(core)
+}
+
+suspend fun Pg.queryAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool =
+  this.core.runQueryAsync(net, clock, sql, p)
+
+suspend fun Pg.nextAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.core.i < this.core.n && this.core.clean() && this.core.inside) {
+    rowAt(this.core.row, this.core.i)
+    this.core.i = this.core.i + 1u64
+    return true
+  }
+  this.core.stepAsync(net, clock)
+}
+
+suspend fun Pg.skipAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
+  this.core.skipAsync(net, clock)
+
+suspend fun Pg.oneAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  val r = this.core.singleAsync(net, clock, sql, p)
+  if (r == 0u64) { this.core.failWith(Fail.Count, "the statement gave no row", true) }
+  r == 1u64
+}
+
+suspend fun Pg.maybeAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool =
+  this.core.singleAsync(net, clock, sql, p) == 1u64
+
+suspend fun Pg.execAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool =
+  this.core.runExecAsync(net, clock, sql, p)
+
+suspend fun Pg.commitAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.txCommitAsync(net, clock)
+  this.core.spoke(r)
+}
+
+suspend fun Pg.rollbackAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val r = this.core.txRollbackAsync(net, clock)
+  this.core.serFree()
+  this.core.spoke(r)
+}
+
+suspend fun Pg.prepareAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Prepared? {
+  if (!this.core.guard()) { return null }
+  // prepare() is a cache call: it uses up an uncached() before it, by refusing it (nothing is sent), and it never sends an Execute
+  val uncached = this.core.callUnc
+  this.core.callUnc = false
+  if (this.core.cache.n == 0u64) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() needs statementCache(n) with n above 0 (a pooler may have turned it off)",
+      false
+    )
+    return null
+  }
+  if (uncached) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() after uncached(): the statement would be an entry and not one; say one of them",
+      false
+    )
+    return null
+  }
+  if (txControl(sql)) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare() of transaction control (BEGIN, COMMIT, ROLLBACK, SAVEPOINT ..): it is never a cache entry",
+      false
+    )
+    return null
+  }
+  if (sql.len > CACHE_TEXT_MAX) {
+    this.core.failWith(
+      Fail.Config,
+      "a statement of more than 16 KiB is not kept: prepare() refuses it",
+      false
+    )
+    return null
+  }
+  var q = Bytes()
+  q.append(sql)
+  val key = cacheKey(sql, parTypes(p))
+  val h = cacheHash(key, this.core.cache.hmask)
+  val ix = this.core.cache.find(h, key)
+  if (ix != NONE) {
+    // it is an entry already: it is pinned, and nothing is sent
+    this.core.cache.pins[ix] = true
+    return Prepared(q, p.share())
+  }
+  if (this.core.cache.findMark(key) == NONE && !this.core.cache.room(key.len)) {
+    this.core.failWith(
+      Fail.Config,
+      "prepare(): the cache has no room: every entry is a prepared statement",
+      false
+    )
+    return null
+  }
+  // a pin that was there before (a mark) stays when this prepare() fails: only the pin it made itself is taken away
+  val markedBefore = this.core.cache.findMark(key) != NONE
+  this.core.cache.force = true
+  this.core.cache.prep = true
+  this.core.cache.pin = true
+  val ok = this.core.flightAsync(net, clock, sql, p)
+  if (ok) { this.core.drainAsync(net, clock) }
+  this.core.cache.force = false
+  this.core.cache.prep = false
+  this.core.cache.pin = false
+  if (this.core.blocked()) {
+    // a prepare() that fails leaves no pin and no mark: the entry that was made is forgotten (its Close is owed), and the next call asks again
+    val fix = this.core.cache.find(h, key)
+    if (fix != NONE) { this.core.cache.forget(fix) }
+    if (!markedBefore) { this.core.cache.unmark(key) }
+    return null
+  }
+  Prepared(q, p.share())
+}
+
+suspend fun Pg.queryPreparedAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  st: &Prepared,
+  p: &Params
+): Bool =
+  this.core.runQueryAsync(net, clock, st.sql, p)
+
+suspend fun Pg.listenAsync(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bool =
+  this.core.listenCallAsync(net, clock, b"LISTEN", channel, true)
+
+suspend fun Pg.unlistenAsync(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bool =
+  this.core.listenCallAsync(net, clock, b"UNLISTEN", channel, false)
+
+suspend fun Pg.notifyAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  channel: &String,
+  payload: &String
+): Bool =
+  this.execAsync(net, clock, b"SELECT pg_notify($1, $2)", params().text(channel).text(payload))
+
+suspend fun Pg.notificationAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  ms: U64
+): PgNotification? =
+  this.core.waitNotificationAsync(net, clock, ms)

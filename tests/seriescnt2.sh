@@ -13,7 +13,7 @@ cutter=$!
 "$dir/waitport.sh" 6194 $cutter || exit 1
 for m in c s; do
   tmo 200 "$bin" $m 6194 > "$out/seriescnt2.$m.log" 2>&1 < /dev/null || bad=1
-  grep -a '^seriescnt2\|^HIDDEN\|^TRUE\|^WRONG' "$out/seriescnt2.$m.log" | head -4 | cut -c1-250 | sed 's/^/   /'
+  grep -a '^seriescnt2\|^HIDDEN\|^TRUE\|^WRONG' "$out/seriescnt2.$m.log" | sed 's/^/   /'
 done
 gone "$cutter"
 exit $bad

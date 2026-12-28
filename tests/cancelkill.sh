@@ -19,7 +19,7 @@ for i in 0 1 2 3; do
   CK_CTL="$out/cancelkill.ctl.$i" perl "$dir/kill/cut.pl" $((base + i)) "$PGPORT" > /dev/null 2>&1 < /dev/null &
   cutters+=($!)
 done
-sleep 0.5
+for i in 0 1 2 3; do "$dir/waitport.sh" $((base + i)) "${cutters[$i]}" || exit 1; done
 if [[ $full == 1 ]]; then
   cmodes="- $(for n in $(seq 0 16); do echo c$n; done) $(for n in $(seq 0 16); do echo r$n; done) e0 e16 d100 d400 h"
   kstep=1
@@ -48,7 +48,7 @@ for c in 0 1 2 3; do
   pids+=($!)
 done
 for p in "${pids[@]}"; do wait $p || bad=1; done
-cat "$out"/cancelkill.cancel.*.log "$out"/cancelkill.main.*.log | grep -a '^cancelkill' | grep -a 'WRONG' | head -30 | sed 's/^/   /'
+cat "$out"/cancelkill.cancel.*.log "$out"/cancelkill.main.*.log | grep -a '^cancelkill' | grep -a 'WRONG' | sed 's/^/   /'
 nc=$(cat "$out"/cancelkill.cancel.*.log | grep -a '^cancelkill .*: [0-9]* cases, wrong 0: ok$' | wc -l | tr -d ' ')
 nm=$(cat "$out"/cancelkill.main.*.log | grep -a '^cancelkill .*: [0-9]* cases, wrong 0: ok$' | wc -l | tr -d ' ')
 cases=$(cat "$out"/cancelkill.*.log | grep -a '^cancelkill .*: [0-9]* cases, wrong' | sed 's/.*: \([0-9]*\) cases.*/\1/' | awk '{ s += $1 } END { print s + 0 }')

@@ -1,0 +1,9 @@
+[package]
+name = "queries_private"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "queries_private"
+entry = "main.clvr"

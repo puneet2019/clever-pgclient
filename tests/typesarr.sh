@@ -7,9 +7,9 @@ cd "$(dirname "$0")/.."
 source tests/limit.sh
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 D=$(mktemp -d)
-trap 'rm -rf "$D"' EXIT
+trap 'rc=$?; if [[ $rc == 0 ]]; then rm -rf "$D"; else echo "   (red: the logs stay in $D)"; fi' EXIT
 cp -r src "$D/src"
-cp tests/typesarr/main.clvr "$D/src/typesarr.clvr"
+tests/asyncmain.sh tests/typesarr/main.clvr "$D/src/typesarr.clvr"
 cat > "$D/clever.toml" << TOML
 [package]
 name = "pgclient"
@@ -27,15 +27,15 @@ bin=$D/out/typesarr
 bad=0
 gone() { tests/gone.sh "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 tmo 300 "$bin" real "${PGPORT:-5432}" > "$D/real.log" 2>&1 || bad=1
-grep -v '^ok' "$D/real.log" | head -20
-[[ $bad == 0 ]] || echo "   the last lines of the output: $(tail -3 "$D/real.log" | cut -c1-200)"
+grep -v '^ok' "$D/real.log"
+[[ $bad == 0 ]] || echo "   the last lines of the output: $(tail -3 "$D/real.log")"
 echo "   $(tail -1 "$D/real.log")"
 port=${TYPESARR_PORT:-6497}
 perl tests/typesarr/srv.pl "$port" &
 srv=$!
 tests/waitport.sh "$port" $srv || exit 1
 tmo 200 "$bin" bad "$port" > "$D/bad.log" 2>&1 || bad=1
-grep -v '^ok' "$D/bad.log" | head -20
+grep -v '^ok' "$D/bad.log"
 echo "   $(tail -1 "$D/bad.log")"
 gone "$srv"
 exit $bad

@@ -12,8 +12,8 @@ perl "$dir/seriesdc/px.pl" $px "$PGPORT" > /dev/null 2>&1 &
 c=$!
 "$dir/waitport.sh" $px $c || exit 1
 tmo ${D2_LIMIT:-900} "$bin" $px $from $to > "$out/seriesd2.log" 2>&1 < /dev/null || bad=1
-grep -a '^d2 ph' "$out/seriesd2.log" | sed 's/^d2/   seriesd2/' | cut -c1-200
-grep -a '^HIDDEN\|^BAD\|^UNUSABLE' "$out/seriesd2.log" | head -6 | cut -c1-500 | sed 's/^/   /'
+grep -a '^d2 ph' "$out/seriesd2.log" | sed 's/^d2/   seriesd2/'
+grep -a '^HIDDEN\|^BAD\|^UNUSABLE' "$out/seriesd2.log" | sed 's/^/   /'
 grep -a '^d2 ph' "$out/seriesd2.log" | grep -avq 'HIDDEN 0 BAD 0 UNUSABLE 0' && bad=1
 "$dir/gone.sh" "$c" || { echo "   WRONG: the proxy is still there"; bad=1; }
 [[ $bad == 0 ]] || exit 1

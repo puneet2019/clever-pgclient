@@ -153,7 +153,7 @@ partial fun main(io: Io): U8 {
     val ret = rnd(s, 3u64) != 0u64
     val quiet = rnd(s, 2u64) == 0u64
     val single = rnd(s, 5u64)
-    val limit = if (rnd(s, 6u64) == 0u64) { 300u64 } else { 6000u64 }
+    val limit = if (rnd(s, 6u64) == 0u64) { 300u64 } else { 20000u64 }
     val k = 1u64 + rnd(
       s,
       if (mode == b"c") { bytes + 60u64 } else if (mode == b"n") { 25u64 } else { 30u64 + len * 45u64 }
@@ -246,7 +246,7 @@ partial fun main(io: Io): U8 {
     }
     val f = db.err()
     val ms = (clock.now() - t0) / 1000000u64
-    if (ms > 5500u64) {
+    if (ms > 10000u64) {
       slow = slow + 1u64
       if (slow <= 3u64) { out.println("SLOW round $round $ms ms kind $kind ctx $ctx half $half $app: $text") }
     }

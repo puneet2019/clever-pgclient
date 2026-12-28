@@ -14,8 +14,8 @@ c=$!
 "$dir/waitport.sh" 6398 "$d" || exit 1
 "$dir/waitport.sh" 6399 "$c" || exit 1
 tmo 60 "$bin" 6398 6399 > "$out/seriesnine.log" 2>&1 < /dev/null || bad=1
-echo "   $(grep -a '^nine:' "$out/seriesnine.log" | sed 's/^nine:/seriesnine:/' | cut -c1-200)"
-grep -a '^WRONG' "$out/seriesnine.log" | head -6 | cut -c1-400 | sed 's/^/   /'
+echo "   $(grep -a '^nine:' "$out/seriesnine.log" | sed 's/^nine:/seriesnine:/')"
+grep -a '^WRONG' "$out/seriesnine.log" | sed 's/^/   /'
 grep -aq '^nine: 30 cases, 0 wrong' "$out/seriesnine.log" || bad=1
 "$dir/gone.sh" "$c" "$d" || { echo "   WRONG: a proxy is still there"; bad=1; }
 [[ $bad == 0 ]] || exit 1

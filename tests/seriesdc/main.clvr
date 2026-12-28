@@ -68,11 +68,11 @@ partial fun main(io: Io): U8 {
   val o = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(4000u64)
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(20000u64)
   val px = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(4000u64)
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(20000u64)
   var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
   ck.exec(net, clock, b"CREATE TABLE dc (a int8)", params())
   ck.exec(net, clock, b"CREATE TABLE dcc (a text CHECK (length(a) > 1000))", params())
@@ -141,7 +141,7 @@ partial fun main(io: Io): U8 {
       val e = db.err()
       val ms = (clock.now() - t0) / 1000000u64
       val x = db.exec(net, clock, b"SELECT 1", params())
-      val tag = if (ms > 1000u64 || !x) { "BAD" } else { "ok" }
+      val tag = if (ms > 10000u64 || !x) { "BAD" } else { "ok" }
       out.println("$tag ${kn(kind)} length ${q.len()}: finish() $r in $ms ms ${show(e)}, alive ${db.alive()}, then exec $x")
       db.err()
       db.close(net)

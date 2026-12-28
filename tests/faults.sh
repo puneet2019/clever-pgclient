@@ -47,7 +47,7 @@ for mode in "${modes[@]}"; do
   # shellcheck disable=SC2086
   "$fake" $port $fa 100000 > "$log" 2>&1 &
   pid=$!
-  sleep 0.3
+  "$(dirname "$0")/waitport.sh" $port $pid || { echo "== $mode: FAILED, the fake did not start"; bad=1; continue; }
   # shellcheck disable=SC2086
   tf=$(mktemp)
   ( TIMEFORMAT='%U %S'; time timeout "${FAULT_TIMEOUT:-100}" "$faults" "$mode" $port $da ) 2> "$tf"
@@ -65,7 +65,7 @@ for mode in "${modes[@]}"; do
   if [[ $mode == scram-badsig && $(grep -c '^final ' "$log") != 1 ]]; then s=1; extra=" (the client did not answer the server's first message)"; fi
   if [[ $mode == scram && $(grep -c '^final ' "$log") != 2 ]]; then s=1; extra=" (the fake should have seen the client-final of two exchanges)"; fi
   if [[ $mode == no-plaintext && $conns != 1 ]]; then s=1; extra=" (the fake saw $conns connections, not 1)"; fi
-  if [[ $s == 0 ]]; then echo "== $mode: ok"; else echo "== $mode: FAILED, exit $s$extra"; tail -5 "$log"; bad=1; fi
-  rm -f "$log" "$tf"
+  if [[ $s == 0 ]]; then echo "== $mode: ok"; else echo "== $mode: FAILED, exit $s$extra (the log of the fake: $log)"; cat "$log"; bad=1; fi
+  [[ $s == 0 ]] && rm -f "$log" "$tf"
 done
 exit $bad

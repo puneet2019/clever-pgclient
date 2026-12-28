@@ -10,5 +10,5 @@ out=$(dirname "$bin")
 tmo 250 "$bin" > "$out/seriessr.log" 2>&1
 s=$?
 echo "   seriessr: $(tail -1 "$out/seriessr.log") [exit $s]"
-grep -a '^WRONG' "$out/seriessr.log" | head -8 | cut -c1-360
+grep -a '^WRONG' "$out/seriessr.log"
 exit $s

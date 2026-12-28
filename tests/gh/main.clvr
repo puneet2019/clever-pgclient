@@ -17,7 +17,7 @@ fun opts(port: U64): PgOptions =
   pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(port % 65536u64).plaintext().trust().timeout(4000u64).statementCache(port / 65536u64)
+  ).port(port % 65536u64).plaintext().trust().timeout(20000u64).statementCache(port / 65536u64)
 fun open(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): Pg =
   pgConnect(net, rng, clock, opts(port), b"")
 fun count(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, a: I64, b: I64): I64 {
@@ -176,12 +176,12 @@ partial fun main(io: Io): U8 {
     true
   }
   val ms = (clock.now() - t0) / 1000000u64
-  val v4 = if (ms > 2000u64) { "WRONG" } else { "ok   " }
+  val v4 = if (ms > 10000u64) { "WRONG" } else { "ok   " }
   report(
     out,
     bad,
     v4,
-    "H4 a copy read the original's large open result: transaction=$r4 after $ms ms (limit 4000) ${say(d4.err())}"
+    "H4 a copy read the original's large open result: transaction=$r4 after $ms ms (limit 20000) ${say(d4.err())}"
   )
   d4 = open(net, rng, clock, port)
   d4.begin()

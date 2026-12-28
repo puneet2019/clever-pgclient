@@ -179,6 +179,74 @@ internal fun cancelOn(
   res
 }
 
+// The suspended form of cancelOn (by hand): the same request, the same outcomes (CR_NONE, CR_UNCLEAN, CR_CLEAN); the connection is made without blocking a thread (a host name is looked up blocking), and each wait is a wait of the runtime that ends at
+// `limitAt` at the latest.
+internal suspend fun cancelOnAsync(
+  net: &mut Net,
+  clock: &mut Clock,
+  host: &Bytes,
+  port: U64,
+  pid: U64,
+  keyv: U64,
+  limitAt: U64
+): U64 {
+  var key = Bytes()
+  key.pushBe32(keyv.truncU32())
+  var req = Bytes.zeros(32u64)
+  val n = pgwire_put_cancel(req, 0u64, pid, key)
+  if (isErr(n)) { return CR_NONE }
+  val t0 = clock.now()
+  if (t0 >= limitAt) { return CR_NONE }
+  val h2 = dialAsync(net, clock, host, port, limitAt)
+  if (h2 == 0u64) { return CR_NONE }
+  var res = CR_NONE
+  val p2 = net.poller()
+  if (p2 != 0u64 && net.watch(p2, h2, 2u64) != fsFail) {
+    var at = 0u64
+    var sending = true
+    var rb = Bytes.zeros(64u64)
+    for (k in 0u64 until NO_PROGRESS_MAX) {
+      val t = clock.now()
+      if (t >= limitAt) {
+        // the limit came while the end of the connection was awaited: one last receive finds an orderly end that came meanwhile (a task that waited for a thread must not lose a cancel that the server took)
+        if (!sending) {
+          val r = net.recv(h2, rb.sub(0u64, 64u64))
+          if (r == 0u64) { res = CR_CLEAN }
+        }
+        break
+      }
+      if (sending) {
+        val r = net.send(h2, req.sub(at, n - at))
+        if (r == netAgain) {
+          pollerWaitAsync(net, clock, p2, limitAt)
+        } else if (r == 0u64 || r == fsFail) {
+          break
+        } else {
+          at = at + r
+          res = CR_UNCLEAN
+          if (at >= n) {
+            sending = false
+            net.watch(p2, h2, 1u64)
+          }
+        }
+      } else {
+        val r = net.recv(h2, rb.sub(0u64, 64u64))
+        if (r == netAgain) {
+          pollerWaitAsync(net, clock, p2, limitAt)
+        } else if (r == 0u64) {
+          res = CR_CLEAN
+          break
+        } else if (r == fsFail) {
+          break
+        }
+      }
+    }
+  }
+  if (p2 != 0u64) { net.close(p2) }
+  net.close(h2)
+  res
+}
+
 // The time limit is reached (called by expired and pause, which know the time is up). The LAST LOOK, one for each flight (`cancel.looked`, cleared by flight()): a receive without waiting, nothing parsed here: if bytes came, the caller's own
 // loop parses them as always (rows the program may still get are never parsed in this file), and the limit is looked at again when it asks for more. Nothing came, or the look is used up: strike(). With no grace time, in a series, in a
 // login, with no flight open or a flight that is still being sent: no look, the connection is closed as it always was. A result that never ends is still cut: the look is one.
@@ -381,6 +449,228 @@ fun Core.strikeSeries(&mut this, net: &mut Net, clock: &mut Clock): U64 {
   val waitAt =
     if (staysIfClean) { graceAt } else { t0 + closeWaitMs(this.cancel.grace) * NS_PER_MS }
   val c = this.cancelRun(net, clock, waitAt)
+  if (c == CR_NONE) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  this.cancel.serSent = true
+  this.cancel.seen57 = false
+  this.cancel.finAfter = false
+  val unanswered =
+    if (this.ser.sent >= this.ser.ends) { this.ser.sent - this.ser.ends } else { 0u64 }
+  val usable = usableAfter(
+    this.ser.kind,
+    this.ser.synced && this.ser.restN == 0u64,
+    this.ser.sent,
+    this.ser.total,
+    unanswered,
+    c == CR_CLEAN,
+    true
+  )
+  if (!usable) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  // the series goes on under the grace time: the program's own calls read it, `wall` makes the time the clock's
+  this.wall = true
+  this.deadline = graceAt
+  STRIKE_GOON
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.readUntilAsync(&mut this, net: &mut Net, clock: &mut Clock, limitAt: U64): Bool {
+  for (k in 0u64 until FOREVER) {
+    val ta = this.takeAll(net)
+    if (ta == TA_LOST) { return false }
+    if (!this.open || this.dead) { return true }
+    val t = clock.now()
+    if (t >= limitAt) { return true }
+    if (ta == TA_AGAIN) {
+      val w = this.waitForAsync(net, clock, 1u64, limitAt - t)
+      if (w == WAIT_WALL) {
+        this.land()
+        this.settle(net)
+        return false
+      }
+      if (w == WAIT_LOST) {
+        this.lose(net, Fail.Closed, "waiting for the connection failed")
+        return false
+      }
+    }
+  }
+  false
+}
+
+suspend fun Core.cancelRunAsync(&mut this, net: &mut Net, clock: &mut Clock, limitAt: U64): U64 {
+  if (this.cancel.port == 0u64) { return CR_NONE }
+  cancelOnAsync(
+    net,
+    clock,
+    hostBytes(this.cancel.host, this.cancel.hostLen),
+    this.cancel.port,
+    this.cancel.pid,
+    this.cancel.key,
+    limitAt
+  )
+}
+
+suspend fun Core.atLimitAsync(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  this.cancel.got = false
+  // a series is struck only while it runs and no rest of a piece waits; a grace time that is used up (the series was struck already) closes the connection as it always was
+  val serBad =
+    this.serOpen() && (this.ser.phase != PH_RUN || this.ser.restN > 0u64 || this.cancel.serSent)
+  val oneBad = !this.serOpen() && this.pushed < this.flight
+  if (this.cancel.grace == 0u64 || serBad || oneBad || this.logging || !this.open || this.dead || this.h == 0u64) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  if (!this.cancel.looked) {
+    this.cancel.looked = true
+    val r = this.recvSome(net)
+    if (r == 0u64 || r == fsFail) {
+      this.lose(net, Fail.Closed, "the connection ended")
+      return STRIKE_ENDED
+    }
+    if (r == NOROOM) {
+      this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+      return STRIKE_ENDED
+    }
+    if (r != netAgain) {
+      this.cancel.got = true
+      return STRIKE_GOON
+    }
+  }
+  if (this.serOpen()) { return this.strikeSeriesAsync(net, clock) }
+  this.strikeAsync(net, clock)
+}
+
+suspend fun Core.strikeAsync(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  // a 57014 that was held before the strike is the server's own (statement_timeout, a cancel of a PgCancel): ours is the one that comes after a cancel of ours was sent, whichever way the strike ends
+  val before = this.held57014()
+  this.cancel.sentNow = false
+  val r = this.strike0Async(net, clock)
+  if (ourCancelIsTimeout(this.cancel.sentNow, before, this.held57014())) { this.turnToTimeout() }
+  r
+}
+
+suspend fun Core.strike0Async(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  val endsTx = this.isCommit || this.endsText
+  val may = mayCancel(
+    this.cancel.grace,
+    this.cancel.known,
+    this.open,
+    restWaiting(this.pushed, this.flight, 0u64),
+    endsTx,
+    this.logging,
+    this.turns.load() == this.turn
+  )
+  if (!may) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
+  this.cache.rOk = false
+  this.hold = false
+  this.n = 0u64
+  this.i = 0u64
+  val gd = clock.now() + this.cancel.grace * NS_PER_MS
+  var sent = false
+  var clean = true
+  var more = true
+  var pauseMs = RESEND_FIRST_MS
+  // only the time ends the loop (the pauses are 1.6 s at most and cancelGrace is 600 s at most: 20,000 rounds cannot be reached)
+  for (round in 0u64 until 20000u64) {
+    // receive and parse before each cancel: the answer may be here, and nothing is sent after a message that says the flight is ending
+    if (this.takeAll(net) == TA_LOST) { return STRIKE_ENDED }
+    if (this.dead || !this.open) { break }
+    var limitAt = gd
+    if (this.pend.kind == Fail.None && clean && more) {
+      if (clock.now() >= gd) { break }
+      val c = this.cancelRunAsync(net, clock, gd)
+      if (c == CR_NONE && !sent) { break }
+      if (c != CR_NONE) {
+        sent = true
+        this.cancel.sentNow = true
+      }
+      if (c == CR_NONE) {
+        // a cancel that is sent again and finds no connection: the first one ended cleanly, so the flight is read on until the grace time is over, and nothing more is sent
+        more = false
+      } else if (c != CR_CLEAN) {
+        // not an orderly end: nothing is sent again, the flight is read to its end for what the grace time has left, and the connection is closed behind it
+        clean = false
+      } else {
+        val t = clock.now()
+        if (t + pauseMs * NS_PER_MS < gd) { limitAt = t + pauseMs * NS_PER_MS }
+        if (pauseMs < 1600u64) { pauseMs = pauseMs * 2u64 }
+      }
+    }
+    if (!this.readUntilAsync(net, clock, limitAt)) { return STRIKE_ENDED }
+    if (this.dead || !this.open || clock.now() >= gd) { break }
+  }
+  if (this.dead) { return STRIKE_ENDED }
+  val ready = !this.open
+  if (!ready) {
+    // no ReadyForQuery within the grace time (or the cancel could not be sent, or did not end cleanly): no proof, the connection is closed, mayHaveRun by the state of the flight
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  val out = cancelOutcome(
+    sent,
+    false,
+    true,
+    this.errorRead(),
+    this.held57014()
+  )
+  if (out == OUT_FINISHED) {
+    this.pend = failed(
+      Fail.Timeout,
+      "the time limit struck, but the server had finished the statement: it may have taken effect",
+      outcomeMayRun(out, false)
+    )
+  }
+  if (!staysOpen(out, usableAfter(0u64, true, 0u64, 0u64, 0u64, clean, ready))) {
+    // the cancel connection did not end cleanly: the connection is not trusted
+    this.dead = true
+    this.settle(net)
+  }
+  STRIKE_ENDED
+}
+
+suspend fun Core.strikeSeriesAsync(&mut this, net: &mut Net, clock: &mut Clock): U64 {
+  val may = mayCancel(
+    this.cancel.grace,
+    this.cancel.known,
+    this.open,
+    this.ser.restN > 0u64,
+    this.serEndsTx(),
+    this.logging,
+    this.turns.load() == this.turn
+  )
+  if (!may) {
+    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    return STRIKE_ENDED
+  }
+  this.cache.rOk = false
+  val t0 = clock.now()
+  val graceAt = t0 + this.cancel.grace * NS_PER_MS
+  this.cancel.firstAt = this.ser.ends
+  // whether the series can stay is known at the strike, whatever the cancel connection will do (it can only make the series unusable, not usable): when it cannot, the connection is closed in any case and the wait for the end
+  // of the cancel connection is the short one
+  val unanswered0 =
+    if (this.ser.sent >= this.ser.ends) { this.ser.sent - this.ser.ends } else { 0u64 }
+  val staysIfClean = usableAfter(
+    this.ser.kind,
+    this.ser.synced && this.ser.restN == 0u64,
+    this.ser.sent,
+    this.ser.total,
+    unanswered0,
+    true,
+    true
+  )
+  val waitAt =
+    if (staysIfClean) { graceAt } else { t0 + closeWaitMs(this.cancel.grace) * NS_PER_MS }
+  val c = this.cancelRunAsync(net, clock, waitAt)
   if (c == CR_NONE) {
     this.lose(net, Fail.Timeout, "the server did not answer in time")
     return STRIKE_ENDED

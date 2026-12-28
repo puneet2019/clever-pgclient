@@ -12,7 +12,7 @@ for c in 2 8 256; do
   for s in 1 2; do
     tmo 200 "$bin" $c$s 400 $c > "$out/seriesmx.$c.$s.log" 2>&1 < /dev/null || bad=1
     echo "   $(tail -1 "$out/seriesmx.$c.$s.log")"
-    grep -a '^WRONG' "$out/seriesmx.$c.$s.log" | head -2 | cut -c1-300
+    grep -a '^WRONG' "$out/seriesmx.$c.$s.log"
   done
 done
 exit $bad

@@ -9,6 +9,6 @@ bad=0
 for c in 0 3; do
   CPG_CACHE=$c tmo 300 "$bin" live > "$out/series.live$c.log" 2>&1 || bad=1
   echo "   series live (cache $c): $(tail -1 "$out/series.live$c.log")"
-  grep -a "^WRONG" "$out/series.live$c.log" | head -5
+  grep -a "^WRONG" "$out/series.live$c.log"
 done
 exit $bad

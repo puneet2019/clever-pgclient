@@ -1,0 +1,72 @@
+package pgclient
+
+// From the moment bytes of a call leave, the clock runs until the call returns or gives a row (tests/sendgap.sh builds this program into a copy of the package, as tests/cancelrace.sh does, because it reads what is internal: the
+// nanoseconds that the call has spent, `spent`). In the copy a delay is planted between the send and the first look (`plantSpin`: 450 ms in flight(), 3 s in the call that sends a piece of a series): a client that starts
+// its count at the first look loses that time; one that starts it when the bytes leave has spent at least 400 ms (a single flight), or at least 2,900 ms in one call (a series whose last piece goes out from a call that reads, with a wait behind it: statements of 2 ms).
+@limits(heap = 64 MiB)
+
+fun sgNum(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// the larger of `most` and what a call has spent, from s0 to s1
+fun sgMost(most: U64, s0: U64, s1: U64): U64 =
+  if (s1 > s0 && s1 - s0 > most) { s1 - s0 } else { most }
+fun sgSpent(db: &Pg): U64 = pgSpent(db)
+fun sgMark(good: Bool): String = if (good) { "ok" } else { "WRONG" }
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val p = sgNum(args.env(b"PGPORT") ?: b"5432")
+  var bad = 0u64
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(p).plaintext().trust().timeout(20000u64).statementCache(0u64),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("sendgap: WRONG no login: ${db.err().describe()}")
+    return 1u8
+  }
+  val okE = db.exec(net, clock, b"SELECT 1", params())
+  val s1 = sgSpent(db) / 1000000u64
+  val g1 = okE && s1 >= 400u64
+  out.println("sendgap flight: a statement whose send is followed by 450 ms before the first look: the call has spent $s1 ms: ${sgMark(g1)}")
+  if (!g1) { bad = bad + 1u64 }
+  var q = queries()
+  for (i in 0u64 until 1026u64) { q.add(b"SELECT pg_sleep(0.002)", params()) }
+  val okS = db.pipeline(net, clock, q)
+  // the piece that goes out from a call that reads is followed by 3 s before the first look: the call that holds them must have spent them. One call is judged, not the sum of all: a busy machine takes
+  // a little from each of the 4,000 calls
+  var n = 0u64
+  var most = 0u64
+  for (k in 0u64 until 4000u64) {
+    var s0 = pgSpent(db)
+    val more = db.nextResult(net, clock)
+    most = sgMost(most, s0, pgSpent(db))
+    if (!more) { break }
+    for (j in 0u64 until 10u64) {
+      s0 = pgSpent(db)
+      val row = db.next(net, clock)
+      most = sgMost(most, s0, pgSpent(db))
+      if (!row) { break }
+    }
+    s0 = pgSpent(db)
+    if (db.endResult(net, clock)) { n = n + 1u64 }
+    most = sgMost(most, s0, pgSpent(db))
+  }
+  val fin = db.finish(net, clock)
+  val s2 = most / 1000000u64
+  val g2 = okS && fin && n == 1026u64 && s2 >= 2900u64
+  out.println("sendgap series: a pipeline of 1,026 statements of 2 ms whose last 10 go out from a call that reads (the window holds 1,016), 3 s before the first look after that send: $n results, the call that spent most has spent $s2 ms (2,900 are due): ${sgMark(g2)}")
+  if (!g2) { bad = bad + 1u64 }
+  db.close(net)
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

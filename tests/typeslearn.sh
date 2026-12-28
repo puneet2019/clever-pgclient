@@ -7,9 +7,9 @@ cd "$(dirname "$0")/.."
 source tests/limit.sh
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 D=$(mktemp -d)
-trap 'rm -rf "$D"' EXIT
+trap 'rc=$?; if [[ $rc == 0 ]]; then rm -rf "$D"; else echo "   (red: the logs stay in $D)"; fi' EXIT
 cp -r src "$D/src"
-cp tests/typeslearn/main.clvr "$D/src/typeslearn.clvr"
+tests/asyncmain.sh tests/typeslearn/main.clvr "$D/src/typeslearn.clvr"
 cat > "$D/clever.toml" << TOML
 [package]
 name = "pgclient"
@@ -27,14 +27,14 @@ bin=$D/out/typeslearn
 bad=0
 gone() { tests/gone.sh "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 tmo 300 "$bin" real "${PGPORT:-5432}" > "$D/real.log" 2>&1 || bad=1
-grep -v '^ok' "$D/real.log" | head -20
+grep -v '^ok' "$D/real.log"
 echo "   $(tail -1 "$D/real.log")"
 port=${TYPESLEARN_PORT:-6494}
 perl tests/typesarr/srv.pl "$port" &
 srv=$!
 tests/waitport.sh "$port" $srv || exit 1
 tmo 200 "$bin" bad "$port" > "$D/bad.log" 2>&1 || bad=1
-grep -v '^ok' "$D/bad.log" | head -20
+grep -v '^ok' "$D/bad.log"
 echo "   $(tail -1 "$D/bad.log")"
 gone "$srv"
 # never in secret: the catalogue is read in one place, by the one function the program calls

@@ -1,0 +1,6 @@
+# tools/twins.pl: a digest of each original whose twin is written by hand (tools/twins.pl --accept FILES rewrites it after the twin has been looked at)
+Core.cancelsQuiet c4b982776f4f643455c0bc06d7264d6bfacd0b616d2187e0a372d67da2338e84
+Core.pumpOpen 520e3c811390794974950c500b2264a610a63c07c88f55b4d7512b989ba59339
+Core.waitFor 82ee16627d1fa12a8165ac0f6cb50bb8960b2a0f9d3d950557cf252d98a8ed7d
+Pg.learnTypes 978197dd0ad8414e770e63c315ff0404541fc4b096929f014d49d4939fc944ce
+cancelOn 5701960332b2220317271b1c43ededf64fafac5853ac217191a8ef362dcb1b32

@@ -1,0 +1,9 @@
+[package]
+name = "cancel_host"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "cancel_host"
+entry = "main.clvr"

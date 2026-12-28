@@ -8,6 +8,6 @@ out=$(dirname "$bin")
 tmo 250 "$bin" > "$out/seriesuse.log" 2>&1 < /dev/null
 s=$?
 tail -1 "$out/seriesuse.log" | sed 's/^/   /'
-grep -a '^WRONG' "$out/seriesuse.log" | head -8 | cut -c1-300
+grep -a '^WRONG' "$out/seriesuse.log"
 echo "   seriesuse: exit $s"
 exit $s

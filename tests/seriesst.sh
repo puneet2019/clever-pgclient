@@ -10,6 +10,6 @@ out=$(dirname "$bin")
 tmo 250 "$bin" > "$out/seriesst.log" 2>&1 < /dev/null
 s=$?
 tail -1 "$out/seriesst.log" | sed 's/^/   /'
-grep -a '^WRONG\|^setup' "$out/seriesst.log" | head -8 | cut -c1-360
+grep -a '^WRONG\|^setup' "$out/seriesst.log"
 echo "   seriesst: exit $s"
 exit $s

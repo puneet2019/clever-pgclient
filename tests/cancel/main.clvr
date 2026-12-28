@@ -68,7 +68,7 @@ partial fun runCase(
   wantRan: Bool,
   wantRows: I64
 ): U64 {
-  var db = pgConnect(net, rng, clock, opts(port(args), limit, 2000u64), b"")
+  var db = pgConnect(net, rng, clock, opts(port(args), limit, 20000u64), b"")
   var other = pgConnect(net, rng, clock, opts(port(args), 20000u64, 2000u64), b"")
   val t0 = clock.now()
   // mode 0: exec; 1: one; 2: rows with next
@@ -95,7 +95,7 @@ partial fun runCase(
   val here = count(db, net, clock)
   val there = count(other, net, clock)
   val again = db.ok() && next42(db, net, clock)
-  val inTime = took < limit + 2500u64
+  val inTime = took < 10000u64
   val good = shape && here == wantRows && there == wantRows && again && inTime
   out.println("cancel: $nm: took $took ms, failure ${e.describe()}, mayHaveRun ${e.mayHaveRun}, rows $rows, the table has $here (seen from another connection $there), the next query is right: $again: ${mark(good)}")
   db.close(net)
@@ -501,7 +501,7 @@ partial fun strikes(
   args: &Args
 ): U8 {
   val n = num(args.bytes(1u64))
-  var db = pgConnect(net, rng, clock, opts(port(args), 5u64, 2000u64), b"")
+  var db = pgConnect(net, rng, clock, opts(port(args), 5u64, 20000u64), b"")
   var wrong = 0u64
   var slowest = 0u64
   for (i in 0u64 until n) {
@@ -519,7 +519,7 @@ partial fun strikes(
       if (wrong < 3u64) { out.println("cancel: strike $i: the next query is not right: ${db.err().describe()}") }
     }
   }
-  val good = wrong == 0u64 && slowest < 2500u64
+  val good = wrong == 0u64 && slowest < 10000u64
   out.println("cancel: $n strikes in a row: $wrong wrong, the slowest call $slowest ms: ${mark(good)}")
   db.close(net)
   if (good) { 0u8 } else { 1u8 }
@@ -542,7 +542,7 @@ partial fun lateCase(out: &mut Out, clock: &mut Clock, rng: &mut Rng, net: &mut 
   val e = db.err()
   val good = (e.failed() && e.kind == Fail.Timeout) || (!e.failed() && got == 40u64 && right)
   val said = if (e.failed()) { e.describe() } else { "no error" }
-  out.println("cancel script late: the answer comes after the limit: $got rows, took $took ms, failure $said: ${mark(good && took < 100u64 + 800u64 + 1500u64)}")
+  out.println("cancel script late: the answer comes after the limit: $got rows, took $took ms, failure $said: ${mark(good && took < 10000u64)}")
   db.close(net)
   if (good) { 0u8 } else { 1u8 }
 }
@@ -561,7 +561,7 @@ partial fun endlessCase(
   val done = db.exec(net, clock, b"SELECT 1", params())
   val took = ms(t0, clock.now())
   val e = db.err()
-  val good = !done && e.failed() && e.kind == Fail.Timeout && took < 100u64 + 800u64 + 1500u64
+  val good = !done && e.failed() && e.kind == Fail.Timeout && took < 10000u64
   out.println("cancel script endless: a result that never ends is cut at the limit plus the grace time: took $took ms, failure ${e.describe()}: ${mark(good)}")
   db.close(net)
   if (good) { 0u8 } else { 1u8 }
@@ -770,7 +770,13 @@ partial fun pooled(
   val p = num(args.bytes(1u64))
   val whatB = args.bytes(2u64)
   val what = String.fromUtf8(whatB.toBuf()) ?: ""
-  var db = pgConnect(net, rng, clock, opts(p, 300u64, 1500u64), b"")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    opts(p, 300u64, if (what == "queued") { 3000u64 } else { 20000u64 }),
+    b""
+  )
   if (!db.ok()) {
     out.println("cancel pooled $what: WRONG no login: ${db.err().describe()}")
     return 1u8
@@ -781,11 +787,12 @@ partial fun pooled(
   val e = db.err()
   var good = false
   if (what == "queued") {
-    good = !done && e.kind == Fail.Timeout && e.mayHaveRun && !db.alive() && took >= 1700u64 &&
-      took < 1800u64 + 1500u64
+    good = !done && e.kind == Fail.Timeout && e.mayHaveRun && !db.alive() &&
+      took >= 300u64 + 3000u64 - 60u64 &&
+      took < 300u64 + 3000u64 + 10000u64
   } else {
     good = !done && e.kind == Fail.Timeout && e.mayHaveRun && has(e.message, b"finished") &&
-      db.alive() && took < 1800u64
+      db.alive() && took < 10000u64
   }
   out.println("cancel pooled $what: a statement that waits in the pooler's queue: took $took ms, failure ${e.describe()}, mayHaveRun ${e.mayHaveRun}, alive ${db.alive()}: ${mark(good)}")
   db.close(net)
@@ -806,7 +813,7 @@ partial fun rowsAround(
   val rounds = num(args.bytes(2u64))
   val p = port(args)
   var bad = 0u64
-  var db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+  var db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
   for (way in 0u64 until 5u64) {
     var failed = 0u64
     var refused = 0u64
@@ -820,7 +827,7 @@ partial fun rowsAround(
     for (i in 0u64 until rounds) {
       if (!db.alive()) {
         db.err()
-        db = pgConnect(net, rng, clock, opts(p, 100u64, 800u64), b"")
+        db = pgConnect(net, rng, clock, opts(p, 100u64, 20000u64), b"")
         nth = 0u64
       }
       nth = nth + 1u64
@@ -893,7 +900,7 @@ partial fun rowsAround(
         db.err()
       }
     }
-    val good = silent == 0u64 && nextWrong == 0u64 && slowest < 100u64 + 800u64 + 1500u64
+    val good = silent == 0u64 && nextWrong == 0u64 && slowest < 10000u64
     val wname =
       if (way == 0u64) { "next" } else if (way == 1u64) { "each" } else if (way == 2u64) { "one" } else if (way == 3u64) { "maybe" } else { "exec" }
     out.println("cancel rows $n $wname: $rounds rounds, failed $failed (Timeout; refused by the call itself: $refused), succeeded $okN (of them $late after the limit, $lateLater of those on the third statement of a connection or later), rows lost in silence $silent, next query wrong $nextWrong, slowest $slowest ms: ${mark(good)}")

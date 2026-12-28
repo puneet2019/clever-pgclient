@@ -55,7 +55,7 @@ for m in count burst mute; do
     sleep 0.4
     gone "$srv"
     n=$(grep -a -o '[0-9]* bytes' "$out/seriesrq.$m.$b.srv" | head -1 | cut -d' ' -f1)
-    echo "   seriesrq $m batch $b: exit $rc, $(tail -1 "$out/seriesrq.$m.$b.log" | cut -c1-120); requests that came: ${n:-none}"
+    echo "   seriesrq $m batch $b: exit $rc, $(tail -1 "$out/seriesrq.$m.$b.log"); requests that came: ${n:-none}"
     case $m in
       count | mute) [[ $m == mute && ${n:-0} -lt 2000000 ]] && { echo "   WRONG: seriesrq mute batch $b: only ${n:-0} bytes of requests came before the program ended (VACUOUS: the window was not filled)"; bad=1; }
         [[ -n $n && $n -lt 6000000 ]] || { echo "   WRONG: seriesrq $m batch $b: $n bytes of requests came, over 6000000 (the window is about 4.2 MB of the 8 MB)"; bad=1; } ;;

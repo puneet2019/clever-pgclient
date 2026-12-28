@@ -85,3 +85,11 @@ fun connected(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
     Fail.Closed == e.kind || Fail.Protocol == e.kind
   use(db, net, clock) + (if (kinds) { 1u64 } else { 0u64 })
 }
+
+// the suspended login: its twins (loginAsync, stepsAsync, sentAsync) are in the lock when this function is
+suspend fun connectedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
+  var db = pgConnectAsync(net, rng, clock, options(), b"pw")
+  val n = if (db.ok()) { 1u64 } else { 0u64 }
+  db.close(net)
+  n
+}

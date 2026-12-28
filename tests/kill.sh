@@ -18,21 +18,21 @@ cut=${CUT_PORT:-6100}
 export CPG_CUTPORT=$cut
 perl "$(dirname "$0")/kill/cut.pl" "$cut" "$PGPORT" &
 cutter=$!
-sleep 0.3
+"$(dirname "$0")/waitport.sh" "$cut" $cutter || exit 1
 bad=0
 gone() { "$(dirname "$0")/gone.sh" "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 for mode in c2s s2c kill; do
   # s2c to byte 110, past the first rows (a loss after a row has arrived); c2s from byte 60 on: the statements are 90 to 130 bytes, and the last 5 are the Sync (the cut that leaves the Execute whole is the one that matters)
   case $mode in kill) f=0 t=10 ;; c2s) f=60 t=135 ;; *) f=0 t=110 ;; esac
   # (30 s alone, 170 s beside 12 busy loops on six processors: the limit only catches a program that hangs)
-  tmo 200 "$bin" "$mode" "$f" "$t" > "$(dirname "$bin")/kill.$mode.log" 2>&1 || { bad=1; echo "   kill $mode: FAILED"; head -25 "$(dirname "$bin")/kill.$mode.log"; continue; }
+  tmo 200 "$bin" "$mode" "$f" "$t" > "$(dirname "$bin")/kill.$mode.log" 2>&1 || { bad=1; echo "   kill $mode: FAILED"; cat "$(dirname "$bin")/kill.$mode.log"; continue; }
   echo "   kill $mode: $(tail -1 "$(dirname "$bin")/kill.$mode.log")"
 done
 # whole transactions (tests/txkill): cut after every byte sent and every byte of the answer, and killed
 for mode in c2s s2c kill; do
   case $mode in kill) f=0 t=40 ;; c2s) f=0 t=330 ;; *) f=0 t=260 ;; esac
   txb=$(dirname "$bin")/../txkill/txkill
-  tmo 300 "$txb" "$mode" "$f" "$t" > "$(dirname "$bin")/txkill.$mode.log" 2>&1 || { bad=1; echo "   txkill $mode: FAILED"; head -25 "$(dirname "$bin")/txkill.$mode.log"; continue; }
+  tmo 300 "$txb" "$mode" "$f" "$t" > "$(dirname "$bin")/txkill.$mode.log" 2>&1 || { bad=1; echo "   txkill $mode: FAILED"; cat "$(dirname "$bin")/txkill.$mode.log"; continue; }
   echo "   txkill $mode: $(tail -1 "$(dirname "$bin")/txkill.$mode.log")"
 done
 gone "$cutter"

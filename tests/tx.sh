@@ -21,7 +21,7 @@ one() { # NAME ARG..: a mode against the real server (trand-N: the random blocks
   local s=$?
   echo "   tx $name: $(tail -1 "$out/tx.$name.log") [exit $s]"
   if [[ $s != 0 ]]; then
-    grep -v '^ok ' "$out/tx.$name.log" | head -30
+    grep -v '^ok ' "$out/tx.$name.log"
     bad=1
   fi
   return "$s"
@@ -57,15 +57,20 @@ fds() { ( ulimit -n 50; tmo 120 "$bin" fds 300 > "$out/tx.fds.log" 2>&1 ); }
 fds
 s=$?
 echo "   tx fds: $(tail -1 "$out/tx.fds.log") [exit $s]"
-if [[ $s != 0 ]]; then grep -v '^ok ' "$out/tx.fds.log" | head -10; bad=1; fi
+if [[ $s != 0 ]]; then grep -v '^ok ' "$out/tx.fds.log"; bad=1; fi
 # real cancels: two sessions call pg_cancel_backend on the connection named `victim` while it runs transactions
+# (one transaction sees pg_stat_activity as it was at its first look: without pg_stat_clear_snapshot() a session that looks before `victim` has connected never finds it)
 canceller() {
-  PGAPPNAME=canceller psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -c "DO \$\$ DECLARE t timestamptz := clock_timestamp(); BEGIN WHILE clock_timestamp() < t + interval '25 s' LOOP PERFORM pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'victim'; PERFORM pg_sleep(0.0002); END LOOP; END \$\$" > /dev/null 2>&1
+  PGAPPNAME=canceller psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -c "DO \$\$ DECLARE t timestamptz := clock_timestamp(); BEGIN WHILE clock_timestamp() < t + interval '25 s' LOOP PERFORM pg_stat_clear_snapshot(); PERFORM pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'victim'; PERFORM pg_sleep(0.0002); END LOOP; END \$\$" > /dev/null 2>&1
 }
 canceller &
 c1=$!
 canceller &
 c2=$!
+for _ in $(seq 200); do
+  [[ $(psql -X -q -At -h 127.0.0.1 -p "$PGPORT" -U postgres -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'canceller' AND state = 'active'" 2> /dev/null) == 2 ]] && break
+  sleep 0.05
+done
 one cancel cancel 2500 || bad=1
 gone "$c1" "$c2"
 wait "$c1" "$c2" 2> /dev/null
@@ -115,7 +120,7 @@ script() {
   fi
   if [[ $good == 1 ]]; then echo "   tx script $name: ok ($got flights)"; else
     echo "   tx script $name: WRONG [exit $s, $got flights, wanted $want]"
-    cat "$out/tx.$name.trace" "$out/tx.$name.log" | head -20
+    cat "$out/tx.$name.trace" "$out/tx.$name.log"
     bad=1
   fi
 }

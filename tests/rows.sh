@@ -11,7 +11,7 @@ dir=$(dirname "$0")
 port=5900
 perl "$dir/rows/srv2.pl" $port &
 srv=$!
-sleep 0.5
+"$dir/waitport.sh" $port $srv || exit 1
 log=$(dirname "$bin")
 bad=0
 gone() { "$(dirname "$0")/gone.sh" "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
@@ -21,7 +21,7 @@ run() { # NAME ARGS..
   tmo 100 "$bin" $port "$@" > "$log/rows.$name.log" 2>&1
   local s=$?
   echo "   rows $name: $(tail -1 "$log/rows.$name.log") [exit $s]"
-  [[ $s == 0 ]] || { grep -E 'WRONG|good false' "$log/rows.$name.log" | head -10; return 1; }
+  [[ $s == 0 ]] || { grep -E 'WRONG|good false' "$log/rows.$name.log"; return 1; }
 }
 run a rows 1 150 &
 pa=$!

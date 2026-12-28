@@ -20,19 +20,20 @@ fun num(b: &Bytes): U64 {
   }
   x
 }
-fun series(kind: U64): Queries {
+// the server is busy for 1.2 s where the case lets it run out; for 30 s where the case ends it itself (the limit, the kill): its end does not depend on how fast the machine is
+fun series(slow: Bool): Queries {
   var q = queries()
-  q.add(b"SELECT pg_sleep(1.2)", params())
+  q.add(if (slow) { b"SELECT pg_sleep(30)" } else { b"SELECT pg_sleep(1.2)" }, params())
   q.add(b"SELECT length($1)", params().bytea(Bytes.zeros(20000000u64)))
   q.add(b"SELECT 2", params())
   q
 }
-fun begin(db: &mut Pg, net: &mut Net, clock: &mut Clock, kind: U64): Bool =
+fun begin(db: &mut Pg, net: &mut Net, clock: &mut Clock, kind: U64, slow: Bool): Bool =
   if (kind == 1u64) { db.batch(
     net,
     clock,
-    series(kind)
-  ) } else { db.pipeline(net, clock, series(kind)) }
+    series(slow)
+  ) } else { db.pipeline(net, clock, series(slow)) }
 partial fun connect(
   net: &mut Net,
   rng: &mut Rng,
@@ -61,6 +62,7 @@ partial fun main(io: Io): U8 {
   val which = args.bytes(1u64)
   val pgport = num(args.env(b"PGPORT") ?: b"5432")
   var ck = connect(net, rng, clock, pgport, "ck", 9000u64)
+  val slow = which == b"limit" || which == b"kill"
   var bad = 0u64
   for (kind in 1u64 until 3u64) {
     val limit = if (which == b"limit") { 500u64 } else { 40000u64 }
@@ -70,16 +72,25 @@ partial fun main(io: Io): U8 {
     var seen = ""
     val t0 = clock.now()
     if (which == b"limit") {
-      val s = begin(db, net, clock, kind)
+      val s = begin(db, net, clock, kind, slow)
       val f = db.finish(net, clock)
       val e = db.err()
       val ms = (clock.now() - t0) / 1000000u64
-      good = s && !f && e.kind == Fail.Timeout && ms < 3000u64
+      good = s && !f && e.kind == Fail.Timeout && ms < 10000u64
       seen = "started $s, finish $f, ${e.describe()}, $ms ms"
     } else if (which == b"kill") {
-      val s = begin(db, net, clock, kind)
-      val t1 = clock.now()
-      while (clock.now() - t1 < 300000000u64) {}
+      val s = begin(db, net, clock, kind, slow)
+      // the server is at its statement (waited for, up to 20 s): the kill finds the series in flight, not a machine that is late
+      for (w in 0u64 until 400u64) {
+        if (ck.one(
+          net,
+          clock,
+          b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'p9' AND state = 'active'",
+          params()
+        ) && ck.int8(0u64) >= 1i64) { break }
+        val t1 = clock.now()
+        while (clock.now() - t1 < 50000000u64) {}
+      }
       ck.exec(
         net,
         clock,
@@ -91,7 +102,7 @@ partial fun main(io: Io): U8 {
       good = s && !f && e.failed() && e.mayHaveRun == (kind == 2u64)
       seen = "started $s, finish $f, ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
     } else if (which == b"skip") {
-      val s = begin(db, net, clock, kind)
+      val s = begin(db, net, clock, kind, slow)
       val n1 = db.nextResult(net, clock)
       for (j in 0u64 until 10u64) { if (!db.next(net, clock)) { break } }
       val k = db.skip(net, clock)
@@ -100,14 +111,14 @@ partial fun main(io: Io): U8 {
       good = s && n1 && k && f && !e.failed()
       seen = "started $s, nextResult $n1, skip $k, finish $f, ${e.describe()}"
     } else if (which == b"finish") {
-      val s = begin(db, net, clock, kind)
+      val s = begin(db, net, clock, kind, slow)
       val f = db.finish(net, clock)
       val e = db.err()
       good = s && f && !e.failed()
       seen = "started $s, finish $f, ${e.describe()}"
     } else if (which == b"rollback") {
       db.begin()
-      val s = begin(db, net, clock, kind)
+      val s = begin(db, net, clock, kind, slow)
       val r = db.rollback(net, clock)
       db.err()
       val o = db.one(net, clock, b"SELECT 7", params())
@@ -117,7 +128,7 @@ partial fun main(io: Io): U8 {
       seen = "started $s, rollback $r, one $o ($v), ${e.describe()}"
     } else {
       val r = db.transaction(net, clock) { tx, n, c ->
-          begin(tx, n, c, kind)
+          begin(tx, n, c, kind, slow)
         true
       }
       val e = db.err()
@@ -126,6 +137,12 @@ partial fun main(io: Io): U8 {
       good = !r && e.kind == Fail.State && o && v == 7i64
       seen = "transaction $r, ${e.describe()}, one $o ($v)"
     }
+    if (which == b"limit") { ck.exec(
+      net,
+      clock,
+      b"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'p9'",
+      params()
+    ) }
     val m = if (good) { "ok" } else { "WRONG" }
     val wn = String.fromUtf8(which.toBuf()) ?: "?"
     out.println("seriesrest $m $wn kind $kind: $seen")

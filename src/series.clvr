@@ -354,6 +354,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     this.flight = n
     // what the kernel takes now goes; the rest waits in `out` with its offset (`pushed`) and goes out from the calls that read
     this.ser.base = 0u64
+    this.leaving(clock)
     this.serQueue(net, n)
     return true
   }
@@ -375,6 +376,7 @@ fun Core.serTop(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (this.dead || !this.open) { return !this.dead }
     // a rest waits: send what the kernel takes now, once; nothing new (no piece, no Sync, no Flush) is built while it waits
     if (this.ser.restN > 0u64) {
+      this.leaving(clock)
       if (!this.serKick(net)) { return !this.dead || this.ser.phase == PH_LOSS }
       if (this.ser.restN > 0u64) { return true }
     }
@@ -495,6 +497,7 @@ fun Core.serSendSync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   this.ser.synced = true
   this.ser.syncAt = this.ser.base
+  this.leaving(clock)
   this.serQueue(net, n)
   true
 }
@@ -574,6 +577,7 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     }
   }
   this.out = out
+  this.leaving(clock)
   this.serQueue(net, at)
   true
 }
@@ -1104,4 +1108,151 @@ fun Core.serEndTail(&mut this, keep: &PgError, keepSeen: Bool) {
     // what land() handed out was put back over: the loss did not reach the program, it is still owed (guard() hands it out)
     this.ser.said = saidBefore
   }
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.serToReadyAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    this.ser.rend = false
+    if (!this.serTop(net, clock)) { break }
+    this.n = 0u64
+    this.i = 0u64
+    this.parse(ROWS_MAX)
+    if (!this.open) { break }
+    if (this.n == 0u64 && !this.ser.rend) {
+      if (this.need > 0u64 && !this.fillAsync(
+        net,
+        clock
+      ) && this.ser.phase != PH_LOSS) { break }
+    }
+  }
+  this.n = 0u64
+  this.i = 0u64
+}
+
+suspend fun Core.serEndOfResultAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  this.inside = false
+  this.n = 0u64
+  this.i = 0u64
+  rowNone(this.row)
+  this.hold = false
+  val ended = this.ser.rend
+  if (this.open && this.ser.kind != 2u64) {
+    if (this.ser.srv || (this.ser.kind == 1u64 && this.ser.ends >= this.ser.total)) { this.serToReadyAsync(
+      net,
+      clock
+    ) }
+  }
+  this.land()
+  // a result ends well only where the parser has read its end: without it, and without a failure, the result was cut
+  // second wall: the parser normally gets there first (it lands the loss as the failure of this result)
+  if (!resultWell(ended, this.failure.kind != Fail.None) && this.failure.kind == Fail.None) {
+    val e = this.serLoss()
+    this.fail(e)
+    this.ser.said = true
+  }
+  this.serNote()
+  if (!this.open) {
+    this.serSetOver()
+    this.settle(net)
+    this.trim()
+  }
+}
+
+suspend fun Core.serStepAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.begin(clock)
+  if (!this.inside) {
+    if (this.h == 0u64) {
+      this.fail(failed(Fail.Closed, "the connection is closed", false))
+    } else {
+      this.fail(failed(Fail.State, "no result is open: start one with nextResult()", false))
+    }
+    return false
+  }
+  if (this.blocked()) {
+    this.serDropRowsAsync(net, clock)
+    return false
+  }
+  if (this.failure.kind != Fail.None) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  if (this.i < this.n) {
+    rowAt(this.row, this.i)
+    this.i = this.i + 1u64
+    return true
+  }
+  this.n = 0u64
+  this.i = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (this.ser.rend) { break }
+    if (!this.serTop(net, clock)) { break }
+    this.parse(ROWS_MAX)
+    if (this.blocked()) {
+      this.serDropRowsAsync(net, clock)
+      return false
+    }
+    if (this.n > 0u64) {
+      rowAt(this.row, 0u64)
+      this.i = 1u64
+      return true
+    }
+    if (this.ser.rend || !this.open) { break }
+    if (this.need > 0u64 && !this.fillAsync(
+      net,
+      clock
+    ) && this.ser.phase != PH_LOSS) { break }
+  }
+  this.serEndOfResultAsync(net, clock)
+  false
+}
+
+suspend fun Core.serDropRowsAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    this.n = 0u64
+    this.i = 0u64
+    if (this.ser.rend || !this.open) { break }
+    if (!this.serTop(net, clock)) { break }
+    this.parse(ROWS_MAX)
+    this.n = 0u64
+    this.i = 0u64
+    if (this.ser.rend || !this.open) { break }
+    if (this.need > 0u64 && !this.fillAsync(
+      net,
+      clock
+    ) && this.ser.phase != PH_LOSS) { break }
+  }
+  this.serEndOfResultAsync(net, clock)
+}
+
+suspend fun Core.serEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.serOpen()) {
+    this.settle(net)
+    return false
+  }
+  this.misfit()
+  val keep = this.failure.share()
+  val keepSeen = this.seen
+  this.serEndStart()
+  this.begin(clock)
+  if (this.open && !this.dead) {
+    if (this.ser.kind == 1u64 && !this.ser.synced && this.ser.sent < this.ser.total && !this.serInsideAfterSent()) {
+      this.lose(
+        net,
+        Fail.Closed,
+        "the connection was closed: a batch that had not left was led out without its Sync"
+      )
+    } else {
+      this.ser.total = this.ser.sent
+      this.serToReadyAsync(net, clock)
+    }
+  }
+  this.serEndTail(keep, keepSeen)
+  // an exit that the program chose has spoken for the whole series: nothing is owed any more
+  this.ser.said = true
+  this.ser.lateGiven = true
+  this.settle(net)
+  true
 }

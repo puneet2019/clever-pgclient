@@ -162,8 +162,8 @@ partial fun main(io: Io): U8 {
       }
       val ms = (clock.now() - t0) / 1000000u64 - own
       val e = db.err()
-      // 500 ms of waiting is wanted: not early, and not later than a busy machine explains
-      val good = e.kind == Fail.Timeout && ms >= 380u64 && ms < 1500u64 && (k > 3u64 || r == n)
+      // 500 ms of waiting is wanted: not early (a limit that counted the program's own time strikes early); the upper bound (10 s) is for a limit that never strikes
+      val good = e.kind == Fail.Timeout && ms >= 380u64 && ms < 10000u64 && (k > 3u64 || r == n)
       cases = cases + 1u64
       if (!good) { wrong = wrong + 1u64 }
       out.println("time case $k: $r rows, $ms ms of waiting for a limit of 500, good $good ${e.describe()}")

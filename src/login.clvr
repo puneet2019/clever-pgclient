@@ -203,3 +203,196 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
   refuse(core, net, Fail.Protocol, "the server did not end its login")
   false
 }
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+internal suspend fun loginAsync(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Bytes, database: &Bytes,
+  startup: &Bytes, entropy: &Bytes, password: &Slice<Secret<U8>>, least: U64, most: U64): Bool {
+  var st: Array<U64, 32> = [0; 32]
+  var pb: Array<U8, 4224> = [0; 4224]
+  var ks: Array<Secret<U8>, 128> = [0; 128]
+  val ok =
+    stepsAsync(
+      core,
+      net,
+      clock,
+      user,
+      database,
+      startup,
+      entropy,
+      password,
+      least,
+      most,
+      st,
+      pb,
+      ks
+    )
+  sasl_scram_wipe(st, pb, ks)
+  ok
+}
+
+private suspend fun sentAsync(core: &mut Core, net: &mut Net, clock: &mut Clock, n: U64): Bool {
+  if (isErr(n)) {
+    refuse(
+      core,
+      net,
+      Fail.Config,
+      "a message of the login cannot be written (a zero byte in a name, or too long)"
+    )
+    return false
+  }
+  core.sendOutAsync(net, clock, n)
+}
+
+private suspend fun stepsAsync(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Bytes,
+  database: &Bytes, startup: &Bytes, entropy: &Bytes, password: &Slice<Secret<U8>>, least: U64,
+  most: U64, st: &mut Array<U64, 32>, pb: &mut Array<U8, 4224>,
+  ks: &mut Array<Secret<U8>, 128>): Bool {
+  var out = core.out.share()
+  core.out = Bytes()
+  val n0 = pgwire_put_startup(out, 0u64, user, database, startup)
+  core.out = out
+  if (!sentAsync(core, net, clock, n0)) { return false }
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 2> = [0; 2]
+  var msg: Array<U8, 1212> = [0; 1212]
+  var back: Array<U64, 2> = [0; 2]
+  var started = false
+  var utf8 = false
+  for (k in 0u64 until 10000u64) {
+    val m = core.eventAsync(net, clock, ev, cols)
+    if (m == 0u64) { return false }
+    if (isErr(m)) {
+      core.wire(net, m)
+      return false
+    }
+    val kind = ev[EV_KIND]
+    if (kind == MSG_AUTH) {
+      val code = ev[EV_A]
+      if (code == AUTH_SASL) {
+        if (!core.offers(ev[EV_B], ev[EV_B] + ev[EV_C], SCRAM_MECH)) {
+          refuse(core, net, Fail.Connect, "the server offers no SCRAM-SHA-256")
+          return false
+        }
+        if (sasl_scram_init(st, pb, ks, least, most, SCRAM_RAW_PASSWORD) >= SASL_ERR) {
+          refuse(core, net, Fail.Config, "the SCRAM limits are refused: scramIterations")
+          return false
+        }
+        val n1 = sasl_scram_start(st, pb, ks, msg, entropy, b"", password, SCRAM_GS2_N, b"", b"")
+        if (n1 >= SASL_ERR) {
+          refuse(core, net, Fail.Config,
+            "SCRAM cannot start: the password has a control character that SASLprep refuses")
+          return false
+        }
+        started = true
+        var o = core.out.share()
+        core.out = Bytes()
+        val w = pgwire_put_sasl_initial(o, 0u64, SCRAM_MECH, msg.sub(0u64, n1), 1u64)
+        core.out = o
+        if (!sentAsync(core, net, clock, w)) { return false }
+      } else if (code == AUTH_SASL_CONTINUE) {
+        if (!started) {
+          refuse(
+            core,
+            net,
+            Fail.Protocol,
+            "the server continued a SCRAM exchange that did not start"
+          )
+          return false
+        }
+        val first = rowCopy(core.row, ev[EV_B], ev[EV_C])
+        val iters = iterationsOf(first)
+        val left = core.timeLeft(clock.now())
+        val leftMs = if (left == NO_LIMIT) { NO_LIMIT } else { left / NS_PER_MS }
+        if (iters == 0u64) {
+          refuse(
+            core,
+            net,
+            Fail.Connect,
+            "the server's SCRAM message has no single iteration count (i=)"
+          )
+          return false
+        }
+        if (!iterOk(iters, least, most, leftMs)) {
+          refuse(core, net, Fail.Connect,
+            "the server asks for $iters SCRAM iterations: not taken (between $least and $most, and few enough for the time left)")
+          return false
+        }
+        val n2 = sasl_scram_server_first(st, pb, ks, msg, first)
+        if (n2 >= SASL_ERR) {
+          refuse(core, net, Fail.Connect, "the server's SCRAM message is refused")
+          return false
+        }
+        var o = core.out.share()
+        core.out = Bytes()
+        val w = pgwire_put_sasl_response(o, 0u64, msg.sub(0u64, n2))
+        core.out = o
+        if (!sentAsync(core, net, clock, w)) { return false }
+      } else if (code == AUTH_SASL_FINAL) {
+        val last = rowCopy(core.row, ev[EV_B], ev[EV_C])
+        if (!started || sasl_scram_server_final(st, pb, ks, last, back) != 0u64) {
+          refuse(core, net, Fail.Connect,
+            "the server did not prove that it knows the password: its SCRAM signature is not right")
+          return false
+        }
+      } else if (code == AUTH_OK) {
+        if (started && !sasl_scram_verified(st)) {
+          refuse(
+            core,
+            net,
+            Fail.Connect,
+            "AuthenticationOk before the server's SCRAM signature was verified"
+          )
+          return false
+        }
+      }
+    } else if (kind == MSG_ERROR) {
+      val e = PgError(Fail.Connect, rowField(core.row, ev[EV_AT], ev[EV_LEN], 67u64),
+        rowField(core.row, ev[EV_AT], ev[EV_LEN], 77u64),
+        rowField(core.row, ev[EV_AT], ev[EV_LEN], 68u64),
+        rowField(core.row, ev[EV_AT], ev[EV_LEN], 72u64), "", 0u64, 0u64, 0u64, false)
+      core.fail(e)
+      core.dead = true
+      core.open = false
+      core.settle(net)
+      return false
+    } else if (kind == MSG_KEY) {
+      // BackendKeyData: the process and the key that a cancel names. The key is always 4 bytes here: pgwire refuses any other length as malformed, so the login fails before this line
+      val kb = rowCopy(core.row, ev[EV_B], ev[EV_C])
+      core.keepKey(ev[EV_A], kb.loadBe32(0u64).toU64())
+      core.notePeer(net)
+    } else if (kind == MSG_PARAMETER) {
+      if (ev[EV_A] > 10u64 && rowIs(core.row, ev[EV_AT], 10u64, b"pgbouncer.")) {
+        core.notePooler(
+          rowCopy(core.row, ev[EV_AT], ev[EV_A]),
+          rowCopy(core.row, ev[EV_B], ev[EV_C])
+        )
+      }
+      if (rowIs(core.row, ev[EV_AT], ev[EV_A], b"client_encoding")) {
+        if (!rowIs(core.row, ev[EV_B], ev[EV_C], b"UTF8")) {
+          refuse(
+            core,
+            net,
+            Fail.Protocol,
+            "the server set client_encoding to something other than UTF8"
+          )
+          return false
+        }
+        utf8 = true
+      }
+    } else if (kind == MSG_NOTICE) {
+      // a notice while logging in: kept like any other
+      val nb = rowTakeBuf(core.row)
+      core.noteNotice(nb, ev[EV_AT], ev[EV_LEN])
+      rowPutBuf(core.row, nb)
+    } else if (kind == MSG_READY) {
+      if (!utf8) {
+        refuse(core, net, Fail.Protocol, "the server did not report client_encoding UTF8")
+        return false
+      }
+      return true
+    }
+  }
+  refuse(core, net, Fail.Protocol, "the server did not end its login")
+  false
+}

@@ -1,0 +1,122 @@
+package hold
+
+// The last receive of cancelOnAsync, ordered by events and not by time (one thread: tests/susp.sh runs it with CLEVER_THREADS=1, beside tests/susp/hold.pl). A cancel request is sent; when the proxy says that it was
+// passed on, a task takes the only thread and does not give it back until (1) the proxy says that the connection of the cancel has ended and (2) the limit of the cancel has passed. So whenever the canceller runs again,
+// its limit is over AND the orderly end is there: cancelAsync must say true, and the connection must stay. No upper bound of any time is looked at, so a slow machine cannot make it red. Exits 1 if the check fails.
+import pgclient.*
+
+data T(val bad: U64, val total: U64)
+fun T.want(&mut this, out: &mut Out, name: String, good: Bool, seen: String) {
+  this.total = this.total + 1u64
+  if (!good) { this.bad = this.bad + 1u64 }
+  val m = if (good) { "ok   " } else { "WRONG" }
+  out.println("$m $name: $seen")
+}
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+const LIMIT_MS: U64 = 3000u64
+
+// the task that keeps the only thread: it gives it back until the request was passed on, then holds it until the proxy has told it that the connection of the cancel has ended, and for the whole limit of the cancel
+suspend fun holder(net0: Net, clock0: Clock, ctl: U64, ready: &Atomic<U64>, held: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  val c = net.connectTimeout(b"127.0.0.1", ctl, 10000u64)
+  net.setNonBlock(c)
+  var b = Bytes.zeros(8u64)
+  ready.store(1u64)
+  for (i in 0u64 until 100000000u64) {
+    val r = net.recv(c, b)
+    if (r != netAgain) { break }
+    clvWaitTimer(clock.now() + 1000000u64)
+  }
+  ready.store(2u64)
+  val seen = clock.now()
+  net.send(c, b"x")
+  var told = 0u64
+  for (i in 0u64 until 100000000000u64) {
+    val r = net.recv(c, b)
+    if (r != netAgain) {
+      if (r == 1u64 && b[0u64] == 99u8) { told = 1u64 }
+      break
+    }
+  }
+  for (i in 0u64 until 100000000000u64) { if (clock.now() - seen > LIMIT_MS * 1000000u64) { break } }
+  held.store(told)
+  net.close(c)
+}
+
+// the canceller asks until the request was passed on (before that nothing was running, and nothing was sent)
+suspend fun canceller(
+  h: &PgCancel,
+  net0: Net,
+  clock0: Clock,
+  ready: &Atomic<U64>,
+  said: &Atomic<U64>
+) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until 100000000u64) {
+    if (ready.load() != 0u64) { break }
+    clvWaitTimer(clock.now() + 1000000u64)
+  }
+  for (i in 0u64 until 100000u64) {
+    val done = h.cancelAsync(net, clock, LIMIT_MS)
+    if (done) {
+      said.store(1u64)
+      break
+    }
+    if (ready.load() == 2u64) {
+      said.store(2u64)
+      break
+    }
+    clvWaitTimer(clock.now() + 1000000u64)
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  var t = T(0u64, 0u64)
+  val port = num(args.env(b"HOLDPORT") ?: b"0")
+  val ctl = num(args.env(b"CTLPORT") ?: b"0")
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64)
+  var db = pgConnectAsync(net, rng, clock, o, b"")
+  if (!db.ok()) {
+    out.println("WRONG hold: no connection: ${db.err().describe()}")
+    return 2u8
+  }
+  val h = db.canceller()
+  val ready = Atomic<U64>(0u64)
+  val held = Atomic<U64>(0u64)
+  val said = Atomic<U64>(0u64)
+  var r = false
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    val (n2, r2) = r1.split()
+    val (c2, q2) = q1.split()
+    net = r2
+    clock = q2
+    spawn { holder(n1, c1, ctl, ready, held) }
+    spawn { canceller(h, n2, c2, ready, said) }
+    r = db.oneAsync(net, clock, b"SELECT pg_sleep(50)", params())
+  }
+  val code = db.err().sqlstate.share()
+  val r2 = db.oneAsync(net, clock, b"SELECT 1", params())
+  t.want(
+    out,
+    "a cancel whose limit passed while its task waited for a thread, the end of its connection there: cancelAsync says true and the connection stays",
+    !r && code == "57014" && held.load() == 1u64 && said.load() == 1u64 && r2,
+    "the call $code, the end was there ${held.load()}, cancelAsync said ${said.load()} (1 true, 2 false), the next call $r2 alive ${db.alive()}"
+  )
+  db.close(net)
+  out.println("hold: ${t.total} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -26,7 +26,7 @@ gone "$cutter"
 [[ $s2 == 0 ]] || s=1
 grep -a '^seriesplace' "$out/seriesplace.log" | sed 's/^/   /'
 grep -a '^seriesplace' "$out/seriesplace.small.log" | sed 's/^seriesplace/seriesplace small/; s/^/   /'
-grep -a '^EFFECT\|^PLACE\|^FIN\|^no login\|^setup' "$out/seriesplace.log" | head -6 | cut -c1-300
+grep -a '^EFFECT\|^PLACE\|^FIN\|^no login\|^setup' "$out/seriesplace.log"
 echo "   seriesplace: exit $s"
 [[ $bad == 0 ]] || s=1
 exit $s

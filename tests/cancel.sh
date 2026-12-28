@@ -41,7 +41,7 @@ for variant in still stopped; do
     done
   fi
   for p in "${pids[@]}"; do wait $p || bad=1; done
-  cat "$out"/cancel.rows.$variant.*.log | grep -a '^cancel rows' | sed "s/^/   [$variant] /" | grep -a "WRONG\|silence [1-9]\|n [0-9]* way" | head -40
+  cat "$out"/cancel.rows.$variant.*.log | grep -a '^cancel rows' | sed "s/^/   [$variant] /" | grep -a "WRONG\|silence [1-9]\|n [0-9]* way"
   lines=$(cat "$out"/cancel.rows.$variant.*.log | grep -ac '^cancel rows [0-9]* [a-z]*: .*: ok$')
   fails=$(cat "$out"/cancel.rows.$variant.*.log | grep -a '^cancel rows [0-9]* [a-z]*: ' | sed 's/.*failed \([0-9]*\) (Timeout.*/\1/' | awk '{ s += $1 } END { print s + 0 }')
   lates=$(cat "$out"/cancel.rows.$variant.*.log | grep -a '^cancel rows [0-9]* [a-z]*: ' | sed 's/.*(of them \([0-9]*\) after.*/\1/' | awk '{ s += $1 } END { print s + 0 }')
@@ -79,7 +79,7 @@ for mode in finish ownerr fatal ignore hang resetfinish burst unasked commit rep
   fi
   grep -a '^cancel' "$out/cancel.script.$mode.log" | sed 's/^/   /'
   [[ $(grep -ac "^cancel script $mode: .*: ok$" "$out/cancel.script.$mode.log") == 1 ]] || { echo "   WRONG: cancel script $mode: no line of ok"; bad=1; }
-  sleep 0.3
+  "$dir/srvsync.sh" $sp "$lg" $s || bad=1
   kill $s 2> /dev/null
   wait $s 2> /dev/null
   cancels=$(grep -ac '^cancel$' "$lg")
@@ -133,7 +133,7 @@ psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -c "CREATE TABLE ca
 pgbouncer -q -d "$pb/pb.ini" > /dev/null 2>&1
 for _ in $(seq 100); do pg_isready -q -h 127.0.0.1 -p 6731 && break; sleep 0.1; done
 for what in queued late; do
-  hold=7; [[ $what == late ]] && hold=1
+  hold=30; [[ $what == late ]] && hold=1
   psql -X -q -h 127.0.0.1 -p 6731 -U postgres -d postgres -c "BEGIN; SELECT pg_sleep($hold); COMMIT" > /dev/null 2>&1 &
   h=$!
   # the holder has the pool's one connection when its own pg_sleep runs, not after a time (the one of the case before sleeps on at the server after its client is gone)

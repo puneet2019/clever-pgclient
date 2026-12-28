@@ -37,9 +37,9 @@ for s in "$@"; do
     tmo ${WK_LIMIT:-2400} "$bin" $s $rounds $q $m > "$out/serieswk.$s.$m.log" 2>&1 < /dev/null
     rc=$?
     [[ $rc != 124 && $rc != 137 ]] || echo "   serieswk mode $m: seed $s STOPPED by its limit at $(grep -a '^progress' "$out/serieswk.$s.$m.log" | tail -1) (of $rounds rounds)"
-    echo "   serieswk mode $m: $(grep -a '^seed' "$out/serieswk.$s.$m.log" | cut -c1-260)"
-    grep -aq '^seed' "$out/serieswk.$s.$m.log" || { echo "   serieswk mode $m: NO SUMMARY (exit $rc); its last lines: $(tail -3 "$out/serieswk.$s.$m.log" | tr '\n' '|' | cut -c1-500)"; bad=1; }
-    grep -a '^SILENT\|^OTHER\|^HIDDEN\|^RETRY\|^EMPTY\|^STUCK\|^SLOW' "$out/serieswk.$s.$m.log" | head -3 | cut -c1-900 | sed 's/^/   /'
+    echo "   serieswk mode $m: $(grep -a '^seed' "$out/serieswk.$s.$m.log")"
+    grep -aq '^seed' "$out/serieswk.$s.$m.log" || { echo "   serieswk mode $m: NO SUMMARY (exit $rc); its last lines: $(tail -3 "$out/serieswk.$s.$m.log" | tr '\n' '|')"; bad=1; }
+    grep -a '^SILENT\|^OTHER\|^HIDDEN\|^RETRY\|^EMPTY\|^STUCK\|^SLOW' "$out/serieswk.$s.$m.log" | sed 's/^/   /'
     [[ $rc == 0 ]] || bad=1
     grep -aq "SILENT 0 HIDDEN 0 RETRY 0 EMPTY 0 STUCK 0 SLOW 0 OTHER " "$out/serieswk.$s.$m.log" || bad=1   # the program exits 0 whatever it found: the counts decide
   done

@@ -218,11 +218,11 @@ partial fun main(io: Io): U8 {
   val o = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(4000u64)
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(20000u64)
   val px = pgOptions(
     b"127.0.0.1",
     b"postgres"
-  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(4000u64)
+  ).port(num(args.bytes(0u64))).plaintext().trust().timeout(20000u64)
   var ck = pgConnect(net, rng, clock, o.share().timeout(20000u64), b"")
   ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS ex (a int8)", params())
   ck.exec(net, clock, b"CREATE TABLE IF NOT EXISTS exc (a text CHECK (length(a) > 1000))", params())
@@ -331,7 +331,7 @@ partial fun main(io: Io): U8 {
                       val se = if (ee == 1u64) { db.err() } else { noErrShow() }
                       val sm = (clock.now() - s0) / 1000000u64
                       if (!sr && !failedNow && stp != 3u64 && stp != 4u64 && stp != 6u64 && stp != 7u64) { postBad = "EMPTY after the exit: step $stp ${stepName(stp)} returned false with an empty err()" }
-                      if (sm > 2500u64) { postBad = "SLOW after the exit: step $stp ${stepName(stp)} took $sm ms" }
+                      if (sm > 10000u64) { postBad = "SLOW after the exit: step $stp ${stepName(stp)} took $sm ms" }
                       if (ee == 0u64) { out.println("  -> $sr ${show(se)}") }
                     }
                   }
@@ -357,7 +357,7 @@ partial fun main(io: Io): U8 {
                   } else if (!usable) {
                     tag = "UNUSABLE"
                     unusable = unusable + 1u64
-                  } else if (ms > 2500u64) {
+                  } else if (ms > 10000u64) {
                     tag = "SLOW"
                     slow = slow + 1u64
                   }

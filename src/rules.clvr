@@ -209,6 +209,15 @@ internal fun waitMs(left: U64): U64 =
     left / NS_PER_MS + (if (left % NS_PER_MS == 0u64) { 0u64 } else { 1u64 })
   }
 
+// The moment at which a suspended wait of `ns` nanoseconds that began at `now` ends at the latest (no limit: 2^60 ns, 36 years).
+internal fun wakeAt(now: U64, ns: U64): U64 =
+  if (ns >= 1152921504606846976u64) { now + 1152921504606846976u64 } else { now + ns }
+
+// The moment at which a suspended wait is looked at again at the latest: at most 5 ms from `now`, never past `dl`. The runtime of the C route cannot join a wait for a socket with a wait for
+// a time, so it sleeps until this moment and looks; the default runtime ignores it. Every suspended wait of the client passes it (a wait without it takes its whole time limit through C).
+internal fun pollAt(now: U64, dl: U64): U64 =
+  if (dl > now && dl - now > 5000000u64) { now + 5000000u64 } else { dl }
+
 // ---- SCRAM -----------------------------------------------------------------------------------
 
 // SCRAM iterations this machine computes in one millisecond, at the least (it does about 1,180):

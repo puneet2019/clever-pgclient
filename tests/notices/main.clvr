@@ -286,7 +286,7 @@ partial fun shapes(
       a.nextResult(net, clock)
       a.endResult(net, clock)
       a.err()
-      ck.exec(net, clock, b"SELECT pg_sleep(0.2)", params())
+      othersGone(ck, net, clock)
       val t0 = clock.now()
       if (way == 0u64) { a.finish(
         net,
@@ -294,7 +294,7 @@ partial fun shapes(
       ) } else if (way == 1u64) { a.rollback(net, clock) } else { a.close(net) }
       val ms = (clock.now() - t0) / 1000000u64
       a.err()
-      val good = started && ms < 1000u64
+      val good = started && ms < 10000u64
       val what = if (kind == 1u64) { "batch" } else { "pipeline" }
       out.println("notices shape: the session ends behind notices ($what, way $way): $ms ms: ${mark(good)}")
       if (!good) { bad = bad + 1u64 }
@@ -302,6 +302,26 @@ partial fun shapes(
     }
   }
   if (bad == 0u64) { 0u8 } else { 1u8 }
+}
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+// waits for the event, up to 20 s: the server process of a terminated session is gone (no other client backend is left)
+partial fun othersGone(ck: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until 400u64) {
+    if (ck.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+      params()
+    ) && ck.int8(0u64) == 0i64) { return }
+    nap(net, 50u64)
+  }
 }
 
 partial fun main(io: Io): U8 {

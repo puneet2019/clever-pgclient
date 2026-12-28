@@ -9,11 +9,11 @@ dir=$(dirname "$0")
 out=$(dirname "$bin")
 gone() { "$dir/gone.sh" "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 tmo 280 "$bin" 0 15 > "$out/serieshg.loop.log" 2>&1 < /dev/null || bad=1
-grep -a '^serieshg\|^WRONG\|^no login\|^setup' "$out/serieshg.loop.log" | sed 's/^serieshg/serieshg loopback/; s/^/   /' | cut -c1-260
+grep -a '^serieshg\|^WRONG\|^no login\|^setup' "$out/serieshg.loop.log" | sed 's/^serieshg/serieshg loopback/; s/^/   /'
 CUT_SMALL=1 perl "$dir/kill/cut.pl" 6195 "$PGPORT" > /dev/null 2>&1 &
 cutter=$!
 "$dir/waitport.sh" 6195 $cutter || exit 1
 tmo 400 "$bin" 6195 ${SLOW_SIZES:-15} > "$out/serieshg.slow.log" 2>&1 < /dev/null || bad=1
-grep -a '^serieshg\|^WRONG\|^no login\|^setup' "$out/serieshg.slow.log" | sed 's/^serieshg/serieshg slow/; s/^/   /' | cut -c1-260
+grep -a '^serieshg\|^WRONG\|^no login\|^setup' "$out/serieshg.slow.log" | sed 's/^serieshg/serieshg slow/; s/^/   /'
 gone "$cutter"
 [[ $bad == 0 ]] || exit 1

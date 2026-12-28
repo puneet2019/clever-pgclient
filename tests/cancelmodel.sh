@@ -29,7 +29,7 @@ for seed in $seeds; do
   fi
 done
 for p in "${pids[@]}"; do wait $p || bad=1; done
-cat "$out"/cancelmodel.*.log | grep -a 'WRONG' | head -20 | sed 's/^/   /'
+cat "$out"/cancelmodel.*.log | grep -a 'WRONG' | sed 's/^/   /'
 lines=$(cat "$out"/cancelmodel.*.log | grep -ac '^cancelmodel seed [0-9]* cache [0-9]*: .*, wrong 0: ok$')
 want=$(echo $seeds | wc -w | tr -d ' ')
 echo "   cancelmodel: $lines of $want seeds ok ($rounds rounds each)"

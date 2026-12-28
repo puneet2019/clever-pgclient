@@ -7,6 +7,6 @@ bin=$1
 out=$(dirname "$bin")
 bad=0
 tmo 60 "$bin" > "$out/serieslate.log" 2>&1 < /dev/null || bad=1
-grep -a '^late:' "$out/serieslate.log" | cut -c1-300 | sed 's/^/   serieslate: /'
+grep -a '^late:' "$out/serieslate.log" | sed 's/^/   serieslate: /'
 grep -aq '^late: 0 wrong' "$out/serieslate.log" || bad=1
 [[ $bad == 0 ]] || exit 1

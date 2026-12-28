@@ -16,7 +16,7 @@ tmo 500 "$bin" 6183 150 > "$out/seriesct.log" 2>&1
 s=$?
 gone "$cutter"
 grep -a '^kind' "$out/seriesct.log" | sed 's/^/   seriesct /'
-grep -a '^WRONG\|^PLACE' "$out/seriesct.log" | head -6 | cut -c1-300
+grep -a '^WRONG\|^PLACE' "$out/seriesct.log"
 echo "   seriesct: exit $s"
 [[ $bad == 0 ]] || s=1
 exit $s

@@ -46,12 +46,13 @@ while (1) {
       next if length($buf{$s}) < 8;
       my ($len, $code) = unpack('NN', $buf{$s});
       next if length($buf{$s}) < $len;
+      if ($code == 99999999) { lg('ping'); drop($s); next }
       if ($code == 80877102) {
         my ($pid, $key) = unpack('NN', substr($buf{$s}, 8, 8));
         lg('cancel'); lg('cancel key ok') if $key == 0x89ABCDEF && $pid == 77;
         $kind{$s} = 'cancel'; $cancelOpen{$s} = 1;
         if ($mode eq 'hang' || $mode eq 'hangend' || $mode eq 'hangall') { next }
-        if ($mode eq 'slowend') { $closeAt{$s} = [time + 0.3, $s]; next }
+        if ($mode eq 'slowend') { $closeAt{$s} = [time + ($ENV{SRV_SLOWEND_MS} // 300) / 1000, $s]; next }
         if ($mode eq 'slowend15') { $closeAt{$s} = [time + 1.5, $s]; next }
         if ($mode eq 'swallow1') { $cancelN++; if ($cancelN == 1) { drop($s); next } }
         if ($mode =~ /^resetfinish/) { setsockopt($s, SOL_SOCKET, SO_LINGER, pack('ii', 1, 0)) }
@@ -134,7 +135,7 @@ while (1) {
           $due{$s} = [time + 0.16, m1('1', '') . m1('2', '') . m1('t', pack('n', 0)) . $T . $rows . m1('C', "SELECT 40\0") . ready(), $queries, $s];
         }
         elsif ($mode eq 'diemid' && $queries == 1) { $dieAt = time + 0.2; $held = 0 }
-        elsif ($mode =~ /^(selfend|slowend|slowend15|hangend|nolisten)$/ && $queries == 1) { $due{'q'} = [time + 0.4, $a . ready(), $queries, $s] }
+        elsif ($mode =~ /^(selfend|slowend|slowend15|hangend|nolisten)$/ && $queries == 1) { $due{'q'} = [time + ($ENV{SRV_ANSWER_MS} // 400) / 1000, $a . ready(), $queries, $s] }
         elsif ($mode eq 'untyped' && $queries == 1) {
           send_all($s, m1('1', '') . m1('2', '') . m1('t', pack('nN', 1, 25)) . m1('n', ''));
           $held = 'x'; $heldErr = '';

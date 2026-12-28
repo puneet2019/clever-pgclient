@@ -7,7 +7,7 @@ bin=$1
 out=$(dirname "$bin")
 bad=0
 tmo 60 "$bin" > "$out/seriesrb.log" 2>&1 < /dev/null || bad=1
-echo "   $(grep -a '^rb:' "$out/seriesrb.log" | sed 's/^rb:/seriesrb:/' | cut -c1-200)"
-grep -a '^WRONG' "$out/seriesrb.log" | head -6 | cut -c1-400 | sed 's/^/   /'
+echo "   $(grep -a '^rb:' "$out/seriesrb.log" | sed 's/^rb:/seriesrb:/')"
+grep -a '^WRONG' "$out/seriesrb.log" | sed 's/^/   /'
 grep -aq '^rb: 14 cases, 0 wrong' "$out/seriesrb.log" || bad=1
 [[ $bad == 0 ]] || exit 1

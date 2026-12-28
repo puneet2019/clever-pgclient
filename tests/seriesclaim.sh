@@ -8,6 +8,6 @@ out=$(dirname "$bin")
 tmo 250 "$bin" > "$out/seriesclaim.log" 2>&1 < /dev/null
 s=$?
 tail -1 "$out/seriesclaim.log" | sed 's/^/   /'
-grep -a '^WRONG\|^setup' "$out/seriesclaim.log" | head -10 | cut -c1-360
+grep -a '^WRONG\|^setup' "$out/seriesclaim.log"
 echo "   seriesclaim: exit $s"
 exit $s

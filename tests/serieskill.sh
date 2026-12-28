@@ -26,12 +26,12 @@ for mode in c2s s2c kill; do
   case $mode in kill) f=0 t=12 ;; c2s) f=0 t=300 ;; *) f=0 t=240 ;; esac
   [[ -n ${SK_FROM:-} ]] && { f=$SK_FROM; t=$SK_TO; }
   clean
-  tmo 550 "$bin" "$mode" "$f" "$t" 7 ${SK_ONLY:-99} > "$out/serieskill.$mode.log" 2>&1 || { bad=1; echo "   serieskill $mode: FAILED"; head -25 "$out/serieskill.$mode.log"; continue; }
+  tmo 550 "$bin" "$mode" "$f" "$t" 7 ${SK_ONLY:-99} > "$out/serieskill.$mode.log" 2>&1 || { bad=1; echo "   serieskill $mode: FAILED"; cat "$out/serieskill.$mode.log"; continue; }
   echo "   serieskill $mode: $(tail -1 "$out/serieskill.$mode.log")"
 done
 # the number of pieces of the batch of 60 (kind 7), counted by the proxy on a run that is not cut (k beyond its end): one Flush when the window is under 60, none when it is not
 clean
-SK_UNCUT=1 tmo 120 "$bin" c2s 99999 100000 1 7 > "$out/serieskill.pieces.log" 2>&1 || { bad=1; echo "   serieskill pieces: FAILED"; head -25 "$out/serieskill.pieces.log"; }
+SK_UNCUT=1 tmo 120 "$bin" c2s 99999 100000 1 7 > "$out/serieskill.pieces.log" 2>&1 || { bad=1; echo "   serieskill pieces: FAILED"; cat "$out/serieskill.pieces.log"; }
 fl=$(grep -a '^app c99999 ' "$out/serieskill.pieces" | tail -1 | awk '{print $4}')
 want=0
 [[ 60 -gt ${SK_WINDOW:-1016} ]] && want=1
@@ -41,7 +41,7 @@ echo "   serieskill pieces: the batch of 60 had ${fl:-0} Flush messages, wanted 
 for mode in c2s s2c; do
   case $mode in c2s) f=300 t=9000 ;; *) f=240 t=6000 ;; esac
   clean
-  tmo 550 "$bin" "$mode" "$f" "$t" 7 7 > "$out/serieskill.$mode.late.log" 2>&1 || { bad=1; echo "   serieskill $mode (later pieces): FAILED"; head -25 "$out/serieskill.$mode.late.log"; continue; }
+  tmo 550 "$bin" "$mode" "$f" "$t" 7 7 > "$out/serieskill.$mode.late.log" 2>&1 || { bad=1; echo "   serieskill $mode (later pieces): FAILED"; cat "$out/serieskill.$mode.late.log"; continue; }
   echo "   serieskill $mode (later pieces, from $f to $t): $(tail -1 "$out/serieskill.$mode.late.log")"
 done
 gone "$cutter"
@@ -54,7 +54,7 @@ export CPG_CUTPORT=6122
 for spec in "c2s 0 300 7 99" "s2c 0 240 7 99" "c2s 300 125000 997 8" "c2s 300 125000 997 9" "c2s 100 60000 997 10"; do
   set -- $spec
   clean
-  tmo 550 "$bin" "$1" "$2" "$3" "$4" "$5" > "$out/serieskill.small.$1.$5.log" 2>&1 || { bad=1; echo "   serieskill small $1 ($5): FAILED"; head -25 "$out/serieskill.small.$1.$5.log"; continue; }
+  tmo 550 "$bin" "$1" "$2" "$3" "$4" "$5" > "$out/serieskill.small.$1.$5.log" 2>&1 || { bad=1; echo "   serieskill small $1 ($5): FAILED"; cat "$out/serieskill.small.$1.$5.log"; continue; }
   echo "   serieskill small $1 (kinds $5, from $2 to $3): $(tail -1 "$out/serieskill.small.$1.$5.log")"
 done
 gone "$cutter"

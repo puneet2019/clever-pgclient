@@ -9,14 +9,14 @@ log=$(dirname "$bin")
 bad=0
 gone() { "$(dirname "$0")/gone.sh" "$@" || { echo "   WRONG: a process of this suite is still there after it was stopped: $*"; bad=1; }; }
 tmo 300 "$bin" real "${PGPORT:-5432}" > "$log/typesuuid.real.log" 2>&1 || bad=1
-grep -v '^ok' "$log/typesuuid.real.log" | head -20
+grep -v '^ok' "$log/typesuuid.real.log"
 echo "   $(tail -1 "$log/typesuuid.real.log")"
 port=${TYPESUUID_PORT:-6498}
 perl "$dir/srv.pl" "$port" &
 srv=$!
 "$(dirname "$0")/waitport.sh" "$port" $srv || exit 1
 tmo 100 "$bin" bad "$port" > "$log/typesuuid.bad.log" 2>&1 || bad=1
-grep -v '^ok' "$log/typesuuid.bad.log" | head -20
+grep -v '^ok' "$log/typesuuid.bad.log"
 echo "   $(tail -1 "$log/typesuuid.bad.log")"
 gone "$srv"
 exit $bad

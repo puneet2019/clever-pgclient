@@ -14,13 +14,18 @@ for kase in idle closed gaveup waits swallow waitsbatch waitspipe gatelimit noli
   case $kase in gaveup | gatelimit) smode=hangend ;; waits | waitsbatch | waitspipe) smode=slowend ;; swallow) smode=swallow1 ;; nolisten) smode=nolisten ;; diemid) smode=diemid ;; esac
   lg="$out/canceller.srv.$kase.log"
   : > "$lg"
-  perl "$dir/cancel/srv.pl" $sp $smode "$lg" > /dev/null 2>&1 < /dev/null &
+  SRV_ANSWER_MS=3000 SRV_SLOWEND_MS=1800 perl "$dir/cancel/srv.pl" $sp $smode "$lg" > /dev/null 2>&1 < /dev/null &
   s=$!
   "$dir/waitport.sh" $sp "$s" || { bad=1; break; }
   tmo 60 "$bin" script $kase $sp > "$out/canceller.$kase.log" 2>&1 < /dev/null || bad=1
   grep -a '^canceller' "$out/canceller.$kase.log" | sed 's/^/   /'
   [[ $(grep -ac "^canceller $kase: .*: ok$" "$out/canceller.$kase.log") == 1 ]] || { echo "   WRONG: canceller $kase: no line of ok"; bad=1; }
-  sleep 0.3
+  if [[ $kase == nolisten ]]; then
+    # the server does not accept more connections in this mode (no ping): its two queries are the event
+    for _ in $(seq 400); do [[ $(grep -ac '^query ' "$lg") -ge 2 ]] && break; sleep 0.05; done
+  else
+    "$dir/srvsync.sh" $sp "$lg" $s || bad=1
+  fi
   kill $s 2> /dev/null
   wait $s 2> /dev/null
   cancels=$(grep -ac '^cancel$' "$lg")

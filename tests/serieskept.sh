@@ -23,8 +23,8 @@ runpar() {
     if [[ $rc == 124 ]]; then
       echo "   serieskept $name: process $k STOPPED by its limit of ${SK_LIMIT:-1900} s (it had printed $(grep -ac '^serieskept' "$out/serieskept.$name.$k.log") result lines)"; bad=1
     elif [[ $rc != 0 ]]; then bad=1; fi
-    grep -a '^serieskept' "$out/serieskept.$name.$k.log" | cut -c1-260 | sed 's/^/   /'
-    grep -a '^HIDDEN\|^MISSING\|^NEEDLESS\|^WRONG\|^no login\|^setup' "$out/serieskept.$name.$k.log" | head -8 | cut -c1-260 | sed 's/^/   /'
+    grep -a '^serieskept' "$out/serieskept.$name.$k.log" | sed 's/^/   /'
+    grep -a '^HIDDEN\|^MISSING\|^NEEDLESS\|^WRONG\|^no login\|^setup' "$out/serieskept.$name.$k.log" | sed 's/^/   /'
   done
   echo "   serieskept $name: took $((SECONDS - t0)) s"
 }

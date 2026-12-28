@@ -16,13 +16,16 @@ grep -a '^cancelser' "$out/cancelser.real.log" | sed 's/^/   /'
 tmo 120 "$bin" standby > "$out/cancelser.standby.log" 2>&1 < /dev/null || bad=1
 grep -a '^cancelser standby' "$out/cancelser.standby.log" | sed 's/^/   /'
 [[ $(grep -ac '^cancelser standby [a-z ]*: .*: ok$' "$out/cancelser.standby.log") == 4 ]] || { echo "   WRONG: cancelser standby: 4 lines of ok are due"; bad=1; }
-perl "$dir/cancel/slowcancel.pl" ${CANCELSER_PROXY:-6774} $PGPORT 900 > /dev/null 2>&1 < /dev/null &
+perl "$dir/cancel/slowcancel.pl" ${CANCELSER_PROXY:-6774} $PGPORT 400 3000 > /dev/null 2>&1 < /dev/null &
 proxy=$!
 "$dir/waitport.sh" ${CANCELSER_PROXY:-6774} "$proxy" || bad=1
+# CANCELSER_LATER_ROUNDS=50 repeats the two cases of `later` (a soak: a bound of time that the machine can break shows up in some round)
 for x in sleep standby; do
-  tmo 60 "$bin" later ${CANCELSER_PROXY:-6774} $x > "$out/cancelser.later.$x.log" 2>&1 < /dev/null || bad=1
-  grep -a '^cancelser later' "$out/cancelser.later.$x.log" | sed 's/^/   /'
-  [[ $(grep -ac "^cancelser later $x: .*: ok$" "$out/cancelser.later.$x.log") == 1 ]] || { echo "   WRONG: cancelser later $x: no line of ok"; bad=1; }
+  for round in $(seq ${CANCELSER_LATER_ROUNDS:-1}); do
+    tmo 60 "$bin" later ${CANCELSER_PROXY:-6774} $x > "$out/cancelser.later.$x.log" 2>&1 < /dev/null || bad=1
+    grep -a '^cancelser later' "$out/cancelser.later.$x.log" | sed 's/^/   /'
+    [[ $(grep -ac "^cancelser later $x: .*: ok$" "$out/cancelser.later.$x.log") == 1 ]] || { echo "   WRONG: cancelser later $x (round $round): no line of ok: $(cat "$out/cancelser.later.$x.log")"; bad=1; }
+  done
 done
 kill $proxy 2> /dev/null || true
 tmo 60 "$bin" twice > "$out/cancelser.twice.log" 2>&1 < /dev/null || bad=1
@@ -72,7 +75,7 @@ for kase in commitscript plainscript deafpipe bigbatch finbatch finscript finpip
   tmo 60 "$bin" script $kase $sp > "$out/cancelser.script.$kase.log" 2>&1 < /dev/null || bad=1
   grep -a '^cancelser script' "$out/cancelser.script.$kase.log" | sed 's/^/   /'
   [[ $(grep -ac "^cancelser script $kase: .*: ok$" "$out/cancelser.script.$kase.log") == 1 ]] || { echo "   WRONG: cancelser script $kase: no line of ok"; bad=1; }
-  sleep 0.3
+  "$dir/srvsync.sh" $sp "$lg" $s || bad=1
   kill $s 2> /dev/null
   wait $s 2> /dev/null
   cancels=$(grep -ac '^cancel$' "$lg")
