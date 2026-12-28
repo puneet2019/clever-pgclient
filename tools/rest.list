@@ -1,0 +1,213 @@
+# What becomes of every field of a connection when it goes back to a pool: FIELD WORD REASON. By hand; tests/restlist.sh is red when a field is added and is not decided here.
+# rests: carried over by src/rest.clvr. new: the value of a new connection. forbids: any other value than a new connection's closes the connection. shared: an atomic that stays with the last user's copies and handles.
+Pg.core new only the way to Core
+
+Core.h rests the socket and its poller, and the interest it has
+Core.poll rests the socket and its poller, and the interest it has
+Core.row rests see Row.
+Core.affected new the rows and values of the last result
+Core.failure new the failure of the last user: give() returns what he has not looked at
+Core.pend new the failure of the last user: give() returns what he has not looked at
+Core.seen new the failure of the last user: give() returns what he has not looked at
+Core.inside forbids a result is open
+Core.open forbids a result is open
+Core.hold new the rows and values of the last result
+Core.dead forbids the socket is to be closed
+Core.logging forbids the login is not over
+Core.limit new a time limit: the options' again, not setTimeout's or timeoutOnce's
+Core.dflt new a time limit: the options' again, not setTimeout's or timeoutOnce's
+Core.spent new the time and the waits of one call
+Core.mark new the time and the waits of one call
+Core.wall new the time and the waits of one call
+Core.deadline new the time and the waits of one call
+Core.once new a time limit: the options' again, not setTimeout's or timeoutOnce's
+Core.who shared the copies of the last user keep it; the next lease is another connection to whoever asks sameConn
+Core.turns shared the copies of the last user see GIVEN in it, or ENDED when the socket was closed: none of them is current
+Core.turn new which copy this is
+Core.st rests the state of pgwire: 24 words, idle and with nothing pending but the reset
+Core.q rests moved, to be used again; empty but for the reset
+Core.at rests the unread bytes: what the server sent since
+Core.end rests the unread bytes: what the server sent since
+Core.need rests the unread bytes: what the server sent since
+Core.n new the rows and values of the last result
+Core.i new the rows and values of the last result
+Core.out rests moved, to be used again; empty but for the reset
+Core.flight new the flight of one statement
+Core.pushed new the flight of one statement
+Core.done new the flight of one statement
+Core.plain new the flight of one statement
+Core.block new the flight of one statement
+Core.floats new the rows and values of the last result
+Core.maxMsg new from the options
+Core.watching rests the socket and its poller, and the interest it has
+Core.short new the flight of one statement
+Core.seenMisses new the rows and values of the last result
+Core.keeps new the flight of one statement
+Core.seenTotal new the rows and values of the last result
+Core.begun forbids a transaction is about to begin or its BEGIN failed (begin() alone, with nothing sent, is taken back by give)
+Core.ended new counters that transaction() compares before and after
+Core.isCommit new the flight of one statement
+Core.committed new the flight of one statement
+Core.endsText new the flight of one statement
+Core.ghost new what a copy gave up for transaction(); a connection that rests has given up nothing
+Core.ghostPoll new what a copy gave up for transaction(); a connection that rests has given up nothing
+Core.stale new a copy that found out that another one was used cannot give the connection back
+Core.kept new counters that transaction() compares before and after
+Core.cache rests see Cache.
+Core.asked new from the options
+Core.poolTx rests what the pooler announced at the login or since
+Core.poolMax rests what the pooler announced at the login or since
+Core.poolKnown rests what the pooler announced at the login or since
+Core.ser new a series that is open or not read to its end forbids resting (serOpen, restN); see Ser.
+Core.callOnce new a time limit: the options' again, not setTimeout's or timeoutOnce's
+Core.callUnc new the flight of one statement
+Core.beginFailed forbids a transaction is about to begin or its BEGIN failed (begin() alone, with nothing sent, is taken back by give)
+Core.flightBegin new the flight of one statement
+Core.ticks new the time and the waits of one call
+Core.seenTicks new the time and the waits of one call
+Core.idle new the time and the waits of one call
+Core.srvErr new the failure of the last user: give() returns what he has not looked at
+Core.pendLoss new the failure of the last user: give() returns what he has not looked at
+Core.lossEnded new the failure of the last user: give() returns what he has not looked at
+Core.cancel rests see Cancel.
+Core.notes new dropped at the take: they were not for the next one
+Core.nots new dropped at the take: they were not for the next one
+Core.leasePool new the lease: written by the pool at every take
+Core.leaseSlot new the lease: written by the pool at every take
+Core.leaseTicket new the lease: written by the pool at every take
+Core.resetAt rests when the reset was sent whose answer is owed
+
+Row.buf rests the receive buffer, moved (a large one is not kept: rowTakeBuf)
+Row.spans new the row, the columns and the misfits of the last result
+Row.types new the row, the columns and the misfits of the last result
+Row.names new the row, the columns and the misfits of the last result
+Row.base new the row, the columns and the misfits of the last result
+Row.width new the row, the columns and the misfits of the last result
+Row.bad new the row, the columns and the misfits of the last result
+Row.why new the row, the columns and the misfits of the last result
+Row.origin new the row, the columns and the misfits of the last result
+Row.misses new the row, the columns and the misfits of the last result
+Row.total new the row, the columns and the misfits of the last result
+Row.kinds new the row, the columns and the misfits of the last result
+Row.lt rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
+Row.lc rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
+Row.lr rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
+Row.learnt rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give; a connection that has lost them in such a pool is closed
+
+Cache.n new from the options and from what the pooler announced
+Cache.hmask new from the options and from what the pooler announced
+Cache.hashes rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.keys rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.names rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.uses rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.ptypes rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.pins rests with PgReset.Never, the statements that the server has under our names: packed; empty after a reset
+Cache.bytes new counted again from the keys
+Cache.clock rests the numbers and the order of the cache: packed
+Cache.once rests the numbers and the order of the cache: packed
+Cache.onceAt rests the numbers and the order of the cache: packed
+Cache.closing rests with PgReset.Never, statements that are still to be closed at the server: packed; empty after a reset
+Cache.prefix rests the first part of our statement names: two words
+Cache.counter rests the numbers and the order of the cache: packed
+Cache.mode new the flight of one statement
+Cache.fname new the flight of one statement
+Cache.fkey new the flight of one statement
+Cache.fhash new the flight of one statement
+Cache.parseAt new the flight of one statement
+Cache.parsed new the flight of one statement
+Cache.closedN new the flight of one statement
+Cache.closeSent new the flight of one statement
+Cache.noCache new the flight of one statement
+Cache.force new the flight of one statement
+Cache.pin new the flight of one statement
+Cache.rOk new what the repeat of one statement needs, with its parameters
+Cache.rsql new what the repeat of one statement needs, with its parameters
+Cache.rpar new what the repeat of one statement needs, with its parameters
+Cache.repeating new the flight of one statement
+Cache.repeated new the flight of one statement
+Cache.prep new the flight of one statement
+Cache.repeats new the flight of one statement
+Cache.learn new the flight of one statement
+Cache.fpin new the flight of one statement
+Cache.marks new the marks of the last user
+Cache.markBytes new the marks of the last user
+Cache.last rests the numbers and the order of the cache: packed
+Cache.cur rests the numbers and the order of the cache: packed
+Cache.ftext new the flight of one statement
+Cache.fprom new the flight of one statement
+Cache.healNew new the flight of one statement
+Cache.fchars new the flight of one statement
+Cache.discards new 2 (all names are gone) is worked off before packing; 1 lasts for one flight
+Cache.hits new a counter for the tests
+
+Cancel.pid rests the process and the key: two words, and whether the server sent them
+Cancel.key rests the process and the key: two words, and whether the server sent them
+Cancel.grace new from the options
+Cancel.known rests the process and the key: two words, and whether the server sent them
+Cancel.looked new the cancel of one flight
+Cancel.got new the cancel of one flight
+Cancel.sentNow new the cancel of one flight
+Cancel.serSent new the cancel of one flight
+Cancel.seen57 new the cancel of one flight
+Cancel.finAfter new the cancel of one flight
+Cancel.firstAt new the cancel of one flight
+Cancel.calls new counts the calls since the take: whether a reset is due
+Cancel.callNo new the cancel of one flight
+Cancel.live shared 0 when it is given back: every handle of the last user is dead
+Cancel.running shared the running call of the last user; nothing runs when it rests
+Cancel.begun forbids when it differs from ended: a cancel is under way; equal counts are dropped, the next user has new ones
+Cancel.ended forbids when it differs from begun: a cancel is under way; equal counts are dropped, the next user has new ones
+Cancel.gave forbids when it is not 0: nobody knows whether that cancel struck
+Cancel.host rests the address that a cancel goes to: words
+Cancel.hostLen rests the address that a cancel goes to: words
+Cancel.port rests the address that a cancel goes to: words
+
+Ser.kind new the series of the last user, which is over
+Ser.q new the series of the last user, which is over
+Ser.total new the series of the last user, which is over
+Ser.sent new the series of the last user, which is over
+Ser.ends new the series of the last user, which is over
+Ser.pre new the series of the last user, which is over
+Ser.rend new the series of the last user, which is over
+Ser.synced new the series of the last user, which is over
+Ser.base new the series of the last user, which is over
+Ser.syncAt new the series of the last user, which is over
+Ser.execEnd new the series of the last user, which is over
+Ser.names new the series of the last user, which is over
+Ser.inTx new the series of the last user, which is over
+Ser.startTx new the series of the last user, which is over
+Ser.noHit new the series of the last user, which is over
+Ser.kept0 new the series of the last user, which is over
+Ser.nres new the series of the last user, which is over
+Ser.lostErr new the series of the last user, which is over
+Ser.lost new the series of the last user, which is over
+Ser.said new the series of the last user, which is over
+Ser.hasErr new the series of the last user, which is over
+Ser.firstErr new the series of the last user, which is over
+Ser.ready new the series of the last user, which is over
+Ser.srv new the series of the last user, which is over
+Ser.refusedErr new the series of the last user, which is over
+Ser.overRan new the series of the last user, which is over
+Ser.restN forbids the series is not read to its end
+Ser.work new the series of the last user, which is over
+Ser.keptNow new the series of the last user, which is over
+Ser.unsure new the series of the last user, which is over
+Ser.phase forbids while the series is open (serOpen); the phase of one that is over is dropped
+Ser.errAt new the series of the last user, which is over
+Ser.lateErr new the series of the last user, which is over
+Ser.claim new the series of the last user, which is over
+Ser.lateGiven new the series of the last user, which is over
+Ser.ring new the series of the last user, which is over
+
+Notes.items new notices of the last user
+Notes.head new notices of the last user
+Notes.n new notices of the last user
+Notes.lost new notices of the last user
+
+Nots.items new notifications of the last user
+Nots.sizes new notifications of the last user
+Nots.head new notifications of the last user
+Nots.bytes new notifications of the last user
+Nots.lost new notifications of the last user
+Nots.dropping new notifications of the last user
+Nots.deadCode new notifications of the last user

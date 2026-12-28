@@ -1,0 +1,90 @@
+# One broken rule per line: NAME|FILE|PERL SUBSTITUTION over the whole file (tests/book.sh plants). Each must turn the cases, the laws or the simulation red.
+an asker passes the line|bookrules.clvr|s/waiting == 0u64 && open\)/open)/
+an asker passes the line to an idle one|bookrules.clvr|s/waiting == 0u64 && idle > 0u64/idle > 0u64/
+one connection over the maximum|bookrules.clvr|s/used < most &&/used <= most \&\&/
+three openers|bookrules.clvr|s/opening < OPENERS/opening <= OPENERS/
+a login in the pause|bookrules.clvr|s/!closed && now >= pause &&/!closed \&\&/
+a login after shut|bookrules.clvr|s/!closed && now >= pause/now >= pause/
+waiting in vain|bookrules.clvr|s/used == 0u64 && now < pause && \(refused \|\| pause >= dl\)/false/
+after a refusal the next waits|bookrules.clvr|s/\(refused \|\| pause >= dl\)/pause >= dl/
+sent away while connections are out|bookrules.clvr|s/used == 0u64 && now < pause/now < pause/
+an asker stays past his deadline|bookrules.clvr|s/(B_HAVE \} else if \()late\)/$1false)/
+a waiter stays past his deadline|bookrules.clvr|s/(B_CLOSED \} else if \()late\)( \{ B_LATE \} else if \(first)/$1false)$2/
+no limit of the line|bookrules.clvr|s/else if \(full\)/else if (false)/
+no limit of blocked threads|bookrules.clvr|s/else if \(crowd\)/else if (false)/
+who comes back passes those before him|bookrules.clvr|s/first && open/open/
+the first does not wake at the end of the pause|bookrules.clvr|s/if \(first && pause > now && pause < dl\) \{ pause \} else \{ dl \}/dl/
+no bell and a long sleep|bookrules.clvr|s/if \(!bell && t > now/if (false \&\& t > now/
+a login outlasts its take|bookrules.clvr|s/\{ dl - now \} else \{ connect \}/{ connect } else { connect }/
+an impatient opener makes all pause|bookrules.clvr|s/timeout && limit < connect/false/
+the pause does not grow|bookrules.clvr|s/n > 5u64/true/
+the pause has no bound|bookrules.clvr|s/if \(n > 5u64\) \{ 5u32 \} else \{ n\.truncU32\(\) \}/(n \& 31u64).truncU32()/
+a foreign connection is taken|bookrules.clvr|s/if \(!ours\) \{ G_FOREIGN \} else //
+given back twice|bookrules.clvr|s/else if \(!out\) \{ G_GONE \} //
+a stale copy gives back|bookrules.clvr|s/else if \(!current\) \{ G_COPY \} //
+who was handed a dead one goes to the end|book.clvr|s/  val turn = b\.place\[s\]\n  bookEmpty/  val turn = 1000000u64\n  bookEmpty/
+a retry leaves the slot taken|book.clvr|s/(  val turn = b\.place\[s\]\n)  bookEmpty\(b, s\)\n(  bookAgain)/$1$2/
+an old ticket is good|book.clvr|s/b\.slot\[s\] == st && b\.ticket\[s\] == ticket/b.slot[s] == st/
+after a retry nobody is called|book.clvr|s/(to\[TO_TURN\] = turn\n  to\[TO_RING\] = )bookNudge\(b, now\)/${1}0u64/
+after a login nobody is called|book.clvr|s/(bookSay\(to, s, ticket\)\n    to\[TO_RING\] = )bookNudge\(b, now\)/${1}0u64/
+after a refused or impatient login nobody is called|book.clvr|s/(how == O_CUT\) \{ b\.timeouts = b\.timeouts \+ 1u64 \}\n  to\[TO_RING\] = )bookNudge\(b, now\)/${1}0u64/
+after a closed one nobody is called|book.clvr|s/(bookEmpty\(b, s\)\n    to\[TO_RING\] = )bookNudge\(b, now\)(\n    return G_CLOSED)/${1}0u64$2/
+who is handed a connection is not called|book.clvr|s/(b\.given\[w\] = s\.truncU8\(\)\n    to\[TO_RING\] = )bookCall\(b, w\)/${1}0u64/
+who is handed one does not call the next|book.clvr|s/(may not know of a pause\n    to\[TO_RING\] = )bookNudge\(b, now\)/${1}0u64/
+who may log in does not call the next|book.clvr|s/(can make room for two\n      to\[TO_RING\] = )bookNudge\(b, now\)/${1}0u64/
+who leaves the line does not call the next|book.clvr|s/(how\w* == \w+ \|\| )?(k == B_LATE\) \{ b\.timeouts = b\.timeouts \+ 1u64 \}\n  to\[TO_RING\] = )bookNudge\(b, now\)/${2}0u64/
+a late opener keeps the slot|book.clvr|s/    bookEmpty\(b, s\)\n    if \(!b\.closed\)/    if (!b.closed)/
+who may log in does so after his deadline|book.clvr|s/if \(!b\.closed && now < b\.dl\[w\]\)/if (!b.closed)/
+who may log in does so after shut|book.clvr|s/if \(!b\.closed && now < b\.dl\[w\]\)/if (now < b.dl[w])/
+a login that ends after shut is kept|book.clvr|s/how == O_WELL && !b\.closed/how == O_WELL/
+no pause after a failure|book.clvr|s/if \(t > b\.pause\) \{ b\.pause = t \}//
+no pause after a refusal|book.clvr|s/if \(now \+ REFUSED_NS > b\.pause\) \{ b\.pause = now \+ REFUSED_NS \}//
+a success does not end the pause|book.clvr|s/    b\.pause = 0u64\n//
+given back after shut it rests|book.clvr|s/if \(!rests\.yes \|\| b\.closed\)/if (!rests.yes)/
+a closed one is handed on|book.clvr|s/if \(!rests\.yes \|\| b\.closed\)/if (b.closed)/
+a slot is handed on and idle too|book.clvr|s/(b\.seat\[w\] = W_HAS\n)/$1    b.stack[b.idle] = s.truncU8()\n    b.idle = b.idle + 1u64\n/
+shut does not call the line|book.clvr|s/if \(b\.closed \|\| bookLost/if (bookLost/
+who waits in vain is not called|book.clvr|s/bookLost\(b, now, b\.dl\[w\]\) \|\|\s*//
+the first is not told of a pause|book.clvr|s/ \|\|\s*\(now < b\.pause && b\.wake\[w\] > b\.pause\)//
+a look does not end the call|book.clvr|s/  b\.called\[w\] = false\n//
+bells closed while one is rung|book.clvr|s/b\.nfree == SEATS && b\.ringing == 0u64/b.nfree == SEATS/
+bells closed under a waiter|book.clvr|s/b\.nfree == SEATS && b\.ringing == 0u64/b.ringing == 0u64/
+the same ticket again|book.clvr|s/  b\.tickets = b\.tickets \+ 1u64\n//
+blocked threads are not counted down|book.clvr|s/  if \(b\.blocker\[w\]\) \{ b\.blocking = b\.blocking - 1u64 \}\n//
+the oldest idle one goes out|book.clvr|s/val s = b\.stack\[b\.idle\]\.toU64\(\)/val s = b.stack[0u64].toU64()\n  b.stack[0u64] = b.stack[b.idle]/
+a slot is filled twice|book.clvr|s/    if \(full\) \{ return false \}\n//
+a slot keeps what was taken|book.clvr|s/    words = \[0; 48\]\n//
+the client tells before it closes|sim.clvr|s/      w\.lab\.close\(at, me, true\)\n      y\(\)\n(      k = w\.book\.retry\([^\n]*\)\n)/$1      y()\n      w.lab.close(at, me, true)\n/
+the client sleeps before it has looked|sim.clvr|s/(    y\(\)\n)(    val k = w\.book\.look\(seat)/    if (i == 0u64) { wait(w, seat, FAR) }\n$1$2/
+the client says that it rang before it rings|sim.clvr|s/(    val held = [^\n]*\n)([^\n]*\n)(.*?)    w\.book\.rang\(Rung\(b\)\)\n/    w.book.rang(Rung(b))\n$1$2$3/s
+who comes back sits behind the last|book.clvr|s/if \(p != NOSEAT && b\.turn\[p\] > turn\)/if (false)/
+more connections than the book has slots|book.clvr|s/if \(most > SLOTS\) \{ SLOTS \} else if \(most == 0u64\) \{ 1u64 \} else \{ most \}/most/
+a longer line than the book has seats|book.clvr|s/if \(line > LINE_MOST\) \{ LINE_MOST \} else \{ line \}/line/
+the giver learns the next lease|book.clvr|s/bookOut\(b, s, b\.turn\[w\], now, his\)/bookOut(b, s, b.turn[w], now, to)/
+after a refusal and then another failure all are still refused|book.clvr|s/(    b\.fails = b\.fails \+ 1u64\n)    b\.refused = false\n/$1/
+a refusal shortens a longer pause|book.clvr|s/if \(now \+ REFUSED_NS > b\.pause\) \{ b\.pause = now \+ REFUSED_NS \}/b.pause = now + REFUSED_NS/
+a success does not begin the pauses anew|book.clvr|s/    b\.fails = 0u64\n//
+a later failure can shorten the pause|book.clvr|s/if \(t > b\.pause\) \{ b\.pause = t \}/b.pause = t/
+a late opener does not call the next|book.clvr|s/(if \(!b\.closed\) \{ b\.timeouts = b\.timeouts \+ 1u64 \}\n)    to\[TO_RING\] = bookNudge\(b, now\)\n/$1/
+the book forgets when the first one wakes|book.clvr|s/    b\.wake\[w\] = lookAgainAt\((.*?)\)\n(.*?)to\[TO_UNTIL\] = b\.wake\[w\]/    to[TO_UNTIL] = lookAgainAt($1)\n/s
+a late one in line is not counted|book.clvr|s/(  bookFree\(b, w\)\n  if \(k == B_HAVE\) .*?\n.*?\n)  if \(k == B_LATE\) .*?\n/$1/
+the longest out is wrong|book.clvr|s/b\.since\[i\] < oldest/b.since[i] > oldest/
+since is not set when a login ends|book.clvr|s/    b\.since\[s\] = now\n    b\.opened/    b.opened/
+a login under way can be tried again|book.clvr|s/gone\.yes \|\| !bookIs\(b, s, ticket, S_OUT\)/gone.yes || (!bookIs(b, s, ticket, S_OUT) \&\& !bookIs(b, s, ticket, S_OPENING))/
+who sits down has the state of the last one|book.clvr|s/  b\.called\[w\] = true\n  b\.blocker/  b.blocker/
+who is given a slot late loses it|book.clvr|s/(  if \(b\.seat\[w\] == W_HAS\) \{\n)/$1    if (now >= b.dl[w]) {\n      bookFree(b, w)\n      return B_LATE\n    }\n/
+two rings for one look|book.clvr|s/  if \(b\.called\[w\]\) \{ return 0u64 \}\n//
+a seat answers to anybody|book.clvr|s/b\.seat\[w\] != W_FREE && b\.turn\[w\] == turn/b.seat[w] != W_FREE/
+a second bell for a seat|book.clvr|s/ \|\| b\.bell\[w\] != 0u64\) \{ return B_GONE/) { return B_GONE/
+a connection that still lies there is tried again|book.clvr|s/gone\.yes \|\| //
+a slot forgets the turn|book.clvr|s/  b\.place\[s\] = turn\n//
+ask with a bell unrung|book.clvr|s/(fun bookAsk\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+look with a bell unrung|book.clvr|s/(fun bookLook\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+retry with a bell unrung|book.clvr|s/(fun bookRetry\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+opened with a bell unrung|book.clvr|s/(fun bookOpened\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+give with a bell unrung|book.clvr|s/(fun bookGive\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+shut with a bell unrung|book.clvr|s/(fun bookShut\([^{]*\{\n)  if \(to\[TO_RING\][^\n]*\n/$1/
+a ring of no bell counts|book.clvr|s/r\.bell != 0u64 && //
+a login under way is not seen|book.clvr|s/\(b\.slot\[i\] == S_OUT \|\| b\.slot\[i\] == S_OPENING\)/(b.slot[i] == S_OUT)/
+a pool of no connections|book.clvr|s/ else if \(most == 0u64\) \{ 1u64 \}//
+a pool with the number 0|bookrules.clvr|s/if \(x == 0u64\) \{ 1u64 \} else \{ x \}/x/

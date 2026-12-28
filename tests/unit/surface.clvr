@@ -93,3 +93,31 @@ suspend fun connectedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64
   db.close(net)
   n
 }
+
+// a pool in both forms
+fun pooled(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
+  val o = poolOptions(options()).max(4u64).wait(1000u64).learnTypes().reset(PgReset.Always)
+  val never = poolOptions(options()).reset(PgReset.Never)
+  val p = pgPool(net, rng, o, b"pw")
+  val q = pgPool(net, rng, never, b"pw")
+  val db = p.take(net, clock)
+  val e = p.give(net, clock, db)
+  val one = p.one(net, clock, b"SELECT 1", params())
+  val may = p.maybe(net, clock, b"SELECT 1", params())
+  val did = p.exec(net, clock, b"SELECT 1", params())
+  if (one.ok() && may.found() && did.affected() == 1u64) { return 1u64 }
+  val u = p.use(net, clock) { c, n, k -> c.exec(n, k, b"SELECT 1", params()) }
+  val t = p.transaction(net, clock) { c, n, k -> c.exec(n, k, b"SELECT 1", params()) }
+  if (u.failed() || t.failed()) { return 2u64 }
+  p.shut(net, clock, 100u64) + q.shut(net, clock, 100u64) + failure(e)
+}
+suspend fun pooledAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
+  val p = pgPool(net, rng, poolOptions(options()), b"pw")
+  val db = p.takeAsync(net, clock)
+  val e = p.give(net, clock, db)
+  val one = p.oneAsync(net, clock, b"SELECT 1", params())
+  val may = p.maybeAsync(net, clock, b"SELECT 1", params())
+  val did = p.execAsync(net, clock, b"SELECT 1", params())
+  if (one.ok() && may.found() && did.affected() == 1u64) { return 1u64 }
+  p.shutAsync(net, clock, 100u64) + failure(e)
+}

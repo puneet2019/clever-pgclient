@@ -57,6 +57,10 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   kept            how many flights may have kept something: a statement outside a transaction that ran or may
 //                   have, a COMMIT that was taken or whose outcome is unknown; transaction() compares it before and after
 //   cache           the statement cache (cache.clvr); asked: the n of the options; poolTx, poolMax, poolKnown: what the pooler announced
+//   leasePool, leaseSlot, leaseTicket  which pool the connection is of, where, and under which number it is out (0: of none)
+//   resetAt         when the reset of a pool was sent whose answer has not been read, 0 for none
+//   who             tells this connection from every other: all copies share it, and nothing else uses it (sameConn)
+//   stale           this copy found out that another one was used, or gave the connection back: for good, a copy is never current again
 //   ghost, ghostPoll  the socket and poller this copy gave up when another copy was used: transaction() closes them
 //   ser             the batch, pipeline or script that is being read (series.clvr)
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
@@ -69,7 +73,9 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val plain: Bool, val block: Bool, val floats: Buf<U8>, val maxMsg: U64, val watching: U64, val short: Bool, val seenMisses: U64, val keeps: Bool, val seenTotal: U64,
   val begun: Bool, val ended: U64, val isCommit: Bool, val committed: Bool, val endsText: Bool, val ghost: U64, val ghostPoll: U64, val kept: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
-  val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots)
+  val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots,
+  val leasePool: U64, val leaseSlot: U64, val leaseTicket: U64, val resetAt: U64,
+  val who: Atomic<U64>, val stale: Bool)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -79,10 +85,13 @@ internal fun queueNew(): Buf<U64> {
 }
 
 internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
+  coreOn(maxMsg, queryMs, Bytes.zeros(RECV_START), Bytes.zeros(OUT_START), queueNew())
+// the same with a receive buffer, a send buffer and a reply queue that are there already
+internal fun coreOn(maxMsg: U64, queryMs: U64, buf: Bytes, snd: Bytes, q: Buf<U64>): Core =
   Core(
     0u64,
     0u64,
-    rowNew(RECV_START),
+    rowOn(buf),
     0u64,
     noError(),
     noError(),
@@ -102,13 +111,13 @@ internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
     Atomic<U64>(0u64),
     0u64,
     [0; 24],
-    queueNew(),
+    q,
     0u64,
     0u64,
     0u64,
     0u64,
     0u64,
-    Bytes.zeros(OUT_START),
+    snd,
     0u64,
     0u64,
     0u64,
@@ -147,7 +156,13 @@ internal fun coreNew(maxMsg: U64, queryMs: U64): Core =
     false,
     cancelNew(),
     notesNew(),
-    notsNew()
+    notsNew(),
+    0u64,
+    0u64,
+    0u64,
+    0u64,
+    Atomic<U64>(0u64),
+    false
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -364,6 +379,20 @@ fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
 // later (built with --via-c it is).
 internal const ENDED: U64 = 0xFFFF_FFFF_FFFF_FFFDu64
 
+// Has something been sent whose outcome was not read: a flight, a result or a series left open? It can be a COMMIT.
+fun Core.unread(&this): Bool = this.open || this.inside || this.serOpen()
+
+// Is it one and the same connection? mine: the `who` of the one that is meant, kept from before; there: the
+// `who` of what stands in its place now. What is written through the one is read through the other only when
+// they are one atomic. No number says it: that of a closed handle is given out again, and a connection that
+// went back to its pool comes out of it with the same handle. A connection is used by one task at a time, so
+// nobody else counts here meanwhile.
+internal fun sameConn(mine: &Atomic<U64>, there: &Atomic<U64>): Bool {
+  val before = there.load()
+  mine.fetchAdd(1u64)
+  there.load() != before
+}
+
 // Is this the copy of the connection that was used last? A stale one gives up: the socket is
 // the other's. The counter is an Atomic that all copies of the record share.
 fun Core.current(&mut this): Bool {
@@ -373,9 +402,14 @@ fun Core.current(&mut this): Bool {
     // (also a result of its own that is not read to its end, `inside`: the flight can be over, its ReadyForQuery parsed, while the rows are still the program's; and a series that is over but whose failure or late error was not said, `serInDoubt`.
     // Not in doubt, so false: a single() whose row is held (the statement's outcome was parsed and a failure of it is set), a BEGIN that has not gone (`begun`: nothing was sent), a COMMIT that failed (its failure is the news).)
     val sentOwn = this.open || this.serOpen() || this.inside || this.serInDoubt()
+    // given back to its pool: the socket is of the pool, or of its next user, and nobody here may close it
+    val given = this.turns.load() == GIVEN
     val over = this.turns.load() == ENDED
-    this.ghost = this.h
-    this.ghostPoll = this.poll
+    this.stale = true
+    if (!given) {
+      this.ghost = this.h
+      this.ghostPoll = this.poll
+    }
     this.h = 0u64
     this.noFlight()
     this.inside = false
@@ -383,7 +417,9 @@ fun Core.current(&mut this): Bool {
     this.i = 0u64
     // a stale copy gives out nothing any more: what it kept was given out by the copy that took over (or can be), and a second giving out is a duplicate
     this.nots = notsNew()
-    val how = if (over) {
+    val how = if (given) {
+      "the connection was given back to its pool"
+    } else if (over) {
       "the connection is closed: a copy of it was used and closed (share)"
     } else {
       "the connection was used through a copy of it (share)"

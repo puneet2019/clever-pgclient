@@ -1,0 +1,179 @@
+package pgclient
+
+// Many tasks over few connections, each of which misbehaves in its own way, in peace or while the server
+// crashes (tests/pool/chaos.sh). What must hold: no server process is with two users at once, no answer is
+// another one's, no copy gives back what was given, a take() ends, and the end is clean. A take() may last
+// 300 ms here; one that does not end costs the 30 s of a login, and 10 s are allowed.
+// Arguments: PORT HOLD(0 suspended, 1 blocking) WORLDS TASKS MS
+const TAB: U64 = 65536u64
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun lowest(net: &mut Net): U64 {
+  val p = net.poller()
+  val r = p & 0x3F_FFFFu64
+  net.close(p)
+  r
+}
+fun most(a: &Atomic<U64>, v: U64) {
+  if (v > a.load()) { a.store(v) }
+}
+data Tally(
+  val uses: Atomic<U64>,
+  val none: Atomic<U64>,
+  val twice: Atomic<U64>,
+  val longest: Atomic<U64>,
+  val alien: Atomic<U64>,
+  val given: Atomic<U64>
+)
+
+suspend fun worker(
+  pool: &PgPool,
+  net0: Net,
+  clock0: Clock,
+  me: U64,
+  hold: Bool,
+  end: U64,
+  out: &Buf<Atomic<U64>>,
+  t: &Tally
+) {
+  var net = net0
+  var clock = clock0
+  var x = me * 7919u64 + 13u64
+  for (i in 0u64 until 1000000u64) {
+    if (clock.now() >= end) { break }
+    x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+    val k = (x >> 8u32) % 24u64
+    val t0 = clock.now()
+    var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+    most(t.longest, clock.now() - t0)
+    if (!a.ok()) {
+      t.none.fetchAdd(1u64)
+      pool.give(net, clock, a)
+      clock.sleepMs(3u64)
+    } else {
+      val pid = pgProcess(a) % TAB
+      if (out[pid].fetchAdd(1u64) != 0u64) { t.twice.fetchAdd(1u64) }
+      val tag = (me * 1000000u64 + i).truncI64()
+      val ok = if (hold) { a.one(
+        net,
+        clock,
+        b"SELECT $1 + 0",
+        params().int8(tag)
+      ) } else { a.oneAsync(net, clock, b"SELECT $1 + 0", params().int8(tag)) }
+      if (ok && a.int8(0u64) != tag) { t.alien.fetchAdd(1u64) }
+      var c = a.share()
+      val h = a.canceller()
+      if (k == 1u64) { a.execAsync(net, clock, b"SELECT 1 / 0", params()) }
+      if (k == 2u64) { a.begin(); a.execAsync(net, clock, b"SELECT 1", params()) }
+      if (k == 3u64) { a.queryAsync(net, clock, b"SELECT generate_series(1, 3000)", params()) }
+      if (k == 4u64) { a.execAsync(
+        net,
+        clock,
+        b"SELECT pg_terminate_backend(pg_backend_pid())",
+        params()
+      ) }
+      if (k == 5u64) { a.close(net) }
+      if (k == 6u64) { a.timeoutOnce(2u64); a.execAsync(
+        net,
+        clock,
+        b"SELECT pg_sleep(0.03)",
+        params()
+      ) }
+      if (k == 7u64) { h.cancelAsync(net, clock, 50u64) }
+      if (k == 8u64) { a.execAsync(
+        net,
+        clock,
+        b"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'chaos' AND state = 'idle' AND pid <> pg_backend_pid() LIMIT 1",
+        params()
+      ) }
+      if (k == 9u64) { a.execAsync(net, clock, b"SELECT pg_sleep(0.02)", params()) }
+      out[pid].fetchSub(1u64)
+      val e = pool.give(net, clock, a)
+      if (k == 10u64) {
+        c.execAsync(net, clock, b"SELECT 4", params())
+        c.close(net)
+        val e2 = pool.give(net, clock, c)
+        if (!e2.failed()) { t.given.fetchAdd(1u64) }
+      }
+      t.uses.fetchAdd(1u64)
+    }
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num64(args.bytes(0u64))
+  val hold = num64(args.bytes(1u64)) == 1u64
+  val worlds = num64(args.bytes(2u64))
+  val tasks = num64(args.bytes(3u64))
+  val ms = num64(args.bytes(4u64))
+  var tab = Buf<Atomic<U64>>()
+  for (i in 0u64 until TAB) { tab.push(Atomic<U64>(0u64)) }
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).database(b"shop").plaintext().trust().set(
+    b"application_name",
+    b"chaos"
+  ).cancelGrace(1000u64).connectTimeout(30000u64)
+  var bad = 0u64
+  for (w in 0u64 until worlds) {
+    val before = lowest(net)
+    val t = Tally(
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64)
+    )
+    val pool: PgPool =
+      pgPool(net, rng, poolOptions(o.share()).max(1u64 + w % 5u64).wait(300u64), b"")
+    val start = clock.now()
+    var left = 0u64
+    var shutNs = 0u64
+    scope {
+      for (i in 0u64 until tasks) {
+        val (n1, r1) = net.split()
+        val (c1, q1) = clock.split()
+        net = r1
+        clock = q1
+        // in every second world the tasks go on 300 ms after shut() has begun
+        spawn { worker(
+          pool,
+          n1,
+          c1,
+          w * 100u64 + i,
+          hold,
+          start + (ms + (w % 2u64) * 300u64) * 1000000u64,
+          tab,
+          t
+        ) }
+      }
+      clock.sleepMs(ms)
+      if (w % 2u64 == 1u64) {
+        val s0 = clock.now()
+        left = pool.shutAsync(net, clock, w % 4u64 * 100u64)
+        shutNs = clock.now() - s0
+      }
+    }
+    var z: Pg = pool.takeAsync(net, clock)
+    val e = z.err()
+    if (w % 2u64 == 1u64 && e.kind != Fail.State) { bad = bad + 1u64; out.println("WRONG: a take after shut: ${e.describe()}") }
+    pool.give(net, clock, z)
+    val last = pool.shutAsync(net, clock, 2000u64)
+    val after = lowest(net)
+    val lg = t.longest.load() / 1000000u64
+    val r =
+      if (last == 0u64 && before == after && t.twice.load() == 0u64 && t.alien.load() == 0u64 && t.given.load() == 0u64 && lg < 10000u64) { "ok" } else { bad = bad + 1u64; "WRONG" }
+    out.println("$r world $w: ${t.uses.load()} uses, ${t.none.load()} without a connection, ${t.twice.load()} twice, ${t.alien.load()} alien, ${t.given.load()} given twice, longest take $lg ms, shut left $left in ${shutNs / 1000000u64} ms, at the end $last, handles $before $after")
+  }
+  out.println("bad worlds: $bad")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

@@ -1,6 +1,6 @@
 package pgclient
 
-import pgwire.{pgwire_put_startup, pgwire_put_sasl_initial, pgwire_put_sasl_response, isErr, MSG_AUTH,
+import pgwire.{pgwire_init, pgwire_put_startup, pgwire_put_sasl_initial, pgwire_put_sasl_response, isErr, MSG_AUTH,
   MSG_ERROR, MSG_READY, MSG_PARAMETER, MSG_KEY, MSG_NOTICE, EV_KIND, EV_A, EV_B, EV_C, EV_AT, EV_LEN, AUTH_OK, AUTH_SASL,
   AUTH_SASL_CONTINUE, AUTH_SASL_FINAL}
 import sasl.{sasl_scram_init, sasl_scram_start, sasl_scram_server_first, sasl_scram_server_final,
@@ -8,13 +8,66 @@ import sasl.{sasl_scram_init, sasl_scram_start, sasl_scram_server_first, sasl_sc
 
 // The login (docs/DESIGN.md "Login"): the startup message, the authentication the options
 // accept, and what the server says before its first ReadyForQuery. This is the only file that
-// sees the password and the SCRAM keys. The password comes in as a `Secret` slice and is passed
+// uses the password and the SCRAM keys (vault.clvr keeps the password of a pool). The password comes in as a `Secret` slice and is passed
 // to clever-sasl, which keeps ServerKey and the password's key in `ks`; both are erased on every
-// way out of `login`, and `login` is called by pgConnect, which holds no secret, so the compiler
-// erases the stack below it when it returns. The server's SCRAM signature is verified before the
+// way out of `login`, and `connectCore` is called by pgConnect, which holds no secret, so the
+// compiler erases the stack below it when it returns. The server's SCRAM signature is verified before the
 // server's AuthenticationOk counts (pgwire enforces that one comes after the other). Nothing here
 // puts the password in a message of ours. The SCRAM iteration count is judged before the long
 // calculation starts, against the options and the time that is left: nothing interrupts it.
+
+// The connection of pgConnect and of a pool: the socket, and the login, with 24 random bytes and one time limit for the
+// look-up of the name, the connection and the login (a pool gives what the caller of take() has left).
+internal fun connectCore(net: &mut Net, clock: &mut Clock, options: &PgOptions,
+  password: &Slice<Secret<U8>>, entropy: &Bytes, limitMs: U64): Core {
+  var core = coreNew(optMaxMessage(options), optQueryMs(options))
+  val why = optProblem(options)
+  if (why != "") {
+    core.failWith(Fail.Config, why, false)
+    core.logging = false
+    return core
+  }
+  val host = optHost(options)
+  if (!core.pumpOpen(net, clock, host, optPort(options), limitMs)) {
+    core.logging = false
+    return core
+  }
+  var st = core.st
+  var q = core.q.share()
+  core.q = Buf<U64>()
+  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
+  core.st = st
+  core.q = q
+  if (started != 0u64) {
+    core.failWith(Fail.Config, "the options are refused by pgwire", false)
+    core.dead = true
+    core.settle(net)
+    core.logging = false
+    return core
+  }
+  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
+  core.asked = optCache(options)
+  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
+  core.cache.hmask = optHashMask(options)
+  core.cancel.grace = optGrace(options)
+  var hex = Bytes()
+  for (i in 0u64 until 8u64) {
+    val b = entropy[i].toU64()
+    val hi = b / 16u64
+    val lo = b % 16u64
+    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
+    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
+  }
+  core.cache.prefix = hex
+  val user = optUser(options)
+  val database = optDatabase(options)
+  val startup = optStartup(options)
+  login(core, net, clock, user, database, startup, entropy, password, optLeast(options),
+    optMost(options))
+  core.logging = false
+  core.wall = false
+  core
+}
 
 // the login of `core`, whose socket is open and whose pgwire state is started; false with the
 // failure set and the socket closed
@@ -205,6 +258,57 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
 }
 
 // ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+internal suspend fun connectCoreAsync(net: &mut Net, clock: &mut Clock, options: &PgOptions,
+  password: &Slice<Secret<U8>>, entropy: &Bytes, limitMs: U64): Core {
+  var core = coreNew(optMaxMessage(options), optQueryMs(options))
+  val why = optProblem(options)
+  if (why != "") {
+    core.failWith(Fail.Config, why, false)
+    core.logging = false
+    return core
+  }
+  val host = optHost(options)
+  if (!core.pumpOpenAsync(net, clock, host, optPort(options), limitMs)) {
+    core.logging = false
+    return core
+  }
+  var st = core.st
+  var q = core.q.share()
+  core.q = Buf<U64>()
+  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
+  core.st = st
+  core.q = q
+  if (started != 0u64) {
+    core.failWith(Fail.Config, "the options are refused by pgwire", false)
+    core.dead = true
+    core.settle(net)
+    core.logging = false
+    return core
+  }
+  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
+  core.asked = optCache(options)
+  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
+  core.cache.hmask = optHashMask(options)
+  core.cancel.grace = optGrace(options)
+  var hex = Bytes()
+  for (i in 0u64 until 8u64) {
+    val b = entropy[i].toU64()
+    val hi = b / 16u64
+    val lo = b % 16u64
+    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
+    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
+  }
+  core.cache.prefix = hex
+  val user = optUser(options)
+  val database = optDatabase(options)
+  val startup = optStartup(options)
+  loginAsync(core, net, clock, user, database, startup, entropy, password, optLeast(options),
+    optMost(options))
+  core.logging = false
+  core.wall = false
+  core
+}
 
 internal suspend fun loginAsync(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Bytes, database: &Bytes,
   startup: &Bytes, entropy: &Bytes, password: &Slice<Secret<U8>>, least: U64, most: U64): Bool {

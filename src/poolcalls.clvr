@@ -1,0 +1,257 @@
+package pgclient
+
+// The calls on a pool that take a connection and give it back themselves: one statement (one, maybe,
+// exec, and their suspended twins), and a block (use, transaction; blocking only, a block cannot wait
+// suspended). There is nothing to give back, so nothing to forget.
+//
+//   - The connection is back in the pool, or closed, before the caller has his answer.
+//   - A failure is the statement's or the block's own: what giving back finds comes after it.
+//   - Nothing is run twice. isRetryable() and mayHaveRun mean what they mean on one connection.
+
+// ---- one statement ---------------------------------------------------------------------------
+
+// One statement on a connection of the pool. The answer is a Pg without a connection: the row of one() and
+// maybe(), affected(), notice(), ok() and err() are there for as long as it is kept. A failure to get a
+// connection is its failure too. BEGIN, COMMIT and the like are refused: use take() or transaction().
+fun PgPool.one(&this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.take(net, clock)
+  if (db.ok()) { db.one(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}
+// at most one row: found() says whether there is one
+fun PgPool.maybe(&this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.take(net, clock)
+  if (db.ok()) { db.maybe(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}
+// ok(): the server has finished it and kept it; rows, if any, are dropped
+fun PgPool.exec(&this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.take(net, clock)
+  if (db.ok()) { db.exec(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}
+
+internal fun poolNoBlock(pool: &PgPool): Pg =
+  poolRefused(
+    pool,
+    failed(
+      Fail.Config,
+      "BEGIN, COMMIT, ROLLBACK and SAVEPOINT need one connection for all statements, and each call on the pool may have another: use transaction() or take()",
+      false
+    )
+  )
+
+// The answer leaves the connection, then the connection goes back.
+internal fun poolAnswer(pool: &PgPool, net: &mut Net, clock: &mut Clock, db0: Pg): Pg {
+  var db = db0
+  var a = coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>())
+  insideOf(db) { c ->
+      a = c.answer()
+    val e = poolGive(pool, net, clock, c)
+    // the statement's own failure stays, if there is one
+    if (e.failed()) { a.fail(e) }
+  }
+  corePg(a)
+}
+
+// What the last call came to, as a connection of its own that is closed: the row with the buffer it lies
+// in, the failure, the count and the notices. This connection is as if nobody had asked it anything.
+fun Core.answer(&mut this): Core {
+  var a = coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>())
+  a.logging = false
+  // give() takes it as it takes what a take() without a connection gave
+  a.leasePool = this.leasePool
+  a.leaseSlot = NOSLOT
+  a.failure = this.failure.share()
+  a.seen = this.seen
+  a.affected = this.affected
+  a.notes = this.notes.share()
+  this.notes = notesNew()
+  if (this.hold) {
+    // what the server sent after the row (a notice, a setting) stays with the connection
+    val more = this.end - this.at
+    var fresh = Bytes.zeros(if (more > RECV_START) { more } else { RECV_START })
+    val rest = rowCopy(this.row, this.at, more)
+    for (i in 0u64 until rest.len) { fresh[i] = rest[i] }
+    a.row = rowPart(this.row, fresh)
+    a.seenTotal = this.seenTotal
+    a.seenMisses = this.seenMisses
+    a.hold = true
+    this.at = 0u64
+    this.end = more
+    this.seenTotal = 0u64
+    this.seenMisses = 0u64
+    this.hold = false
+    this.n = 0u64
+    this.i = 0u64
+  }
+  this.failure = noError()
+  this.seen = false
+  a
+}
+
+// ---- a block ---------------------------------------------------------------------------------
+
+// Takes a connection, runs f with it and gives it back, on every way out of f. The answer: why there was
+// no connection (f does not run then), or what give() says: a failure that f did not look at, a
+// transaction or a result that f left open. Its mayHaveRun is about all that f did, not about the last statement. Not in a task that shares its thread: it blocks.
+fun PgPool.use(&this, net: &mut Net, clock: &mut Clock,
+  f: (&mut Pg, &mut Net, &mut Clock) -> Unit): PgError {
+  var db: Pg = this.take(net, clock)
+  if (!db.ok()) { return db.err() }
+  val loan = poolLoan(db)
+  f(db, net, clock)
+  poolEnd(this, net, clock, db, loan)
+}
+
+// A transaction on a connection of the pool, as Pg.transaction() runs it: begin, f, commit when f returns
+// true, else rollback. The answer is none only when the server took the COMMIT. When f returned false
+// without a failure it is Aborted, "rolled back". It never runs f again: a loop that asks isRetryable() does.
+fun PgPool.transaction(&this, net: &mut Net, clock: &mut Clock,
+  f: (&mut Pg, &mut Net, &mut Clock) -> Bool): PgError {
+  var db: Pg = this.take(net, clock)
+  if (!db.ok()) { return db.err() }
+  val loan = poolLoan(db)
+  // what had failed when the block ended: also a failure that it has looked at, which the ROLLBACK, a call of its
+  // own, would forget
+  var last = noError()
+  val done = db.transaction(net, clock) { tx, n, c ->
+      val r = f(tx, n, c)
+    insideOf(tx) { k -> last = k.failure.share() }
+    r
+  }
+  poolTxEnd(this, net, clock, db, loan, done, last)
+}
+
+internal fun poolTxEnd(pool: &PgPool, net: &mut Net, clock: &mut Clock, db: &mut Pg, loan: &Loan,
+  done: Bool, last: &PgError): PgError {
+  // done: the COMMIT of this very transaction was taken (another connection in its place is never done, txOther).
+  // Else the failure of the transaction, then the one that the block ended with
+  val e = if (done) { noError() } else { db.err() }
+  val g = poolEnd(pool, net, clock, db, loan)
+  if (done || e.failed()) { return e }
+  if (last.failed()) { return last.share() }
+  if (g.failed()) { return g }
+  failed(Fail.Aborted, "the block returned false: the transaction was rolled back", false)
+}
+
+// What the pool must know of a connection to have it back whatever the block did with the value: the
+// block can use a copy of it, close it, give it back, or put another connection in its place.
+internal data Loan(val pool: U64, val slot: U64, val ticket: U64, val h: U64, val poll: U64,
+  val turns: Atomic<U64>, val live: Atomic<U64>, val running: Atomic<U64>, val who: Atomic<U64>, val kept: U64)
+
+internal fun poolLoan(db: &mut Pg): Loan {
+  var l =
+    Loan(
+      0u64,
+      0u64,
+      0u64,
+      0u64,
+      0u64,
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      0u64
+    )
+  insideOf(db) { c -> l = Loan(
+    c.leasePool,
+    c.leaseSlot,
+    c.leaseTicket,
+    c.h,
+    c.poll,
+    c.turns.share(),
+    c.cancel.live.share(),
+    c.cancel.running.share(),
+    c.who.share(),
+    c.kept
+  ) }
+  l
+}
+
+internal fun poolEnd(
+  pool: &PgPool,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  loan: &Loan
+): PgError {
+  var e = noError()
+  insideOf(db) { c ->
+      val same = sameConn(loan.who, c.who)
+    val v = poolWhose(pool, loan, same && c.isCurrent())
+    if (v == G_COPY) {
+      // a copy was used last, or the block put another connection here: nobody else gives ours back
+      val gone = poolCut(net, loan)
+      poolReturn(pool, net, clock, loan.slot, loan.ticket, gone)
+    }
+    // what the block may have left in the database, the same rule as at the end of transaction(). Asked before
+    // the connection goes back: the reset is a statement too. A transaction that is open is not `unread`: giving
+    // back closes the connection then, no COMMIT was sent, and the server undoes it without being asked
+    val last = v == G_MINE && c.lastUsed()
+    val ran = blockKept(same, last, c.kept != loan.kept, c.unread())
+    val used =
+      "a copy of the connection was used in the block (share): the connection was closed"
+    if (v == G_MINE) {
+      e = poolGive(pool, net, clock, c)
+      // a copy has closed it, and the block has looked at every failure
+      if (!last && !e.failed()) { e = failed(Fail.State, used, false) }
+    } else if (same) {
+      val why = if (v == G_COPY) {
+        used
+      } else {
+        "the block gave the connection back itself"
+      }
+      c.h = 0u64
+      c.fail(failed(Fail.State, why, false))
+      e = c.unseen()
+    } else {
+      // the one that stands here goes back as well, if it is of this pool
+      poolGive(pool, net, clock, c)
+      e = failed(
+        Fail.State,
+        if (v == G_COPY) {
+        "the block put another connection in the place of its own, which was closed"
+      } else {
+        "the block gave its connection back itself and put another in its place"
+      },
+        false
+      )
+    }
+    // on whatever is answered: it speaks for the whole block, not for its last statement
+    if (ran && e.failed()) { e.mayHaveRun = true }
+  }
+  e
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun PgPool.oneAsync(&this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.takeAsync(net, clock)
+  if (db.ok()) { db.oneAsync(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}
+
+suspend fun PgPool.maybeAsync(
+  &this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.takeAsync(net, clock)
+  if (db.ok()) { db.maybeAsync(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}
+
+suspend fun PgPool.execAsync(&this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Pg {
+  if (poolRefuses(sql)) { return poolNoBlock(this) }
+  var db: Pg = this.takeAsync(net, clock)
+  if (db.ok()) { db.execAsync(net, clock, sql, p) }
+  poolAnswer(this, net, clock, db)
+}

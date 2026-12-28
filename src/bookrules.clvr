@@ -1,0 +1,127 @@
+package pgclient
+
+// The rules of the pool's book (book.clvr), each a function of numbers that a law can speak about
+// (booklaws.clvr): who gets a connection, who may open one, who waits and until when, what a failed
+// login means for the others, whose connection is given back. No clock, no socket, no state here.
+// Times are nanoseconds of the monotonic clock.
+
+// ---- the limits ------------------------------------------------------------------------------
+
+// connections in a pool, at the most
+internal const SLOTS: U64 = 64u64
+// tasks that can wait in line, and of these the ones that wait in a blocking take(): each of them
+// holds a thread, and the runtime has 256
+internal const LINE_MOST: U64 = 256u64
+internal const BLOCKS_MOST: U64 = 128u64
+// places to wait: the line, and one more for each connection, for who comes back to the line
+// because the connection he was handed was dead
+internal const SEATS: U64 = 320u64
+internal const NOSEAT: U64 = 0xFFFFu64
+// logins under way at the same time
+internal const OPENERS: U64 = 2u64
+// how long nobody logs in after the server has refused the login itself
+internal const REFUSED_NS: U64 = 1000000000u64
+// a waiter without a bell looks again after this time
+internal const NO_BELL_NS: U64 = 5000000u64
+
+// ---- the answers -----------------------------------------------------------------------------
+
+// what the book answers to who wants a connection
+internal const B_HAVE: U64 = 1u64     // slot and ticket are his: the connection rests in the slot
+internal const B_OPENS: U64 = 2u64    // slot and ticket are his: he logs in, and says how it ended
+internal const B_WAIT: U64 = 3u64     // he has a seat, and looks again at the bell or at `until`
+internal const B_LATE: U64 = 4u64     // his deadline is over
+internal const B_FULL: U64 = 5u64     // the line is full
+internal const B_CROWD: U64 = 6u64    // too many blocking waiters
+internal const B_AWAY: U64 = 7u64     // no connection, and no login before his deadline
+internal const B_REFUSED: U64 = 8u64  // no connection, and the server refuses the login
+internal const B_CLOSED: U64 = 9u64   // the pool is shut
+internal const B_GONE: U64 = 10u64    // slot or seat are not his
+internal const B_BELL: U64 = 11u64    // shut only: a bell to close
+internal const B_DONE: U64 = 12u64    // shut only: nothing is left
+internal const B_UNRUNG: U64 = 13u64  // the last answer named a bell that was not rung: nothing was done
+
+// what the book answers to who gives a connection back
+internal const G_MINE: U64 = 0u64     // it is of this pool, out, and the right copy
+internal const G_KEPT: U64 = 1u64     // it rests, or the first in line has it
+internal const G_CLOSED: U64 = 2u64   // its slot is empty: the connection must not be used again
+internal const G_FOREIGN: U64 = 3u64  // not a connection of this pool: nothing was changed
+internal const G_GONE: U64 = 4u64     // given back before: nothing was changed
+internal const G_COPY: U64 = 5u64     // another copy of it is in use: nothing was changed
+internal const G_UNRUNG: U64 = 6u64   // the last answer named a bell that was not rung: nothing was done
+
+// how a login ended
+internal const O_WELL: U64 = 0u64     // logged in
+internal const O_AWAY: U64 = 1u64     // no answer, no connection, or an answer that can change
+internal const O_FINAL: U64 = 2u64    // password, role, database, options: trying again is no use
+internal const O_CUT: U64 = 3u64      // the deadline of its take() ended it, not the server
+
+// ---- who gets what ---------------------------------------------------------------------------
+
+// May a login begin now? pause: the moment before which none begins.
+internal fun mayOpen(closed: Bool, now: U64, pause: U64, used: U64, most: U64, opening: U64): Bool =
+  !closed && now >= pause && used < most && opening < OPENERS
+
+// Nothing can come before dl: no connection is open or being opened, and the pause lasts at
+// least as long; after a refused login nobody waits for the next try at all.
+internal fun hopeless(used: U64, now: U64, pause: U64, dl: U64, refused: Bool): Bool =
+  used == 0u64 && now < pause && (refused || pause >= dl)
+
+// A task asks. open: mayOpen; lost: hopeless; full, crowd: the line, the blocking waiters are at
+// their limit. Nobody passes a task that waits.
+internal fun askRule(closed: Bool, waiting: U64, idle: U64, late: Bool, open: Bool, lost: Bool,
+  refused: Bool, full: Bool, crowd: Bool): U64 =
+  if (closed) { B_CLOSED } else if (waiting == 0u64 && idle > 0u64) { B_HAVE } else if (late) {
+    B_LATE
+  } else if (waiting == 0u64 && open) { B_OPENS } else if (lost) { lostRule(refused) } else if (full) {
+    B_FULL
+  } else if (crowd) { B_CROWD } else { B_WAIT }
+
+internal fun lostRule(refused: Bool): U64 = if (refused) { B_REFUSED } else { B_AWAY }
+
+// A task that is in line, or comes back to it. first: nobody with an earlier turn waits. Who waits in
+// vain is told so when he looks, and only the first in line is called for it: one behind him with a
+// shorter deadline learns it at his deadline, and hears B_LATE.
+internal fun lineRule(closed: Bool, idle: U64, late: Bool, first: Bool, open: Bool, lost: Bool,
+  refused: Bool): U64 =
+  if (closed) { B_CLOSED } else if (late) { B_LATE } else if (first && idle > 0u64) { B_HAVE } else if (
+    first && open
+  ) { B_OPENS } else if (lost) { lostRule(refused) } else { B_WAIT }
+
+// Until when does a waiter sleep, unless his bell rings: his deadline; the end of the pause when
+// he is the first, for then nobody else rings; at most 5 ms when he has no bell.
+internal fun lookAgainAt(now: U64, dl: U64, pause: U64, first: Bool, bell: Bool): U64 {
+  val t = if (first && pause > now && pause < dl) { pause } else { dl }
+  if (!bell && t > now && t - now > NO_BELL_NS) { now + NO_BELL_NS } else { t }
+}
+
+// ---- logins ----------------------------------------------------------------------------------
+
+// how long a login may take: the connect timeout, and never past the deadline of its take()
+internal fun openLimit(now: U64, dl: U64, connect: U64): U64 =
+  if (dl <= now) { 0u64 } else if (dl - now < connect) { dl - now } else { connect }
+
+// How a login ended. well: logged in. final: the server refused it for good. timeout: the time
+// limit struck; that says something about the server only when it was the whole connect timeout.
+internal fun openEnd(well: Bool, final: Bool, timeout: Bool, limit: U64, connect: U64): U64 =
+  if (well) { O_WELL } else if (final) { O_FINAL } else if (timeout && limit < connect) { O_CUT } else {
+    O_AWAY
+  }
+
+// The pause after the login that failed as the n-th in a row (n from 0): 33 to 67 ms, twice as
+// long each time, 1.1 to 2.1 s at the most. dice: any number, so that many programs do not
+// come back at the same moment.
+internal fun pauseAfter(n: U64, dice: U64): U64 {
+  val half = 33554432u64 << (if (n > 5u64) { 5u32 } else { n.truncU32() })
+  half + (dice & (half - 1u64))
+}
+
+// ---- giving back -----------------------------------------------------------------------------
+
+// the number of a pool from a random one: never 0, which is the lease of a connection of no pool
+internal fun poolName(x: U64): U64 = if (x == 0u64) { 1u64 } else { x }
+
+// Whose connection is it? ours: the lease names this pool. out: its slot is out under its ticket.
+// current: this copy of the Pg was the last one used.
+internal fun whose(ours: Bool, out: Bool, current: Bool): U64 =
+  if (!ours) { G_FOREIGN } else if (!out) { G_GONE } else if (!current) { G_COPY } else { G_MINE }

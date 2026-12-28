@@ -1,0 +1,89 @@
+package pgclient
+
+import kdf.{hmac_sha256}
+
+// What a pool keeps for the logins to come: the password, and the key of its random numbers. This file
+// and login.clvr are the only ones that name a Secret.
+//
+// Both rest in a lock as plain bytes, and no type of the pool has a Secret field: every function that is
+// given such a type counts as a secret one, and each caller would erase its stack for it, the user's own
+// functions too (docs/DESIGN.md "The pool"). What leaves the lock is a Secret again, so the login is
+// erased as it is without a pool. The password is wiped by shut(), and the memory test looks for it.
+
+// the most bytes of a password that a pool keeps
+internal const VAULT: U64 = 256u64
+
+internal locked class Vault(var k: Array<U8, 256>, var n: U64, var full: Bool) {
+  // a longer one is refused by pgPool before this
+  fun put(p: &Bytes) {
+    if (p.len <= VAULT) {
+      for (i in 0u64 until p.len) { k[i] = p[i] }
+      n = p.len
+      full = true
+    }
+  }
+  // false: it was wiped
+  fun copyTo(o: &mut Array<Secret<U8>, 256>, len: &mut Slice<U64>): Bool {
+    for (i in 0u64 until VAULT) { o[i] = k[i] }
+    len[0u64] = n
+    full
+  }
+  fun wipe() {
+    k = [0; 256]
+    n = 0u64
+    full = false
+  }
+}
+
+// The random numbers of a pool: HMAC-SHA-256 of a counter, under a key of 32 bytes from the program's Rng
+// (an Rng cannot lie in a pool that tasks share). The counter moves under the lock, so no number is given
+// out twice. 32 bytes for each: 24 for a login (the nonce of SCRAM, the names' prefix), 8 for the pause.
+internal locked class Numbers(var k: Array<U8, 32>, var n: U64) {
+  fun draw(o: &mut Array<U8, 32>) {
+    numberOf(k, n, o)
+    n = n + 1u64
+  }
+  // after the password was wiped: a login that draws a number now finds no password and opens nothing
+  fun wipe() {
+    k = [0; 32]
+    n = 0u64
+  }
+}
+internal fun numberOf(k: &Array<U8, 32>, n: U64, o: &mut Array<U8, 32>) {
+  var key: Array<Secret<U8>, 32> = [0; 32]
+  for (i in 0u64 until 32u64) { key[i] = k[i] }
+  var msg: Array<Secret<U8>, 8> = [0; 8]
+  for (i in 0u64 until 8u64) { msg[i] = ((n >> (56u64 - 8u64 * i).truncU32()) & 255u64).truncU8() }
+  var tag: Array<Secret<U8>, 32> = [0; 32]
+  hmac_sha256(tag, key, msg)
+  // the number is made to be sent: a nonce goes over the wire. It says nothing of the key
+  for (i in 0u64 until 32u64) { o[i] = declassify(tag[i]) }
+}
+
+// One login with the password of the vault, within limitMs. A vault that was wiped (the pool is shut):
+// `had` is 0 and nothing is opened.
+internal fun vaultLogin(vault: &Locked<Vault>, net: &mut Net, clock: &mut Clock, options: &PgOptions,
+  entropy: &Bytes, limitMs: U64, had: &mut Slice<U64>): Core {
+  var pw: Array<Secret<U8>, 256> = [0; 256]
+  var len: Array<U64, 1> = [0; 1]
+  had[0u64] = if (vault.copyTo(pw, len)) { 1u64 } else { 0u64 }
+  if (had[0u64] == 0u64) { return coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>()) }
+  val c = connectCore(net, clock, options, pw.sub(0u64, len[0u64]), entropy, limitMs)
+  // the frame of a suspended function lies on the heap, and nobody else erases it
+  pw = [0; 256]
+  c
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+internal suspend fun vaultLoginAsync(vault: &Locked<Vault>, net: &mut Net, clock: &mut Clock, options: &PgOptions,
+  entropy: &Bytes, limitMs: U64, had: &mut Slice<U64>): Core {
+  var pw: Array<Secret<U8>, 256> = [0; 256]
+  var len: Array<U64, 1> = [0; 1]
+  had[0u64] = if (vault.copyTo(pw, len)) { 1u64 } else { 0u64 }
+  if (had[0u64] == 0u64) { return coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>()) }
+  val c = connectCoreAsync(net, clock, options, pw.sub(0u64, len[0u64]), entropy, limitMs)
+  // the frame of a suspended function lies on the heap, and nobody else erases it
+  pw = [0; 256]
+  c
+}

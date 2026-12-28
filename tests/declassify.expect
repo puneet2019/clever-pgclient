@@ -1,3 +1,4 @@
+vault.clvr numberOf 1
 sasl/saslprep.clvr prepVerdict 1
 sasl/scram.clvr proofOut 1
 kdf/hash/hmac.clvr tagEq32 1

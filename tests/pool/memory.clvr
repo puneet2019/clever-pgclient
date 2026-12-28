@@ -1,0 +1,63 @@
+package pgclient
+
+// What a pool leaves in memory (tests/pool.sh memory, which reads it through /proc while the program
+// waits for a line). The password comes scrambled, and the program erases its own copy, so what is found
+// is the pool's: before it is made nothing, then one copy, the vault's, also after logins, a reset and a
+// login that is refused; after shut() none. Arguments: PORT, the password with every byte xor 0x55, in hex.
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun nibble(c: U8): U8 = if (c <= 57u8) { c - 48u8 } else { c - 87u8 }
+
+partial fun waitLine(inp: &mut In) {
+  var buf = Bytes.zeros(64u64)
+  inp.readSome(buf)
+}
+
+fun make(net: &mut Net, rng: &mut Rng, port: U64, hex: &Bytes, wrong: Bool): PgPool {
+  var pw = Bytes()
+  for (i in 0u64 until hex.len / 2u64) { pw.push(((nibble(hex[2u64 * i]) << 4u8) | nibble(hex[2u64 * i + 1u64])) ^ 0x55u8) }
+  if (wrong) { pw[0u64] = 88u8 }
+  val o = pgOptions(b"127.0.0.1", b"app").port(port).database(b"shop").plaintext().scram()
+  val p: PgPool = pgPool(net, rng, poolOptions(o).max(3u64), pw)
+  for (i in 0u64 until pw.len) { pw[i] = 0u8 }
+  p
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, inp, _, clock, rng, net, args) = io
+  out.println("READY 0")
+  waitLine(inp)
+  val port = num64(args.bytes(0u64))
+  val hex = args.bytes(1u64)
+  val p: PgPool = make(net, rng, port, hex, false)
+  val q: PgPool = make(net, rng, port, hex, true)
+  // the refused login comes first: a later one would write its own password over what the last login of `p` left in a frame
+  var e: Pg = q.take(net, clock)
+  val refused = e.err()
+  if (refused.sqlstate != "28P01") { return 3u8 }
+  var a: Pg = p.take(net, clock)
+  var b: Pg = p.take(net, clock)
+  var c: Pg = p.take(net, clock)
+  if (!a.one(net, clock, b"SELECT 1", params()) || !b.ok() || !c.ok()) {
+    out.println("login failed: ${a.err().describe()}")
+    return 2u8
+  }
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  c.close(net)
+  p.give(net, clock, c)
+  var d: Pg = p.take(net, clock)
+  p.give(net, clock, d)
+  out.println("READY 1")
+  waitLine(inp)
+  val left = p.shut(net, clock, 1000u64)
+  q.shut(net, clock, 1000u64)
+  if (left != 0u64) { return 4u8 }
+  out.println("READY 2")
+  waitLine(inp)
+  0u8
+}

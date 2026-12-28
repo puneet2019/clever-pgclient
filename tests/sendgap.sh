@@ -38,6 +38,7 @@ name = "pgclient"
 
 [deps]
 pgwire = { path = "$deps/pgwire", caps = [] }
+kdf = { path = "$deps/kdf", caps = [] }
 sasl = { path = "$deps/sasl", caps = [] }
 
 [[bin]]

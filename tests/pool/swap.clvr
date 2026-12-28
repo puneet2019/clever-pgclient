@@ -1,0 +1,333 @@
+package pgclient
+
+// A block that puts another connection in the place of its own (tests/pool.sh swap): what was done on the
+// first one is stored or lost, and nothing of the second one can say which. The rule: the answer is State,
+// it may have run, and it is never retryable. Before the repair a 40001 on the second one was the answer
+// for an INSERT that was stored, and with the number of the socket used again a lost INSERT was told as done.
+// Also what has no socket in the place of its own, a copy that commits and gives back or closes, and pgWith();
+// and the other side: what is proven to have kept nothing says so. Blocking only. Arguments: PORT C (1: built through C, a closed number must come again)
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun handleOf(db: &mut Pg): U64 {
+  var h = 0u64
+  insideOf(db) { q -> h = q.h }
+  h
+}
+fun outNow(p: &PgPool, clock: &mut Clock): U64 {
+  var f: Array<U64, 7> = [0; 7]
+  poolFigures(p, clock.now(), f)
+  f[2u64]
+}
+// A login whose socket gets the number h, which is free: pollers take the lower ones meanwhile
+fun loginOn(net: &mut Net, rng: &mut Rng, clock: &mut Clock, o: &PgOptions, h: U64): Pg {
+  var below = Buf<U64>()
+  for (i in 0u64 until 200u64) {
+    val p = net.poller()
+    if ((p & 0x3F_FFFFu64) >= (h & 0x3F_FFFFu64)) {
+      net.close(p)
+      break
+    }
+    below.push(p)
+  }
+  val db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  for (p in below) { net.close(p) }
+  db
+}
+
+const HOWS: U64 = 3u64
+fun howName(k: U64): String =
+  if (k == 0u64) { "pool.transaction" } else if (k == 1u64) { "db.transaction" } else { "pool.use" }
+const WAYS: U64 = 23u64
+fun wayName(k: U64): String =
+  if (k == 0u64) { "commit(), then a spare one" }
+else if (k == 1u64) { "a copy commits, then a spare one" }
+else if (k == 2u64) { "commit() and close(), then a new login" }
+else if (k == 3u64) { "close() without a commit, then a new login" }
+else if (k == 4u64) { "commit(), given back and taken again" }
+else if (k == 5u64) { "commit(), then a spare one whose copy is in use" }
+else if (k == 6u64) { "commit(), then a take() that times out" }
+else if (k == 7u64) { "commit(), then the answer of a pool.one()" }
+else if (k == 8u64) { "commit(), then the answer of a pool.one() that failed with 40001" }
+else if (k == 9u64) { "commit(), then a login that is refused" }
+else if (k == 10u64) { "commit(), then another one that is closed" }
+else if (k == 11u64) { "no commit, then the answer of a pool.one() that failed with 40001" }
+else if (k == 12u64) { "a copy commits and is given back" }
+else if (k == 13u64) { "a copy commits and closes" }
+else if (k == 14u64) { "a copy commits" }
+else if (k == 15u64) { "commit(), then given back" }
+else if (k == 16u64) { "commit(), then close()" }
+else if (k == 17u64) { "close() without a commit" }
+else if (k == 18u64) { "nothing but a 40001" }
+else if (k == 19u64) { "a 40001 and the block's own rollback()" }
+else if (k == 20u64) { "a 40001, the block's own rollback(), then an INSERT by itself" }
+else if (k == 21u64) { "rollback(), then a copy commits in an inner transaction()" }
+else { "rollback(), then an inner transaction() that ends with 40001" }
+// what is not to be asked: db.transaction() has no pool to give to; use() has nothing to say of a commit() and a close(); a 40001 only
+fun skipped(how: U64, way: U64, end: U64, mix: U64): Bool =
+  (how == 1u64 && (way == 4u64 || way == 12u64 || way == 15u64)) || (how == 2u64 && way == 16u64) ||
+// close() in a transaction is a failure that the block has looked at
+  (how == 2u64 && way == 17u64 && (end == 1u64 || end == 2u64)) ||
+  (way == 18u64 && end != 0u64) ||
+  ((way == 19u64 || way == 20u64) && (how == 2u64 || end < 3u64)) ||
+  (way == 22u64 && (how == 2u64 || end != 3u64)) || (way > 5u64 && mix % 3u64 != 0u64)
+fun holdsText(a: &Bytes, b: &Bytes): Bool {
+  if (b.len > a.len) { return false }
+  for (i in 0u64 until a.len - b.len + 1u64) {
+    var same = true
+    for (j in 0u64 until b.len) { if (a[i + j] != b[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+// closes the socket through any copy, whichever was used last
+fun closeAny(db: &Pg, net: &mut Net) {
+  var x: Pg = db.share()
+  insideOf(x) { q -> if (q.turns.load() < ENDED) { q.turn = q.turns.load() } }
+  x.close(net)
+}
+const ENDS: U64 = 5u64
+
+// again: the number of the closed socket came back. made: what the block itself opened
+data Met(val again: U64, val made: Buf<Pg>)
+
+// end 0: a 40001 that nobody looks at, 1: looked at, 2: looked at, and false, 3: false, 4: true
+fun body(db: &mut Pg, n: &mut Net, c: &mut Clock, rng: &mut Rng, o: &PgOptions, spare: &Pg, p: &PgPool,
+  full: &PgPool, q: &PgPool,
+  how: U64, way: U64, end: U64, warm: U64, met: &mut Met): Bool {
+  val h = handleOf(db)
+  // use() has no transaction of its own
+  if (how == 2u64) { db.begin() }
+  db.exec(n, c, b"INSERT INTO swaps VALUES (1)", params())
+  if (way == 1u64 || (way >= 12u64 && way <= 14u64)) {
+    var x: Pg = db.share()
+    x.exec(n, c, b"COMMIT", params())
+    if (way == 12u64) { p.give(n, c, x.share()) }
+    if (way == 13u64) { x.close(n) }
+  } else if (way != 3u64 && way != 11u64 && way < 17u64) { db.commit(n, c) }
+  if (way == 2u64 || way == 3u64) {
+    db.close(n)
+    db = loginOn(n, rng, c, o, h)
+    met.made.push(db.share())
+  } else if (way == 4u64) {
+    p.give(n, c, db.share())
+    db = p.take(n, c)
+  } else if (way == 6u64) {
+    db = full.take(n, c)
+  } else if (way == 7u64) {
+    db = q.one(n, c, b"SELECT 1", params())
+  } else if (way == 8u64 || way == 11u64) {
+    db = q.one(n, c, b"SELECT swap_again()", params())
+  } else if (way == 9u64) {
+    db = pgConnect(n, rng, c, o.share().database(b"nowhere"), b"")
+  } else if (way == 10u64) {
+    db = pgConnect(n, rng, c, o.share(), b"")
+    db.close(n)
+  } else if (way == 15u64) {
+    p.give(n, c, db.share())
+  } else if (way == 16u64 || way == 17u64) {
+    db.close(n)
+  } else if (way >= 21u64) {
+    db.rollback(n, c)
+    db.transaction(n, c) { d2, n2, c2 ->
+        if (way == 21u64) {
+          var x: Pg = d2.share()
+          x.exec(n2, c2, b"INSERT INTO swaps VALUES (1)", params())
+          x.exec(n2, c2, b"COMMIT", params())
+        } else { d2.exec(n2, c2, b"SELECT swap_again()", params()) }
+      true
+    }
+    db.err()
+  } else if (way >= 19u64) {
+    db.exec(n, c, b"SELECT swap_again()", params())
+    if (way == 20u64) { db.err() }
+    db.rollback(n, c)
+    if (way == 20u64) { db.exec(n, c, b"INSERT INTO swaps VALUES (1)", params()) }
+  } else if (way == 0u64 || way == 1u64 || way == 5u64) {
+    db = spare.share()
+    if (way == 5u64) {
+      var x: Pg = spare.share()
+      x.exec(n, c, b"SELECT 1", params())
+    }
+  }
+  if (handleOf(db) == h) { met.again = met.again + 1u64 }
+  for (i in 0u64 until warm) { db.exec(n, c, b"SELECT 1", params()) }
+  if (way == 3u64) {
+    db.begin()
+    db.exec(n, c, b"SELECT 1", params())
+  }
+  if (end <= 2u64) { db.exec(n, c, b"SELECT swap_again()", params()) }
+  if (end == 1u64 || end == 2u64) { db.err() }
+  end != 2u64 && end != 3u64
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num64(args.bytes(0u64))).database(b"shop").plaintext().trust()
+  val viaC = num64(args.bytes(1u64)) == 1u64
+  var w: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  w.exec(net, clock, b"CREATE TABLE swaps (id int8)", params())
+  w.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION swap_again() RETURNS int8 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'again' USING ERRCODE = '40001'; END $$",
+    params()
+  )
+  // a pool whose one connection is out, and one for calls in the block
+  val full: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).wait(5u64), b"")
+  var held: Pg = full.take(net, clock)
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  var bad = 0u64
+  var all = 0u64
+  var numbers = 0u64
+  for (how in 0u64 until HOWS) {
+    for (way in 0u64 until WAYS) {
+      for (end in 0u64 until ENDS) {
+        // the counters of the two connections equal or not: nothing may hang on them
+        for (mix in 0u64 until 6u64) {
+          if (!skipped(how, way, end, mix)) {
+            val warm = mix % 3u64
+            val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+            val spare: Pg = pgConnect(net, rng, clock, o.share(), b"")
+            var own: Pg = pgConnect(net, rng, clock, o.share(), b"")
+            if (mix >= 3u64) {
+              p.exec(net, clock, b"SELECT 1", params())
+              own.exec(net, clock, b"SELECT 1", params())
+            }
+            val first: Pg = own.share()
+            var met = Met(0u64, Buf<Pg>())
+            val e = if (how == 0u64) { p.transaction(net, clock) { db, n, c ->
+                body(db, n, c, rng, o, spare, p, full, q, how, way, end, warm, met)
+            } } else if (how == 1u64) {
+              val done = own.transaction(net, clock) { db, n, c ->
+                  body(db, n, c, rng, o, spare, p, full, q, how, way, end, warm, met)
+              }
+              val f = own.err()
+              // done without a failure, and the opposite, are both wrong here
+              if (done) { noError() } else { f }
+            } else { p.use(net, clock) { db, n, c ->
+                body(db, n, c, rng, o, spare, p, full, q, how, way, end, warm, met)
+            } }
+            // the connection that the block was given is closed when another one was put in its place
+            var left = false
+            var f1: Pg = first.share()
+            insideOf(f1) { z -> left = z.turns.load() < ENDED }
+            if (how == 1u64 && way <= 11u64 && left) {
+              bad = bad + 1u64
+              out.println("WRONG db.transaction, ${wayName(way)}, end $end, mix $mix: the connection that the block was given is still open")
+              closeAny(first, net)
+            }
+            var stored = -1i64
+            if (w.one(
+              net,
+              clock,
+              b"SELECT count(*) FROM swaps",
+              params()
+            )) { stored = w.int8(0u64) }
+            w.exec(net, clock, b"TRUNCATE swaps", params())
+            // the spare one belongs to the program, and its copy in use is not closed by anybody
+            var s: Pg = spare.share()
+            var alive = true
+            if (way == 5u64) {
+              insideOf(s) { q -> q.turn = q.turns.load() }
+              alive = s.exec(net, clock, b"SELECT 1", params())
+            }
+            val still = outNow(p, clock)
+            val due =
+              if (way == 3u64 || way == 11u64 || (way >= 17u64 && way < 20u64) || way == 22u64) { 0i64 } else { 1i64 }
+            // another one stands there: State, and it may have run. The same one: any failure, by what is proven
+            val said = if (way <= 11u64) {
+              e.kind == Fail.State && e.mayHaveRun
+            } else { e.failed() && e.mayHaveRun == (way < 17u64 || way == 20u64 || way == 21u64) }
+            val may = e.isRetryable() == (way == 18u64 || way == 19u64)
+            // a failure that nobody looked at on the other one is named
+            val named =
+              (way > 4u64 && way != 8u64) || end != 0u64 || how == 2u64 ||
+              holdsText(e.message.utf8, b"again")
+            // through C the number of a closed socket is there again, and a connection taken again has its own in every build
+            val same = if (way == 4u64 || (viaC && (way == 2u64 || way == 3u64))) {
+              met.again == 1u64
+            } else { true }
+            numbers = numbers + met.again
+            all = all + 1u64
+            if (!said || !may || !named || stored != due || still != 0u64 || !alive || !same) {
+              bad = bad + 1u64
+              if (bad <= 24u64) { out.println("WRONG ${howName(how)}, ${wayName(way)}, end $end, mix $mix: ${e.describe()}, mayHaveRun ${e.mayHaveRun}, retryable ${e.isRetryable()}, stored $stored where $due is due, $still out, the spare one alive $alive, the number again ${met.again}") }
+            }
+            closeAny(spare, net)
+            closeAny(own, net)
+            for (i in 0u64 until met.made.len) { closeAny(met.made[i], net) }
+            p.shut(net, clock, 1000u64)
+          }
+        }
+      }
+    }
+  }
+  // pgWith(): its own connection is closed whatever stands in its place at the end
+  // 5, 6: a copy was used in a transaction() inside, and the block has looked at that failure; 6: another one behind it is unseen
+  for (k in 0u64 until 7u64) {
+    val spare: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    val e =
+      pgWith(net, rng, clock, o.share().set(b"application_name", b"within"), b"") { db, n, c ->
+          db.exec(n, c, b"INSERT INTO swaps VALUES (1)", params())
+        if (k <= 1u64) {
+          db.begin()
+          db.exec(n, c, b"INSERT INTO swaps VALUES (2)", params())
+        }
+        if (k == 0u64) { db = q.one(n, c, b"SELECT 1", params()) }
+        if (k == 1u64) { db = spare.share() }
+        if (k == 2u64) { db = q.one(n, c, b"SELECT swap_again()", params()) }
+        if (k == 3u64 || k == 4u64) {
+          var x: Pg = db.share()
+          x.exec(n, c, b"SELECT 1", params())
+          if (k == 4u64) { x.close(n) }
+        }
+        if (k >= 5u64) {
+          db.transaction(n, c) { d2, n2, c2 ->
+              var x: Pg = d2.share()
+            x.exec(n2, c2, b"COMMIT", params())
+            true
+          }
+          db.err()
+          if (k == 6u64) { db.exec(n, c, b"SELECT 1", params()) }
+        }
+      }
+    // the server needs a moment to end a session
+    var open = 1i64
+    val until1 = clock.now() + 20000000000u64
+    for (i in 0u64 until 1000000u64) {
+      if (w.one(
+        net,
+        clock,
+        b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'within'",
+        params()
+      )) { open = w.int8(0u64) }
+      if (open == 0i64 || clock.now() > until1) { break }
+    }
+    all = all + 1u64
+    if (open != 0i64 || !e.failed() || !e.mayHaveRun || e.isRetryable() || (k <= 2u64 && e.kind != Fail.State)) {
+      bad = bad + 1u64
+      out.println("WRONG pgWith, case $k: ${e.describe()}, mayHaveRun ${e.mayHaveRun}, $open sessions of its own are open")
+    }
+    if (open != 0i64) { w.exec(
+      net,
+      clock,
+      b"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'within'",
+      params()
+    ) }
+    closeAny(spare, net)
+    w.exec(net, clock, b"TRUNCATE swaps", params())
+  }
+  full.give(net, clock, held)
+  full.shut(net, clock, 1000u64)
+  q.shut(net, clock, 1000u64)
+  w.close(net)
+  out.println("pool swap: $all blocks, $bad bad, $numbers with the number of the first connection")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

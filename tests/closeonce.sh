@@ -28,9 +28,9 @@ make() {
 ended() { grep -c 'disconnection: session time' "$PGLOG"; }
 
 if [[ $mode == nofix ]]; then
-  # ways 0, 3 and 5 of the program, three rounds; ways 1, 2, 4, 6 and 7
+  # ways 0, 3, 5 and 9 of the program, three rounds (9: pgWith() closes what it opened, unless the counter says that a copy has); ways 1, 2, 4, 6 and 7
   for half in settle transaction; do
-    due=9
+    due=12
     [[ $half == transaction ]] && due=15
     mkdir -p "$D/$half"
     tar -C "$here" --exclude=./out -cf - . | (mkdir -p "$D/$half/pkg" && tar -C "$D/$half/pkg" -xf -)

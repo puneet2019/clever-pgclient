@@ -1,0 +1,4 @@
+# Laws of src/booklaws.clvr that `clever laws --vacuity` calls vacuous by sampling, with the evidence (tools/vacuity.sh).
+one_waits_only_for_a_reason bv (six Booleans and two numbers must fall right together)
+without_a_bell_nobody_sleeps_long bv (needs a deadline after now, seldom sampled below 292 years)
+who_sleeps_does_sleep bv (the same)

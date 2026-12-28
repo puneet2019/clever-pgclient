@@ -1,0 +1,193 @@
+package pgclient
+
+// Those who wait, from the scripted server (tests/pool/srv.pl); tests/pool.sh starts it with a small limit
+// of handles. Its waits are suspended by hand, and the blocking ones are meant to block a thread.
+//   place   every reset fails: who gets such a connection logs in himself and keeps his place in the line
+//   poor    200 tasks and no handle left for their bells: each gets a connection all the same
+//   crowd   128 blocking take() wait, the 129th is refused at once, and the 128 are served
+//   none    a pool that is made when no handle is left says so at every take()
+//   flood   a server that never stops: with the time for the reset over, only a few buffers more are read (counted, not timed)
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len < w.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+fun scene(net: &mut Net, rng: &mut Rng, port: U64, name: &Bytes, most: U64): PgPool =
+  pgPool(
+    net,
+    rng,
+    poolOptions(pgOptions(
+      b"127.0.0.1",
+      b"u"
+    ).port(port).database(name.toBuf()).plaintext().trust()).max(most).wait(60000u64),
+    b""
+  )
+
+suspend fun waiter(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool, turn: &Atomic<U64>,
+  good: &Atomic<U64>, order: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  var db: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+  if (turn.fetchAdd(1u64) != me) { order.fetchAdd(1u64) }
+  if (hold) { db.exec(
+    net,
+    clock,
+    b"SET x",
+    params()
+  ) } else { db.execAsync(net, clock, b"SET x", params()) }
+  val e = pool.give(net, clock, db)
+  if (!e.failed()) { good.fetchAdd(1u64) }
+}
+
+// n tasks come one after another into the line of a pool whose connections are all out; what the line does
+// with them after the connections came back: good, and how many came out of turn
+data Seen(val good: U64, val order: U64, val waiting: U64, val left: U64)
+suspend fun line(
+  pool: &PgPool,
+  net0: Net,
+  clock0: Clock,
+  n: U64,
+  most: U64,
+  hold: Bool,
+  more: Bool
+): Seen {
+  var net = net0
+  var clock = clock0
+  val turn = Atomic<U64>(0u64)
+  val good = Atomic<U64>(0u64)
+  val order = Atomic<U64>(0u64)
+  var out = Buf<Pg>()
+  for (i in 0u64 until most) { out.push(pool.takeAsync(net, clock)) }
+  var f: Array<U64, 7> = [0; 7]
+  var waiting = 0u64
+  var refused = false
+  scope {
+    for (i in 0u64 until n) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { waiter(pool, n1, c1, i, hold, turn, good, order) }
+      // the next one comes when this one is in the line
+      for (j in 0u64 until 4000u64) {
+        poolFigures(pool, clock.now(), f)
+        if (f[3u64] == i + 1u64) { break }
+        clock.sleepMs(5u64)
+      }
+    }
+    waiting = f[3u64]
+    if (more) {
+      var db: Pg = pool.take(net, clock)
+      val e = db.err()
+      refused = e.kind == Fail.Busy && has(e.message, b"use takeAsync()")
+    }
+    for (i in 0u64 until most) {
+      val db = out[i].share()
+      pool.give(net, clock, db)
+    }
+  }
+  if (more && !refused) { waiting = 0u64 }
+  val left = pool.shut(net, clock, 1000u64)
+  Seen(good.load(), order.load(), waiting, left)
+}
+
+// How often one look at the reset reads the socket when its time is over, from a server that sends notices
+// without end: once, and RESET_MORE times more. The most of twenty looks, each at a socket that is full
+fun flooded(net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64): U64 {
+  val o = pgOptions(b"127.0.0.1", b"u").port(port).database(b"flood").plaintext().trust()
+  var a: Pg = pgConnect(net, rng, clock, o, b"")
+  var most = 0u64
+  insideOf(a) { c ->
+      c.resetSend(net)
+    for (i in 0u64 until 20u64) {
+      // time for the server to fill the socket
+      val t0 = clock.now()
+      for (k in 0u64 until 1000000000u64) { if (clock.now() - t0 > 100000000u64) { break } }
+      val before = c.ticks
+      if (c.resetRead(net, clock, 1u64) != RR_LATE) { most = 999999999u64 }
+      if (most < c.ticks - before) { most = c.ticks - before }
+    }
+  }
+  a.close(net)
+  most
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num64(args.bytes(0u64))
+  var bad = 0u64
+
+  val (n1, r1) = net.split()
+  val (c1, q1) = clock.split()
+  net = r1
+  clock = q1
+  val p = scene(net, rng, port, b"always-error", 1u64)
+  val a = line(p, n1, c1, 12u64, 1u64, false, false)
+  val ok1 = a.good == 12u64 && a.order == 0u64 && a.waiting == 12u64 && a.left == 0u64
+  out.println("pool line: place: ${a.good} of 12 served, ${a.order} out of turn, ${a.waiting} waited: ${if (ok1) { 1u64 } else { 0u64 }}")
+  if (!ok1) { bad = bad + 1u64 }
+
+  val (n2, r2) = net.split()
+  val (c2, q2) = clock.split()
+  net = r2
+  clock = q2
+  val q = scene(net, rng, port, b"well", 2u64)
+  val b = line(q, n2, c2, 200u64, 2u64, false, false)
+  val ok2 = b.good == 200u64 && b.waiting == 200u64 && b.left == 0u64
+  out.println("pool line: poor: ${b.good} of 200 served, ${b.waiting} waited: ${if (ok2) { 1u64 } else { 0u64 }}")
+  if (!ok2) { bad = bad + 1u64 }
+
+  val (n3, r3) = net.split()
+  val (c3, q3) = clock.split()
+  net = r3
+  clock = q3
+  val s = scene(net, rng, port, b"well", 1u64)
+  val c = line(s, n3, c3, 128u64, 1u64, true, true)
+  val ok3 = c.good == 128u64 && c.waiting == 128u64 && c.left == 0u64
+  out.println("pool line: crowd: ${c.good} of 128 served, ${c.waiting} waited and one more was refused: ${if (ok3) { 1u64 } else { 0u64 }}")
+  if (!ok3) { bad = bad + 1u64 }
+
+  val f = flooded(net, rng, clock, port)
+  val ok5 = f == 17u64
+  out.println("pool line: flood: $f reads at the most: ${if (ok5) { 1u64 } else { 0u64 }}")
+  if (!ok5) { bad = bad + 1u64 }
+
+  // every handle is taken
+  var all = Buf<U64>()
+  for (i in 0u64 until 100000u64) {
+    val h = net.poller()
+    if (h == 0u64) { break }
+    all.push(h)
+  }
+  val none = scene(net, rng, port, b"well", 1u64)
+  for (h in all) { net.close(h) }
+  var d: Pg = none.takeAsync(net, clock)
+  val e = d.err()
+  val ok4 = all.len > 0u64 && all.len < 100000u64 && e.kind == Fail.Config &&
+    has(e.message, b"no handle was left")
+  out.println("pool line: none: ${e.describe()}: ${if (ok4) { 1u64 } else { 0u64 }}")
+  if (!ok4) { bad = bad + 1u64 }
+  none.shut(net, clock, 1000u64)
+  if (bad == 0u64) {
+    out.println("pool line: 5 right, 0 wrong")
+    0u8
+  } else {
+    out.println("pool line: $bad WRONG")
+    1u8
+  }
+}

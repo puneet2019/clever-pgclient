@@ -1,0 +1,85 @@
+# One broken rule of the pool per line: NAME|FILE|CASE|PERL CHANGE over the whole file (tests/pool.sh plants). The case of tests/pool.sh must turn red. The rules of the book have their own: tests/book/plants.txt.
+the connection of a single call does not come back|poolcalls.clvr|calls|s/val e = poolGive\(pool, net, clock, c\)/val e = noError()/
+what came behind an answer is lost|row.clvr|reset|s/  r = rowOn\(fresh\)\n//
+an answer does not know the learned types|row.clvr|calls|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt\n  \)\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n    r.learnt\n  )\n/
+a connection forgets its types when an answer leaves it|row.clvr|calls|s/  if \(a\.learnt\) \{ rowLearn\(r, [^\n]*\n//
+BEGIN through the pool|poolcalls.clvr|calls|s/  if \(poolRefuses\(sql\)\) \{ return poolNoBlock\(this\) \}\n//g
+a block runs without a connection|poolcalls.clvr|blocks|s/  if \(!db\.ok\(\)\) \{ return db\.err\(\) \}\n//g
+a connection that a copy took over is lost|poolcalls.clvr|blocks|s/    if \(v == G_COPY\) \{\n.*?\n    \}\n//s
+the failure of a transaction is lost|poolcalls.clvr|blocks|s/if \(done \|\| e\.failed\(\)\) \{ return e \}/if (done) { return e }/
+a failure that the block looked at is lost|poolcalls.clvr|blocks|s/  if \(last\.failed\(\)\) \{ return last\.share\(\) \}\n//
+a transaction that was rolled back says nothing|poolcalls.clvr|blocks|s/  failed\(Fail\.Aborted, [^\n]*\n/  e\n/
+the copies do not learn that the socket was closed|pump.clvr|viac|s/    this\.turns\.store\(ENDED\)\n//
+the end of transaction() closes a socket a second time|tx.clvr|viac|s/    if \(this\.turns\.load\(\) < ENDED\) \{/    if (true) {/
+no reset|pool.clvr|table|s/rests && pool\.clean && c\.used\(\)/false/
+the reset is a list without the prepared statements|rest.clvr|types|s/RESET: Bytes = b"DISCARD ALL"/RESET: Bytes = b"CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"/
+the client keeps its table of statements|rest.clvr|types|s/  this\.cache\.clear\(\)\n//
+the client keeps the pinned statements|rest.clvr|types|s/  this\.cache\.clear\(\)\n/  val n0 = this.cache.keys.len\n  for (z in 0u64 until n0) {\n    if (!this.cache.pins[n0 - 1u64 - z]) { this.cache.dropAt(n0 - 1u64 - z) }\n  }\n  this.cache.once = Buf<U64>()\n  this.cache.closing = Buf<Bytes>()\n/
+the names begin again in the same session|rest.clvr|types|s/  b\.pushBe64\(this\.counter\)\n/  b.pushBe64(0u64)\n/
+a transaction that is open rests|rest.clvr|table|s/  if \(pgwire_status\(this\.st\) != 73u64 [^\n]*\n//
+begin() without a statement costs the connection|pool.clvr|table|s/  if \(c\.begun && !c\.txLive\(\)[^\n]*\n//
+a cancel under way does not forbid resting|rest.clvr|strike|s/  gave == 0u64 && this\.cancel\.begun\.load\(\) == ended\n/  true\n/
+the random numbers stand still|vault.clvr|cases|s/    n = n \+ 1u64\n//
+a connection of another pool is taken|pool.clvr|cases|s/  if \(c\.leasePool != pool\.id\) \{\n[^\n]*\n  \}\n//
+a copy that is not in use gives back|pool.clvr|cases|s/ticket, c\.isCurrent\(\)\)/ticket, true)/
+a copy lives on after give|rest.clvr|cases|s/  this\.turns\.store\(GIVEN\)\n//
+the pins do not rest|rest.clvr|cases|s/this\.pins\.push\(b\[at\] == 1u8\)/this.pins.push(false)/
+the statements are forgotten with Never too|rest.clvr|cases|s/  this\.cache\.packInto\(b\)\n/  this.cache.clear()\n  this.cache.packInto(b)\n/
+the Closes that are owed do not rest|rest.clvr|cases|s/  b\.pushBe32\(this\.closing\.len\.truncU32\(\)\)\n[^\n]*\n/  b.pushBe32(0u32)\n/
+the names begin again with Never|rest.clvr|cases|s/  b\.pushBe64\(this\.counter\)\n/  b.pushBe64(0u64)\n/
+shut keeps the key of the random numbers|pool.clvr|cases|s/  this\.numbers\.wipe\(\)\n//g
+the option learnTypes() does nothing|pool.clvr|learn|s/pool\.learns && c\.look\(\)/false/g
+what one user learned stays|pool.clvr|learn|s/  if \(!pool\.learns\) \{ rowUnlearn\(c\.row\) \}\n  var rests = c\.mayRest\(\) && rowLearnt\(c\.row\) == pool\.learns\n/  var rests = c.mayRest()\n/
+a connection that lost its types is lent|pool.clvr|learn|s/ && rowLearnt\(c\.row\) == pool\.learns//
+learning has the time of a statement|pool.clvr|learn|s/  c\.once = until1 - now\n//
+learning has a grace time on top|pool.clvr|learn|s/  c\.cancel\.grace = 0u64\n//
+the first user finds the call of the learning|pool.clvr|learn|s/  c\.toRest\(w, x\)\n  var z = wakeCore\(pool\.options, w, x\)\n  z\.notes = notes\n  z\n/  c\n/
+a failure while learning may have run|pool.clvr|learn|s/(on a new connection: \$\{e\.message\}", )false/$1true/
+a long password is not refused|pool.clvr|cases|s/password\.len > VAULT/false/
+a wait without a limit|pool.clvr|cases|s/o\.waits == 0u64 \|\| o\.waits > 86400000u64/false/
+the others do not learn why no login succeeds|pool.clvr|cases|s/  pool\.last\.note\(said\)\n//
+given back after shut it stays open|pool.clvr|cases|s/  if \(rests\.yes && g == G_CLOSED\) \{/  if (false) {/
+shut leaves its own handles|pool.clvr|cases|s/      if \(hi != 0u64\) \{ net\.close\(hi\) \}\n//
+the socket is not looked at before it is lent|pool.clvr|cases|s/  if \(!c\.idleLook\(net\)\) \{ return RD_BAD \}\n//
+a reset that failed is taken for a good one|rest.clvr|reset|s/      if \(kind == MSG_ERROR\) \{ return RR_BAD \}\n//
+a reset has no time limit of its own|pool.clvr|reset|s/if \(sent \+ RESET_NS < dl\) \{ sent \+ RESET_NS \} else \{ dl \}/dl/
+a session in a transaction after the reset|rest.clvr|reset|s/if \(pgwire_status\(this\.st\) == 73u64\) \{ RR_WELL \} else \{ RR_BAD \}/RR_WELL/
+the encoding is not looked at|rest.clvr|reset|s/ && !this\.settingOk\(ev\)/ \&\& false/
+his time is over and the connection is closed|pool.clvr|reset|s/if \(r == RR_LATE\) \{ return RD_LATE \}/if (r == RR_LATE) { return RD_BAD }/
+notices of the last user stay|pool.clvr|reset|s/  c\.notes = notesNew\(\)\n//
+notifications of the last user stay|pool.clvr|reset|s/  c\.nots = notsNew\(\)\n//
+a login has more time than the take|pool.clvr|reset|s/val limit = openLimit\(t0, dl, connect\)/val limit = connect/
+shut keeps the password|pool.clvr|memory|s/  this\.vault\.wipe\(\)\n//g
+a suspended login keeps the password|vault.clvr|memory|s/  pw = \[0; 256\]\n//g
+a type of the pool holds a secret|vault.clvr|ratio|s/locked class Vault\(var k: Array<U8, 256>/locked class Vault(var k: Array<Secret<U8>, 256>/
+nobody is rung for|pool.clvr|crowd|s/  net\.watch\(b, pool\.high\.load\(\), 2u64\)\n//
+a blocking take is not counted as one|pool.clvr|line|s/poolTake\(this, net, clock, true\)/poolTake(this, net, clock, false)/
+a pool without handles|pool.clvr|line|s/pr == 0u64 \|\| still == 0u64/false/
+an answer that lay in the socket is too late|rest.clvr|cases|s/if \(r == netAgain \|\| over == RESET_MORE\) \{ return RR_LATE \}/return RR_LATE/
+a server that never stops is read without end|rest.clvr|line|s/RESET_MORE: U64 = 16u64/RESET_MORE: U64 = 1000u64/
+the login that lacks a right is tried again and again|pool.clvr|learn|s/ \|\|\s+e\.sqlstate == "42501"//
+transaction() takes the connection that stands there for its own|tx.clvr|swap|s/val mine = sameConn\(who0, this\.who\)/val mine = sameConn(this.who, this.who)/
+what failed on the other connection decides|tx.clvr|swap|s/  val there = if \(this\.blocked\(\)\) \{ this\.errNow\(\) \} else \{ noError\(\) \}\n(.*?)  if \(this\.blocked\(\)\) \{ this\.errNow\(\) \}\n/  val there = noError()\n$1/s
+the end of transaction() closes a connection that is not its own|tx.clvr|swap|s/    if \(mine\) \{\n/    if (true) {\n/
+a connection that a copy gave back is taken for one that kept nothing|core.clvr|swap|s{    this\.stale = true\n}{    this.stale = !given\n}
+a copy that was used is taken for one that kept nothing|tx.clvr|swap|s{!this\.stale && }{}
+the end of an inner transaction() forgets that a copy was used|tx.clvr|swap|s{!this\.stale}{this.ghost == 0u64 && t != GIVEN}; s#    this\.kept = this\.kept \+ 1u64\n##
+the same, seen from pgWith|tx.clvr|swap|s{!this\.stale}{this.ghost == 0u64 && t != GIVEN}
+pgWith says nothing of a copy whose failure was looked at|api.clvr|swap|s{if \(!e\.failed\(\)\) \{}{if (false) \{}
+another connection in the place, and nothing can have been kept|rules.clvr|swap|s/!\(mine && current/!(current/
+what the block committed itself is not counted|rules.clvr|swap|s/ && !kept && !open\)/ \&\& !open)/
+the pool knows its connection by the number of the socket|poolcalls.clvr|swap|s/val same = sameConn\(loan\.who, c\.who\)/val same = c.h == loan.h/
+use() does not say that a copy closed the connection|poolcalls.clvr|swap|s{if \(!last && !e\.failed\(\)\)}{if (false)}
+pgWith leaves its own connection open|api.clvr|swap|s/  poolCut\(net, own\)\n//
+use() says that a copy, or what was given back, kept nothing|poolcalls.clvr|swap|s{if \(ran && e\.failed\(\)\)}{if (false)}
+the lease is compared without its ticket|poolcalls.clvr|swap|s/val same = sameConn\(loan\.who, c\.who\)/val same = c.leasePool == loan.pool && c.leaseSlot == loan.slot/
+a failure that the answer has counts as seen|poolcalls.clvr|calls|s/  a\.seen = this\.seen\n/  a.seen = true\n/
+the bytes behind the row are not counted|poolcalls.clvr|reset|s/    this\.end = more\n/    this.end = 0u64\n/
+COMMIT PREPARED is refused by the pool|rules.clvr|calls|s/  !finishesPrepared\(s\) &&\n/  true \&\&\n/
+transaction() leaves the connection that the block was given open|api.clvr|swap|s/  if \(!sameConn\(own\.who, this\.core\.who\)\) \{ poolCut\(net, own\) \}\n//
+use() does not ask what the block stored before its last statement|poolcalls.clvr|blocks|s{c\.kept != loan\.kept}{false}
+use() does not ask what the block left unread|poolcalls.clvr|blocks|s{c\.unread\(\)}{false}
+pgWith does not ask what the block stored before its last statement|api.clvr|blocks|s{c\.kept != own\.kept}{false}
+pgWith does not ask what the block left unread|api.clvr|blocks|s{c\.unread\(\)}{false}
+the random blocks do not hear of use(): what was stored before the last statement|poolcalls.clvr|fuzz|s{c\.kept != loan\.kept}{false}
+the random blocks do not hear of pgWith(): what was stored before the last statement|api.clvr|fuzz|s{c\.kept != own\.kept}{false}

@@ -1,0 +1,374 @@
+package pgclient
+
+import pgwire.*
+
+// How a connection rests in a pool and wakes again (docs/DESIGN.md "The pool"). A Pg cannot lie in a
+// lock (it has counters that its copies share), so it is taken apart: the socket, the state of the
+// protocol and what the server and we know of each other become words, the buffers move, and the
+// statement cache and the learned types are packed into bytes. It wakes as a new Pg, in which
+// everything else has the value of a new connection. So a thing of the last user can only reach the
+// next one when it stands in this file, or when the server kept it: against that there is the reset.
+// tools/rest.list says of every field of the connection whether it rests (tests/restlist.sh).
+
+// The words of a connection at rest. Two words of W_FLAGS: the low byte the flags, then the length of
+// the peer's address, then its port.
+internal const RW_H: U64 = 0u64
+internal const RW_POLL: U64 = 1u64
+internal const RW_WATCHING: U64 = 2u64
+internal const RW_PID: U64 = 3u64
+internal const RW_KEY: U64 = 4u64
+internal const RW_FLAGS: U64 = 5u64
+internal const RW_AT: U64 = 6u64
+internal const RW_END: U64 = 7u64
+internal const RW_NEED: U64 = 8u64
+internal const RW_PREFIX: U64 = 9u64    // two words, also when the cache is off
+internal const RW_POOLMAX: U64 = 11u64
+internal const RW_SENT: U64 = 12u64     // when the reset was sent whose answer is owed, 0 for none
+internal const RW_HOST: U64 = 16u64     // six words
+internal const RW_ST: U64 = 24u64       // 24 words, the state of pgwire
+internal const RF_KNOWN: U64 = 1u64
+internal const RF_POOLTX: U64 = 2u64
+internal const RF_POOLKNOWN: U64 = 4u64
+
+// what the shared counter of calls says in every copy of a connection that was given back: no copy
+// is the current one any more (a number that no connection reaches by calls)
+internal const GIVEN: U64 = 0xFFFF_FFFF_FFFF_FFFEu64
+// ENDED (core.clvr) is the smaller one, so `turns < ENDED` says: the socket is open, and not given back
+
+// what undoes what a user left in the session. All of it, our own prepared statements too: the server
+// reads a text in the settings, types and tables of the session that parses it, and keeps what it read
+// for as long as the name lives. The next user would get another answer than his own, without an error
+internal const RESET: Bytes = b"DISCARD ALL"
+// how long the server may take for its answer to a reset
+internal const RESET_NS: U64 = 1000000000u64
+// how many times more the socket is read when that time is up
+internal const RESET_MORE: U64 = 16u64
+// what came of reading that answer
+internal const RR_WELL: U64 = 0u64
+internal const RR_BAD: U64 = 1u64     // refused, broken or not there in time: the connection is closed
+internal const RR_LATE: U64 = 2u64    // the caller's own time is up: nothing is wrong with it
+
+// ---- may it rest? ----------------------------------------------------------------------------
+
+// Nothing is open or owed, and no cancel can be on its way. The order is the point: first the
+// handles are told that the session is over, then the requests are counted; one that is counted
+// after that sees `live` 0 and sends nothing. A request whose outcome is not known, or that has not
+// ended, forbids resting: it would strike the next user's statement.
+fun Core.mayRest(&mut this): Bool {
+  // closed by a copy: the number that is here is nobody's, or another's
+  if (this.turns.load() != this.turn) { return false }
+  if (this.h == 0u64 || this.dead || this.logging || this.open || this.inside || this.begun ||
+      this.beginFailed) {
+    return false
+  }
+  if (this.serOpen() || this.ser.restN > 0u64) { return false }
+  if (pgwire_status(this.st) != 73u64 || pgwire_pending(this.st) != 0u64) { return false }
+  this.cancel.live.store(0u64)
+  val gave = this.cancel.gave.load()
+  val ended = this.cancel.ended.load()
+  gave == 0u64 && this.cancel.begun.load() == ended
+}
+
+// a call of the program has started since the connection was handed out
+fun Core.used(&this): Bool = this.cancel.calls.load() != 0u64
+// Is this the copy that was used last? As current(), but only a question.
+// A connection that is closed can be given back by any copy: none of them can use it.
+fun Core.isCurrent(&this): Bool {
+  val t = this.turns.load()
+  t == this.turn || t == ENDED
+}
+// closes the socket at once, without a word to the server
+fun Core.drop(&mut this, net: &mut Net) {
+  this.dead = true
+  this.settle(net)
+}
+// the failure nobody has looked at, or one of kind None
+fun Core.unseen(&mut this): PgError = if (this.blocked()) { this.errNow() } else { noError() }
+
+// ---- the reset -------------------------------------------------------------------------------
+
+// Sends the reset, and waits for nothing: false when the kernel did not take it whole.
+fun Core.resetSend(&mut this, net: &mut Net): Bool {
+  var out = this.out.share()
+  this.out = Bytes()
+  if (out.len < OUT_START) { out.resize(OUT_START, 0u8) }
+  val n = pgwire_put_query(out, 0u64, RESET)
+  this.out = out
+  if (isErr(n)) { return false }
+  var st = this.st
+  var q = this.q.share()
+  this.q = Buf<U64>()
+  val t = pgwire_track(st, q, this.out, 0u64, n)
+  this.st = st
+  this.q = q
+  if (isErr(t)) { return false }
+  // the server will have none of our names: entries, and Closes that are owed, go
+  this.cache.clear()
+  net.send(this.h, this.out.sub(0u64, n)) == n
+}
+
+// Reads the answer to the reset, until `until`. Settings, notices and notifications can come before
+// it and between its parts: the settings of the pooler are noted, all else is of the last user.
+// Anything but success, whole and outside a transaction is RR_BAD.
+fun Core.resetRead(&mut this, net: &mut Net, clock: &mut Clock, until1: U64): U64 {
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var over = 0u64
+  this.begin(clock)
+  for (k in 0u64 until FOREVER) {
+    val m = this.peek(ev, cols)
+    if (isErr(m)) { return RR_BAD }
+    if (m == 0u64) {
+      val r = this.recvSome(net)
+      if (r == 0u64 || r == fsFail || r == NOROOM) { return RR_BAD }
+      val now = clock.now()
+      // the time is up: what lies in the socket already is read all the same (a connection that rested
+      // longer than a second has its answer there), but a server that never stops does not hold us
+      if (now >= until1) {
+        if (r == netAgain || over == RESET_MORE) { return RR_LATE }
+        over = over + 1u64
+      }
+      if (r == netAgain) {
+        val w = this.waitFor(net, clock, 1u64, until1 - now)
+        if (w == WAIT_WALL || w == WAIT_LOST) { return RR_BAD }
+      }
+    } else {
+      val kind = ev[EV_KIND]
+      if (kind == MSG_ERROR) { return RR_BAD }
+      if (kind == MSG_READY) { return if (pgwire_status(this.st) == 73u64) { RR_WELL } else { RR_BAD } }
+      if (kind == MSG_PARAMETER && !this.settingOk(ev)) { return RR_BAD }
+    }
+  }
+  RR_BAD
+}
+
+// a setting that the server reports while nobody uses the connection: false for an encoding that is not ours
+fun Core.settingOk(&mut this, ev: &Array<U64, 12>): Bool {
+  if (ev[EV_A] > 10u64 && rowIs(this.row, ev[EV_AT], 10u64, b"pgbouncer.")) {
+    this.notePooler(
+      rowCopy(this.row, ev[EV_AT], ev[EV_A]),
+      rowCopy(this.row, ev[EV_B], ev[EV_C])
+    )
+  }
+  !rowIs(this.row, ev[EV_AT], ev[EV_A], b"client_encoding") ||
+    rowIs(this.row, ev[EV_B], ev[EV_C], b"UTF8")
+}
+
+// ---- to rest ---------------------------------------------------------------------------------
+
+internal fun wordOf(b: &Bytes, at: U64): U64 =
+  if (at + 8u64 <= b.len) { b.loadBe64(at) } else { 0u64 }
+
+// Takes the connection out of the Pg and into words and moved values. The Pg and every copy of it are
+// without a connection afterwards, and none of them may close it.
+fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
+  this.n = 0u64
+  this.i = 0u64
+  this.hold = false
+  this.trim()
+  w = [0; 48]
+  w[RW_H] = this.h
+  w[RW_POLL] = this.poll
+  w[RW_WATCHING] = this.watching
+  w[RW_PID] = this.cancel.pid
+  w[RW_KEY] = this.cancel.key
+  w[RW_FLAGS] = (if (this.cancel.known) { RF_KNOWN } else { 0u64 }) |
+    (if (this.poolTx) { RF_POOLTX } else { 0u64 }) |
+    (if (this.poolKnown) { RF_POOLKNOWN } else { 0u64 }) |
+    (this.cancel.hostLen << 8u32) | (this.cancel.port << 16u32)
+  w[RW_AT] = this.at
+  w[RW_END] = this.end
+  w[RW_NEED] = this.need
+  w[RW_PREFIX] = wordOf(this.cache.prefix, 0u64)
+  w[RW_PREFIX + 1u64] = wordOf(this.cache.prefix, 8u64)
+  w[RW_POOLMAX] = this.poolMax
+  w[RW_SENT] = this.resetAt
+  for (i in 0u64 until 48u64) {
+    w[RW_HOST + i / 8u64] = (w[RW_HOST + i / 8u64] << 8u32) | this.cancel.host[i].toU64()
+  }
+  for (i in 0u64 until 24u64) { w[RW_ST + i] = this.st[i] }
+  var snd = this.out.share()
+  this.out = Bytes()
+  if (snd.len > RECV_KEEP) { snd = Bytes.zeros(OUT_START) }
+  val q = this.q.share()
+  this.q = Buf<U64>()
+  x = Held(this.packed(), rowTakeBuf(this.row), snd, q)
+  this.h = 0u64
+  this.poll = 0u64
+  this.at = 0u64
+  this.end = 0u64
+  this.cancel.known = false
+  this.cancel.key = 0u64
+  this.turns.store(GIVEN)
+}
+
+// The statement cache and the learned types as bytes; nothing when there is neither. After a reset the
+// cache has no statement, only the numbers that keep its names apart. With PgReset.Never the server keeps
+// our statements, so all that we know of them rests: the entries, their pins, the Closes that are owed.
+fun Core.packed(&mut this): Bytes {
+  if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
+  var b = Bytes()
+  val learnt = rowLearnt(this.row)
+  if (this.cache.n == 0u64 && !learnt) { return b }
+  this.cache.packInto(b)
+  b.push(if (learnt) { 1u8 } else { 0u8 })
+  if (learnt) { rowPackLearnt(this.row, b) }
+  b
+}
+
+internal fun packBytes(b: &mut Buf<U8>, x: &Bytes) {
+  b.pushBe32(x.len.truncU32())
+  b.append(x)
+}
+
+fun Cache.packInto(&this, b: &mut Buf<U8>) {
+  b.pushBe64(this.counter)
+  b.pushBe64(this.clock)
+  b.pushBe64(this.last)
+  b.pushBe64(this.cur)
+  b.pushBe64(this.onceAt)
+  b.pushBe32(this.once.len.truncU32())
+  for (i in 0u64 until this.once.len) { b.pushBe64(this.once[i]) }
+  b.pushBe32(this.closing.len.truncU32())
+  for (i in 0u64 until this.closing.len) { packBytes(b, this.closing[i]) }
+  b.pushBe32(this.hashes.len.truncU32())
+  for (i in 0u64 until this.hashes.len) {
+    b.pushBe64(this.hashes[i])
+    b.pushBe64(this.uses[i])
+    packBytes(b, this.keys[i])
+    packBytes(b, this.names[i])
+    packBytes(b, this.ptypes[i])
+    b.push(if (this.pins[i]) { 1u8 } else { 0u8 })
+  }
+}
+
+// ---- to wake ---------------------------------------------------------------------------------
+
+// reads what packed() wrote, from `at` on
+internal fun readU64(b: &Bytes, at: &mut U64): U64 {
+  val v = b.loadBe64(at)
+  at = at + 8u64
+  v
+}
+internal fun readU32(b: &Bytes, at: &mut U64): U64 {
+  val v = b.loadBe32(at).toU64()
+  at = at + 4u64
+  v
+}
+internal fun readBytes(b: &Bytes, at: &mut U64): Bytes {
+  val n = readU32(b, at)
+  var x = Bytes()
+  x.append(b.sub(at, n))
+  at = at + n
+  x
+}
+
+fun Cache.unpackFrom(&mut this, b: &Bytes, at: &mut U64) {
+  this.counter = readU64(b, at)
+  this.clock = readU64(b, at)
+  this.last = readU64(b, at)
+  this.cur = readU64(b, at)
+  this.onceAt = readU64(b, at)
+  val no = readU32(b, at)
+  for (i in 0u64 until no) { this.once.push(readU64(b, at)) }
+  val nc = readU32(b, at)
+  for (i in 0u64 until nc) { this.closing.push(readBytes(b, at)) }
+  val n = readU32(b, at)
+  for (i in 0u64 until n) {
+    this.hashes.push(readU64(b, at))
+    this.uses.push(readU64(b, at))
+    val k = readBytes(b, at)
+    this.bytes = this.bytes + k.len
+    this.keys.push(k)
+    this.names.push(readBytes(b, at))
+    this.ptypes.push(readBytes(b, at))
+    this.pins.push(b[at] == 1u8)
+    at = at + 1u64
+  }
+}
+
+// A new connection value around the socket that rested. Everything that is not set here is as in a
+// connection just made: the limits are the options', and no failure, notice, notification, handle or
+// row of the last user is in it.
+internal fun wakeCore(o: &PgOptions, w: &Array<U64, 48>, x: &mut Held): Core {
+  var c = coreOn(
+    optMaxMessage(o),
+    optQueryMs(o),
+    x.buf.share(),
+    x.snd.share(),
+    x.q.share()
+  )
+  x.buf = Bytes()
+  x.snd = Bytes()
+  x.q = Buf<U64>()
+  c.logging = false
+  c.h = w[RW_H]
+  c.poll = w[RW_POLL]
+  c.watching = w[RW_WATCHING]
+  c.at = w[RW_AT]
+  c.end = w[RW_END]
+  c.need = w[RW_NEED]
+  for (i in 0u64 until 24u64) { c.st[i] = w[RW_ST + i] }
+  val f = w[RW_FLAGS]
+  c.cancel.hostLen = (f >> 8u32) & 255u64
+  c.cancel.port = (f >> 16u32) & 65535u64
+  c.cancel.grace = optGrace(o)
+  for (i in 0u64 until 48u64) {
+    val by = 56u64 - 8u64 * (i % 8u64)
+    c.cancel.host[i] = ((w[RW_HOST + i / 8u64] >> by.truncU32()) & 255u64).truncU8()
+  }
+  // a server that sent no key has none now either: a cancel would name process 0
+  if ((f & RF_KNOWN) != 0u64) { c.keepKey(w[RW_PID], w[RW_KEY]) }
+  c.poolTx = (f & RF_POOLTX) != 0u64
+  c.poolKnown = (f & RF_POOLKNOWN) != 0u64
+  c.poolMax = w[RW_POOLMAX]
+  c.resetAt = w[RW_SENT]
+  c.asked = optCache(o)
+  c.cache.n = cacheAllowed(c.asked, c.poolTx, c.poolKnown, c.poolMax)
+  c.cache.hmask = optHashMask(o)
+  var pre = Bytes()
+  pre.pushBe64(w[RW_PREFIX])
+  pre.pushBe64(w[RW_PREFIX + 1u64])
+  c.cache.prefix = pre
+  if (x.pack.len > 0u64) {
+    var at = 0u64
+    c.cache.unpackFrom(x.pack, at)
+    if (x.pack[at] == 1u8) { rowUnpackLearnt(c.row, x.pack, at + 1u64) }
+    x.pack = Bytes()
+  }
+  c
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.resetReadAsync(&mut this, net: &mut Net, clock: &mut Clock, until1: U64): U64 {
+  var ev: Array<U64, 12> = [0; 12]
+  var cols: Array<U64, 8> = [0; 8]
+  var over = 0u64
+  this.begin(clock)
+  for (k in 0u64 until FOREVER) {
+    val m = this.peek(ev, cols)
+    if (isErr(m)) { return RR_BAD }
+    if (m == 0u64) {
+      val r = this.recvSome(net)
+      if (r == 0u64 || r == fsFail || r == NOROOM) { return RR_BAD }
+      val now = clock.now()
+      // the time is up: what lies in the socket already is read all the same (a connection that rested
+      // longer than a second has its answer there), but a server that never stops does not hold us
+      if (now >= until1) {
+        if (r == netAgain || over == RESET_MORE) { return RR_LATE }
+        over = over + 1u64
+      }
+      if (r == netAgain) {
+        val w = this.waitForAsync(net, clock, 1u64, until1 - now)
+        if (w == WAIT_WALL || w == WAIT_LOST) { return RR_BAD }
+      }
+    } else {
+      val kind = ev[EV_KIND]
+      if (kind == MSG_ERROR) { return RR_BAD }
+      if (kind == MSG_READY) { return if (pgwire_status(this.st) == 73u64) { RR_WELL } else { RR_BAD } }
+      if (kind == MSG_PARAMETER && !this.settingOk(ev)) { return RR_BAD }
+    }
+  }
+  RR_BAD
+}

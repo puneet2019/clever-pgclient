@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# The pool (tests/pool): tests/pool.sh OUTDIR CASE.. , from the package root. The programs read what is internal, so each is built in a throwaway
+# copy of the package, and with ASYNC=1 the ones that wait in one line are made suspended first (tests/asyncmain.sh). Cases:
+#   table  nothing of one user reaches the next: 34 things, without and with the statement cache
+#   types  what the server fixed when it parsed a statement (types, settings, tables) does not reach the next user, nor a name
+#   calls  one, maybe and exec on the pool: the answer outlives the connection's return, failures, the words that are refused, 1,000 calls
+#   blocks use and transaction (blocking only): every way out of the block, and that nobody else's socket is closed
+#   swap   a block that puts another connection in the place of its own, after a COMMIT or without one, by default and through C: what is stored is never retryable, what is lost never told as done
+#   fuzz   blocks that do random things with their connection, by default and through C (tests/pool/fuzz.clvr): FUZZ="ROUNDS SEEDS" (150 2)
+#   viac   calls, cases, blocks and crowd built with --via-c, where the number of a closed socket is soon another one's
+#   learn  the option learnTypes(): 10 connections with and without it, a failure and the end of the time while a connection learns
+#   chaos  24 tasks that misbehave over 1 to 5 connections, in peace and while the server crashes: CHAOS worlds (4) each
+#   bouncer the pool behind PgBouncer in transaction mode: right with the cache off, and what README says of it with the cache on; 24 tasks at once (herd.clvr), with controls that go wrong
+#   cases  whose connection it is, copies, options, shut, a dead one, the random numbers, 1,000 takes with failures of ten kinds
+#   reset  every answer that a server can give to the reset (tests/pool/srv.pl), and one that never comes
+#   line   those who wait: a failed reset keeps the place, no handles left, the 129th blocking one, a pool without handles (its main is suspended by hand)
+#   strike a cancel of the last user never reaches the statement of the next one: STRIKES rounds (800) without and with a delay in each of the two gaps
+#   memory what a pool leaves in memory (tests/pool/memory.sh): blocking and suspended, default and release build, whatever ASYNC says
+#   ratio  a suspended checkout costs at most 1.3 times a plain one (its main is suspended by hand)
+#   plants one broken rule at a time (tests/pool/plants.txt): its case must turn red
+# POOL_SRC: other sources than src/ (the plants)
+#   crowd  48 tasks over 4 connections, blocking and suspended (its main is suspended by hand, ASYNC does nothing to it)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tests/limit.sh
+out=$1
+shift
+mkdir -p "$out"
+if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
+D=$(mktemp -d)
+trap 'rm -rf "$D"' EXIT
+SRC=${POOL_SRC:-src}
+export PGPORT=${PGPORT:-5533}
+SRV_PORT=${SRV_PORT:-6533}
+
+# builds tests/pool/NAME.clvr as $D/NAME/out/NAME; asis: never made suspended
+build() {
+  local n=$1
+  mkdir -p "$D/$n"
+  rm -rf "$D/$n/src" "$D/$n/out"
+  cp -r "$SRC" "$D/$n/src"
+  if [[ ${2:-} == asis ]]; then cp "tests/pool/$n.clvr" "$D/$n/src/zpool.clvr"; else tests/asyncmain.sh "tests/pool/$n.clvr" "$D/$n/src/zpool.clvr"; fi
+  # the gaps of a cancel, 2 ms wide for the program that asks for them (tests/pool/strike.clvr)
+  if [[ $n == strike ]]; then
+    perl -0pi -e '$a = s{(  val r0 = pc\.running\.load\(\)\n)(  pc\.begun\.fetchAdd)}{$1  if (ms == 2001u64) { clvWaitMs(clock) }\n$2}g; $b = s{(  sentNo = r0\n)}{$1  if (ms == 2002u64) { clvWaitMs(clock) }\n}g; exit 1 if $a != 2 || $b != 2; $_ .= "\nfun clvWaitMs(clock: &mut Clock) {\n  val t = clock.now() + 2000000u64\n  for (i in 0u64 until 1000000000u64) { if (clock.now() >= t) { break } }\n}\n"' "$D/$n/src/cancel.clvr" \
+      || { echo "WRONG: tests/pool strike: the delays could not be put into cancel.clvr"; return 1; }
+  fi
+  cat > "$D/$n/clever.toml" << TOML
+[package]
+name = "pgclient"
+
+[deps]
+pgwire = { path = "$deps/pgwire", caps = [] }
+sasl = { path = "$deps/sasl", caps = [] }
+kdf = { path = "$deps/kdf", caps = [] }
+
+[[bin]]
+name = "$n"
+entry = "src/zpool.clvr"
+TOML
+  (cd "$D/$n" && clever build --no-lock ${FLAGS:-} -o out > build.log 2>&1) || { cat "$D/$n/build.log"; return 1; }
+}
+
+# NAME SECONDS CMD..: runs a program beside tests/pool/srv.pl; its last line is the verdict
+scripted() {
+  local n=$1 sec=$2 st=0 srv
+  shift 2
+  perl tests/pool/srv.pl "$SRV_PORT" "$out/$n.srv.log" &
+  srv=$!
+  for _ in $(seq 100); do (exec 3<> "/dev/tcp/127.0.0.1/$SRV_PORT") 2> /dev/null && break; sleep 0.1; done
+  tmo "$sec" "$@" > "$out/$n.log" 2>&1 || st=$?
+  kill "$srv" 2> /dev/null || true
+  wait "$srv" 2> /dev/null || true
+  if [[ $st != 0 ]]; then cat "$out/$n.log"; echo "WRONG: tests/pool $n (status $st)"; exit 1; fi
+  tail -1 "$out/$n.log"
+}
+
+SETUP="CREATE SEQUENCE table_seq; CREATE FUNCTION make_temp() RETURNS int LANGUAGE plpgsql AS \$f\$ BEGIN
+  CREATE TEMP TABLE accounts AS SELECT 1::int8 AS id, 997::int8 AS balance; RETURN 1; END \$f\$;"
+export SETUP
+
+for c in "$@"; do
+  case $c in
+    table)
+      build table
+      tmo 200 tests/pg.sh bash -c 'psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -d shop -c "$SETUP" && "$0" "$PGPORT"' "$D/table/out/table" > "$out/table.log" 2>&1 \
+        || { cat "$out/table.log"; echo "WRONG: tests/pool table"; exit 1; }
+      grep -v ": ok$" "$out/table.log" || true
+      [[ $(grep -c "^pool table: .*: the next user: ok$" "$out/table.log") == 68 ]] && ! grep -q WRONG "$out/table.log" || { echo "WRONG: tests/pool table: 68 rows of ok are due"; exit 1; }
+      echo "pool table: 68 rows ok"
+      ;;
+    types)
+      build types
+      tmo 200 tests/pg.sh bash -c 'psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PGPORT" -U postgres -d shop -f tests/pool/types.sql && "$0" "$PGPORT"' "$D/types/out/types" > "$out/types.log" 2>&1 \
+        || { cat "$out/types.log"; echo "WRONG: tests/pool types"; exit 1; }
+      tail -1 "$out/types.log"
+      ;;
+    bouncer)
+      build bouncer
+      build herd asis
+      tmo 600 tests/pg.sh bash tests/pool/bouncer.sh "$D/bouncer/out/bouncer" "$D/herd/out/herd" "${ASYNC:-0}" > "$out/bouncer.log" 2>&1 \
+        || { cat "$out/bouncer.log"; echo "WRONG: tests/pool bouncer"; exit 1; }
+      grep -E '^pool (bouncer: [0-9]+ right|herd )' "$out/bouncer.log"
+      ;;
+    calls)
+      build calls
+      tmo 300 tests/pg.sh "$D/calls/out/calls" "$PGPORT" > "$out/calls.log" 2>&1 || { cat "$out/calls.log"; echo "WRONG: tests/pool calls"; exit 1; }
+      grep '^pool calls: [0-9]* right' "$out/calls.log"
+      ;;
+    blocks)
+      build blocks asis
+      tmo 300 tests/pg.sh "$D/blocks/out/blocks" "$PGPORT" > "$out/blocks.log" 2>&1 || { cat "$out/blocks.log"; echo "WRONG: tests/pool blocks"; exit 1; }
+      grep '^pool blocks: [0-9]* right' "$out/blocks.log"
+      ;;
+    swap | fuzz)
+      # by default and through C, where the number of a closed socket comes again at once. fuzz: FUZZ="ROUNDS SEEDS"
+      read -r rounds seeds <<< "${FUZZ:-150 2}"
+      for route in default c; do
+        flag=$([[ $route == c ]] && echo --via-c || true)
+        FLAGS=$flag build "$c" asis
+        if [[ $c == swap ]]; then
+          jobs=("$([[ $route == c ]] && echo 1 || echo 0)")
+        else
+          jobs=()
+          for seed in $(seq "$seeds"); do jobs+=("$seed $rounds 0" "$seed $rounds 1"); done
+        fi
+        for job in "${jobs[@]}"; do
+          tmo 600 tests/pg.sh bash -c '"$0" "$PGPORT" $1' "$D/$c/out/$c" "$job" > "$out/$c.log" 2>&1 \
+            || { grep -v 'LOG:' "$out/$c.log" | tail -40; echo "WRONG: tests/pool $c ($route, $job)"; exit 1; }
+          grep "^pool $c: " "$out/$c.log" | sed "s/\$/ ($route, $job): ok/"
+        done
+      done
+      ;;
+    viac)
+      # a pool is used blocking only, or suspended only (README): each form is a program of its own
+      export FLAGS=--via-c
+      for form in 0 1; do
+        for k in calls cases; do
+          said=$(ASYNC=$form tests/pool.sh "$out/viac$form" $k) || { echo "$said"; echo "WRONG: tests/pool viac $k"; exit 1; }
+          echo "$said" | sed "s/^/via C, $([[ $form == 1 ]] && echo suspended || echo blocking): /"
+        done
+      done
+      for k in blocks crowd; do
+        said=$(tests/pool.sh "$out/viac" $k) || { echo "$said"; echo "WRONG: tests/pool viac $k"; exit 1; }
+        echo "$said" | sed 's/^/via C: /'
+      done
+      unset FLAGS
+      ;;
+    learn)
+      build learn
+      scripted learn 200 tests/pg.sh "$D/learn/out/learn" "$PGPORT" "$SRV_PORT"
+      ;;
+    chaos)
+      build chaos asis
+      tmo 900 tests/pg.sh bash tests/pool/chaos.sh "$D/chaos/out/chaos" "${CHAOS:-4}" "$out" > "$out/chaos.log" 2>&1 \
+        || { cat "$out/chaos.log"; echo "WRONG: tests/pool chaos"; exit 1; }
+      grep '^pool chaos' "$out/chaos.log"
+      ;;
+    crowd)
+      build crowd asis
+      tmo 40 tests/pg.sh bash -c '"$0" "$PGPORT" 0 && "$0" "$PGPORT" 1' "$D/crowd/out/crowd" > "$out/crowd.log" 2>&1 \
+        || { cat "$out/crowd.log"; echo "WRONG: tests/pool crowd"; exit 1; }
+      cat "$out/crowd.log"
+      ;;
+    strike)
+      build strike asis
+      tmo 400 tests/pg.sh bash -c '"$0" "$PGPORT" "$1" 0 && "$0" "$PGPORT" "$1" 1' "$D/strike/out/strike" "${STRIKES:-800}" > "$out/strike.log" 2>&1 \
+        || { cat "$out/strike.log"; echo "WRONG: tests/pool strike"; exit 1; }
+      cat "$out/strike.log"
+      ;;
+    cases)
+      build cases
+      tmo 300 tests/pg.sh "$D/cases/out/cases" "$PGPORT" > "$out/cases.log" 2>&1 || { cat "$out/cases.log"; echo "WRONG: tests/pool cases"; exit 1; }
+      tail -1 "$out/cases.log"
+      ;;
+    reset)
+      build reset
+      scripted reset 200 "$D/reset/out/reset" "$SRV_PORT"
+      ;;
+    line)
+      build line asis
+      # 60 handles for the program: the bells of 200 waiters do not fit
+      scripted line 200 bash -c 'ulimit -n 60; exec "$0" "$1"' "$D/line/out/line" "$SRV_PORT"
+      ;;
+    ratio)
+      build ratio asis
+      tmo 200 tests/pg.sh "$D/ratio/out/ratio" "$PGPORT" > "$out/ratio.log" 2>&1 || { cat "$out/ratio.log"; echo "WRONG: tests/pool ratio"; exit 1; }
+      cat "$out/ratio.log"
+      ;;
+    memory)
+      for form in 0 1; do
+        for FLAGS in "" --release; do
+          export FLAGS
+          ASYNC=$form build memory
+          w="$([[ $form == 1 ]] && echo suspended || echo blocking)${FLAGS:+, release build}"
+          tmo 200 tests/pg.sh bash tests/pool/memory.sh "$D/memory/out/memory" "$w" || { echo "WRONG: tests/pool memory"; exit 1; }
+        done
+      done
+      unset FLAGS
+      ;;
+    plants)
+      red=0
+      all=0
+      while IFS='|' read -r name file kase change; do
+        [[ -z $name || $name == \#* ]] && continue
+        all=$((all + 1))
+        rm -rf "$D/plant"
+        cp -r src "$D/plant"
+        perl -0pi -e "$change" "$D/plant/$file"
+        if cmp -s "src/$file" "$D/plant/$file"; then echo "   WRONG: pool plant $name: its text is not in $file"; continue; fi
+        # the builds of the plants have a compiler cache of their own, emptied when it is large: 1 GB (a container without a cache volume) does not hold them all
+        [[ $(du -sm "$D/pc" 2> /dev/null | cut -f1) -lt 300 ]] || rm -rf "$D/pc"
+        mkdir -p "$D/pc/build" "$D/pc/cleverc"
+        if CLEVER_BUILD_CACHE=$D/pc/build CLEVERC_CACHE=$D/pc/cleverc POOL_SRC=$D/plant STRIKES=200 tests/pool.sh "$out/plant" "$kase" > "$out/plant.log" 2>&1 < /dev/null; then
+          echo "   WRONG: pool plant $name: $kase is green"
+        elif grep -qE '^clever: |^src/.*: ' "$out/plant.log" && ! grep -q '^pool ' "$out/plant.log"; then
+          echo "   WRONG: pool plant $name: it does not build: $(head -1 "$out/plant.log")"
+        else
+          red=$((red + 1))
+          echo "   pool plant $name: red ($(grep -m1 'WRONG' "$out/plant.log" | cut -c1-150))"
+        fi
+      done < tests/pool/plants.txt
+      echo "   pool plants: $red of $all red"
+      [[ $all -gt 0 && $red == "$all" ]] || exit 1
+      ;;
+    *) echo "unknown case $c" >&2; exit 2 ;;
+  esac
+done

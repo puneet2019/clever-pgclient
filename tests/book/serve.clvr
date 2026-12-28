@@ -1,0 +1,99 @@
+package pgclient
+
+// The book behind a socket, for tests/book/model.pl, which sends a step as ten little-endian words and gets
+// the answer and the seven words of the step. Nothing is decided here.
+
+fun numOf(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun wordOf(b: &Array<U8, 80>, i: U64): U64 {
+  var x = 0u64
+  for (k in 0u64 until 8u64) { x = (x << 8u32) | b[i * 8u64 + 7u64 - k].toU64() }
+  x
+}
+
+fun putWord(b: &mut Array<U8, 64>, i: U64, v: U64) {
+  for (k in 0u64 until 8u64) { b[i * 8u64 + k] = ((v >> (k * 8u64).truncU32()) & 255u64).truncU8() }
+}
+
+fun step(b: &mut Book, w: &Array<U64, 10>, to: &mut Array<U64, 7>): U64 {
+  val op = w[0u64]
+  if (op == 0u64) {
+    b = bookNew(w[1u64], w[2u64], w[3u64], w[4u64])
+    return 0u64
+  }
+  if (op == 1u64) { return bookAsk(b, w[1u64], w[2u64], w[3u64] != 0u64, to) }
+  if (op == 2u64) {
+    return bookSetBell(b, w[1u64], w[2u64], w[3u64])
+  }
+  if (op == 3u64) { return bookLook(b, w[1u64], w[2u64], w[3u64], to) }
+  if (op == 4u64) { return bookRetry(
+    b,
+    w[1u64],
+    w[2u64],
+    Rests(false),
+    w[3u64],
+    w[4u64],
+    w[5u64] != 0u64,
+    to
+  ) }
+  if (op == 5u64) {
+    return bookOpened(b, w[1u64], w[2u64], w[3u64], w[4u64], w[5u64], w[6u64] != 0u64, w[7u64], to)
+  }
+  if (op == 6u64) {
+    return bookGive(
+      b,
+      w[1u64],
+      w[2u64],
+      w[3u64],
+      w[4u64] != 0u64,
+      Rests(w[5u64] != 0u64),
+      w[6u64],
+      to
+    )
+  }
+  if (op == 7u64) { return bookShut(b, w[1u64], to) }
+  if (op == 8u64) {
+    bookFigures(b, w[1u64], to)
+    return 0u64
+  }
+  if (op == 9u64) {
+    bookRang(b, Rung(1u64))
+    return 0u64
+  }
+  if (op == 10u64) { return bookWhose(b, w[1u64], w[2u64], w[3u64], w[4u64] != 0u64) }
+  if (op == 11u64) { return bookBellOf(b, w[1u64], w[2u64]) }
+  99u64
+}
+
+fun main(io: Io): U8 {
+  val (_, _, _, _, _, _, net0, args) = io
+  var net = net0
+  val port = numOf(args.env(b"MPORT") ?: b"0")
+  val h = net.connectTimeout(b"127.0.0.1", port, 5000u64)
+  if (h == 0u64) { return 2u8 }
+  net.setNoDelay(h, 1u64)
+  var b = bookNew(1u64, 1u64, 1u64, 1u64)
+  var buf: Array<U8, 80> = [0; 80]
+  var ans: Array<U8, 64> = [0; 64]
+  for (n in 0u64 until 1000000000000u64) {
+    var have = 0u64
+    for (i in 0u64 until 100u64) {
+      if (have == 80u64) { break }
+      val r = net.recv(h, buf.sub(have, 80u64))
+      if (r == 0u64 || r > 80u64) { return 0u8 }
+      have = have + r
+    }
+    var w: Array<U64, 10> = [0; 10]
+    for (i in 0u64 until 10u64) { w[i] = wordOf(buf, i) }
+    var to: Array<U64, 7> = [0; 7]
+    val k = step(b, w, to)
+    putWord(ans, 0u64, k)
+    for (i in 0u64 until 7u64) { putWord(ans, i + 1u64, to[i]) }
+    if (net.send(h, ans) != 64u64) { return 3u8 }
+  }
+  0u8
+}

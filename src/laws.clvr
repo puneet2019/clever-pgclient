@@ -596,3 +596,41 @@ law a_queue_with_nothing_empty_is_not_compacted(n: U64): !notsCompact(0u64, n)
 
 law a_queue_with_few_empty_places_is_not_compacted(h: U64, n: U64): h >= 64u64 || !notsCompact(h, n)
   proof by bv
+
+// ---- the end of a block, one law for each way out ----
+
+law another_connection_in_the_place_may_hide_a_commit(
+  c: Bool,
+  k: Bool,
+  o: Bool
+): blockKept(false, c, k, o)
+  proof by bv
+
+law a_copy_that_was_used_or_gave_the_connection_back_may_have_committed(
+  m: Bool,
+  k: Bool,
+  o: Bool
+): blockKept(m, false, k, o)
+  proof by bv
+
+law what_was_counted_as_kept_stays_so_at_the_end_of_a_block(
+  m: Bool,
+  c: Bool,
+  o: Bool
+): blockKept(m, c, true, o)
+  proof by bv
+
+law a_transaction_that_is_still_open_proves_nothing(
+  m: Bool,
+  c: Bool,
+  k: Bool
+): blockKept(m, c, k, true)
+  proof by bv
+
+law a_block_rolled_back_or_ended_with_its_session_before_a_commit_kept_nothing(): !blockKept(
+  true,
+  true,
+  false,
+  false
+)
+  proof by bv

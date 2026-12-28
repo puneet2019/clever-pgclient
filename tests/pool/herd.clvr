@@ -1,0 +1,178 @@
+package pgclient
+
+// 24 tasks over a pool of 8 connections behind PgBouncer in transaction mode with 3 connections to the
+// server (tests/pool.sh bouncer). Each task runs a transaction with settings of its own and reads in it and
+// after it what depends on them; what it must read is computed here. PORT MODE NEVER CACHE PLAIN ROUNDS.
+// MODE 0: blocking calls, 1: suspended ones. Everything is right when the settings are made with SET LOCAL
+// and the cache is off. The two controls must go wrong: PLAIN 1 (SET in place of SET LOCAL), and CACHE 16
+// behind a PgBouncer that keeps statements.
+
+const TASKS: U64 = 24u64
+const CHECKS: U64 = 8u64
+
+const EV: Bytes = b"SELECT count(*)::int8::text FROM ev WHERE at <= $1"
+const MONTH: Bytes = b"SELECT extract(month from '01/02/2026'::date)::text"
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// lost: no connection, a transaction that failed, a failure at give; first: the number of the first wrong check
+data Tally(
+  val good: Atomic<U64>,
+  val bad: Atomic<U64>,
+  val lost: Atomic<U64>,
+  val first: Atomic<U64>
+)
+
+suspend fun run(db: &mut Pg, net: &mut Net, clock: &mut Clock, hold: Bool, sql: &Bytes): Bool =
+  if (hold) { db.exec(net, clock, sql, params()) } else { db.execAsync(net, clock, sql, params()) }
+
+suspend fun check(t: &Tally, db: &mut Pg, net: &mut Net, clock: &mut Clock, hold: Bool, which: U64,
+  sql: &Bytes, p: Params, due: &String) {
+  val ok = if (hold) { db.one(net, clock, sql, p) } else { db.oneAsync(net, clock, sql, p) }
+  val got = if (ok) { db.text(0u64) } else { "failed" }
+  if (ok && got == due) {
+    t.good.fetchAdd(1u64)
+  } else {
+    if (t.bad.fetchAdd(1u64) == 0u64) { t.first.store(which) }
+  }
+}
+
+suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool, cached: Bool, plain: Bool, rounds: U64,
+  t: &Tally) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until rounds) {
+    var db: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+    if (!db.ok()) {
+      t.lost.fetchAdd(1u64)
+      pool.give(net, clock, db)
+      break
+    }
+    // half of them read another table under the same name, the others a date in another order
+    val mine = (me + i) % 2u64 == 0u64
+    val tag = "t$me-$i"
+    db.begin()
+    run(
+      db,
+      net,
+      clock,
+      hold,
+      if (mine) { b"SET LOCAL search_path = mine" } else { b"SET LOCAL DateStyle = 'ISO, DMY'" }
+    )
+    if (plain) { run(
+      db,
+      net,
+      clock,
+      hold,
+      if (mine) { b"SET search_path = mine" } else { b"SET DateStyle = 'ISO, DMY'" }
+    ) }
+    val at = "2026-01-02 10:00:00"
+    if (cached) {
+      // the client gives a text a name at its second use: so it is read in the settings of this transaction
+      for (z in 0u64 until 2u64) {
+        if (hold) {
+          db.one(net, clock, EV, params().text(at))
+          db.one(net, clock, MONTH, params())
+        } else {
+          db.oneAsync(net, clock, EV, params().text(at))
+          db.oneAsync(net, clock, MONTH, params())
+        }
+      }
+    }
+    check(
+      t,
+      db,
+      net,
+      clock,
+      hold,
+      1u64,
+      b"SELECT set_config('app.tenant', $1, true)",
+      params().text(tag),
+      tag
+    )
+    check(t, db, net, clock, hold, 2u64, EV, params().text(at), if (mine) { "0" } else { "1" })
+    check(t, db, net, clock, hold, 3u64, MONTH, params(), if (mine) { "1" } else { "2" })
+    check(t, db, net, clock, hold, 4u64, b"SELECT current_setting('app.tenant')", params(), tag)
+    val back = i % 3u64 == 0u64
+    val ended = if (hold) {
+      if (back) { db.rollback(net, clock) } else { db.commit(net, clock) }
+    } else {
+      if (back) { db.rollbackAsync(net, clock) } else { db.commitAsync(net, clock) }
+    }
+    if (!ended) { t.lost.fetchAdd(1u64) }
+    // after it: what every session starts with, whichever connection to the server this is
+    check(t, db, net, clock, hold, 5u64, EV, params().text(at), "1")
+    check(t, db, net, clock, hold, 6u64, MONTH, params(), "1")
+    check(
+      t,
+      db,
+      net,
+      clock,
+      hold,
+      7u64,
+      b"SELECT coalesce(current_setting('app.tenant', true), '')",
+      params(),
+      ""
+    )
+    val x = me * 1000u64 + i
+    check(
+      t,
+      db,
+      net,
+      clock,
+      hold,
+      8u64,
+      b"SELECT ($1 + 1)::text",
+      params().int8(x.truncI64()),
+      "${x + 1u64}"
+    )
+    val e = pool.give(net, clock, db)
+    if (e.failed()) { t.lost.fetchAdd(1u64) }
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val hold = num(args.bytes(1u64)) == 0u64
+  val never = num(args.bytes(2u64)) == 1u64
+  val cache = num(args.bytes(3u64))
+  val plain = num(args.bytes(4u64)) == 1u64
+  val rounds = num(args.bytes(5u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.bytes(0u64))).database(b"shop").plaintext().trust().statementCache(cache)
+  val r = if (never) { PgReset.Never } else { PgReset.Always }
+  val pool: PgPool = pgPool(net, rng, poolOptions(o).max(8u64).wait(20000u64).reset(r), b"")
+  val t = Tally(Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64), Atomic<U64>(0u64))
+  scope {
+    for (i in 0u64 until TASKS) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { worker(pool, n1, c1, i, hold, cache > 0u64, plain, rounds, t) }
+    }
+  }
+  val left = pool.shut(net, clock, 1000u64)
+  val due = TASKS * rounds * CHECKS
+  val bad = t.bad.load()
+  val good = t.good.load()
+  val control = plain || cache > 0u64
+  val ok =
+    if (control) { bad > 0u64 } else { bad == 0u64 && good == due && t.lost.load() == 0u64 && left == 0u64 }
+  val w = if (hold) { "blocking" } else { "suspended" }
+  val rs = if (never) { "Never" } else { "Always" }
+  val c =
+    if (plain) { "control with SET" } else if (cache > 0u64) { "control with the cache" } else { "SET LOCAL" }
+  val verdict = if (ok) { "ok" } else { "WRONG" }
+  out.println("pool herd $w, $rs, $c: $good of $due right, $bad wrong (first at ${t.first.load()}), ${t.lost.load()} lost, $left left: $verdict")
+  if (ok) { 0u8 } else { 1u8 }
+}

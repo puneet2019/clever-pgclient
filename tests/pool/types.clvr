@@ -1,0 +1,434 @@
+package pgclient
+
+// What the server fixes when it parses a statement does not reach the next user of the pool (tests/pool.sh
+// types; tests/pool/types.sql has the tables). One user makes a session of his own, runs a text and gives
+// the connection back; the next one runs the same text on the same connection: three times by itself,
+// once in a transaction, once in a batch. The answer due is that of a connection just made. Without the
+// statement cache and with it, blocking and suspended.
+
+const ROWS: U64 = 30u64
+
+fun rowName(k: U64): String =
+  if (k == 0u64) { "a temp table, open parameter" } else if (k == 1u64) { "a temp table, an INSERT" } else if (k == 2u64) { "search_path, open parameter" } else if (k == 3u64) {
+    "search_path, another operator"
+  } else if (k == 4u64) { "search_path, no parameter" } else if (k == 5u64) { "search_path, a cast" } else if (k == 6u64) { "search_path, another column type" } else if (k == 7u64) {
+    "role and row security"
+  } else if (k == 8u64) { "search_path by set_config" } else if (k == 9u64) { "DateStyle" } else if (k == 10u64) { "TimeZone" } else if (k == 11u64) { "IntervalStyle" } else if (k == 12u64) {
+    "standard_conforming_strings"
+  } else if (k == 13u64) { "transform_null_equals" } else if (k == 14u64) { "array_nulls" } else if (k == 15u64) { "DateStyle of the next user" } else if (k == 16u64) {
+    "standard_conforming_strings of the next user"
+  } else if (k == 17u64) { "TimeZone of the next user" } else if (k == 18u64) { "a temp table as regtype" } else if (k == 19u64) { "search_path, a function" } else if (k == 20u64) {
+    "DateStyle, an INSERT"
+  } else if (k == 21u64) { "DateStyle, a WHERE" } else if (k == 22u64) { "search_path, a function with an argument" } else if (k == 23u64) { "DDL while it rests, a SELECT" } else if (k == 24u64) {
+    "DDL while it rests, an INSERT"
+  } else if (k == 25u64) { "prepare()" } else if (k == 26u64) { "its Parse failed" } else if (k == 27u64) { "its Bind failed" } else if (k == 28u64) { "its result is open" } else { "its batch is not read" }
+
+fun sqlOf(k: U64): Bytes =
+  if (k == 0u64 || k == 2u64 || k == 8u64 || k == 25u64 || k == 27u64 || k == 28u64 || k == 29u64) { b"SELECT count(*)::int8::text FROM ev WHERE at <= $1" }
+else if (k == 1u64) { b"INSERT INTO ev(at, v) VALUES ($1, 77) RETURNING at::text" }
+else if (k == 3u64) { b"SELECT owner FROM acc WHERE id = $1" }
+else if (k == 4u64) { b"SELECT owner FROM acc WHERE id = 1::text::int8" }
+else if (k == 5u64) { b"SELECT v::text FROM tab LIMIT 1" }
+else if (k == 6u64) { b"SELECT v FROM tab LIMIT 1" }
+else if (k == 7u64) { b"SELECT current_user || ':' || count(*) FROM secret" }
+else if (k == 9u64 || k == 15u64) { b"SELECT extract(month from '01/02/2026'::date)::text" }
+else if (k == 10u64 || k == 17u64) { b"SELECT extract(epoch from '2026-01-02 10:00'::timestamptz)::int8::text" }
+else if (k == 11u64) { b"SELECT extract(epoch from '-1 2:03:04'::interval)::int8::text" }
+else if (k == 12u64 || k == 16u64) { b"SELECT length('a\\nb')::text" }
+else if (k == 13u64) { b"SELECT count(*)::text FROM nul WHERE v = NULL" }
+else if (k == 14u64) { b"SELECT (('{NULL}'::text[])[1] IS NULL)::text" }
+else if (k == 18u64) { b"SELECT ('tt'::regtype::oid = (SELECT reltype FROM pg_class WHERE oid = 'public.tt'::regclass))::text" }
+else if (k == 19u64) { b"SELECT f()" }
+else if (k == 20u64) { b"INSERT INTO days(d) VALUES ('01/02/2026') RETURNING to_char(d, 'YYYY-MM-DD')" }
+else if (k == 21u64) { b"SELECT count(*)::text FROM days WHERE d >= '01/02/2026'" }
+else if (k == 22u64) { b"SELECT f2(1)" }
+else if (k == 23u64) { b"SELECT count(*)::text FROM chg WHERE at <= $1" }
+else if (k == 24u64) { b"INSERT INTO chf(v) VALUES ($1) RETURNING v::float8::text" }
+else { b"SELECT v::text FROM late LIMIT 1" }
+
+fun parOf(k: U64): Params =
+  if (k <= 2u64 || k == 8u64 || k == 23u64 || k == 25u64 || (k >= 27u64 && k <= 29u64)) { params().text("2026-01-02 10:00:00") }
+else if (k == 3u64) { params().text("1") }
+else if (k == 24u64) { params().text("0.1") }
+else { params() }
+
+// what the first user sets
+fun setA(k: U64): Bytes =
+  if (k <= 1u64) { b"CREATE TEMP TABLE ev (at date, v int8)" }
+else if (k == 4u64) { b"SET search_path = other" }
+else if (k == 7u64) { b"SET ROLE low" }
+else if (k == 8u64) { b"SELECT set_config('search_path', 'mine', false)" }
+else if (k == 9u64 || k == 20u64 || k == 21u64) { b"SET DateStyle = 'ISO, DMY'" }
+else if (k == 10u64) { b"SET TimeZone = 'Asia/Tokyo'" }
+else if (k == 11u64) { b"SET IntervalStyle = sql_standard" }
+else if (k == 12u64) { b"SET standard_conforming_strings = off" }
+else if (k == 13u64) { b"SET transform_null_equals = on" }
+else if (k == 14u64) { b"SET array_nulls = off" }
+else if (k == 18u64) { b"CREATE TEMP TABLE tt (x int4)" }
+else if (k == 15u64 || k == 16u64 || k == 17u64 || k == 23u64 || k == 24u64 || k == 26u64) { b"SELECT 1" }
+else { b"SET search_path = mine" }
+
+// what the next one sets before his first run
+fun setB(k: U64): Bytes =
+  if (k == 15u64) { b"SET DateStyle = 'ISO, DMY'" }
+else if (k == 16u64) { b"SET standard_conforming_strings = off" }
+else if (k == 17u64) { b"SET TimeZone = 'Asia/Tokyo'" }
+else { b"SELECT 1" }
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool types: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool types: $what: WRONG ($why)")
+  }
+}
+
+fun ask(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): String {
+  if (!db.one(net, clock, sql, p)) {
+    val e = db.err()
+    return "failed: ${e.sqlstate} ${e.message}"
+  }
+  db.text(0u64)
+}
+fun inTx(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): String {
+  db.begin()
+  val s = ask(db, net, clock, sql, p)
+  db.rollback(net, clock)
+  s
+}
+fun drain(db: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  for (i in 0u64 until 20u64) {
+    if (!db.nextResult(net, clock)) { break }
+    for (j in 0u64 until 20u64) { if (!db.next(net, clock)) { break } }
+  }
+  db.finish(net, clock)
+}
+fun inBatch(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): String {
+  var q = queries()
+  q.add(b"SELECT 1::text", params())
+  q.add(sql, p)
+  db.batch(net, clock, q)
+  db.nextResult(net, clock)
+  db.next(net, clock)
+  db.next(net, clock)
+  db.nextResult(net, clock)
+  val s = if (db.next(net, clock)) { db.text(0u64) } else { "no row" }
+  db.next(net, clock)
+  drain(db, net, clock)
+  val e = db.err()
+  if (e.failed()) { "failed: ${e.sqlstate} ${e.message}" } else { s }
+}
+
+// the tables that a row changes, as they are before it
+fun before(w: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  w.exec(net, clock, b"DROP TABLE IF EXISTS late", params())
+  w.exec(net, clock, b"DROP TABLE IF EXISTS chg", params())
+  w.exec(net, clock, b"DROP TABLE IF EXISTS chf", params())
+  w.exec(net, clock, b"CREATE TABLE chg AS SELECT '2026-01-02'::date AS at", params())
+  w.exec(net, clock, b"CREATE TABLE chf (v float4)", params())
+}
+// what another connection does while this one rests
+fun between(w: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64) {
+  if (k == 23u64) {
+    w.exec(net, clock, b"ALTER TABLE chg ALTER COLUMN at TYPE timestamp", params())
+    w.exec(net, clock, b"UPDATE chg SET at = '2026-01-02 09:00'", params())
+  }
+  if (k == 24u64) { w.exec(net, clock, b"ALTER TABLE chf ALTER COLUMN v TYPE float8", params()) }
+  if (k == 26u64) { w.exec(net, clock, b"CREATE TABLE late AS SELECT 'there' AS v", params()) }
+}
+
+fun first(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64) {
+  db.exec(net, clock, setA(k), params())
+  if (k == 25u64) { db.prepare(net, clock, sqlOf(k), parOf(k)) }
+  val p = if (k == 27u64) { params().text("no date") } else { parOf(k) }
+  for (i in 0u64 until 3u64) { ask(db, net, clock, sqlOf(k), p) }
+  if (k == 28u64) { db.query(net, clock, sqlOf(k), p) }
+  if (k == 29u64) {
+    var q = queries()
+    q.add(sqlOf(k), p)
+    q.add(sqlOf(k), p)
+    db.batch(net, clock, q)
+  }
+}
+
+fun counterOf(db: &mut Pg): U64 {
+  var n = 0u64
+  insideOf(db) { c -> n = c.cache.counter }
+  n
+}
+// entries, marks and Closes that are owed: all that the client says of statements
+fun tableOf(db: &mut Pg): U64 {
+  var n = 0u64
+  insideOf(db) { c -> n = c.cache.keys.len + c.cache.marks.len + c.cache.closing.len + c.cache.once.len }
+  n
+}
+
+fun row(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, o: &PgOptions, w: &mut Pg,
+  pool: &PgPool, k: U64, mode: &String) {
+  before(w, net, clock)
+  var a: Pg = pool.take(net, clock)
+  val p0 = pgProcess(a)
+  first(a, net, clock, k)
+  a.err()
+  val n0 = counterOf(a)
+  pool.give(net, clock, a)
+  between(w, net, clock, k)
+  var b: Pg = pool.take(net, clock)
+  val same = pgProcess(b) == p0
+  val left = tableOf(b)
+  val n1 = counterOf(b)
+  val held = ask(b, net, clock, b"SELECT count(*)::text FROM pg_prepared_statements", params())
+  b.exec(net, clock, setB(k), params())
+  var got = Buf<String>()
+  for (i in 0u64 until 3u64) { got.push(ask(b, net, clock, sqlOf(k), parOf(k))) }
+  got.push(inTx(b, net, clock, sqlOf(k), parOf(k)))
+  got.push(inBatch(b, net, clock, sqlOf(k), parOf(k)))
+  val reps = b.cacheRepeats()
+  pool.give(net, clock, b)
+  // a connection just made, without a cache
+  var c: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  c.exec(net, clock, setB(k), params())
+  val due = ask(c, net, clock, sqlOf(k), parOf(k))
+  c.close(net)
+  val name = rowName(k)
+  var wrong = ""
+  for (i in 0u64 until got.len) { if (got[i] != due) { wrong = "$wrong use $i [${got[i]}]" } }
+  if (reps != 0u64) { wrong = "$wrong repeats $reps" }
+  if (held != "0") { wrong = "$wrong statements at the server $held" }
+  if (left != 0u64) { wrong = "$wrong statements at the client $left" }
+  // the names go on, so that none comes twice in one session
+  if (same && n1 != n0) { wrong = "$wrong the counter of names $n0 $n1" }
+  if (same != (k < 28u64)) { wrong = "$wrong same connection $same" }
+  t.want(out, "$mode, $name", wrong == "", "due [$due]$wrong")
+}
+
+fun warm(pool: &PgPool, net: &mut Net, clock: &mut Clock) {
+  var c: Pg = pool.take(net, clock)
+  for (i in 0u64 until 3u64) { ask(c, net, clock, b"SELECT 'known'", params()) }
+  pool.give(net, clock, c)
+}
+
+// what else could cross: names prepared by SQL in each way the client can see, names lost behind our back,
+// settings, the encoding, a notification
+fun more(t: &mut T, out: &mut Out, net: &mut Net, clock: &mut Clock, pool: &PgPool, mode: &String) {
+  for (k in 0u64 until 8u64) {
+    warm(pool, net, clock)
+    var a: Pg = pool.take(net, clock)
+    if (k == 0u64) {
+      a.script(net, clock, b"SELECT 1; PREPARE mine AS SELECT 666; SELECT 2")
+      drain(a, net, clock)
+    }
+    if (k == 1u64 || k == 2u64) {
+      var q = queries()
+      q.add(b"PREPARE mine AS SELECT 666", params())
+      q.add(if (k == 1u64) { b"SELECT 1" } else { b"SELECT 1/0" }, params())
+      if (k == 1u64) { a.batch(net, clock, q) } else { a.pipeline(net, clock, q) }
+      drain(a, net, clock)
+    }
+    if (k == 3u64) {
+      a.begin()
+      ask(a, net, clock, b"SELECT 'x'", params())
+      a.exec(net, clock, b"PREPARE mine AS SELECT 666", params())
+      a.rollback(net, clock)
+    }
+    if (k == 4u64) { a.exec(net, clock, b"DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$", params()) }
+    if (k == 5u64) {
+      a.exec(net, clock, b"SET application_name = 'his'", params())
+      a.exec(net, clock, b"SET DateStyle = 'SQL, DMY'", params())
+      a.exec(net, clock, b"SET bytea_output = escape", params())
+      a.exec(net, clock, b"SET statement_timeout = 1", params())
+    }
+    if (k == 6u64) { a.exec(net, clock, b"SET client_encoding = 'LATIN1'", params()) }
+    if (k == 7u64) {
+      a.listen(net, clock, "ch")
+      a.exec(net, clock, b"NOTIFY ch, 'own'", params())
+    }
+    a.err()
+    val p0 = pgProcess(a)
+    pool.give(net, clock, a)
+    var b: Pg = pool.take(net, clock)
+    val same = pgProcess(b) == p0
+    var got = ""
+    var due = "0"
+    if (k <= 3u64) { got = ask(
+      b,
+      net,
+      clock,
+      b"SELECT count(*)::text FROM pg_prepared_statements WHERE from_sql",
+      params()
+    ) }
+    if (k == 4u64) {
+      got = ask(b, net, clock, b"SELECT 'known'", params())
+      due = "known"
+    }
+    if (k == 5u64) {
+      got = ask(
+        b,
+        net,
+        clock,
+        b"SELECT current_setting('application_name') || ' ' || current_setting('DateStyle') || ' ' || current_setting('bytea_output') || ' ' || current_setting('statement_timeout')",
+        params()
+      )
+      due = "keep ISO, MDY hex 0"
+    }
+    if (k == 6u64) {
+      got = ask(b, net, clock, b"SELECT chr(228)", params())
+      due = "ä"
+    }
+    if (k == 7u64) {
+      b.listen(net, clock, "ch")
+      val n = b.notification(net, clock, 30u64)
+      got = if (n == null) { "0" } else { "1" }
+    }
+    val name =
+      if (k <= 3u64) { "prepared by SQL, way $k" } else if (k == 4u64) { "DEALLOCATE ALL in a DO" } else if (k == 5u64) { "settings" } else if (k == 6u64) { "the encoding" } else { "a notification" }
+    t.want(
+      out,
+      "$mode, $name",
+      got == due && same == (k != 6u64),
+      "got [$got] due [$due], same connection $same"
+    )
+    pool.give(net, clock, b)
+  }
+}
+
+// A PL/pgSQL function keeps the types that it was compiled with in the session, and no reset of the server
+// undoes that (README, "What the reset does not undo"): close() before give() does.
+fun compiled(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  pool: &PgPool,
+  mode: &String
+) {
+  for (closes in 0u64 until 2u64) {
+    var a: Pg = pool.take(net, clock)
+    val p0 = pgProcess(a)
+    a.exec(net, clock, b"SET search_path = mine", params())
+    ask(a, net, clock, b"SELECT public.pl()", params())
+    if (closes == 1u64) { a.close(net) }
+    val e = pool.give(net, clock, a)
+    var b: Pg = pool.take(net, clock)
+    val same = pgProcess(b) == p0
+    val got = ask(b, net, clock, b"SELECT public.pl()", params())
+    val e2 = pool.give(net, clock, b)
+    val why = "got [$got], same connection $same, ${e.describe()}, ${e2.describe()}"
+    if (closes == 1u64) {
+      t.want(out, "$mode, close() before give(): the next user has a new login",
+        got == "2026-01-02 10:00:00" && !same && !e.failed() && !e2.failed(), why)
+      // and nobody else is hurt by the function of the first round
+    } else {
+      t.want(
+        out,
+        "$mode, a compiled function crosses, as the README says",
+        got == "2026-01-02" && same && !e.failed(),
+        why
+      )
+      // the connection of this round is not for the next one
+      var c: Pg = pool.take(net, clock)
+      c.close(net)
+      pool.give(net, clock, c)
+    }
+  }
+}
+
+// every call on a copy after give(), while the next user has the connection and a result open
+fun copies(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  pool: &PgPool,
+  mode: &String
+) {
+  for (k in 0u64 until 18u64) {
+    var a: Pg = pool.take(net, clock)
+    ask(a, net, clock, b"SELECT 'A'", params())
+    var c: Pg = a.share()
+    val h = c.canceller()
+    pool.give(net, clock, a)
+    var b: Pg = pool.take(net, clock)
+    b.query(net, clock, b"SELECT 'B' || g FROM generate_series(1, 3) g", params())
+    b.next(net, clock)
+    var did = false
+    if (k == 0u64) { did = c.exec(net, clock, b"SELECT 1", params()) }
+    if (k == 1u64) { did = c.next(net, clock) }
+    if (k == 2u64) {
+      c.begin()
+      did = c.commit(net, clock)
+    }
+    if (k == 3u64) { did = c.rollback(net, clock) }
+    if (k == 4u64) { c.close(net) }
+    if (k == 5u64) { did = c.listen(net, clock, "ch") }
+    if (k == 6u64) {
+      val n = c.notification(net, clock, 5u64)
+      did = n != null
+    }
+    if (k == 7u64) { did = c.transaction(net, clock) { s, n2, c2 -> s.exec(
+      n2,
+      c2,
+      b"SELECT 1",
+      params()
+    ) } }
+    if (k == 8u64) { did = c.script(net, clock, b"SELECT 1") }
+    if (k == 9u64) { did = c.nextResult(net, clock) }
+    if (k == 10u64) { did = c.finish(net, clock) }
+    if (k == 11u64) {
+      val s = c.prepare(net, clock, b"SELECT 1", params())
+      did = s != null
+    }
+    if (k == 12u64) { did = c.learnTypes(net, clock) }
+    if (k == 13u64) { h.cancel(net, clock, 100u64) }
+    if (k == 14u64) { did = c.skip(net, clock) }
+    if (k == 15u64) { did = c.unlisten(net, clock, "ch") }
+    if (k == 16u64) { did = c.notify(net, clock, "ch", "x") }
+    if (k == 17u64) {
+      val e = pool.give(net, clock, c)
+      did = !e.failed()
+    }
+    val one = b.text(0u64)
+    b.next(net, clock)
+    val two = b.text(0u64)
+    b.next(net, clock)
+    val three = b.text(0u64)
+    val end = b.next(net, clock)
+    val ok = b.ok()
+    val e = pool.give(net, clock, b)
+    t.want(out, "$mode, a copy, call $k", "$one$two$three" == "B1B2B3" && !end && ok && !e.failed() && !did,
+      "$one$two$three $end $ok, the copy $did, ${e.describe()}")
+  }
+}
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num64(args.bytes(0u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).database(b"shop").plaintext().trust().set(b"application_name", b"keep")
+  var t = T(0u64, 0u64)
+  var w: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  for (m in 0u64 until 2u64) {
+    val mode = if (m == 0u64) { "cache off" } else { "cache on" }
+    val pool: PgPool =
+      pgPool(net, rng, poolOptions(o.share().statementCache(16u64 * m)).max(1u64), b"")
+    for (k in 0u64 until ROWS) { row(t, out, net, rng, clock, o, w, pool, k, mode) }
+    more(t, out, net, clock, pool, mode)
+    compiled(t, out, net, clock, pool, mode)
+    copies(t, out, net, clock, pool, mode)
+    pool.shut(net, clock, 1000u64)
+  }
+  w.close(net)
+  out.println("pool types: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

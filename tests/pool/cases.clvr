@@ -1,0 +1,545 @@
+package pgclient
+
+// The rules of the pool that one task can see (tests/pool.sh, against the real server), blocking and
+// suspended: whose connection it is, copies, options that cannot be used, shut, a dead connection, the
+// random numbers, and that no handle and no session is left behind by 1,000 takes with every failure.
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool case: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool case: $what: WRONG ($why)")
+  }
+}
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len < w.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+fun fits(e: &PgError, k: Fail, w: &Bytes): Bool = e.kind == k && has(e.message, w)
+fun told(e: &PgError): String = e.describe()
+
+fun int(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+fun base(db: &mut Pg, net: &mut Net, clock: &mut Clock): String {
+  if (!db.one(net, clock, b"SELECT current_database()::text", params())) { return "(failed)" }
+  db.text(0u64)
+}
+// the sessions that the server has for this program's pools, looked at until they are `n` (10 s): a session
+// that was closed leaves the list a moment later
+fun sessions(db: &mut Pg, net: &mut Net, clock: &mut Clock, n: U64): U64 {
+  var x = 999u64
+  for (i in 0u64 until 200u64) {
+    x = int(
+      db,
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cases'"
+    ).truncU64()
+    if (x == n) { break }
+    db.exec(net, clock, b"SELECT pg_sleep(0.05)", params())
+  }
+  x
+}
+// the lowest number that the system has free for a handle
+fun lowest(net: &mut Net): U64 {
+  val p = net.poller()
+  val r = p & 0x3F_FFFFu64
+  net.close(p)
+  r
+}
+
+fun owners(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share().database(b"latin")).max(1u64), b"")
+  var a: Pg = p.take(net, clock)
+  var a2: Pg = a.share()
+  val e1 = q.give(net, clock, a)
+  t.want(
+    out,
+    "a connection of another pool",
+    fits(e1, Fail.Config, b"not a connection of this pool"),
+    told(e1)
+  )
+  val b1 = base(a2, net, clock)
+  val e2 = p.give(net, clock, a2)
+  t.want(out, "it is still its own pool's", b1 == "shop" && !e2.failed(), "$b1 ${told(e2)}")
+  var c: Pg = q.take(net, clock)
+  val b2 = base(c, net, clock)
+  q.give(net, clock, c)
+  t.want(out, "the other pool's database answers", b2 == "latin", b2)
+  var own: Pg = pgConnect(net, rng, clock, o, b"")
+  var own2: Pg = own.share()
+  val e3 = p.give(net, clock, own)
+  val w = base(own2, net, clock)
+  t.want(
+    out,
+    "a connection of no pool is left alone",
+    fits(e3, Fail.Config, b"not a connection") && w == "shop",
+    told(e3)
+  )
+  own2.close(net)
+
+  // copies
+  var d: Pg = p.take(net, clock)
+  val pid = pgProcess(d)
+  var d2: Pg = d.share()
+  var d3: Pg = d.share()
+  var d4: Pg = d.share()
+  p.give(net, clock, d)
+  val e4 = p.give(net, clock, d2)
+  t.want(out, "given back twice", fits(e4, Fail.State, b"given back before"), told(e4))
+  var n: Pg = p.take(net, clock)
+  val r = d3.exec(net, clock, b"SELECT 1", params())
+  val e5 = d3.err()
+  t.want(
+    out,
+    "a statement on a copy after give",
+    !r && fits(e5, Fail.Closed, b"given back to its pool"),
+    told(e5)
+  )
+  d3.close(net)
+  d4.close(net)
+  val v = int(n, net, clock, b"SELECT 7::int8")
+  t.want(
+    out,
+    "a copy that is closed does not close the next user's",
+    v == 7i64 && pgProcess(n) == pid,
+    "$v"
+  )
+  var n2: Pg = n.share()
+  int(n2, net, clock, b"SELECT 8::int8")
+  val e6 = p.give(net, clock, n)
+  t.want(out, "the copy that is not in use", fits(e6, Fail.State, b"give that one back"), told(e6))
+  val e7 = p.give(net, clock, n2)
+  t.want(out, "the copy that is in use", !e7.failed(), told(e7))
+  var z: Pg = p.take(net, clock)
+  t.want(out, "and the slot is not lost", z.ok() && pgProcess(z) == pid, "")
+  p.give(net, clock, z)
+  val l1 = p.shut(net, clock, 1000u64)
+  val l2 = q.shut(net, clock, 1000u64)
+  t.want(out, "both pools are empty", l1 == 0u64 && l2 == 0u64, "$l1 $l2")
+}
+
+fun refusal(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: PgPoolOptions,
+  pw: &Bytes
+): PgError {
+  val p: PgPool = pgPool(net, rng, o, pw)
+  var a: Pg = p.take(net, clock)
+  val e = a.err()
+  val e2 = p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+  if (e2.failed()) { return e2 }
+  e
+}
+fun badOptions(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val e0 = refusal(net, rng, clock, poolOptions(o.share()).max(0u64), b"")
+  val e1 = refusal(net, rng, clock, poolOptions(o.share()).max(65u64), b"")
+  t.want(
+    out,
+    "0 and 65 connections",
+    fits(e0, Fail.Config, b"1 to 64") && fits(e1, Fail.Config, b"1 to 64"),
+    told(e1)
+  )
+  val e2 = refusal(net, rng, clock, poolOptions(o.share()).wait(NO_LIMIT), b"")
+  t.want(out, "a wait without a limit", fits(e2, Fail.Config, b"wait() of a pool"), told(e2))
+  val e3 = refusal(net, rng, clock, poolOptions(pgOptions(b"127.0.0.1", b"x")), b"")
+  t.want(out, "options that pgConnect refuses", fits(e3, Fail.Config, b"cannot encrypt"), told(e3))
+  var long = Bytes()
+  for (i in 0u64 until 257u64) { long.push(120u8) }
+  val e4 = refusal(net, rng, clock, poolOptions(o.share()), long)
+  t.want(out, "a password of 257 bytes", fits(e4, Fail.Config, b"more than 256 bytes"), told(e4))
+  val e5 = refusal(net, rng, clock, poolOptions(o.share()), long.sub(0u64, 256u64).toBuf())
+  t.want(out, "a password of 256 bytes", !e5.failed(), told(e5))
+}
+
+fun logins(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64) {
+  val o = pgOptions(b"127.0.0.1", b"app").port(port).database(b"shop").plaintext().scram()
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"correct horse")
+  var a: Pg = p.take(net, clock)
+  var b: Pg = p.take(net, clock)
+  val ok = a.ok() && b.ok()
+  val eb = b.err()
+  t.want(out, "two logins with a password", ok, told(eb))
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"wrong")
+  var c: Pg = q.take(net, clock)
+  val e1 = c.err()
+  var d: Pg = q.take(net, clock)
+  val e2 = d.err()
+  t.want(out, "a wrong password", e1.kind == Fail.Connect && e1.sqlstate == "28P01", told(e1))
+  t.want(
+    out,
+    "the next one is told without a login",
+    e2.sqlstate == "28P01" && has(e2.message, b"a moment ago"),
+    told(e2)
+  )
+  q.shut(net, clock, 1000u64)
+}
+
+fun ending(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(3u64), b"")
+  var a: Pg = p.take(net, clock)
+  var b: Pg = p.take(net, clock)
+  p.give(net, clock, b)
+  val s = sessions(watch, net, clock, 2u64)
+  val left = p.shut(net, clock, 0u64)
+  t.want(out, "shut says how many are out", s == 2u64 && left == 1u64, "$s $left")
+  var c: Pg = p.take(net, clock)
+  val e = c.err()
+  t.want(out, "take after shut", fits(e, Fail.State, b"the pool is shut"), told(e))
+  val v = int(a, net, clock, b"SELECT 5::int8")
+  val e2 = p.give(net, clock, a)
+  t.want(out, "who has one can finish", v == 5i64 && !e2.failed(), told(e2))
+  val left2 = p.shut(net, clock, 1000u64)
+  val s2 = sessions(watch, net, clock, 0u64)
+  t.want(out, "nothing is left at the server", left2 == 0u64 && s2 == 0u64, "$left2 $s2")
+}
+
+fun dead(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  var a: Pg = p.take(net, clock)
+  val p1 = pgProcess(a)
+  p.give(net, clock, a)
+  watch.exec(
+    net,
+    clock,
+    b"SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = 'cases'",
+    params()
+  )
+  var b: Pg = p.take(net, clock)
+  val p2 = pgProcess(b)
+  val v = int(b, net, clock, b"SELECT 6::int8")
+  t.want(out, "one that died while it rested is replaced", v == 6i64 && p1 != p2, "$v")
+  // it dies in the hands of a user
+  watch.exec(
+    net,
+    clock,
+    b"SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = 'cases'",
+    params()
+  )
+  b.exec(net, clock, b"SELECT 1", params())
+  val e = p.give(net, clock, b)
+  t.want(out, "one that died in use says so at give", e.failed(), told(e))
+  var c: Pg = p.take(net, clock)
+  t.want(out, "and is replaced", int(c, net, clock, b"SELECT 6::int8") == 6i64, "")
+  p.give(net, clock, c)
+  p.shut(net, clock, 1000u64)
+}
+
+fun sorted(b: &mut Buf<U64>): Bool {
+  // insertion is enough for this many
+  for (i in 1u64 until b.len) {
+    var j = i
+    for (k in 0u64 until b.len) {
+      if (j == 0u64 || b[j - 1u64] <= b[j]) { break }
+      b.swap(j - 1u64, j)
+      j = j - 1u64
+    }
+  }
+  for (i in 1u64 until b.len) { if (b[i - 1u64] == b[i]) { return false } }
+  true
+}
+// what stands in the names of a connection is the first third of the nonce
+fun prefixOf(db: &mut Pg): U64 {
+  var x = 0u64
+  insideOf(db) { c -> x = c.cache.prefix.loadBe64(0u64) }
+  x
+}
+fun numbers(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"")
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"")
+  var all = Buf<U64>()
+  var a: Pg = p.take(net, clock)
+  var b: Pg = p.take(net, clock)
+  var c: Pg = q.take(net, clock)
+  var d: Pg = q.take(net, clock)
+  all.push(prefixOf(a))
+  all.push(prefixOf(b))
+  all.push(prefixOf(c))
+  all.push(prefixOf(d))
+  t.want(out, "the logins of two pools have nonces of their own", sorted(all), "")
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  q.give(net, clock, c)
+  q.give(net, clock, d)
+  var many = Buf<U64>()
+  for (i in 0u64 until 1000u64) {
+    val x = poolNumber(p)
+    many.push(x.loadBe64(0u64))
+  }
+  t.want(out, "1,000 random numbers of one pool", sorted(many), "")
+  p.shut(net, clock, 1000u64)
+  // the first number under a key of zeros: the key of the pool is gone
+  val zero: Array<U8, 32> = [0; 32]
+  var due: Array<U8, 32> = [0; 32]
+  numberOf(zero, 0u64, due)
+  val x = poolNumber(p)
+  t.want(out, "shut wipes the key of the random numbers", x == due.toBuf(), "")
+  q.shut(net, clock, 1000u64)
+}
+
+// what prepare() kept in the cache for one user: with PgReset.Never the server keeps the statement, and the
+// connection knows it and its pin for the next user; after a reset he has no statement at all
+fun pins(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  never: Bool
+) {
+  val r = if (never) { PgReset.Never } else { PgReset.Always }
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o.share().statementCache(10u64)).max(1u64).reset(r), b"")
+  var a: Pg = p.take(net, clock)
+  a.prepare(net, clock, b"SELECT 41", params())
+  var before = 0u64
+  insideOf(a) { c -> before = if (c.cache.pins.len == 1u64 && c.cache.pins[0u64]) { 1u64 } else { 0u64 } }
+  p.give(net, clock, a)
+  var b: Pg = p.take(net, clock)
+  var after = 9u64
+  insideOf(b) { c -> after = if (c.cache.pins.len == 0u64) { 0u64 } else if (c.cache.pins[0u64]) { 2u64 } else { 1u64 } }
+  // his first run of the text is a hit only when the statement was carried on
+  val ran = b.one(net, clock, b"SELECT 41", params()) && b.int4(0u64) == 41i32
+  val hits = pgHits(b)
+  val due = if (never) { 2u64 } else { 0u64 }
+  t.want(
+    out,
+    if (never) { "PgReset.Never: a prepared statement goes on, with its pin" } else { "a reset leaves no prepared statement" },
+    before == 1u64 && after == due && ran && hits == due / 2u64,
+    "$before $after $ran $hits"
+  )
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+}
+
+// PgReset.Never: 200 users with 40 texts and a cache of 8. The server never has more statements of ours than
+// the cache, and no name comes twice (42P05)
+fun leases(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  val p: PgPool = pgPool(
+    net,
+    rng,
+    poolOptions(o.share().statementCache(8u64)).max(1u64).reset(PgReset.Never),
+    b""
+  )
+  var most = 0i64
+  var bad = 0u64
+  var first = 0u64
+  var same = 0u64
+  var hits = 0u64
+  for (i in 0u64 until 200u64) {
+    var a: Pg = p.take(net, clock)
+    if (i == 0u64) { first = pgProcess(a) }
+    if (pgProcess(a) == first) { same = same + 1u64 }
+    for (j in 0u64 until 6u64) {
+      val k = (i * 3u64 + j / 2u64) % 40u64
+      val s = "SELECT $k::int8"
+      if (!a.one(
+        net,
+        clock,
+        copyOf(s.utf8),
+        params()
+      ) || a.int8(0u64) != k.truncI64()) { bad = bad + 1u64 }
+    }
+    a.uncached()
+    val n = int(a, net, clock, b"SELECT count(*) FROM pg_prepared_statements")
+    if (n > most) { most = n }
+    // the Close of this one is owed when the connection goes back
+    val z = "SELECT -${i + 1u64}::int8"
+    val st = a.prepare(net, clock, copyOf(z.utf8), params())
+    if (st != null) { a.closePrepared(st) } else { bad = bad + 1u64 }
+    hits = hits + pgHits(a)
+    val e = p.give(net, clock, a)
+    if (e.failed()) { bad = bad + 1u64 }
+  }
+  t.want(
+    out,
+    "PgReset.Never: 200 users, no more statements at the server than the cache has",
+    bad == 0u64 && same == 200u64 && most == 8i64,
+    "$bad failed, $same on the same connection, $most statements"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+// the answer to the reset lies in the socket for longer than the second that it has: that is no failure
+fun rested(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  var a: Pg = p.take(net, clock)
+  a.exec(net, clock, b"SELECT 1", params())
+  val before = pgProcess(a)
+  p.give(net, clock, a)
+  watch.exec(net, clock, b"SELECT pg_sleep(2.5)", params())
+  var b: Pg = p.take(net, clock)
+  t.want(
+    out,
+    "a connection that rested for 2.5 s is still the same",
+    b.ok() && before != 0u64 && pgProcess(b) == before,
+    b.err().describe()
+  )
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+}
+
+// one use of the pool that goes wrong in the way `k` of 10
+fun use1(net: &mut Net, clock: &mut Clock, pool: &PgPool, k: U64) {
+  var a: Pg = pool.take(net, clock)
+  var c: Pg = a.share()
+  if (k == 1u64) { a.exec(net, clock, b"SELECT 1 / 0", params()) }
+  if (k == 2u64) {
+    a.begin()
+    a.exec(net, clock, b"SELECT 1", params())
+  }
+  if (k == 3u64) { a.query(net, clock, b"SELECT generate_series(1, 3000)", params()) }
+  if (k == 4u64) { a.exec(net, clock, b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+  if (k == 5u64) { a.close(net) }
+  if (k == 6u64) {
+    // a copy takes over, and the first one is asked again
+    c.exec(net, clock, b"SELECT 2", params())
+    a.exec(net, clock, b"SELECT 3", params())
+    pool.give(net, clock, c)
+    return
+  }
+  if (k == 7u64) {
+    a.timeoutOnce(2u64)
+    a.exec(net, clock, b"SELECT pg_sleep(0.02)", params())
+  }
+  if (k == 8u64) { a.exec(net, clock, b"COPY accounts TO STDOUT", params()) }
+  pool.give(net, clock, a)
+  if (k == 9u64) {
+    c.exec(net, clock, b"SELECT 4", params())
+    c.close(net)
+    pool.give(net, clock, c)
+  }
+}
+fun thousand(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  watch: &mut Pg
+) {
+  val before = lowest(net)
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share().cancelGrace(2000u64)).max(4u64), b"")
+  for (i in 0u64 until 20u64) { use1(net, clock, p, i % 10u64) }
+  // the first ones have opened what the pool opens once
+  var f: Array<U64, 7> = [0; 7]
+  poolFigures(p, clock.now(), f)
+  val open1 = f[0u64]
+  val s1 = sessions(watch, net, clock, open1)
+  val mid = lowest(net)
+  for (i in 0u64 until 1000u64) { use1(net, clock, p, i % 10u64) }
+  poolFigures(p, clock.now(), f)
+  val s2 = sessions(watch, net, clock, f[0u64])
+  val after = lowest(net)
+  t.want(
+    out,
+    "after 1,000 takes the server has as many sessions as the book",
+    s1 == open1 && s2 == f[0u64] && f[2u64] == 0u64,
+    "$s1 $open1 $s2 ${f[0u64]} ${f[2u64]}"
+  )
+  t.want(out, "and as many handles are open as before", after == mid, "$mid $after")
+  p.shut(net, clock, 1000u64)
+  val end = lowest(net)
+  t.want(out, "shut closes every handle", end == before, "$before $end")
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num64(args.bytes(0u64))
+  val plain = pgOptions(b"127.0.0.1", b"postgres").port(port).database(b"shop").plaintext().trust()
+  val o = plain.share().set(b"application_name", b"cases")
+  var watch: Pg = pgConnect(net, rng, clock, plain, b"")
+  var t = T(0u64, 0u64)
+  owners(t, out, net, rng, clock, o)
+  badOptions(t, out, net, rng, clock, o)
+  logins(t, out, net, rng, clock, port)
+  ending(t, out, net, rng, clock, o, watch)
+  dead(t, out, net, rng, clock, o, watch)
+  numbers(t, out, net, rng, clock, o)
+  pins(t, out, net, rng, clock, o, false)
+  pins(t, out, net, rng, clock, o, true)
+  leases(t, out, net, rng, clock, o)
+  rested(t, out, net, rng, clock, o, watch)
+  thousand(t, out, net, rng, clock, o, watch)
+  watch.close(net)
+  out.println("pool cases: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

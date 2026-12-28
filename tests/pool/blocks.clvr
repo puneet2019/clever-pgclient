@@ -1,0 +1,620 @@
+package pgclient
+
+// A block with a connection of the pool: use() and transaction() (tests/pool.sh blocks). Whatever the block
+// does with the connection, the pool has it back or it is closed, the next user has one, the block runs once,
+// and a connection that is nobody's business here (`other`, opened in the middle of each case) lives on:
+// built through C a closed socket's number is another connection's a moment later. Blocking only. PORT
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool blocks: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool blocks: $what: WRONG ($why)")
+  }
+}
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (b.len < w.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var same = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+fun outNow(p: &PgPool, clock: &mut Clock): U64 {
+  var f: Array<U64, 7> = [0; 7]
+  poolFigures(p, clock.now(), f)
+  f[2u64]
+}
+fun lowest(net: &mut Net): U64 {
+  val p = net.poller()
+  val r = p & 0x3F_FFFFu64
+  net.close(p)
+  r
+}
+// the number of the connection's socket, without what the runtime puts before it
+fun socketOf(db: &mut Pg): U64 {
+  var h = 0u64
+  insideOf(db) { q -> h = q.h & 0x3F_FFFFu64 }
+  h
+}
+// Somebody else's connection, on the number h of a socket that was closed: a second close would end it. The
+// lowest free number is given out first, so pollers take those below h meanwhile. false: h is not free
+fun othersOn(
+  others: &mut Buf<Pg>,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  h: U64
+): Bool {
+  var below = Buf<U64>()
+  for (i in 0u64 until 200u64) {
+    val p = net.poller()
+    if ((p & 0x3F_FFFFu64) >= h) {
+      net.close(p)
+      break
+    }
+    below.push(p)
+  }
+  var x: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  // its socket or its poller: closing either one ends it
+  var got = false
+  insideOf(x) { q -> got = (q.h & 0x3F_FFFFu64) == h || (q.poll & 0x3F_FFFFu64) == h }
+  others.push(x)
+  for (p in below) { net.close(p) }
+  got
+}
+fun val1(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+
+const USES: U64 = 18u64
+fun useName(k: U64): String =
+  if (k == 0u64) { "nothing wrong" } else if (k == 1u64) { "a failure nobody looked at" } else if (k == 2u64) { "a failure that was looked at" } else if (k == 3u64) {
+    "a result left open"
+  } else if (k == 4u64) { "a transaction left open" } else if (k == 5u64) { "begin() and nothing" } else if (k == 6u64) { "closed in the block" } else if (k == 7u64) {
+    "a copy used"
+  } else if (k == 8u64) { "a copy closed" } else if (k == 9u64) { "a copy used and closed" } else if (k == 10u64) { "given back in the block" } else if (k == 11u64) {
+    "a copy given back in the block"
+  } else if (k == 12u64) { "a connection of no pool in its place" } else if (k == 13u64) { "a second one of the pool in its place" } else if (k == 14u64) { "its session ended" } else if (k == 15u64) {
+    "a batch left open"
+  } else if (k == 16u64) { "a copy kept" } else { "nothing at all" }
+// what use() answers, and a word of it
+fun useKind(k: U64): Fail =
+  if (k == 1u64) { Fail.Server }
+else if (k == 3u64 || k == 4u64 || k == 15u64 || k == 7u64 || k == 10u64 || k == 11u64 || k == 12u64 || k == 13u64) { Fail.State }
+else if (k == 8u64 || k == 9u64 || k == 14u64) { Fail.Closed }
+else { Fail.None }
+fun useRests(k: U64): Bool = k <= 2u64 || k == 5u64 || k == 10u64 || k == 11u64 || k >= 16u64
+
+fun uses(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  r: PgReset
+) {
+  val before = lowest(net)
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64).reset(r), b"")
+  for (k in 0u64 until USES) {
+    var warm: Pg = p.take(net, clock)
+    val pid = pgProcess(warm)
+    p.give(net, clock, warm)
+    val spare: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    var kept: Pg = spare.share()
+    var others = Buf<Pg>()
+    var ran = 0u64
+    var h = 0u64
+    var met = false
+    val e = p.use(net, clock) { db, n, c ->
+        ran = ran + 1u64
+      h = socketOf(db)
+      if (k != 17u64) { db.exec(n, c, b"SELECT 1", params()) }
+      if (k == 1u64 || k == 2u64) { db.exec(n, c, b"SELECT 1 / 0", params()) }
+      if (k == 2u64) { db.err() }
+      if (k == 3u64) { db.query(n, c, b"SELECT generate_series(1, 9)", params()) }
+      if (k == 4u64) {
+        db.begin()
+        db.exec(n, c, b"UPDATE blocks SET v = 77", params())
+      }
+      if (k == 5u64) { db.begin() }
+      if (k == 6u64) { db.close(n) }
+      if (k == 7u64 || k == 9u64) {
+        var x: Pg = db.share()
+        x.exec(n, c, b"SELECT 1", params())
+        if (k == 9u64) { x.close(n) }
+        kept = x
+      }
+      if (k == 8u64) {
+        var x: Pg = db.share()
+        x.close(n)
+      }
+      if (k == 10u64) {
+        val g = p.give(n, c, db.share())
+        if (g.failed()) { ran = 100u64 }
+      }
+      if (k == 11u64) {
+        var x: Pg = db.share()
+        x.exec(n, c, b"SELECT 1", params())
+        p.give(n, c, x)
+      }
+      if (k == 12u64) { db = spare.share() }
+      if (k == 13u64) { db = p.take(n, c) }
+      if (k == 14u64) { db.exec(n, c, b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+      if (k == 15u64) {
+        var q = queries()
+        q.add(b"SELECT 1", params())
+        q.add(b"SELECT 2", params())
+        db.batch(n, c, q)
+      }
+      if (k == 16u64) { kept = db.share() }
+      met = othersOn(others, n, rng, c, o, h)
+    }
+    val inBlock = met
+    if (!met) { met = othersOn(others, net, rng, clock, o, h) }
+    // a copy that was kept is of no use, and harms nobody
+    var late = false
+    if (k == 7u64 || k == 9u64 || k == 16u64) {
+      late = kept.exec(net, clock, b"SELECT 1", params())
+      kept.close(net)
+    }
+    val still = outNow(p, clock)
+    if (still != 0u64) {
+      t.want(out, "block $k: the connection is back", false, "$still out")
+      return
+    }
+    var a: Pg = p.take(net, clock)
+    var b: Pg = p.take(net, clock)
+    val works = val1(a, net, clock, b"SELECT 5::int8") == 5i64 &&
+      val1(b, net, clock, b"SELECT max(v) FROM blocks") == 0i64
+    val back = pgProcess(a) == pid || pgProcess(b) == pid
+    val ea = p.give(net, clock, a)
+    val eb = p.give(net, clock, b)
+    var alive = 0u64
+    for (i in 0u64 until others.len) {
+      var x: Pg = others[i].share()
+      if (val1(x, net, clock, b"SELECT 6::int8") == 6i64) { alive = alive + 1u64 }
+      x.close(net)
+    }
+    var s: Pg = spare.share()
+    s.close(net)
+    val name = useName(k)
+    t.want(out, "use, $name", e.kind == useKind(k) && ran == 1u64, "ran $ran, ${e.describe()}")
+    t.want(out, "use, $name: it is back or closed, and the next users work",
+      still == 0u64 &&
+        works &&
+        back == useRests(k) &&
+        !ea.failed() &&
+        !eb.failed() &&
+        !late, "out $still, works $works, the same $back, late $late, ${ea.describe()}, ${eb.describe()}")
+    t.want(
+      out,
+      "use, $name: nobody else's connection is closed",
+      alive == others.len,
+      "$alive of ${others.len} alive"
+    )
+    // else the line above shows nothing
+    val closesIn = k == 6u64 || k == 8u64 || k == 9u64 || k == 14u64
+    t.want(
+      out,
+      "use, $name: the number of a closed socket is somebody else's",
+      met == !useRests(k) && inBlock == closesIn,
+      "$inBlock $met"
+    )
+  }
+  p.shut(net, clock, 1000u64)
+  val after = lowest(net)
+  t.want(out, "use: no handle is left", before == after, "$before $after")
+}
+
+const TXS: U64 = 17u64
+fun txName(k: U64): String =
+  if (k == 0u64) { "true" } else if (k == 1u64) { "false" } else if (k == 2u64) { "a failed statement, true" } else if (k == 3u64) { "a failed statement that was looked at, true" } else if (k == 4u64) {
+    "a failed statement, false"
+  } else if (k == 5u64) { "a serialization failure" } else if (k == 6u64) { "refused at COMMIT" } else if (k == 7u64) { "COMMIT in the block" } else if (k == 8u64) { "ROLLBACK in the block" } else if (k == 9u64) {
+    "closed in the block"
+  } else if (k == 10u64) { "a copy used" } else if (k == 11u64) { "the session ended" } else if (k == 12u64) { "a result left open" } else if (k == 13u64) { "a copy used and closed" } else if (k == 14u64) { "a serialization failure at COMMIT" } else if (k == 15u64) { "a failed statement, and the ROLLBACK fails too" } else { "a failed statement that was looked at, false" }
+
+// ends the session of db from outside and waits until it is gone (20 s at the most)
+fun endIt(w: &mut Pg, net: &mut Net, clock: &mut Clock, pid: U64) {
+  w.exec(net, clock, b"SELECT pg_terminate_backend($1::int4, 20000)", params().int8(pid.truncI64()))
+}
+
+fun txs(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  for (k in 0u64 until TXS) {
+    w.exec(net, clock, b"UPDATE blocks SET v = 0", params())
+    // the same block on a connection of one's own: its failure is the one that is due
+    var own: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    var oran = 0u64
+    val done = own.transaction(net, clock) { db, n, c ->
+        oran = oran + 1u64
+      val r = txBlock(db, n, c, k)
+      if (k == 15u64) { endIt(w, n, c, pgProcess(db)) }
+      r
+    }
+    val due = own.err()
+    own.close(net)
+    w.exec(net, clock, b"UPDATE blocks SET v = 0", params())
+    var ran = 0u64
+    var others = Buf<Pg>()
+    var h = 0u64
+    var met = false
+    val e = p.transaction(net, clock) { db, n, c ->
+        ran = ran + 1u64
+      h = socketOf(db)
+      val r = txBlock(db, n, c, k)
+      if (k == 15u64) { endIt(w, n, c, pgProcess(db)) }
+      met = othersOn(others, n, rng, c, o, h)
+      r
+    }
+    val inBlock = met
+    if (!met) { met = othersOn(others, net, rng, clock, o, h) }
+    val still = outNow(p, clock)
+    if (still != 0u64) {
+      t.want(out, "block $k: the connection is back", false, "$still out")
+      return
+    }
+    val v = val1(w, net, clock, b"SELECT max(v) FROM blocks")
+    var a: Pg = p.one(net, clock, b"SELECT 5::int8", params())
+    val works = a.int8(0u64) == 5i64
+    var alive = 0u64
+    for (i in 0u64 until others.len) {
+      var x: Pg = others[i].share()
+      if (val1(x, net, clock, b"SELECT 6::int8") == 6i64) { alive = alive + 1u64 }
+      x.close(net)
+    }
+    val name = txName(k)
+    if (k == 1u64) {
+      t.want(
+        out,
+        "transaction, $name",
+        !done && !due.failed() && e.kind == Fail.Aborted && !e.mayHaveRun && !e.isRetryable() &&
+          has(e.message, b"rolled back"),
+        e.describe()
+      )
+    } else if (k == 16u64) {
+      // db.transaction() says false there without a failure: it was looked at, and the ROLLBACK is a call of its own
+      t.want(
+        out,
+        "transaction, $name: kept, where db.transaction() has none",
+        !done && !due.failed() && e.failed() && !e.mayHaveRun,
+        e.describe()
+      )
+    } else {
+      t.want(out, "transaction, $name: the failure of a connection of one's own", done == !e.failed() && e.kind == due.kind && e.sqlstate == due.sqlstate &&
+          e.message == due.message &&
+          e.mayHaveRun == due.mayHaveRun &&
+          e.isRetryable() ==
+          due.isRetryable(), "${e.describe()} ${e.mayHaveRun}, due ${due.describe()} ${due.mayHaveRun}")
+    }
+    if (k == 2u64 || k == 4u64 || k == 15u64 || k == 16u64) {
+      t.want(
+        out,
+        "transaction, $name: the answer is the failure of the statement",
+        e.sqlstate == "22012",
+        e.describe()
+      )
+    }
+    t.want(out, "transaction, $name: the block ran once", ran == 1u64 && oran == 1u64, "$ran $oran")
+    t.want(
+      out,
+      "transaction, $name: what is stored",
+      v == (if (k == 0u64 || k == 7u64) { 1i64 } else { 0i64 }),
+      "$v"
+    )
+    t.want(
+      out,
+      "transaction, $name: it is back or closed, and nobody else's is",
+      still == 0u64 && works && alive == others.len,
+      "$still $works $alive of ${others.len}"
+    )
+    val closesIn = k == 9u64 || k == 11u64 || k == 13u64
+    if (closesIn) { t.want(
+      out,
+      "transaction, $name: the number of a closed socket is somebody else's",
+      inBlock,
+      "$inBlock $met"
+    ) }
+  }
+  val g = p.shut(net, clock, 1000u64)
+  t.want(out, "transaction: nothing is out at the end", g == 0u64, "$g")
+}
+
+fun txBlock(db: &mut Pg, n: &mut Net, c: &mut Clock, k: U64): Bool {
+  db.exec(n, c, b"UPDATE blocks SET v = v + 1", params())
+  if (k == 1u64) { return false }
+  if (k == 2u64 || k == 3u64 || k == 4u64 || k == 15u64 || k == 16u64) {
+    db.exec(n, c, b"SELECT 1 / 0", params())
+    if (k == 3u64 || k == 16u64) { db.err() }
+    return k == 2u64 || k == 3u64
+  }
+  if (k == 5u64) { return db.exec(
+    n,
+    c,
+    b"DO $$ BEGIN RAISE EXCEPTION 'again' USING ERRCODE = '40001'; END $$",
+    params()
+  ) }
+  if (k == 6u64) { db.exec(n, c, b"INSERT INTO late_ref VALUES (12345)", params()) }
+  if (k == 7u64) { db.exec(n, c, b"COMMIT", params()) }
+  if (k == 8u64) { db.exec(n, c, b"ROLLBACK", params()) }
+  if (k == 9u64) { db.close(n) }
+  if (k == 10u64 || k == 13u64) {
+    var x: Pg = db.share()
+    x.exec(n, c, b"SELECT 1", params())
+    if (k == 13u64) { x.close(n) }
+  }
+  if (k == 11u64) { db.exec(n, c, b"SELECT pg_terminate_backend(pg_backend_pid())", params()) }
+  if (k == 12u64) { db.query(n, c, b"SELECT generate_series(1, 9)", params()) }
+  if (k == 14u64) { db.exec(n, c, b"INSERT INTO again VALUES (1)", params()) }
+  true
+}
+
+fun rest1(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions
+) {
+  // no connection: the block does not run
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).wait(300u64), b"")
+  var ran = 0u64
+  var held: Pg = p.take(net, clock)
+  val e1 = p.use(net, clock) { db, n, c -> ran = ran + 1u64 }
+  val e2 = p.transaction(net, clock) { db, n, c ->
+      ran = ran + 1u64
+    true
+  }
+  p.give(net, clock, held)
+  t.want(
+    out,
+    "no connection: the block does not run",
+    ran == 0u64 && e1.kind == Fail.Timeout && e2.kind == Fail.Timeout && !e1.mayHaveRun &&
+      !e2.mayHaveRun,
+    "$ran ${e1.describe()} ${e2.describe()}"
+  )
+  // a second one inside a block, of a pool that has one
+  var inner = Fail.None
+  val e3 = p.transaction(net, clock) { db, n, c ->
+      var x: Pg = p.one(n, c, b"SELECT 1", params())
+    val ex = x.err()
+    inner = ex.kind
+    db.exec(n, c, b"SELECT 1", params())
+  }
+  t.want(
+    out,
+    "a second connection in a block, of a pool of one",
+    inner == Fail.Timeout && !e3.failed(),
+    e3.describe()
+  )
+  // shut in a block: it ends well, and the connection is closed
+  var left = 9u64
+  val e4 = p.use(net, clock) { db, n, c ->
+      left = p.shut(n, c, 1u64)
+    db.exec(n, c, b"SELECT 1", params())
+  }
+  val end = p.shut(net, clock, 1000u64)
+  t.want(
+    out,
+    "shut in a block",
+    left == 1u64 && !e4.failed() && end == 0u64,
+    "$left ${e4.describe()} $end"
+  )
+  val e5 = p.use(net, clock) { db, n, c -> ran = ran + 1u64 }
+  t.want(out, "after shut", ran == 0u64 && e5.kind == Fail.State, e5.describe())
+}
+
+// What use() and pgWith() say is about their whole block: whatever was stored must be told, and what kept nothing stays
+// retryable. No block breaks a rule but 6 and 7 (a copy).
+const WHOLES: U64 = 19u64
+fun wholeName(k: U64): String =
+  if (k == 0u64) { "an INSERT, then 40001" }
+else if (k == 1u64) { "an INSERT, then a division by zero" }
+else if (k == 2u64) { "a transaction that commits, then one that ends with 40001" }
+else if (k == 3u64) { "40001 alone" }
+else if (k == 4u64) { "a transaction alone that ends with 40001" }
+else if (k == 5u64) { "an INSERT, then a transaction left open" }
+else if (k == 6u64) { "an inner transaction whose copy commits, looked at" }
+else if (k == 7u64) { "an inner transaction whose copy commits" }
+else if (k == 8u64) { "40001 looked at, an INSERT, close()" }
+else if (k == 9u64) { "40001 alone, then rollback()" }
+else if (k == 10u64) { "a transaction alone that ends with 40001, then rollback()" }
+else if (k == 11u64) { "a transaction left open" }
+else if (k == 12u64) { "an INSERT whose result is left open" }
+else if (k == 13u64) { "a pipeline left open" }
+else if (k == 14u64) { "a SELECT, then 40001" }
+else if (k == 15u64) { "begin(), an INSERT, 40001" }
+else if (k == 16u64) { "a pipeline whose first statement fails with 40001, the INSERT behind it not read" }
+else if (k == 17u64) { "an INSERT whose result is left open, then a call that is Busy" }
+else { "BEGIN sent as text, an INSERT, 40001" }
+fun wholeStored(k: U64): I64 = if (k <= 2u64 || (k >= 5u64 && k <= 8u64)) { 1i64 } else { 0i64 }
+fun wholeRan(k: U64): Bool =
+  k <= 2u64 || (k >= 5u64 && k <= 7u64) || (k >= 12u64 && k <= 14u64) || k >= 16u64
+fun wholeAgain(k: U64): Bool = k == 3u64 || k == 4u64 || k == 9u64 || k == 10u64 || k == 15u64
+
+fun whole(db: &mut Pg, n: &mut Net, c: &mut Clock, k: U64) {
+  val ins = b"INSERT INTO whole VALUES (1)"
+  val again = b"SELECT whole_again()"
+  if (k == 8u64) {
+    db.exec(n, c, again, params())
+    db.err()
+  }
+  if (k <= 1u64 || k == 5u64 || k == 8u64) { db.exec(n, c, ins, params()) }
+  if (k == 14u64) { db.exec(n, c, b"SELECT 1", params()) }
+  if (k == 2u64) { db.transaction(n, c) { d, n2, c2 -> d.exec(n2, c2, ins, params()) } }
+  if (k == 5u64 || k == 11u64 || k == 15u64) {
+    db.begin()
+    db.exec(n, c, ins, params())
+  }
+  if (k == 0u64 || k == 3u64 || k == 9u64 || k == 14u64 || k == 15u64) { db.exec(
+    n,
+    c,
+    again,
+    params()
+  ) }
+  if (k == 1u64) { db.exec(n, c, b"SELECT 1 / 0", params()) }
+  if (k == 2u64 || k == 4u64 || k == 10u64) { db.transaction(n, c) { d, n2, c2 -> d.exec(
+    n2,
+    c2,
+    again,
+    params()
+  ) } }
+  if (k == 9u64 || k == 10u64) { db.rollback(n, c) }
+  if (k == 6u64 || k == 7u64) {
+    db.transaction(n, c) { d, n2, c2 ->
+        var x: Pg = d.share()
+      x.exec(n2, c2, ins, params())
+      x.exec(n2, c2, b"COMMIT", params())
+      true
+    }
+    if (k == 6u64) { db.err() }
+  }
+  if (k == 8u64) { db.close(n) }
+  if (k == 12u64 || k == 17u64) {
+    db.query(n, c, b"INSERT INTO whole VALUES (1) RETURNING id", params())
+  }
+  // the failure that stays is this one's, Busy, and it says that it did not run: only what was left unread tells of the INSERT
+  if (k == 17u64) { db.exec(n, c, b"SELECT 1", params()) }
+  if (k == 18u64) {
+    db.exec(n, c, b"BEGIN", params())
+    db.exec(n, c, ins, params())
+    db.exec(n, c, again, params())
+  }
+  if (k == 13u64) {
+    var q = queries()
+    q.add(ins, params())
+    q.add(b"SELECT 1", params())
+    db.pipeline(n, c, q)
+  }
+  if (k == 16u64) {
+    var q = queries()
+    q.add(again, params())
+    q.add(ins, params())
+    db.pipeline(n, c, q)
+    db.nextResult(n, c)
+  }
+}
+
+fun wholes(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg
+) {
+  w.exec(net, clock, b"CREATE TABLE whole (id int8)", params())
+  w.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION whole_again() RETURNS int8 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'again' USING ERRCODE = '40001'; END $$",
+    params()
+  )
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  for (how in 0u64 until 2u64) {
+    for (k in 0u64 until WHOLES) {
+      val e = if (how == 0u64) { p.use(net, clock) { db, n, c -> whole(db, n, c, k) } } else {
+        pgWith(net, rng, clock, o, b"") { db, n, c -> whole(db, n, c, k) }
+      }
+      var stored = -1i64
+      if (w.one(net, clock, b"SELECT count(*) FROM whole", params())) { stored = w.int8(0u64) }
+      w.exec(net, clock, b"TRUNCATE whole", params())
+      // 12, 13, 16, 17: the server may still be at it, so the table is not asked
+      val holds =
+        k == 12u64 || k == 13u64 || k == 16u64 || k == 17u64 || stored == wholeStored(k)
+      val nm = if (how == 0u64) { "use" } else { "pgWith" }
+      t.want(
+        out,
+        "$nm, ${wholeName(k)}: the answer is about the whole block",
+        holds && e.failed() == (k != 8u64) && e.mayHaveRun == wholeRan(k) &&
+          e.isRetryable() == wholeAgain(k) && outNow(p, clock) == 0u64,
+        "stored $stored, ${e.describe()}, mayHaveRun ${e.mayHaveRun}, retryable ${e.isRetryable()}"
+      )
+    }
+  }
+  // take and give: give() speaks for the last failure, so an INSERT by itself before it is not told; in a transaction nothing is stored
+  for (tx in 0u64 until 2u64) {
+    var db = p.take(net, clock)
+    if (tx == 1u64) { db.begin() }
+    db.exec(net, clock, b"INSERT INTO whole VALUES (1)", params())
+    db.exec(net, clock, b"SELECT whole_again()", params())
+    if (tx == 1u64) { db.commit(net, clock) }
+    val e = p.give(net, clock, db)
+    var stored = -1i64
+    if (w.one(net, clock, b"SELECT count(*) FROM whole", params())) { stored = w.int8(0u64) }
+    w.exec(net, clock, b"TRUNCATE whole", params())
+    t.want(
+      out,
+      if (tx == 0u64) { "give, an INSERT, then 40001: it speaks for the last failure" } else { "give, a transaction that ends with 40001: nothing is stored" },
+      e.isRetryable() && stored == (if (tx == 0u64) { 1i64 } else { 0i64 }) &&
+        outNow(p, clock) == 0u64,
+      "stored $stored, ${e.describe()}, mayHaveRun ${e.mayHaveRun}, retryable ${e.isRetryable()}"
+    )
+  }
+  p.shut(net, clock, 1000u64)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num64(args.bytes(0u64))).database(b"shop").plaintext().trust()
+  var w: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  w.exec(net, clock, b"CREATE TABLE blocks AS SELECT 0::int8 AS v", params())
+  w.exec(net, clock, b"CREATE TABLE late_to (id int8 PRIMARY KEY)", params())
+  w.exec(
+    net,
+    clock,
+    b"CREATE TABLE late_ref (id int8 REFERENCES late_to DEFERRABLE INITIALLY DEFERRED)",
+    params()
+  )
+  w.exec(net, clock, b"CREATE TABLE again (id int8)", params())
+  w.exec(
+    net,
+    clock,
+    b"CREATE FUNCTION again() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'again' USING ERRCODE = '40001'; END $$",
+    params()
+  )
+  w.exec(
+    net,
+    clock,
+    b"CREATE CONSTRAINT TRIGGER again AFTER INSERT ON again DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION again()",
+    params()
+  )
+  val ready = w.ok()
+  var t = T(0u64, 0u64)
+  t.want(out, "the tables", ready, "")
+  uses(t, out, net, rng, clock, o, PgReset.Always)
+  uses(t, out, net, rng, clock, o, PgReset.Never)
+  txs(t, out, net, rng, clock, o, w)
+  rest1(t, out, net, rng, clock, o)
+  wholes(t, out, net, rng, clock, o, w)
+  w.close(net)
+  out.println("pool blocks: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

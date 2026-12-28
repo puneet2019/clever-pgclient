@@ -1,0 +1,178 @@
+package pgclient
+
+// The laws of the pool's rules: claims about the functions of bookrules.clvr, which the book calls
+// as they are. Proven by the kernel (bv), by tests/book.sh. What no law here says, the simulation
+// checks: that book.clvr counts right, and that nobody waits for ever.
+
+// the clock's range in the laws that add to it: 292 years
+const FAR_NS: U64 = 9223372036854775807u64
+
+// ---- who gets a connection -------------------------------------------------------------------
+
+law nobody_passes_a_task_that_waits(c: Bool, w: U64, i: U64, l: Bool, o: Bool, x: Bool, r: Bool,
+  f: Bool, k: Bool): w == 0u64 || (askRule(c, w, i, l, o, x, r, f, k) != B_HAVE &&
+      askRule(c, w, i, l, o, x, r, f, k) != B_OPENS)
+  proof by bv
+
+law who_comes_back_passes_nobody_before_him(c: Bool, i: U64, l: Bool, o: Bool, x: Bool, r: Bool):
+  lineRule(c, i, l, false, o, x, r) != B_HAVE && lineRule(c, i, l, false, o, x, r) != B_OPENS
+  proof by bv
+
+law a_shut_pool_gives_nothing(w: U64, i: U64, l: Bool, o: Bool, x: Bool, r: Bool, f: Bool,
+  k: Bool): askRule(true, w, i, l, o, x, r, f, k) == B_CLOSED
+  proof by bv
+
+law a_shut_pool_ends_the_line(i: U64, l: Bool, s: Bool, o: Bool, x: Bool, r: Bool):
+  lineRule(true, i, l, s, o, x, r) == B_CLOSED
+  proof by bv
+
+law an_idle_connection_goes_before_a_login(i: U64, l: Bool, o: Bool, x: Bool, r: Bool, f: Bool,
+  k: Bool): i == 0u64 || askRule(false, 0u64, i, l, o, x, r, f, k) == B_HAVE
+  proof by bv
+
+law nobody_waits_past_his_deadline(c: Bool, w: U64, i: U64, o: Bool, x: Bool, r: Bool, f: Bool,
+  k: Bool): askRule(c, w, i, true, o, x, r, f, k) != B_WAIT
+  proof by bv
+
+law nobody_stays_in_line_past_his_deadline(c: Bool, i: U64, s: Bool, o: Bool, x: Bool, r: Bool):
+  lineRule(c, i, true, s, o, x, r) != B_WAIT
+  proof by bv
+
+law nobody_waits_in_vain(c: Bool, w: U64, i: U64, l: Bool, o: Bool, r: Bool, f: Bool, k: Bool):
+  askRule(c, w, i, l, o, true, r, f, k) != B_WAIT
+  proof by bv
+
+law nobody_stays_in_vain(c: Bool, i: U64, l: Bool, s: Bool, o: Bool, r: Bool):
+  lineRule(c, i, l, s, o, true, r) != B_WAIT
+  proof by bv
+
+law a_full_line_takes_nobody(c: Bool, w: U64, i: U64, l: Bool, o: Bool, x: Bool, r: Bool, k: Bool):
+  askRule(c, w, i, l, o, x, r, true, k) != B_WAIT
+  proof by bv
+
+law too_many_blocked_threads_take_nobody(c: Bool, w: U64, i: U64, l: Bool, o: Bool, x: Bool,
+  r: Bool, f: Bool): askRule(c, w, i, l, o, x, r, f, true) != B_WAIT
+  proof by bv
+
+law one_waits_only_for_a_reason(w: U64, i: U64, l: Bool, o: Bool, x: Bool, r: Bool, f: Bool,
+  k: Bool): askRule(false, w, i, l, o, x, r, f, k) != B_WAIT || w > 0u64 || (i == 0u64 && !o)
+  proof by bv
+
+law the_first_takes_what_there_is(i: U64, o: Bool, x: Bool, r: Bool): (i == 0u64 && !o) ||
+  lineRule(false, i, false, true, o, x, r) == B_HAVE ||
+  lineRule(false, i, false, true, o, x, r) == B_OPENS
+  proof by bv
+
+// ---- logins ----------------------------------------------------------------------------------
+
+law never_more_than_the_maximum(c: Bool, n: U64, p: U64, u: U64, m: U64, o: U64):
+  !mayOpen(c, n, p, u, m, o) || (u < m && u + 1u64 <= m)
+  proof by bv
+
+law never_more_than_two_openers(c: Bool, n: U64, p: U64, u: U64, m: U64, o: U64):
+  !mayOpen(c, n, p, u, m, o) || o + 1u64 <= OPENERS
+  proof by bv
+
+law no_login_in_the_pause(c: Bool, n: U64, p: U64, u: U64, m: U64, o: U64): n >= p ||
+  !mayOpen(c, n, p, u, m, o)
+  proof by bv
+
+law no_login_when_shut(n: U64, p: U64, u: U64, m: U64, o: U64): !mayOpen(true, n, p, u, m, o)
+  proof by bv
+
+law in_vain_means_that_no_login_can_come_first(u: U64, n: U64, p: U64, d: U64, m: U64, o: U64):
+  !hopeless(u, n, p, d, false) || (u == 0u64 && p >= d && !mayOpen(false, n, p, u, m, o))
+  proof by bv
+
+// the other way round: when nothing can come before his deadline he does not wait for it
+law who_waits_in_vain_is_sent_away(c: Bool, w: U64, n: U64, p: U64, d: U64, l: Bool, s: Bool, r: Bool,
+  o: Bool, f: Bool, k: Bool): n >= p || (!r && p < d) ||
+  (askRule(c, w, 0u64, l, o, hopeless(0u64, n, p, d, r), r, f, k) != B_WAIT &&
+      lineRule(c, 0u64, l, s, o, hopeless(0u64, n, p, d, r), r) != B_WAIT)
+  proof by bv
+
+law who_has_connections_to_wait_for_is_not_sent_away(u: U64, n: U64, p: U64, d: U64, r: Bool):
+  u == 0u64 || !hopeless(u, n, p, d, r)
+  proof by bv
+
+law after_the_pause_nothing_is_in_vain(u: U64, n: U64, p: U64, d: U64, r: Bool): n < p ||
+  !hopeless(u, n, p, d, r)
+  proof by bv
+
+law a_login_never_outlasts_its_take(
+  n: U64,
+  d: U64,
+  c: U64
+): (d <= n && openLimit(n, d, c) == 0u64) ||
+  (d > n && openLimit(n, d, c) <= d - n)
+  proof by bv
+
+law a_login_never_outlasts_the_connect_timeout(n: U64, d: U64, c: U64): openLimit(n, d, c) <= c
+  proof by bv
+
+law a_login_has_all_the_time_there_is(n: U64, d: U64, c: U64): d <= n || openLimit(n, d, c) == c ||
+  openLimit(n, d, c) == d - n
+  proof by bv
+
+law an_impatient_opener_says_nothing_about_the_server(l: U64, c: U64): l >= c ||
+  openEnd(false, false, true, l, c) == O_CUT
+  proof by bv
+
+law the_whole_connect_timeout_does(c: U64): openEnd(false, false, true, c, c) == O_AWAY
+  proof by bv
+
+law only_the_clock_makes_an_opener_impatient(w: Bool, f: Bool, l: U64, c: U64):
+  openEnd(w, f, false, l, c) != O_CUT
+  proof by bv
+
+law a_pause_has_its_bounds(n: U64, d: U64): pauseAfter(n, d) >= 33554432u64 &&
+  pauseAfter(n, d) < 2147483648u64
+  proof by bv
+
+law a_pause_is_half_certain(n: U64, d: U64): n >= 5u64 ||
+  pauseAfter(n + 1u64, d) >= pauseAfter(n, 0u64) * 2u64
+  proof by bv
+
+// ---- sleeping --------------------------------------------------------------------------------
+
+law nobody_sleeps_past_his_deadline(n: U64, d: U64, p: U64, f: Bool, b: Bool): d <= n ||
+  lookAgainAt(n, d, p, f, b) <= d
+  proof by bv
+
+law the_first_wakes_when_the_pause_ends(n: U64, d: U64, p: U64): p <= n || p >= d ||
+  lookAgainAt(n, d, p, true, true) == p
+  proof by bv
+
+law the_others_sleep_through_the_pause(n: U64, d: U64, p: U64): lookAgainAt(n, d, p, false, true) ==
+  d
+  proof by bv
+
+law without_a_bell_nobody_sleeps_long(n: U64, d: U64, p: U64, f: Bool): d <= n || n > FAR_NS ||
+  lookAgainAt(n, d, p, f, false) <= n + NO_BELL_NS
+  proof by bv
+
+law who_sleeps_does_sleep(n: U64, d: U64, p: U64, f: Bool, b: Bool): d <= n || n > FAR_NS ||
+  lookAgainAt(n, d, p, f, b) > n
+  proof by bv
+
+// ---- giving back -----------------------------------------------------------------------------
+
+law no_pool_has_the_name_of_none(x: U64): poolName(x) != 0u64
+  proof by bv
+
+law a_connection_of_another_pool_is_foreign(o: Bool, c: Bool): whose(false, o, c) == G_FOREIGN
+  proof by bv
+
+law what_was_given_back_is_gone(c: Bool): whose(true, false, c) == G_GONE
+  proof by bv
+
+law a_stale_copy_is_told_so(o: Bool): whose(true, true, false) == G_COPY
+  proof by bv
+
+law only_the_right_copy_of_a_lease_gives_back(
+  i: Bool,
+  o: Bool,
+  c: Bool
+): (whose(i, o, c) == G_MINE) ==
+  (i && o && c)
+  proof by bv

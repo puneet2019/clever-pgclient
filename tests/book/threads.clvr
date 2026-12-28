@@ -1,0 +1,424 @@
+package pgclient
+
+// The book on real threads, with the bell of the pool (a poller that watches a socket which is always
+// writable: to ring is to turn the interest on) and callers of both kinds: suspended ones, and ones that
+// hold their thread in net.wait. A server of its own counts the connections and knows who holds each; it
+// never asks the book. Nobody may be late: a wake that is lost is one who sleeps to his deadline.
+// Env: TASKS BLOCKERS MOST LINE ROUNDS HOLD (us) DEAD FAIL (of 1000) WORLDS SHUT (us, 0: at the end) PLANT
+// See tests/book.sh.
+// PLANT holds the gap between the look and the sleep open until somebody has rung in it (a second at the most),
+// for the callers that hold their thread: 2 with the order as it is, which must be right all the same; 1 and
+// the bell is turned off once more after the gap, so the ring is lost: somebody must be late.
+
+fun numOf(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// owner: 0 free, 1 rests, else 2 + task. late: open after the book was shut
+locked class Server(
+  var owner: Array<U64, 512>,
+  var stamp: Array<U64, 512>,
+  var open: U64,
+  var peak: U64,
+  var bad: U64,
+  var made: U64,
+  var shut: Bool,
+  var stamps: U64
+) {
+  fun wrong(code: U64) { if (bad == 0u64) { bad = code } }
+  fun login(me: U64, x: &mut Array<U64, 48>) {
+    var at = 511u64
+    for (i in 0u64 until 512u64) {
+      if (owner[i] == 0u64) {
+        at = i
+        break
+      }
+    }
+    owner[at] = 2u64 + me
+    open = open + 1u64
+    made = made + 1u64
+    if (open > peak) { peak = open }
+    stamps = stamps + 1u64
+    stamp[at] = stamps
+    for (i in 0u64 until 48u64) { x[i] = stamps * 100u64 + i }
+    x[0u64] = at
+  }
+  // the words of a connection are all of one connection, the last that was written
+  fun whole(x: &Array<U64, 48>) {
+    val at = x[0u64]
+    if (at > 511u64) {
+      if (bad == 0u64) { bad = 1u64 }
+    } else {
+      for (i in 1u64 until 48u64) { if (x[i] != stamp[at] * 100u64 + i && bad == 0u64) { bad = 2u64 } }
+    }
+  }
+  fun claim(at: U64, me: U64) {
+    if (at > 511u64 || owner[at] != 1u64) { if (bad == 0u64) { bad = 3u64 } } else { owner[at] = 2u64 + me }
+  }
+  fun rest(at: U64, me: U64) {
+    if (at > 511u64 || owner[at] != 2u64 + me) { if (bad == 0u64) { bad = 4u64 } } else { owner[at] = 1u64 }
+  }
+  fun close(at: U64, me: U64) {
+    if (at > 511u64 || owner[at] != 2u64 + me) { if (bad == 0u64) { bad = 5u64 } } else {
+      owner[at] = 0u64
+      open = open - 1u64
+    }
+  }
+  fun get(i: U64): U64 =
+    if (i == 0u64) { bad } else if (i == 1u64) { open } else if (i == 2u64) { peak } else { made }
+}
+
+// gets: how often each task was served; passed: how many later turns were served before a task, at the most
+locked class Stat(
+  var gets: Array<U64, 512>,
+  var most: U64,
+  var passedMax: U64,
+  var passedSum: U64,
+  var served: U64,
+  var waitMax: U64,
+  var late: U64,
+  var closed: U64,
+  var other: U64,
+  var looks: U64
+) {
+  fun got(me: U64, turn: U64, ns: U64, n: U64) {
+    gets[me] = gets[me] + 1u64
+    served = served + 1u64
+    looks = looks + n
+    if (ns > waitMax) { waitMax = ns }
+    // later turns that were served before this one
+    if (turn > most) { most = turn } else {
+      passedSum = passedSum + 1u64
+      if (most - turn > passedMax) { passedMax = most - turn }
+    }
+  }
+  fun lost(k: U64) { if (k == B_LATE) { late = late + 1u64 } else if (k == B_CLOSED) { closed = closed + 1u64 } else { other = other + 1u64 } }
+  fun get(i: U64): U64 =
+    if (i == 0u64) { served } else if (i == 1u64) { waitMax } else if (i == 2u64) { late } else if (i == 3u64) { closed } else if (i == 4u64) { other } else if (i == 5u64) { passedMax } else if (
+      i == 6u64
+    ) { passedSum } else { looks }
+  fun least(n: U64): U64 {
+    var m = 1000000000u64
+    for (i in 0u64 until n) { if (gets[i] < m) { m = gets[i] } }
+    m
+  }
+  fun top(n: U64): U64 {
+    var m = 0u64
+    for (i in 0u64 until n) { if (gets[i] > m) { m = gets[i] } }
+    m
+  }
+}
+
+data World(
+  val book: Locked<PoolBook>,
+  val srv: Locked<Server>,
+  val stat: Locked<Stat>,
+  val slots: Buf<Locked<Slot>>,
+  val left: Atomic<I64>,
+  val sock: U64,
+  val hold: U64,
+  val dead: U64,
+  val fail: U64,
+  val plant: U64,
+  val dl: U64,
+  val nap: Atomic<U64>,
+  val end: U64
+)
+
+fun mix(s: &mut U64): U64 {
+  s = s +% 0x9E37_79B9_7F4A_7C15u64
+  var z = s
+  z = (z ^ (z >> 30u32)) *% 0xBF58_476D_1CE4_E5B9u64
+  z = (z ^ (z >> 27u32)) *% 0x94D0_49BB_1331_11EBu64
+  z ^ (z >> 31u32)
+}
+
+fun ringIt(w: &World, net: &mut Net, to: &mut Array<U64, 5>) {
+  val b = to[TO_RING]
+  to[TO_RING] = 0u64
+  if (b == 0u64) { return }
+  if (net.watch(b, w.sock, 2u64) == fsFail) { w.srv.wrong(20u64) }
+  w.book.rang(Rung(b))
+}
+
+fun spin(clock: &mut Clock, ns: U64) {
+  val t = clock.now()
+  for (i in 0u64 until 100000000u64) { if (clock.now() - t >= ns) { break } }
+}
+
+// waits in the line: the answer that ends it. blocks: the thread is held
+suspend fun line(
+  w: &World,
+  net: &mut Net,
+  clock: &mut Clock,
+  seat: U64,
+  turn: U64,
+  blocks: Bool,
+  to: &mut Array<U64, 5>,
+  looks: &mut U64
+): U64 {
+  var bell = w.book.bellOf(seat, turn)
+  if (bell == 0u64) {
+    bell = net.poller()
+    if (bell != 0u64 && w.book.setBell(seat, turn, bell) != B_WAIT) { w.srv.wrong(21u64) }
+  }
+  var evs: Array<U8, 16> = [0; 16]
+  for (i in 0u64 until 100000000u64) {
+    if (bell != 0u64) { net.watch(bell, w.sock, 0u64) }
+    val k = w.book.look(seat, turn, clock.now(), to)
+    looks = looks + 1u64
+    if (k != B_WAIT) { return k }
+    if (bell != 0u64 && w.plant != 0u64 && blocks) {
+      for (j in 0u64 until 10000u64) {
+        if (net.wait(bell, evs, 0u64) != 0u64) { break }
+        clvWaitTimer(clock.now() + 100000u64)
+      }
+      if (w.plant == 1u64) { net.watch(bell, w.sock, 0u64) }
+    }
+    val upto = to[TO_UNTIL]
+    val now = clock.now()
+    if (upto > now) {
+      if (bell == 0u64) { clvWaitTimer(upto) } else if (blocks) {
+        net.wait(bell, evs, (upto - now) / 1000000u64 + 1u64)
+      } else {
+        if (net.wait(bell, evs, 0u64) == 0u64) {
+          clvWaitReadUntil(
+            bell -% 1u64,
+            upto,
+            if (upto - now > 5000000u64) { now + 5000000u64 } else { upto }
+          )
+        }
+      }
+    }
+  }
+  B_GONE
+}
+
+suspend fun worker(w: &World, net0: Net, clock0: Clock, me: U64, blocks: Bool, seed: U64) {
+  var net = net0
+  var clock = clock0
+  var rnd = seed *% 0xD134_2543_DE82_EF95u64 + me
+  var to: Array<U64, 5> = [0; 5]
+  for (n in 0u64 until 100000000u64) {
+    if (w.left.fetchSub(1i64) <= 0i64) { break }
+    val t0 = clock.now()
+    // END (ms): nobody asks after that
+    if (t0 > w.end) { break }
+    val dl = t0 + w.dl * 1000000u64
+    var looks = 0u64
+    var k = w.book.ask(clock.now(), dl, blocks, to)
+    val turn = to[TO_TURN]
+    var x: Array<U64, 48> = [0; 48]
+    var got = false
+    for (i in 0u64 until 1000u64) {
+      ringIt(w, net, to)
+      val s = to[TO_SLOT]
+      val ticket = to[TO_TICKET]
+      if (k == B_WAIT) {
+        k = line(w, net, clock, s, turn, blocks, to, looks)
+      } else if (k == B_HAVE) {
+        var held = heldNew()
+        if (!w.slots[s].lift(x, held)) { w.srv.wrong(10u64) }
+        w.srv.whole(x)
+        w.srv.claim(x[0u64], 1u64 + me)
+        if (mix(rnd) % 1000u64 >= w.dead) {
+          got = true
+          break
+        }
+        w.srv.close(x[0u64], 1u64 + me)
+        k = w.book.retry(s, ticket, Rests(false), clock.now(), dl, blocks, to)
+      } else if (k == B_OPENS) {
+        if (mix(rnd) % 4u64 == 0u64) { clvWaitTimer(clock.now() + 200000u64) } else { spin(
+          clock,
+          5000u64
+        ) }
+        val well = mix(rnd) % 1000u64 >= w.fail
+        if (well) { w.srv.login(1u64 + me, x) }
+        k = w.book.opened(
+          s,
+          ticket,
+          if (well) { O_WELL } else { O_AWAY },
+          clock.now(),
+          dl,
+          blocks,
+          mix(rnd),
+          to
+        )
+        if (well) {
+          if (k == B_HAVE) {
+            ringIt(w, net, to)
+            got = true
+            break
+          }
+          w.srv.close(x[0u64], 1u64 + me)
+        }
+      } else { break }
+    }
+    if (!got) {
+      w.stat.lost(k)
+      if (k == B_CLOSED) { break }
+    } else {
+      w.stat.got(me, turn, clock.now() - t0, looks)
+      val s = to[TO_SLOT]
+      val ticket = to[TO_TICKET]
+      if (w.hold > 0u64) {
+        if (mix(rnd) % 8u64 == 0u64) {
+          val n0 = clock.now()
+          clvWaitTimer(n0 + w.hold * 1000u64)
+          val nd = clock.now() - n0
+          if (nd > w.nap.load()) { w.nap.store(nd) }
+        } else { spin(clock, mix(rnd) % (w.hold * 1000u64)) }
+      }
+      if (w.book.whoseIs(9u64, s, ticket, true) != G_MINE) { w.srv.wrong(11u64) }
+      w.srv.rest(x[0u64], 1u64 + me)
+      var held = heldNew()
+      val laid = slotLay(w.slots[s], x, held)
+      if (!laid.yes) { w.srv.wrong(12u64) }
+      val v = w.book.give(9u64, s, ticket, true, laid, clock.now(), to)
+      ringIt(w, net, to)
+      if (v == G_CLOSED) {
+        var y: Array<U64, 48> = [0; 48]
+        if (!w.slots[s].lift(y, held)) { w.srv.wrong(13u64) }
+        w.srv.claim(y[0u64], 1u64 + me)
+        w.srv.close(y[0u64], 1u64 + me)
+      } else if (v != G_KEPT) { w.srv.wrong(14u64) }
+      // the old lease again: nothing may happen
+      if (w.book.give(
+        9u64,
+        s,
+        ticket,
+        true,
+        laid,
+        clock.now(),
+        to
+      ) != G_GONE) { w.srv.wrong(15u64) }
+    }
+  }
+}
+
+suspend fun shutAll(w: &World, net0: Net, clock0: Clock, after: U64): U64 {
+  var net = net0
+  var clock = clock0
+  if (after > 0u64) { clvWaitTimer(clock.now() + after * 1000u64) }
+  var to: Array<U64, 5> = [0; 5]
+  var last = 0u64
+  val t0 = clock.now()
+  for (i in 0u64 until 100000000u64) {
+    last = w.book.shut(clock.now(), to)
+    if (last == B_HAVE) {
+      val s = to[TO_SLOT]
+      val ticket = to[TO_TICKET]
+      var x: Array<U64, 48> = [0; 48]
+      var held = heldNew()
+      if (!w.slots[s].lift(x, held)) { w.srv.wrong(16u64) }
+      w.srv.whole(x)
+      w.srv.claim(x[0u64], 500u64)
+      w.srv.close(x[0u64], 500u64)
+      if (w.book.give(
+        9u64,
+        s,
+        ticket,
+        true,
+        Rests(false),
+        clock.now(),
+        to
+      ) != G_CLOSED) { w.srv.wrong(17u64) }
+    }
+    if (last == B_BELL) { if (net.close(to[TO_SLOT]) == fsFail) { w.srv.wrong(18u64) } }
+    ringIt(w, net, to)
+    if (last == B_DONE) { break }
+    if (last == B_WAIT) {
+      if (clock.now() - t0 > 10000000000u64) { break }
+      clvWaitTimer(clock.now() + 200000u64)
+    }
+  }
+  last
+}
+suspend fun shutter(
+  w: &World,
+  net: Net,
+  clock: Clock,
+  after: U64,
+  how: &Atomic<U64>
+) { how.store(shutAll(w, net, clock, after)) }
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, _, net0, args) = io
+  var net = net0
+  var clock = clock0
+  val tasks = numOf(args.env(b"TASKS") ?: b"16")
+  val blockers = numOf(args.env(b"BLOCKERS") ?: b"8")
+  val most = numOf(args.env(b"MOST") ?: b"4")
+  val lineN = numOf(args.env(b"LINE") ?: b"256")
+  val rounds = numOf(args.env(b"ROUNDS") ?: b"20000")
+  val worlds = numOf(args.env(b"WORLDS") ?: b"1")
+  val shutAt = numOf(args.env(b"SHUT") ?: b"0")
+  val plant = numOf(args.env(b"PLANT") ?: b"0")
+  val all = tasks + blockers
+  val pr = net.pair()
+  val sock = pr >> 32u32
+  var bads = 0u64
+  var first = 0u64
+  for (round in 0u64 until worlds) {
+    var slots = Buf<Locked<Slot>>()
+    for (i in 0u64 until SLOTS) { slots.push(Slot([0; 48], heldNew(), false).share()) }
+    val srv = Server([0; 512], [0; 512], 0u64, 0u64, 0u64, 0u64, false, 0u64).share()
+    val stat = Stat([0; 512], 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).share()
+    val w = World(PoolBook(bookNew(
+      9u64,
+      most,
+      lineN,
+      BLOCKS_MOST
+    )).share(), srv, stat, slots, Atomic<I64>(rounds.truncI64()), sock, numOf(args.env(b"HOLD") ?: b"20"), numOf(args.env(b"DEAD") ?: b"10"), numOf(
+      args.env(b"FAIL") ?: b"5"
+    ), plant, numOf(args.env(b"DL") ?: b"20000"), Atomic<U64>(0u64), clock.now() +
+        numOf(args.env(b"END") ?: b"3600000") * 1000000u64)
+    val how = Atomic<U64>(0u64)
+    val t0 = clock.now()
+    scope {
+      for (i in 0u64 until all) {
+        val (n1, n2) = net.split()
+        val (c1, c2) = clock.split()
+        net = n2
+        clock = c2
+        spawn { worker(w, n1, c1, i, i >= tasks, round * 1000u64 + 7u64) }
+      }
+      if (shutAt > 0u64) {
+        val (n1, n2) = net.split()
+        val (c1, c2) = clock.split()
+        net = n2
+        clock = c2
+        spawn { shutter(w, n1, c1, shutAt, how) }
+      }
+    }
+    val ms = (clock.now() - t0) / 1000000u64
+    var f: Array<U64, 7> = [0; 7]
+    w.book.figures(clock.now(), f)
+    val open = w.srv.get(1u64)
+    if (f[0u64] != open || f[1u64] != open || f[2u64] != 0u64 || f[3u64] != 0u64) { w.srv.wrong(30u64) }
+    if (shutAt == 0u64) {
+      val (n1, n2) = net.split()
+      val (c1, c2) = clock.split()
+      net = n2
+      clock = c2
+      how.store(shutAll(w, n1, c1, 0u64))
+    }
+    if (how.load() != B_DONE) { w.srv.wrong(31u64) }
+    if (w.srv.get(1u64) != 0u64) { w.srv.wrong(32u64) }
+    // after shut() a connection is closed after its slot was reported, and nobody opens: never more than the maximum
+    if (w.srv.get(2u64) > most) { w.srv.wrong(33u64) }
+    if (w.stat.get(2u64) != 0u64) { w.srv.wrong(34u64) }
+    val bad = w.srv.get(0u64)
+    if (bad != 0u64) {
+      bads = bads + 1u64
+      if (first == 0u64) { first = bad }
+    }
+    if (worlds == 1u64 || (bad != 0u64 && bads < 4u64)) {
+      out.println("bad $bad served ${w.stat.get(0u64)} in $ms ms, looks ${w.stat.get(7u64)}, late ${w.stat.get(2u64)} closed ${w.stat.get(3u64)} other ${w.stat.get(4u64)}, peak ${w.srv.get(2u64)} of $most, logins ${w.srv.get(3u64)}, longest wait ${w.stat.get(1u64) / 1000u64} us, each task ${w.stat.least(all)} to ${w.stat.top(all)}, served after a later turn ${w.stat.get(6u64)}, by ${w.stat.get(5u64)} turns at the most, shut ${how.load()}, longest hold by a timer ${w.nap.load() / 1000u64} us")
+    }
+  }
+  out.println(if (bads == 0u64) { "ok    $worlds worlds" } else { "WRONG $bads of $worlds worlds, the first $first" })
+  if (bads == 0u64) { 0u8 } else { 1u8 }
+}

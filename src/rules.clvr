@@ -79,18 +79,23 @@ internal fun wordAt(s: &Bytes, i: U64, w: &Bytes): U64 {
   if (!(c >= 65u8 && c <= 90u8) && c != 95u8 && !(c >= 48u8 && c <= 57u8)) { i + w.len } else { NO_WORD }
 }
 
+// COMMIT PREPARED and ROLLBACK PREPARED finish another session's prepared transaction: no transaction of ours ends, and an effect is kept
+// (COMMIT PREPARED taken for a COMMIT would give the same answer everywhere, since it cannot run inside a transaction; the word is kept apart so that commitWord() means: ends OUR transaction).
+// Any connection can run them.
+internal fun finishesPrepared(s: &Bytes): Bool {
+  val i = statementAt(s)
+  val c = wordAt(s, i, b"COMMIT")
+  val af = if (c != NO_WORD) { c } else { wordAt(s, i, b"ROLLBACK") }
+  af != NO_WORD && wordAt(s, skipFrom(s, af), b"PREPARED") != NO_WORD
+}
+
 // Does the statement end the transaction it runs in, when it works? COMMIT, END, ABORT, ROLLBACK
 // (not ROLLBACK TO, which goes back to a savepoint and goes on, however it is spelled: ROLLBACK [WORK |
 // TRANSACTION] TO [SAVEPOINT] name) and PREPARE TRANSACTION. With AND CHAIN a new transaction
 // follows at once: the text says that it was ended, the state of the server does not.
 internal fun endsTx(s: &Bytes): Bool {
   val i = statementAt(s)
-  // COMMIT PREPARED and ROLLBACK PREPARED finish another session's prepared transaction: no transaction of ours ends, and an effect is kept
-  // (COMMIT PREPARED taken for a COMMIT would give the same answer everywhere, since it cannot run inside a transaction; the word is kept apart so that commitWord() means: ends OUR transaction)
-  val c1 = wordAt(s, i, b"COMMIT")
-  val r1 = wordAt(s, i, b"ROLLBACK")
-  val af = if (c1 != NO_WORD) { c1 } else { r1 }
-  if (af != NO_WORD && wordAt(s, skipFrom(s, af), b"PREPARED") != NO_WORD) { return false }
+  if (finishesPrepared(s)) { return false }
   if (firstWord(s, b"COMMIT") || firstWord(s, b"END") || firstWord(s, b"ABORT")) { return true }
   if (firstWord(s, b"PREPARE")) {
     return wordAt(s, skipFrom(s, wordAt(s, i, b"PREPARE")), b"TRANSACTION") != NO_WORD
@@ -115,6 +120,15 @@ internal fun txControl(s: &Bytes): Bool =
   firstWord(s, b"RELEASE") ||
   firstWord(s, b"ROLLBACK") || firstWord(s, b"COMMIT") || firstWord(s, b"END") ||
   firstWord(s, b"ABORT") || firstWord(s, b"PREPARE")
+
+// What a single call on a pool refuses: each call may have another connection, so a BEGIN there, or a
+// COMMIT, would be of a transaction that the statements around it are not in. The first word decides;
+// COMMIT PREPARED and ROLLBACK PREPARED are statements of their own.
+internal fun poolRefuses(s: &Bytes): Bool =
+  !finishesPrepared(s) &&
+  (endsTx(s) || firstWord(s, b"BEGIN") || firstWord(s, b"START") || firstWord(s, b"COMMIT") ||
+      firstWord(s, b"END") || firstWord(s, b"ROLLBACK") || firstWord(s, b"ABORT") ||
+      firstWord(s, b"SAVEPOINT") || firstWord(s, b"RELEASE"))
 
 // Has the Execute of a flight left? For a COMMIT any byte that left counts: the end of the stream may
 // have come before or after the server's own decision, and a commit that may have been taken is
@@ -150,6 +164,14 @@ internal fun stmtClass(s: &Bytes): U64 =
 // A block has ended when its end was seen in either way: the tag of an ending statement (tagEnds), or a ReadyForQuery that says outside while a block was open (not now); an ErrorResponse is no evidence (COMMIT foo leaves the block open). Counted
 // once by the callers: after the first sight `was` is false. The single flight and the series use this one function.
 internal fun blockEnded(was: Bool, now: Bool, tagEnds: Bool): Bool = was && (!now || tagEnds)
+
+// The end of a block (transaction, pool.use, pool.transaction, pgWith): can anything that it did have been kept? The burden is on
+// the other side: yes, unless it is proven that nothing was. mine: what stands in `db` is a copy of the connection that the block was
+// given (sameConn). current: that copy was the last one used, and it was not given back. kept: this connection counted something that was
+// kept or may have been, a COMMIT of ours that left without an answer too (Core.kept). open: a transaction is still open, or something was sent whose outcome was not read. The one place
+// that decides mayHaveRun for a block; it is only ever raised by it.
+internal fun blockKept(mine: Bool, current: Bool, kept: Bool, open: Bool): Bool =
+  !(mine && current && !kept && !open)
 
 // Did a turn of a loop make progress? The deltas of one turn: bytes parsed, received, sent, and waits on the clock. A turn with none of them is no progress; NO_PROGRESS_MAX of them in a row end the call.
 internal fun madeProgress(parsed: U64, received: U64, sent: U64, waited: U64): Bool =

@@ -1,0 +1,157 @@
+package pgclient
+
+// The pool behind PgBouncer in transaction mode with two server connections (tests/pool.sh bouncer). One
+// user runs a text in a transaction with SET LOCAL, the next one outside. With the statement cache off all
+// answers are right, with each reset. With the cache on and a PgBouncer that keeps statements by their text
+// (max_prepared_statements) they are not, and the pool cannot help it: the README says so, and this
+// program says when that is no longer true. PORT KEEPS (1: PgBouncer keeps statements)
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool bouncer: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool bouncer: $what: WRONG ($why)")
+  }
+}
+
+const SQL: Bytes = b"SELECT count(*)::int8::text FROM ev WHERE at <= $1"
+const SQ0: Bytes = b"SELECT extract(month from '01/02/2026'::date)::text"
+
+fun ask(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64): String {
+  val ok = if (k == 0u64) { db.one(
+    net,
+    clock,
+    SQL,
+    params().text("2026-01-02 10:00:00")
+  ) } else { db.one(net, clock, SQ0, params()) }
+  if (!ok) {
+    val e = db.err()
+    return "failed ${e.sqlstate} ${e.message}"
+  }
+  db.text(0u64)
+}
+fun three(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64): String {
+  val a = ask(db, net, clock, k)
+  val b = ask(db, net, clock, k)
+  val c = ask(db, net, clock, k)
+  "$a $b $c"
+}
+// one transaction of the first user
+fun his(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64) {
+  db.begin()
+  db.exec(
+    net,
+    clock,
+    if (k == 0u64) { b"SET LOCAL search_path = mine" } else { b"SET LOCAL DateStyle = 'ISO, DMY'" },
+    params()
+  )
+  three(db, net, clock, k)
+  db.commit(net, clock)
+}
+
+// transaction() and one() on the pool, as README advises them there: SET LOCAL ends with the transaction
+fun onPool(t: &mut T, out: &mut Out, net: &mut Net, clock: &mut Clock, p: &PgPool, w: &String) {
+  var wrong = 0u64
+  var a: Pg = p.one(net, clock, SQL, params().text("2026-01-02 10:00:00"))
+  val due = a.text(0u64)
+  for (i in 0u64 until 50u64) {
+    val e = p.transaction(net, clock) { db, n, c ->
+        db.exec(n, c, b"SET LOCAL search_path = mine", params()) &&
+        db.exec(n, c, SQL, params().text("2026-01-02 10:00:00"))
+    }
+    var b: Pg = p.one(net, clock, SQL, params().text("2026-01-02 10:00:00"))
+    if (e.failed() || !b.ok() || b.text(0u64) != due) { wrong = wrong + 1u64 }
+  }
+  t.want(
+    out,
+    "cache off, $w, 50 transactions and single calls of the pool",
+    wrong == 0u64 && a.ok(),
+    "$wrong wrong, due $due"
+  )
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num64(args.bytes(0u64))).database(b"shop").plaintext().trust()
+  val keeps = num64(args.bytes(1u64)) == 1u64
+  var t = T(0u64, 0u64)
+  for (cache in 0u64 until 2u64) {
+    var crossed = 0u64
+    for (m in 0u64 until 2u64) {
+      val w = if (m == 0u64) { "Always" } else { "Never" }
+      if (cache == 0u64) {
+        val r = if (m == 0u64) { PgReset.Always } else { PgReset.Never }
+        val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64).reset(r), b"")
+        onPool(t, out, net, clock, p, w)
+        p.shut(net, clock, 1000u64)
+      }
+      for (k in 0u64 until 2u64) {
+        for (far in 0u64 until 2u64) {
+          val r = if (m == 0u64) { PgReset.Always } else { PgReset.Never }
+          val p: PgPool = pgPool(
+            net,
+            rng,
+            poolOptions(o.share().statementCache(16u64 * cache)).max(1u64).reset(r),
+            b""
+          )
+          var x: Pg = pgConnect(net, rng, clock, o.share(), b"")
+          x.exec(net, clock, b"DISCARD ALL", params())
+          val one = ask(x, net, clock, k)
+          val due = "$one $one $one"
+          var a: Pg = p.take(net, clock)
+          his(a, net, clock, k)
+          // far: a third client holds the server connection that he used, so the reset meets another one
+          if (far == 1u64) {
+            x.begin()
+            x.exec(net, clock, b"SELECT 1", params())
+          }
+          val e = p.give(net, clock, a)
+          var b: Pg = p.take(net, clock)
+          b.exec(net, clock, b"SELECT 1", params())
+          if (far == 1u64) { x.commit(net, clock) }
+          val got = three(b, net, clock, k)
+          p.give(net, clock, b)
+          val why = "due [$due] got [$got] ${e.describe()}"
+          val where =
+            if (far == 1u64) { "the reset elsewhere" } else { "the same server connection" }
+          val name = "$w, statement $k, $where"
+          if (cache == 0u64) {
+            t.want(out, "cache off, $name", got == due && !e.failed(), why)
+          } else if (got != due) {
+            crossed = crossed + 1u64
+            out.println("  cache on, $name: $why")
+          }
+          p.shut(net, clock, 1000u64)
+          x.close(net)
+        }
+      }
+    }
+    if (cache == 1u64) {
+      t.want(
+        out,
+        "cache on: the hazard of the README is there",
+        crossed > 0u64,
+        "no wrong answer: change the README"
+      )
+      if (keeps) { t.want(
+        out,
+        "cache on: PgBouncer keeps statements, and Always does not help",
+        crossed > 4u64,
+        "$crossed of 8 wrong"
+      ) }
+    }
+  }
+  out.println("pool bouncer: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

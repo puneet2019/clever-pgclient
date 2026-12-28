@@ -154,8 +154,8 @@ and `ks`, a `Secret` array, and wipes all of them on every way out (`sasl_scram_
 holds no secret, so the compiler erases the stack below `login` when it returns; `tests/scrub` shows it (Linux, in the default and the release build, which has several modules): after a login
 it reads the process through /proc and finds none of the four keys of the exchange and no form of the password in the dead stack, and none of the keys in the other writable memory, and with
 `--release --no-zeroize-secrets` it finds the keys, so that the scan is known to see (it cannot see registers, the 256 bytes at the stack pointer, or the caller's own password buffer). The password and
-the keys appear in no other file (tests/run.sh greps for `Secret<` and `declassify` outside login);
-the only declassify sites are in clever-sasl and clever-kdf (`tests/declassify.expect`).
+the keys appear in no other file but the pool's vault (src/vault.clvr; tests/run.sh greps for `Secret<` and `declassify` elsewhere);
+the declassify sites are in clever-sasl and clever-kdf, and one in vault.clvr for the random numbers of a pool (`tests/declassify.expect`; see "The pool").
 
 - `client_encoding=UTF8` and `DateStyle=ISO` go in the startup message, before the program's own
   settings; a server that does not report `client_encoding` UTF8 before ReadyForQuery, or reports
@@ -220,13 +220,26 @@ src/tx.clvr has the work on `Core`; src/api.clvr has `begin`, `commit`, `rollbac
   unseen failure is there already (the first stays); then `txRollback`. A transaction that the block ended itself with AND CHAIN is
   open again at the end and is rolled back.
 - **Counting the end of a block.** `ended` also counts a statement whose answer was `Aborted` (COMMIT AND CHAIN of a failed transaction, tag
-  ROLLBACK, status T). When `ended` changed, `txFinish` always fails (`State` unless a failure is unseen) and `mayHave` sets
-  `mayHaveRun` on it, also when the connection is closed; a COMMIT that failed with the transaction still open is followed by
-  `txRollback`; a closed connection or another connection in the block's place is `State`. The socket a copy took over is kept
+  ROLLBACK, status T). When `ended` changed, `txFinish` always fails (`State` unless a failure is unseen); a COMMIT that failed with the transaction still open is followed by
+  `txRollback`; a closed connection is `State`.
+  **`mayHaveRun` after a block** is true unless it is proven that nothing of it was kept: `blockKept` (rules.clvr, a law for each way out) is
+  the one place that decides it, for `transaction`, `pool.use`, `pool.transaction` and `pgWith`. Proven is: the block's own connection stands there, the copy
+  there was the last one used and was not given back, `kept` has not moved, and no transaction is open. So a 40001 in the block or at the COMMIT, also with the
+  block's own `rollback()` behind it, stays retryable. The rule only raises the flag: a failure that says it by itself keeps it.
+  `use` and `pgWith` note `kept` before the block and compare it before the connection is given back or closed, for the reset is a statement too. A flight, result or series left unread (`unread`) may have stored something and counts: `close()` says so itself, but not when another failure is unseen already, such as the `Busy` of a call made while the result was open; a transaction left open does not: no COMMIT
+  was sent, the socket is closed without a ROLLBACK, and the server undoes it. So nothing hangs on an answer there.
+  One block can lie in another: what the inner one found stays on the connection for the outer one, though the failure was looked at in between. `stale` says for good that this copy is not the last one used (the
+  ghost is cleared where it is closed), and `txFinish` counts in `kept` when it raises the flag.
+  **Another connection in the block's place** (`txOther`) is `State` with `mayHaveRun`, whatever is unseen on it: its counters and its
+  failure say nothing of the one the block was given, which may have committed. Whether it is another one is asked of `who`, an atomic that only the copies
+  of one connection share (`sameConn`: count through the one that was kept, read through the one that stands there), never of a number: a handle's
+  number is given out again, and a connection that went back to its pool comes out with the same handle. The pool asks the same (`poolEnd`).
+  The one that the block was given is closed then, once (`poolCut`), by `transaction()` and by `pgWith`: nobody is left who would lead it out of its transaction.
+  The socket a copy took over is kept
   as `ghost` when `current()` gives it up, and `transaction()` closes it, unless the counter says `ENDED`: then a copy has closed it.
   A socket is closed in two places, `settle` and here, both write `ENDED`, and here it is asked first. That matters because the number
   of a closed handle can be the next connection's at once (with `--via-c` it is): a second close, or a statement of a copy that still
-  took itself for the current one, would hit that connection (`closeonce`: 9 and 15 of 33 cases without the one or the other). The tag COMMIT seen
+  took itself for the current one, would hit that connection (`closeonce`: 12 and 15 of 33 cases without the one or the other). The tag COMMIT seen
   (`committed`) makes every later failure of the flight `mayHaveRun`. `int8()` reads the oid (unsigned, in the slow path).
 - **`kept`.** `kept` counts the flights that may have kept something: a statement outside a transaction that ran or whose
   error says it may have (`MSG_READY`), a COMMIT that was taken, and a lost connection with the flight open (`noteLost`: a statement outside
@@ -427,7 +440,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 ## What the library does not have
 
 No dates, times or
-arrays as values, no TLS or channel binding, no asynchronous API and no pool, no COPY (pgwire has none
+arrays as values, no TLS or channel binding, no COPY (pgwire has none
 either). `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
 (Net has none): the default time limit of 30 s is what notices a peer that vanished.
@@ -672,7 +685,7 @@ The map is in the `Row` (oids ascending, a class: 1 text, 2 enum, 3 domain, 4 ar
 was made with. `text()` of an oid from 16384 on: learned and text-like (through the domains) is read, with a refusal for a zero byte and for the single byte 01 of an enum; unknown without a call says "call learnTypes()", unknown after one
 says that learnTypes() did not find it and a call again does, and a known non-text type is the old refusal with `::text`. The list kinds: a list for a place is refused when the type is learned and is no array (a domain over an array is an array).
 The check of the described type asks the connection (`Core.checkOk`) and the texts of the failures ask what a type is over (`Core.typeBase`); a type that is not learned behaves as before. `tests/typeslearn` has the server as the oracle for all
-of it, the scripted server for the zero byte and the byte 01, and a static check that nothing in `src` calls the function (never run in secret) and the catalogue is read in one place.
+of it, the scripted server for the zero byte and the byte 01, and a static check that only `learnTypes()` and a pool that is told to run the query, and that the catalogue is read in one place.
 
 ## time and interval (timeofday.clvr, interval.clvr)
 
@@ -716,7 +729,7 @@ What the language gives (CleverLang 0.4.3): a `suspend fun` can call a plain fun
 lambda parameter, a lambda that suspends, a generic suspended function). So a call that waits must exist twice, once for a thread and once for a task, and the second must not drift from the first. **The second is derived from the first by a tool, `tools/twins.pl`** (Perl: the container has it and
 the suite that derives again runs in the gate), and every wait of the client is written by hand once.
 
-**By hand (about 280 lines, each in the file of its original):** `waitForAsync`, `pumpOpenAsync` with `dialAsync`, `cancelsQuietAsync`, `cancelOnAsync`, `pollerWaitAsync` (the one wait on a poller) and `learnTypesAsync` (the original reads its rows with `each`, which takes a lambda). They are the places where the client
+**By hand (about 280 lines, each in the file of its original):** `waitForAsync`, `pumpOpenAsync` with `dialAsync`, `cancelsQuietAsync`, `cancelOnAsync`, `poolWaitAsync`, `pollerWaitAsync` (the one wait on a poller) and `takeAsync` of the pool (it says of itself that it holds no thread). They are the places where the client
 asks the runtime to wait: `clvWaitReadUntil(handle, deadline, look)` on the socket for "readable", on the connection's own poller (which the reactor accepts as a handle) for "writable" and "readable or writable", `clvWaitTimer` for the millisecond between two looks of `cancelsQuietAsync`.
 Every wait passes `pollAt(now, dl)` as its third argument: at most 5 ms from now, never past the deadline. The runtime of the C route cannot join a wait for a socket with a wait for a time and sleeps until that moment, so without the bound a call there takes its whole limit
 (measured: 30 s for each of five lookups, with right answers); the default runtime ignores the argument. `tests/susp` is built both ways. The look-up of a host name is not suspended: `connectStart` blocks the thread for it (README says so, and nothing works around it). `connectStart` also starts only the first address of a name; when it fails at once and time is left, `dialAsync` asks `connectTimeout` once with what is left, which tries every address and holds the thread for that time at the most (a first address that never answers has used up the limit by then: the blocking call gives each address its share). The loop of `dialAsync` is bounded as the others are (`NO_PROGRESS_MAX`).
@@ -736,3 +749,59 @@ that forgets after a refused call) are each red in the suite named, and green bl
 **What is not suspended, and why.** `each`, `transaction` and `pgWith` take a lambda. `batch`, `pipeline`, `script`, `nextResult`, `endResult` and `finish` are not derived in this version (463 of the 1,878 lines of the first prototype, and the most intricate tests). `close`, the getters and `begin` do not wait.
 
 **Cost for programs that never suspend:** none. A program that calls only blocking functions links no twin (the twins are not called and are not exported), so its size is that of before, and `tests/run.sh --suite bench` gives the same medians (section "Speed", measured before and after).
+
+## The pool
+
+Three files, each with one matter. `bookrules.clvr` decides (functions of numbers, 39 laws in `booklaws.clvr`), `book.clvr` keeps the state (a machine without I/O under one lock), `pool.clvr` does what the book says: it logs in, looks at a connection
+before it is lent, waits at a bell and closes. `rest.clvr` says how a connection rests and wakes, `vault.clvr` keeps the password.
+
+**The book.** A slot for each connection (empty, being opened, idle, out), a seat for each task that waits, a line in the order in which the tasks asked. Every call is one step under the lock, some tens of nanoseconds, and names one bell at the
+most that has to be rung. What a caller could do in the wrong order is refused or cannot be written:
+
+| What must be so | How |
+|---|---|
+| a connection lies in its slot before the book hears that it rests; it is closed before the book hears that its slot is empty | `give` and `retry` take a `Rests`, which only `slotLay` and `poolClosed` make |
+| a bell is rung before `rang()`, and before the next step | `rang` takes the `Rung` of the one function that rings; a step that finds an unrung bell in the caller's words does nothing and answers `B_UNRUNG` or `G_UNRUNG` |
+| who comes back to the line keeps his place | his turn stands with the slot; there is no parameter for it |
+| nobody looks, or puts a bell, in a seat that is another's by now | a seat answers only to the turn that sits in it (`B_GONE`) |
+| the bell is off before the look | one function waits (`poolLine`) and its twin is derived |
+| who gives back learns nothing of the next lease | the answer of `give` holds no slot and no ticket |
+
+A lease is a slot and a ticket; a ticket is never used twice, so an old lease names nothing. A login counts as open from the moment it is allowed, so there are never more sessions than `max`. The longest time out and the number of logins under way are in the
+figures, so a login whose end nobody told would be seen. Who waits in vain (nothing is open, and the pause after a failed login outlasts his time) is told so and does not wait; of those in line only the first is called for it.
+
+**A bell** is a poller (one of the system's handles) that watches a socket which is always writable: to ring is to turn the interest on, to silence is to turn it off. So a ring cannot be lost between the look and the sleep, and any task can ring for any other.
+Without a handle for it the seat looks every 5 ms.
+
+**How a connection rests.** A `Pg` has counters that its copies share and cannot lie in a lock, so it is taken apart: 48 words, three buffers that are moved, and the learned types, the numbers of the statement cache and, with `PgReset.Never`, its statements packed into bytes. It wakes as a new `Pg` in which
+everything else has the value of a new connection. So a thing of the last user reaches the next one only if `rest.clvr` carries it, or if the server kept it. `tools/rest.list` names every field of the eight types of a connection with one word: 41 rest, 147 are new,
+11 forbid resting, 3 are shared with the copies and handles of the last user; `tests/restlist.sh` is red when somebody adds a field and does not decide.
+
+**The reset** is `DISCARD ALL`, and with it the client's table of statements is empty; only the counter of the names goes on. A list that keeps our prepared statements (`DISCARD ALL` without `DEALLOCATE ALL` and `DISCARD PLANS`) was tried and was wrong: PostgreSQL plans a statement again when `search_path` changes, but the types of open parameters stay as they were
+first inferred, and constants, operators and `standard_conforming_strings` stay as they were first read (`DateStyle`, `TimeZone`, `IntervalStyle`), so the next user got wrong answers, and stored wrong values, without an error. `DISCARD PLANS` in the list repairs most of that and not all. It can go wrong too when the next user, not the last one, changes a setting before his first run. It goes out with `give` and is read by the next `take`, by pgwire like every other answer. `RR_WELL` is only an answer without an error, whole, outside a transaction and without a `client_encoding` other than UTF8. Anything else closes the connection. It has one second from
+the moment before it was sent; what lies in the socket by then is read however late the next user comes (a connection that rested for an hour has its answer there), 16 times at the most. When the caller's own time ends before that, nothing is wrong with the connection: it lies down again with the bytes read so far, and he gets a `Fail.Timeout`.
+
+**With `PgReset.Never`** nothing is sent, so the server keeps our named statements and the connection must know them: the entries, their pins, the Closes that are owed and the counter of the names rest with it. Without them each user would leave statements behind at the server, or a name would come twice (42P05).
+
+**Learned types** belong to the pool or to nobody. With `learnTypes()` among the options `poolOpen` learns them on the new connection, with what is left of the time of the `take` and without a grace time; then the connection rests and wakes once, so that the first user finds nothing of that call. Without the option `give` forgets them. A connection that has lost them in such a pool (a user's own `learnTypes()` failed) is closed at `give`. Other pools (pgx, asyncpg, sqlx) have a function of the program that runs at each login; here it is an option.
+
+**A cancel of the last user.** A request of a `PgCancel` that is under way when the connection changes hands would strike the next user's statement. So `mayRest` first ends the session for the handles (`live` 0) and then compares the requests that began with those that ended; if they
+differ, or one was given up, the connection is closed. A request that begins later sees `live` 0 and sends nothing. The new user has atomics of his own, so no handle of the last one names his calls. This costs a login when a cancel is still under way at `give`.
+
+**The password** rests in a lock as plain bytes. No type of the pool has a `Secret` field: the compiler counts each function that is given such a type as a secret one and erases its frame, the user's own functions too, and a suspended checkout then costs several times as much
+(`tests/pool.sh ratio`: at most 1.3 times the plain one). What leaves the lock is a `Secret` again. `shut` wipes it; `tests/pool.sh memory` reads the memory of a program: one copy while the pool is open, none after `shut`, no key of the exchange at any time.
+
+**Random numbers.** An `Rng` cannot lie in a value that tasks share. The nonces of the logins, the prefixes of the statement names and the dice of the pauses are HMAC-SHA-256 of a counter under a key of 32 bytes from the program's `Rng`; the counter moves under a lock. The number is
+made to be sent, so `numberOf` declassifies it: the only site outside clever-sasl and clever-kdf.
+
+| Suite | What it holds the pool to |
+|---|---|
+| `book` | laws, single cases, the simulation, a model in another language that sees only answers and rings, real threads; a plant for each rule |
+| `pool` | against PostgreSQL 17 and a scripted server, blocking and suspended: 34 things that one user can leave behind, each with the cache off and on; 30 texts whose reading depends on the session that parsed them, each used five times by the next user; the pool behind PgBouncer in transaction mode, also with 24 tasks over 8 connections and 3 to the server, and two controls that must go wrong (`SET` in place of `SET LOCAL`, the cache on); ten connections with and without `learnTypes()`; 200 users with `Never`; 24 tasks that misbehave while the server crashes; single calls and blocks, with every way out of a block; another connection in the place of the block's own (`swap`: 899 blocks of 23 ways, by default and through C) and random blocks of `pool.transaction`, `pool.use`, `db.transaction` and `pgWith` (`fuzz`), half of which break no rule; 19 blocks of `use` and of `pgWith` whose answer must be about the whole block; the same through C; each answer to a reset, and none; a cancel in both gaps; the line without handles; 1,000 takes with failures of ten kinds and the same handles and sessions before and after; the memory; the ratio; a plant for each rule (`tests/pool/plants.txt`) |
+| `restlist` | the list of fields |
+
+**Calls without take and give** (`poolcalls.clvr`). `one`, `maybe`, `exec`: take, the statement, then the answer leaves the connection (`Core.answer`: the row with the buffer that it lies in, the failure, the count, the notices), and the connection, with a new buffer and the unread bytes, is given back. `use` and `transaction` note the lease before the block runs (`Loan`: slot, ticket, the two handles and the atomics that the copies share), so the connection comes back when the block closed it, gave it back, used a copy or put another connection in its place.
+
+**A socket is closed once.** Built with `--via-c` the number of a closed socket is the next connection's a moment later (20 of 20 times in a probe; by the default route a closed handle stays invalid). So whoever closes the socket of a session writes `ENDED` into the counter that all copies share (`settle`, the end of `transaction()`, `poolCut`), and no copy uses or closes a number after that. `tests/pool.sh viac` has a connection of somebody else opened at that moment.
+
+Not there yet: a time to live, and a look at a connection that rested for long.

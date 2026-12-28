@@ -1,0 +1,231 @@
+package pgclient
+
+// The answer to the reset, from a scripted server (tests/pool/srv.pl; the scenes are named there). give()
+// sends the reset and does not wait; the next take() reads the answer. Everything but success closes the
+// connection, and the same take() goes on with a new one. No bound here is short: the wrong behaviour
+// waits for the 20 s of the pool, the right one ends within 10 s.
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+    out.println("pool reset: $what: ok")
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("pool reset: $what: WRONG ($why)")
+  }
+}
+
+const SEC: U64 = 1000000000u64
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun scene(net: &mut Net, rng: &mut Rng, port: U64, name: &Bytes, wait: U64): PgPool =
+  pgPool(
+    net,
+    rng,
+    poolOptions(pgOptions(
+      b"127.0.0.1",
+      b"u"
+    ).port(port).database(name.toBuf()).plaintext().trust()).max(1u64).wait(wait),
+    b""
+  )
+
+// one user, his give, and the next user: the same connection, or a new one, and nothing of the first
+fun one1(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64,
+  name: &Bytes, same: Bool) {
+  val what = textOf(name)
+  val p: PgPool = scene(net, rng, port, name, 20000u64)
+  var a: Pg = p.take(net, clock)
+  val p1 = pgProcess(a)
+  val ok = a.exec(net, clock, b"SET x", params())
+  val g0 = clock.now()
+  val e = p.give(net, clock, a)
+  val g1 = clock.now()
+  t.want(
+    out,
+    "$what: give says nothing and does not wait",
+    ok && !e.failed() && g1 - g0 < 10u64 * SEC,
+    e.describe()
+  )
+  var b: Pg = p.take(net, clock)
+  val g2 = clock.now()
+  val p2 = pgProcess(b)
+  val eb = b.err()
+  val which = if (same) { "the same" } else { "a new" }
+  t.want(out, "$what: the next one has $which connection",
+    !eb.failed() && p1 != 0u64 && p2 != 0u64 && (p1 == p2) == same, "$p1 $p2 ${eb.describe()}")
+  t.want(out, "$what: within 10 s", g2 - g1 < 10u64 * SEC, "${(g2 - g1) / 1000000u64} ms")
+  var left = 0u64
+  insideOf(b) { c -> left = c.notes.n + c.nots.items.len }
+  val works = b.exec(net, clock, b"SET y", params())
+  t.want(
+    out,
+    "$what: it works, without a notice or a notification of before",
+    works && left == 0u64,
+    "$left"
+  )
+  p.give(net, clock, b)
+  // the second reset is answered well
+  var c: Pg = p.take(net, clock)
+  t.want(out, "$what: and it rests again", pgProcess(c) == p2, "")
+  p.give(net, clock, c)
+  p.shut(net, clock, 1000u64)
+}
+
+// The answer does not come before the time of the take is over: a Timeout, and the connection lies there
+// for the next one, who reads the rest. The server holds the answer until somebody logs in to "go". The
+// answer has 1 s, so a machine that stands still can spoil a round; one good round of eight is enough,
+// but nothing wrong may be seen in any
+fun later(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  name: &Bytes
+) {
+  val what = textOf(name)
+  var good = false
+  var wrong = false
+  for (i in 0u64 until 8u64) {
+    val p: PgPool = scene(net, rng, port, name, 200u64)
+    var a: Pg = p.take(net, clock)
+    val p1 = pgProcess(a)
+    a.exec(net, clock, b"SET x", params())
+    p.give(net, clock, a)
+    var b: Pg = p.take(net, clock)
+    val e = b.err()
+    val late = e.kind == Fail.Timeout
+    // or the second was over, and it has a new one
+    if (!late && (e.failed() || pgProcess(b) == p1)) { wrong = true }
+    p.give(net, clock, b)
+    var go: Pg = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(b"127.0.0.1", b"u").port(port).database(b"go").plaintext().trust(),
+      b""
+    )
+    go.close(net)
+    var c: Pg = p.take(net, clock)
+    if (late && c.ok() && pgProcess(c) == p1) { good = true }
+    p.give(net, clock, c)
+    p.shut(net, clock, 1000u64)
+    if (good) { break }
+  }
+  t.want(
+    out,
+    "$what: his time ends with a Timeout, the next one has the connection",
+    good && !wrong,
+    "$good $wrong"
+  )
+}
+
+// a server that does not answer the login: the time of the take holds, not the 60 s of pgConnect
+fun deaf(t: &mut T, out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64) {
+  val p: PgPool = pgPool(
+    net,
+    rng,
+    poolOptions(pgOptions(
+      b"127.0.0.1",
+      b"u"
+    ).port(port).database(b"deaf").plaintext().trust().connectTimeout(30000u64)).max(1u64).wait(300u64),
+    b""
+  )
+  val t0 = clock.now()
+  var a: Pg = p.take(net, clock)
+  val t1 = clock.now()
+  val e = a.err()
+  t.want(out, "a login that is not answered: a Timeout", e.kind == Fail.Timeout, e.describe())
+  t.want(
+    out,
+    "a login that is not answered: within 10 s",
+    t1 - t0 < 10u64 * SEC,
+    "${(t1 - t0) / 1000000u64} ms"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+// An answer leaves with the buffer it lies in. What the server sent right behind it stays with the
+// connection: if it were lost, or read as something else, the connection would be of no use any more
+fun behind(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  what: Bytes
+) {
+  val nm = textOf(what)
+  val p: PgPool = scene(net, rng, port, what, 20000u64)
+  var a: Pg = p.take(net, clock)
+  val p1 = pgProcess(a)
+  p.give(net, clock, a)
+  var x: Pg = p.one(net, clock, b"SELECT 41::int8", params())
+  var y: Pg = p.one(net, clock, b"SELECT 41::int8", params())
+  val v = x.int8(0u64)
+  val v2 = y.int8(0u64)
+  val ok = x.ok() && y.ok()
+  t.want(out, "$nm: the answers of single calls", v == 41i64 && v2 == 41i64 && ok, "$v $v2 $ok")
+  var b: Pg = p.take(net, clock)
+  val p2 = pgProcess(b)
+  t.want(
+    out,
+    "$nm: what came behind them does not harm the connection",
+    p1 != 0u64 && p1 == p2,
+    "$p1 $p2"
+  )
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num64(args.bytes(0u64))
+  var t = T(0u64, 0u64)
+  one1(t, out, net, rng, clock, port, b"well", true)
+  one1(t, out, net, rng, clock, port, b"status", true)
+  one1(t, out, net, rng, clock, port, b"late", true)
+  one1(t, out, net, rng, clock, port, b"error", false)
+  one1(t, out, net, rng, clock, port, b"never", false)
+  one1(t, out, net, rng, clock, port, b"flood", false)
+  one1(t, out, net, rng, clock, port, b"block", false)
+  one1(t, out, net, rng, clock, port, b"cut", false)
+  one1(t, out, net, rng, clock, port, b"latin", false)
+  one1(t, out, net, rng, clock, port, b"latelatin", false)
+  one1(t, out, net, rng, clock, port, b"junk", false)
+  one1(t, out, net, rng, clock, port, b"fatal", false)
+  one1(t, out, net, rng, clock, port, b"after", false)
+  later(t, out, net, rng, clock, port, b"always-held")
+  later(t, out, net, rng, clock, port, b"always-half")
+  deaf(t, out, net, rng, clock, port)
+  behind(t, out, net, rng, clock, port, b"row")
+  behind(t, out, net, rng, clock, port, b"part")
+  // a statement that was sent, and the connection is cut: it may have run, COMMIT PREPARED as any other
+  for (k in 0u64 until 2u64) {
+    val p: PgPool = scene(net, rng, port, b"gone", 20000u64)
+    var a: Pg = p.exec(
+      net,
+      clock,
+      if (k == 0u64) { b"COMMIT PREPARED 'x'" } else { b"INSERT INTO t VALUES (1)" },
+      params()
+    )
+    val e = a.err()
+    t.want(
+      out,
+      "gone: statement $k may have run",
+      e.kind == Fail.Closed && e.mayHaveRun && !e.isRetryable(),
+      "${e.describe()} ${e.mayHaveRun}"
+    )
+    p.shut(net, clock, 1000u64)
+  }
+  out.println("pool reset: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

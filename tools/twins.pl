@@ -18,10 +18,11 @@
 #   - a root or a hand-written twin that is missing from the files; a function defined twice;
 #   - a function, other than a root or a hand-written suspended one, that holds a blocking primitive (`.wait(`, `.connect(`, `.connectTimeout(`, `.connectStart(`, a sleep): a helper that waits would be called by a twin;
 #   - a call by the name of a waiting function on a receiver that the table types, when the type has no such function; a waiting call in the text of a string (`${..}`);
-#   - a number of `fun` words that differs from the number of definitions found (an indented definition);
+#   - a number of `fun` words that differs from the number of definitions found (an indented definition; the members of a locked class are left out);
+#   - a locked class that names a capability or a wait of the runtime (its members have no twins);
 #   - a public function that waits and is neither an entry nor in NOTWIN;
 #   - an original whose twin is by hand and that is not what it was when the twin was last looked at (tools/twins.digest; tools/twins.pl --accept FILES after looking).
-# The roots and learnTypes have their twins by hand (BYHAND), in the same files, above the marker. No comment is carried to a twin: a comment that stood above the original does not stand above the twin.
+# The roots and take have their twins by hand (BYHAND), in the same files, above the marker. No comment is carried to a twin: a comment that stood above the original does not stand above the twin.
 use strict;
 use warnings;
 use Digest::SHA;
@@ -29,16 +30,19 @@ use Digest::SHA;
 my $MARK = "// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====";
 
 # the functions that wait by themselves: their twins are written by hand
-my %ROOTS = map { $_ => 1 } ('Core.waitFor', 'Core.pumpOpen', 'cancelOn', 'Core.cancelsQuiet');
-# twins by hand because the original calls a template (a function that takes a lambda)
-my %BYHAND = map { $_ => 1 } ('Pg.learnTypes');
+my %ROOTS = map { $_ => 1 } ('Core.waitFor', 'Core.pumpOpen', 'cancelOn', 'Core.cancelsQuiet', 'poolWait');
+# twins by hand: take, because the two say of themselves whether they hold a thread
+my %BYHAND = map { $_ => 1 } ('PgPool.take');
 # waiting functions that have no twin in this version (calls of a series, closures): a twin may not reach them
-my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each', 'Pg.transaction', 'Pg.nextResult', 'Pg.endResult', 'Pg.finish', 'pgWith');
+my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each', 'Pg.transaction', 'Pg.nextResult', 'Pg.endResult', 'Pg.finish', 'pgWith', 'PgPool.use', 'PgPool.transaction');
 # the interface the twins are made for: a twin is made of what these reach, nothing else
 my @ENTRIES = ('pgConnect', 'Pg.query', 'Pg.next', 'Pg.skip', 'Pg.one', 'Pg.maybe', 'Pg.exec', 'Pg.commit', 'Pg.rollback',
-  'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel');
+  'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
+  'poolTake', 'PgPool.shut', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
 # receivers: the type of what stands left of the dot (`this` is the owner of the function)
-my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core');
+my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core', 'z' => 'Core', 'pool' => 'PgPool');
+# the pool's locked objects: their members never wait
+$RECV{$_} = '-' for ('this.book', 'pool.book', 'pool.vault', 'pool.last', 'pool.numbers');
 # receivers that are not of the client: the capabilities and the library's own values (a call on them is no call of a waiting function of ours)
 for my $o (qw(net clock rng out err inp fs args io)) { $RECV{$o} = '-' }
 my @BLOCKING = ('net.wait(', 'net.connect', 'connectTimeout(', '.sleepMs(', '.sleep(', 'clock.sleep');
@@ -144,6 +148,16 @@ sub load_file {
   # every `fun` of the text is a definition that was found: an indented one, or one with a modifier that the pattern does not know, would stay unseen and its calls blocking
   if ($f ne $PIN) {
     my $words = () = $b =~ /\bfun\s/g;
+    # the members of a locked class are indented; they have no twins, and need none as long as the class names no capability and no wait of the runtime
+    while ($b =~ /^(?:(?:private|internal|public)\s+)*locked\s+class\s+(\w+)/mg) {
+      my ($class, $at) = ($1, $-[0]);
+      my $body = substr($b, $at, def_end($b, $at, $h) - $at);
+      my $line = 1 + (() = substr($h, 0, $at) =~ /\n/g);
+      stop($f, $line, "the locked class $class names $1: a member that could wait would have no twin") if $body =~ /\b(Net|Clock|Io|clvWait\w*)\b/;
+      # a record or another name can hide the capability: the words of the blocking primitives need no types
+      stop($f, $line, "the locked class $class holds the blocking primitive $1: a member that waits would hold the lock and its thread") if $body =~ /(\.(?:wait|connect|connectTimeout|connectStart|sleepMs|sleep))\s*\(/;
+      $words -= () = $body =~ /\bfun\s/g;
+    }
     my $found = scalar grep { $fn{$_}{file} eq $f } keys %fn;
     stop($f, 0, "the file has $words `fun` words and tools/twins.pl found $found definitions: a definition that is indented, or has a modifier that the tool does not know, would be passed over") if $words != $found;
   }
@@ -348,7 +362,7 @@ sub analyse {
   for my $k (sort keys %waits) {
     my $f = $fn{$k} or next;
     next if $f->{mods} =~ /\b(?:private|internal|suspend)\b/;
-    next unless $f->{owner} eq "" || $f->{owner} eq "Pg" || $f->{owner} eq "PgCancel";
+    next unless $f->{owner} eq "" || $f->{owner} eq "Pg" || $f->{owner} eq "PgCancel" || $f->{owner} eq "PgPool";
     stop($f->{file}, $f->{line}, "$k is public and waits, and is neither an entry nor in NOTWIN of tools/twins.pl") unless $listed{$k};
   }
   check_digests();
@@ -628,6 +642,8 @@ if ($mode eq '--program') {
       my ($c, $t) = @$x;
       next unless defined $t && $t =~ /^\?/;
       next if $c->[3];
+      # a waiting call is given net and clock: without an argument it is another function of that name (poolOptions(..).learnTypes())
+      next if substr($f->{text}, $c->[0]) =~ /\b\Q$c->[2]\E\(\s*(\))?/ && defined $1;
       my $line = $f->{line} + (() = substr($f->{text}, 0, $c->[0]) =~ /\n/g);
       stop($pin, $line, "in $k: the receiver of $c->[1].$c->[2]( is not a variable whose type the tool can tell (a Pg, a PgCancel or a type of the file): write it as one");
     }

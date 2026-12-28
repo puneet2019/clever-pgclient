@@ -1,0 +1,568 @@
+package pgclient
+
+// Single cases of the pool's book with their exact answers, one after another in one task: the limits
+// at their real size, which the simulation does not reach, and the order of the line. Copied beside
+// src/book.clvr by tests/book.sh. Each case prints a line; exit 1 when one is wrong.
+
+data Tally(val n: U64, val bad: U64)
+
+fun Tally.eq(&mut this, out: &mut Out, what: &String, got: U64, want: U64) {
+  this.n = this.n + 1u64
+  if (got == want) { out.println("ok $what") } else {
+    this.bad = this.bad + 1u64
+    out.println("WRONG $what: $got where $want is due")
+  }
+}
+
+const MS: U64 = 1000000u64
+const NEVER: U64 = 1152921504606846976u64
+
+// The steps as one who has rung what he had to ring; a seat is asked for by the turn that sits there
+fun ask(b: &mut Book, now: U64, dl: U64, blocks: Bool, to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  bookAsk(b, now, dl, blocks, to)
+}
+fun look(b: &mut Book, w: U64, now: U64, to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  val turn = b.turn[w]
+  bookLook(b, w, turn, now, to)
+}
+fun setBell(b: &mut Book, w: U64, h: U64): U64 {
+  val turn = b.turn[w]
+  bookSetBell(b, w, turn, h)
+}
+fun retry(b: &mut Book, s: U64, ticket: U64, gone: &Rests, now: U64, dl: U64, blocks: Bool,
+  to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  bookRetry(b, s, ticket, gone, now, dl, blocks, to)
+}
+fun opened(b: &mut Book, s: U64, ticket: U64, how: U64, now: U64, dl: U64, blocks: Bool, dice: U64,
+  to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  bookOpened(b, s, ticket, how, now, dl, blocks, dice, to)
+}
+fun give(b: &mut Book, id: U64, s: U64, ticket: U64, current: Bool, rests: &Rests, now: U64,
+  to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  bookGive(b, id, s, ticket, current, rests, now, to)
+}
+fun shut(b: &mut Book, now: U64, to: &mut Array<U64, 5>): U64 {
+  to[TO_RING] = 0u64
+  bookShut(b, now, to)
+}
+
+// a login that succeeds at once
+fun open(b: &mut Book, to: &mut Array<U64, 5>, now: U64): U64 {
+  val s = to[TO_SLOT]
+  val t = to[TO_TICKET]
+  opened(b, s, t, O_WELL, now, NEVER, false, 0u64, to)
+}
+
+fun limits(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  t.eq(out, "the first take opens", ask(b, 10u64, NEVER, false, to), B_OPENS)
+  t.eq(out, "its login succeeds", open(b, to, 11u64), B_HAVE)
+  val s = to[TO_SLOT]
+  val lease = to[TO_TICKET]
+  var waits = 0u64
+  for (i in 0u64 until 128u64) {
+    val k = ask(b, 12u64, NEVER, true, to)
+    if (k == B_WAIT) { waits = waits + 1u64 }
+  }
+  t.eq(out, "128 blocking waiters are taken", waits, 128u64)
+  t.eq(out, "the 129th is refused", ask(b, 12u64, NEVER, true, to), B_CROWD)
+  for (i in 0u64 until 128u64) {
+    val k = ask(b, 12u64, NEVER, false, to)
+    if (k == B_WAIT) { waits = waits + 1u64 }
+  }
+  t.eq(out, "128 more that do not block", waits, 256u64)
+  t.eq(out, "the 257th is refused", ask(b, 12u64, NEVER, false, to), B_FULL)
+  t.eq(
+    out,
+    "given back, the first in line has it",
+    give(b, 5u64, s, lease, true, Rests(true), 13u64, to),
+    G_KEPT
+  )
+  t.eq(out, "the first looks", look(b, 0u64, 14u64, to), B_HAVE)
+  val turn = to[TO_TURN]
+  t.eq(out, "his turn is the second", turn, 2u64)
+  t.eq(out, "the place he left is free", ask(b, 14u64, NEVER, false, to), B_WAIT)
+  // it was dead: with the line full he still has his place, and the pause has begun
+  b.pause = 1000u64 * MS
+  val t2 = b.tickets
+  t.eq(
+    out,
+    "his connection is dead and nobody may log in: he waits",
+    retry(b, s, t2, Rests(false), 15u64, NEVER, true, to),
+    B_WAIT
+  )
+  t.eq(out, "at the head of 257", b.head, to[TO_SLOT])
+  t.eq(out, "in a line of 257", b.waiting, 257u64)
+  val w = to[TO_SLOT]
+  t.eq(out, "he looks", look(b, w, 16u64, to), B_WAIT)
+  t.eq(out, "without a bell again in 5 ms", to[TO_UNTIL], 16u64 + NO_BELL_NS)
+  setBell(b, w, 9u64)
+  t.eq(out, "he has a bell now", look(b, w, 17u64, to), B_WAIT)
+  t.eq(out, "and sleeps to the end of the pause", to[TO_UNTIL], 1000u64 * MS)
+  t.eq(out, "after the pause he logs in", look(b, w, 1000u64 * MS, to), B_OPENS)
+}
+
+// the most that can sit there: a line of 256, and 64 who had a connection and come back
+fun seats(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, SLOTS, LINE_MOST, BLOCKS_MOST)
+  for (i in 0u64 until SLOTS) {
+    ask(b, 1u64, NEVER, false, to)
+    open(b, to, 2u64)
+  }
+  t.eq(out, "64 are out", b.used, 64u64)
+  for (i in 0u64 until LINE_MOST) { ask(b, 3u64, NEVER, false, to) }
+  // turns 65 to 128 are handed the 64 connections, and 64 more come
+  for (i in 0u64 until SLOTS) {
+    val k = b.ticket[i]
+    give(b, 5u64, i, k, true, Rests(true), 4u64, to)
+    look(b, i, 5u64, to)
+  }
+  for (i in 0u64 until SLOTS) { ask(b, 6u64, NEVER, false, to) }
+  t.eq(out, "the line is full again", ask(b, 6u64, NEVER, false, to), B_FULL)
+  // the server was started again: all 64 are dead, the last one finds out first
+  b.pause = 1000u64 * MS
+  var waits = 0u64
+  for (i in 0u64 until SLOTS) {
+    val s = 63u64 - i
+    val k = b.ticket[s]
+    if (retry(b, s, k, Rests(false), 7u64, NEVER, false, to) == B_WAIT) { waits = waits + 1u64 }
+  }
+  t.eq(out, "all 64 come back to the line", waits, 64u64)
+  t.eq(out, "320 sit there", b.waiting, 320u64)
+  t.eq(out, "no seat is free", b.nfree, 0u64)
+  var right = 0u64
+  var w = b.head
+  var last = 64u64
+  for (i in 0u64 until SEATS) {
+    if (w == NOSEAT) { break }
+    if (b.turn[w] > last) { right = right + 1u64 }
+    last = b.turn[w]
+    w = b.next[w].toU64()
+  }
+  t.eq(out, "each at the place of his turn", right, 320u64)
+  t.eq(out, "one more is refused", ask(b, 8u64, NEVER, false, to), B_FULL)
+  // limits that the book has no room for
+  val c = bookNew(5u64, 1000u64, 1000u64, 1000u64)
+  t.eq(out, "at most 64 connections", c.most, SLOTS)
+  t.eq(out, "at most 256 in line", c.line, LINE_MOST)
+}
+
+fun giving(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var p = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  var q = bookNew(6u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  ask(p, 1u64, NEVER, false, to)
+  open(p, to, 2u64)
+  val s = to[TO_SLOT]
+  val lease = to[TO_TICKET]
+  ask(q, 1u64, NEVER, false, to)
+  open(q, to, 2u64)
+  t.eq(
+    out,
+    "a connection of p given to q",
+    give(q, 5u64, s, lease, true, Rests(true), 3u64, to),
+    G_FOREIGN
+  )
+  t.eq(
+    out,
+    "one that no pool has made",
+    give(q, 0u64, 0u64, 0u64, true, Rests(true), 3u64, to),
+    G_FOREIGN
+  )
+  t.eq(out, "a stale copy", give(p, 5u64, s, lease, false, Rests(true), 3u64, to), G_COPY)
+  t.eq(
+    out,
+    "nothing has changed",
+    p.used + 10u64 * p.idle + 100u64 * q.used + 1000u64 * q.idle,
+    101u64
+  )
+  t.eq(out, "the right one", give(p, 5u64, s, lease, true, Rests(true), 3u64, to), G_KEPT)
+  t.eq(out, "again", give(p, 5u64, s, lease, true, Rests(true), 3u64, to), G_GONE)
+  t.eq(out, "the copy after it", give(p, 5u64, s, lease, false, Rests(true), 3u64, to), G_GONE)
+  t.eq(out, "taken again", ask(p, 4u64, NEVER, false, to), B_HAVE)
+  t.eq(out, "from the same slot", to[TO_SLOT], s)
+  t.eq(
+    out,
+    "the old lease does not name it",
+    give(p, 5u64, s, lease, true, Rests(true), 5u64, to),
+    G_GONE
+  )
+  t.eq(
+    out,
+    "a slot that does not exist",
+    give(p, 5u64, 99u64, lease, true, Rests(true), 5u64, to),
+    G_GONE
+  )
+}
+
+fun failures(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 4u64, LINE_MOST, BLOCKS_MOST)
+  ask(b, 1u64, NEVER, false, to)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  t.eq(
+    out,
+    "an impatient opener is late",
+    opened(b, s, k, O_CUT, 2u64, 2u64, false, 0u64, to),
+    B_LATE
+  )
+  t.eq(out, "and nobody pauses for him", b.pause + b.fails, 0u64)
+  ask(b, 3u64, 20u64 * MS, false, to)
+  val k2 = to[TO_TICKET]
+  t.eq(out, "the server is away until after his deadline",
+    opened(b, s, k2, O_AWAY, 4u64, 20u64 * MS, false, 0u64, to), B_AWAY)
+  t.eq(out, "the pause is 33 ms", b.pause, 4u64 + 33554432u64)
+  t.eq(out, "who comes in the pause and has time waits", ask(b, 5u64, NEVER, false, to), B_WAIT)
+  val w = to[TO_SLOT]
+  setBell(b, w, 3u64)
+  look(b, w, 6u64, to)
+  t.eq(out, "until the pause ends", to[TO_UNTIL], b.pause)
+  val end = b.pause
+  t.eq(out, "then he logs in", look(b, w, end, to), B_OPENS)
+  val k3 = to[TO_TICKET]
+  t.eq(out, "a second one opens beside him", ask(b, end, NEVER, false, to), B_OPENS)
+  t.eq(out, "a third waits", ask(b, end, NEVER, false, to), B_WAIT)
+  look(b, to[TO_SLOT], end, to)
+  t.eq(
+    out,
+    "a refused password",
+    opened(b, s, k3, O_FINAL, end + 1u64, NEVER, false, 0u64, to),
+    B_REFUSED
+  )
+  t.eq(out, "the first in line learns of the pause", to[TO_RING], 3u64)
+  t.eq(out, "it is one second", b.pause, end + 1u64 + REFUSED_NS)
+}
+
+fun vain(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  ask(b, 1u64, NEVER, false, to)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  t.eq(out, "refused", opened(b, s, k, O_FINAL, 2u64, NEVER, false, 0u64, to), B_REFUSED)
+  t.eq(out, "who comes next is told at once", ask(b, 3u64, NEVER, false, to), B_REFUSED)
+  b.pause = 0u64
+  ask(b, 4u64, NEVER, false, to)
+  open(b, to, 5u64)
+  val s1 = to[TO_SLOT]
+  val k1 = to[TO_TICKET]
+  // two logins at once, one fails and then the other succeeds
+  ask(b, 6u64, NEVER, false, to)
+  b.pause = 100u64 * MS
+  b.fails = 1u64
+  open(b, to, 7u64)
+  t.eq(out, "a login that succeeds ends the pause", b.pause + b.fails, 0u64)
+  give(b, 5u64, to[TO_SLOT], b.tickets, true, Rests(false), 8u64, to)
+  b.pause = 100u64 * MS
+  t.eq(out, "with one out he waits, though the pause is longer than his time",
+    ask(b, 9u64, 50u64 * MS, false, to), B_WAIT)
+  look(b, to[TO_SLOT], 60u64 * MS, to)
+  b.pause = 0u64
+  t.eq(out, "a login", ask(b, 70u64 * MS, NEVER, false, to), B_OPENS)
+  val s3 = to[TO_SLOT]
+  val k3 = to[TO_TICKET]
+  opened(b, s3, k3, O_AWAY, 70u64 * MS, 71u64 * MS, false, 0u64, to)
+  val first = b.pause - 70u64 * MS
+  look(b, 0u64, 200u64 * MS, to)
+  t.eq(out, "and the next", ask(b, 200u64 * MS, NEVER, false, to), B_OPENS)
+  val s4 = to[TO_SLOT]
+  val k4 = to[TO_TICKET]
+  opened(b, s4, k4, O_AWAY, 200u64 * MS, 201u64 * MS, false, 0u64, to)
+  t.eq(out, "make a pause twice as long", b.pause - 200u64 * MS, first * 2u64)
+  look(b, 0u64, 300u64 * MS, to)
+  t.eq(out, "a third login", ask(b, 300u64 * MS, NEVER, false, to), B_OPENS)
+  open(b, to, 301u64 * MS)
+  val s2 = to[TO_SLOT]
+  val k2 = to[TO_TICKET]
+  var f: Array<U64, 7> = [0; 7]
+  bookFigures(b, 401u64 * MS, f)
+  t.eq(out, "the one that is out longest", f[5u64], 401u64 * MS - 5u64)
+  give(b, 5u64, s2, k2, true, Rests(true), 402u64 * MS, to)
+  give(b, 5u64, s1, k1, true, Rests(true), 403u64 * MS, to)
+  ask(b, 404u64 * MS, NEVER, false, to)
+  t.eq(out, "the one given back last goes out first", to[TO_SLOT], s1)
+  val k5 = to[TO_TICKET]
+  bookFigures(b, 404u64 * MS, f)
+  t.eq(out, "open 2, idle 1, out 1", f[0u64] * 100u64 + f[1u64] * 10u64 + f[2u64], 211u64)
+  shut(b, 405u64 * MS, to)
+  t.eq(out, "given back after the shut: to be closed",
+    give(b, 5u64, s1, k5, true, Rests(true), 406u64 * MS, to), G_CLOSED)
+}
+
+// The connection goes from the giver to the first in line: the giver's words hold nothing of the new lease
+fun handedOn(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var his: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  ask(b, 1u64, NEVER, false, to)
+  open(b, to, 2u64)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  ask(b, 3u64, NEVER, false, his)
+  setBell(b, 0u64, 7u64)
+  look(b, 0u64, 4u64, his)
+  t.eq(out, "given to one who waits", give(b, 5u64, s, k, true, Rests(true), 5u64, to), G_KEPT)
+  t.eq(out, "his bell is all that the giver learns", to[TO_RING], 7u64)
+  t.eq(out, "no slot, no ticket", to[TO_SLOT] + to[TO_TICKET] + to[TO_TURN] + to[TO_UNTIL], 0u64)
+  t.eq(out, "the giver gives with the words he has",
+    give(b, 5u64, to[TO_SLOT], to[TO_TICKET], true, Rests(true), 6u64, to), G_GONE)
+  t.eq(out, "and the one who waited has it", look(b, 0u64, 7u64, his), B_HAVE)
+  t.eq(out, "alone", give(b, 5u64, s, k, true, Rests(true), 8u64, to), G_GONE)
+  t.eq(out, "until he gives it",
+    give(b, 5u64, his[TO_SLOT], his[TO_TICKET], true, Rests(true), 9u64, to), G_KEPT)
+}
+
+// the place for a login was kept for him, and he looks when his time is over
+fun tooLate(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  ask(b, 1u64, NEVER, false, to)
+  open(b, to, 2u64)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  ask(b, 3u64, 50u64, false, to)
+  ask(b, 4u64, NEVER, false, to)
+  setBell(b, 0u64, 7u64)
+  setBell(b, 1u64, 8u64)
+  look(b, 0u64, 5u64, to)
+  look(b, 1u64, 5u64, to)
+  give(b, 5u64, s, k, true, Rests(false), 6u64, to)
+  t.eq(out, "the slot is empty: the first in line is called", to[TO_RING], 7u64)
+  t.eq(out, "his time is over when he looks", look(b, 0u64, 50u64, to), B_LATE)
+  t.eq(out, "the next one is called", to[TO_RING], 8u64)
+  t.eq(out, "and logs in", look(b, 1u64, 51u64, to), B_OPENS)
+}
+
+// one connection is out, and one task has looked and sleeps with the bell 7
+fun sleeper(b: &mut Book, dl: U64, to: &mut Array<U64, 5>): U64 {
+  ask(b, 1u64, NEVER, false, to)
+  open(b, to, 2u64)
+  val s = to[TO_SLOT]
+  ask(b, 3u64, dl, false, to)
+  setBell(b, to[TO_SLOT], 7u64)
+  look(b, to[TO_SLOT], 4u64, to)
+  s
+}
+
+// a seat answers only to the turn that sits in it, and a lease holds the turn itself
+fun turns(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  val s = sleeper(b, NEVER, to)
+  val k = b.ticket[s]
+  give(b, 5u64, s, k, true, Rests(true), 5u64, to)
+  look(b, 0u64, 6u64, to)
+  val k2 = to[TO_TICKET]
+  t.eq(out, "another one sits in his seat", ask(b, 7u64, NEVER, false, to), B_WAIT)
+  t.eq(out, "the same seat", to[TO_SLOT], 0u64)
+  t.eq(out, "who had it cannot look there", bookLook(b, 0u64, 2u64, 8u64, to), B_GONE)
+  t.eq(out, "nor change its bell", bookSetBell(b, 0u64, 2u64, 9u64), B_GONE)
+  t.eq(out, "nor see it", bookBellOf(b, 0u64, 2u64) + bookBellOf(b, 0u64, 3u64), 7u64)
+  t.eq(out, "a second bell is not taken", bookSetBell(b, 0u64, 3u64, 9u64), B_GONE)
+  t.eq(out, "a seat that does not exist", bookLook(b, 999u64, 0u64, 8u64, to), B_GONE)
+  look(b, 0u64, 8u64, to)
+  // turn 2 finds his connection dead: the book knows that he is before turn 3
+  t.eq(out, "a connection that lies in its slot is not dead",
+    retry(b, s, k2, Rests(true), 9u64, NEVER, false, to), B_GONE)
+  t.eq(out, "he logs in, before the one in line",
+    retry(b, s, k2, Rests(false), 9u64, NEVER, false, to), B_OPENS)
+  t.eq(out, "with his turn", to[TO_TURN], 2u64)
+  val k3 = to[TO_TICKET]
+  t.eq(out, "a slot that is being opened cannot be tried again",
+    retry(b, s, k3, Rests(false), 10u64, NEVER, false, to), B_GONE)
+  opened(b, s, k3, O_WELL, 11u64, NEVER, false, 0u64, to)
+  give(b, 5u64, s, k3, true, Rests(true), 12u64, to)
+  look(b, 0u64, 13u64, to)
+  val k4 = to[TO_TICKET]
+  // the pause: he goes back to the line, before turn 4 with the turn 3 that the slot has
+  ask(b, 14u64, NEVER, false, to)
+  b.pause = 1000u64 * MS
+  retry(b, s, k4, Rests(false), 15u64, NEVER, false, to)
+  t.eq(out, "at the head", b.head, to[TO_SLOT])
+  t.eq(out, "with his turn again", b.turn[b.head], 3u64)
+}
+
+// a bell that was not rung stops the next step, whatever it is
+fun unrung(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  val s = sleeper(b, NEVER, to)
+  val k = b.ticket[s]
+  give(b, 5u64, s, k, true, Rests(true), 5u64, to)
+  t.eq(out, "there is a bell to ring", to[TO_RING], 7u64)
+  t.eq(out, "ask", bookAsk(b, 6u64, NEVER, false, to), B_UNRUNG)
+  t.eq(out, "look", bookLook(b, 0u64, 2u64, 6u64, to), B_UNRUNG)
+  t.eq(out, "retry", bookRetry(b, s, k, Rests(false), 6u64, NEVER, false, to), B_UNRUNG)
+  t.eq(out, "opened", bookOpened(b, s, k, O_WELL, 6u64, NEVER, false, 0u64, to), B_UNRUNG)
+  t.eq(out, "give", bookGive(b, 5u64, s, k, true, Rests(true), 6u64, to), G_UNRUNG)
+  t.eq(out, "shut", bookShut(b, 6u64, to), B_UNRUNG)
+  t.eq(out, "nothing was done, and the bell still stands there", to[TO_RING] + b.turns, 9u64)
+  t.eq(out, "and the pool is open", flag(b.closed), 0u64)
+  bookRang(b, Rung(0u64))
+  t.eq(out, "a ring of no bell is no ring", b.ringing, 1u64)
+  bookRang(b, Rung(7u64))
+  t.eq(out, "the ring was said", b.ringing, 0u64)
+}
+
+// rules that no law and no simulation held (the review of step 7b)
+fun small(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  ask(b, 1u64, NEVER, false, to)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  opened(b, s, k, O_FINAL, 2u64, NEVER, false, 0u64, to)
+  val end = b.pause
+  ask(b, end, 10u64 * end, false, to)
+  val k2 = to[TO_TICKET]
+  t.eq(out, "refused, and then the server is away: he waits",
+    opened(b, s, k2, O_AWAY, end + 1u64, 10u64 * end, false, 0u64, to), B_WAIT)
+  t.eq(out, "and nobody is told of a refusal", ask(b, end + 2u64, NEVER, false, to), B_WAIT)
+
+  var c = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  ask(c, 1u64, NEVER, false, to)
+  val s1 = to[TO_SLOT]
+  val k3 = to[TO_TICKET]
+  ask(c, 1u64, NEVER, false, to)
+  val s2 = to[TO_SLOT]
+  val k4 = to[TO_TICKET]
+  c.pause = 5000u64 * MS
+  opened(c, s1, k3, O_AWAY, 2u64, 3u64, false, 0u64, to)
+  t.eq(out, "a failure does not shorten a longer pause", c.pause, 5000u64 * MS)
+  opened(c, s2, k4, O_FINAL, 3u64, NEVER, false, 0u64, to)
+  t.eq(out, "nor does a refusal", c.pause, 5000u64 * MS)
+
+  var d = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  sleeper(d, 100u64, to)
+  t.eq(out, "his time in line is over", look(d, 0u64, 100u64, to), B_LATE)
+  t.eq(out, "and it is counted", d.timeouts, 1u64)
+
+  var e = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  val s3 = sleeper(e, 100u64, to)
+  val k5 = e.ticket[s3]
+  give(e, 5u64, s3, k5, true, Rests(true), 50u64, to)
+  t.eq(out, "given to him in time, he looks late: it is his", look(e, 0u64, 200u64, to), B_HAVE)
+  // the next one in that seat has not looked yet: he is awake
+  ask(e, 201u64, NEVER, false, to)
+  shut(e, 202u64, to)
+  t.eq(out, "who has just sat down is not called", to[TO_RING], 0u64)
+
+  var g = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  sleeper(g, NEVER, to)
+  shut(g, 5u64, to)
+  t.eq(out, "who sleeps is called", to[TO_RING], 7u64)
+  shut(g, 6u64, to)
+  t.eq(out, "once, until he has looked", to[TO_RING], 0u64)
+
+  // a login whose end nobody says
+  var h = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  var f: Array<U64, 7> = [0; 7]
+  ask(h, 10u64, NEVER, false, to)
+  open(h, to, 40u64)
+  bookFigures(h, 100u64, f)
+  t.eq(out, "out since the login ended", f[5u64], 60u64)
+  ask(h, 50u64, NEVER, false, to)
+  val k6 = to[TO_TICKET]
+  h.since[0u64] = 90u64
+  bookFigures(h, 100u64, f)
+  t.eq(out, "one is being opened", f[6u64] * 10u64 + f[2u64], 11u64)
+  t.eq(out, "the longest is the one that is being opened", f[5u64], 50u64)
+  opened(h, 1u64, k6, O_CUT, 100u64, 100u64, false, 0u64, to)
+  bookFigures(h, 100u64, f)
+  t.eq(out, "and it is gone", f[6u64] * 100u64 + f[5u64], 10u64)
+
+  val z = bookNew(5u64, 0u64, LINE_MOST, BLOCKS_MOST)
+  t.eq(out, "a pool of none is a pool of one", z.most, 1u64)
+  t.eq(out, "no pool has the number 0", poolName(0u64) * 10u64 + poolName(7u64), 17u64)
+}
+
+fun flag(x: Bool): U64 = if (x) { 1u64 } else { 0u64 }
+
+fun resting(t: &mut Tally, out: &mut Out) {
+  val s = Slot([0; 48], heldNew(), false).share()
+  val x: Array<U64, 48> = [7; 48]
+  var y: Array<U64, 48> = [0; 48]
+  var h = heldNew()
+  h.pack.push(9u8)
+  h.buf = Bytes.zeros(100u64)
+  h.snd = Bytes.zeros(200u64)
+  h.q.push(3u64)
+  var s2 = Held(h.pack.share(), h.buf.share(), h.snd.share(), h.q.share())
+  val laid = slotLay(s, x, h)
+  t.eq(out, "an empty slot is filled", flag(laid.yes), 1u64)
+  t.eq(
+    out,
+    "what was moved is not outside any more",
+    h.pack.len + h.buf.len + h.snd.len + h.q.len,
+    0u64
+  )
+  t.eq(out, "a full one is not", flag(s.lay(x, s2)), 0u64)
+  t.eq(out, "and what was not taken is still outside", s2.buf.len + s2.snd.len, 300u64)
+  t.eq(out, "it is emptied", flag(s.lift(y, h)), 1u64)
+  t.eq(
+    out,
+    "with the values that were moved",
+    h.pack.len * 1000u64 + h.buf.len + h.snd.len + h.q.len,
+    1301u64
+  )
+  t.eq(out, "with what lay there", y[0u64] + y[47u64], 14u64)
+  t.eq(out, "an empty one is not", flag(s.lift(y, h)), 0u64)
+  t.eq(out, "and nothing is moved out of it", h.pack.len + h.buf.len + h.snd.len + h.q.len, 0u64)
+  t.eq(out, "and nothing stays behind", y[0u64] + y[47u64], 0u64)
+}
+
+fun closing(t: &mut Tally, out: &mut Out) {
+  var to: Array<U64, 5> = [0; 5]
+  var b = bookNew(5u64, 2u64, LINE_MOST, BLOCKS_MOST)
+  t.eq(out, "an empty pool is shut at once", shut(b, 1u64, to), B_DONE)
+  t.eq(out, "again", shut(b, 1u64, to), B_DONE)
+  t.eq(out, "nobody takes any more", ask(b, 2u64, NEVER, false, to), B_CLOSED)
+  var c = bookNew(5u64, 1u64, LINE_MOST, BLOCKS_MOST)
+  ask(c, 1u64, NEVER, false, to)
+  val s = to[TO_SLOT]
+  val k = to[TO_TICKET]
+  ask(c, 1u64, NEVER, false, to)
+  setBell(c, 0u64, 8u64)
+  look(c, 0u64, 1u64, to)
+  t.eq(out, "a login and a waiter: shut waits", shut(c, 2u64, to), B_WAIT)
+  t.eq(out, "and calls the waiter", to[TO_RING], 8u64)
+  t.eq(out, "the waiter is told", look(c, 0u64, 3u64, to), B_CLOSED)
+  t.eq(out, "his bell is not closed while a ring is on its way", shut(c, 3u64, to), B_WAIT)
+  bookRang(c, Rung(8u64))
+  t.eq(out, "then it is", shut(c, 3u64, to), B_BELL)
+  t.eq(out, "that one", to[TO_SLOT], 8u64)
+  t.eq(
+    out,
+    "the login succeeds after the shut",
+    opened(c, s, k, O_WELL, 4u64, NEVER, false, 0u64, to),
+    B_CLOSED
+  )
+  t.eq(out, "nothing is left", shut(c, 5u64, to), B_DONE)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, _, _, _, _) = io
+  var t = Tally(0u64, 0u64)
+  limits(t, out)
+  seats(t, out)
+  giving(t, out)
+  failures(t, out)
+  vain(t, out)
+  tooLate(t, out)
+  handedOn(t, out)
+  turns(t, out)
+  unrung(t, out)
+  small(t, out)
+  resting(t, out)
+  closing(t, out)
+  out.println("cases: ${t.n} checks, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}

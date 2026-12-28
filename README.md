@@ -5,7 +5,7 @@ A PostgreSQL client for CleverLang 0.4.3 or later (package `pgclient`) on [cleve
 [clever-kdf](https://github.com/puneet2019/clever-kdf) under it). It opens the socket, keeps the time and decides
 the policy: one flight for each query, rows read where they were received, a failure that stays until the program
 has looked at it, a time limit on every wait for the server (the look-up of a host name is the system's and has none), a statement
-that the limit strikes is cancelled and the connection stays, a handle that another task cancels with, notices, and LISTEN/NOTIFY.
+that the limit strikes is cancelled and the connection stays, a handle that another task cancels with, notices, LISTEN/NOTIFY, and a pool.
 
 **What it cannot do yet**
 
@@ -288,7 +288,7 @@ there were 4,040 types above the built-in ones, and the call read 26 of them: th
 copies it). After it `text()` reads an enum, a `citext`, a domain over text and over an enum, and `textArray()` a list of them (a zero byte in such a value, and the single byte 01 of an enum, are refused: no
 text of PostgreSQL is that); hstore, a composite and a range stay refused with `::text` as the way out. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
 Call it again when a type was made, dropped or made again after the call (a dropped and made again type has a new oid; `text()` says that the call did not find the type, and calling it again does), and after a switch of the
-database behind a pooler, whose oids are another's. It works behind PgBouncer, in a transaction and in a block. The library never calls it by itself.
+database behind a pooler, whose oids are another's. It works behind PgBouncer, in a transaction and in a block. The library never calls it by itself, except in a pool whose options say `learnTypes()`.
 If the call fails (a role that may not read `pg_type` gets the server's 42501, a failed transaction 25P02) it learns nothing and forgets what it knew. A call that is refused before it sends anything (a result still
 open, a series, or a failure that you have not looked at: it gives what every other call gives) leaves what was known as it was: look at `err()`, leave the state, and call it again. What it knows also makes two refusals exact: a list for a place that is a learned text type, enum or domain over one is
 `Fail.Untyped` (`= ANY($1)` is right there), and the failure text for a timestamp, a timestamptz or an interval at a domain says what the domain is over (an unlearned one gets both ways, with their conditions).
@@ -707,7 +707,7 @@ moved
 Inside the block the connection is `tx`.
 
 If the block ends the transaction itself (`commit()`, `rollback()`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, also with AND CHAIN) `transaction()` always fails, whatever the block returns, and its `mayHaveRun` is true unless it is known
-that nothing of the block was kept. `ROLLBACK TO SAVEPOINT` is not an end. `rollback()` leads out of every state, whatever is unseen, drops an open result, and is true when the connection is outside a transaction and alive.
+that nothing of the block was kept. A block works on the connection it was given: when it puts another one in its place (`db = ..`), nothing is committed at the end and the answer is always a failure (`State`, `mayHaveRun` true, never retryable), also when all went well there, and the one it was given is closed. `pgWith` does the same, and closes the other one too. What `pgWith` answers is about its whole block, not the last statement: `mayHaveRun` is true when anything in it may be stored, and whatever ran outside a transaction counts, a `SELECT` too; so what you want to run again goes into `transaction()` (or behind `begin()`: a `BEGIN` sent as text counts as something that ran). `ROLLBACK TO SAVEPOINT` is not an end. `rollback()` leads out of every state, whatever is unseen, drops an open result, and is true when the connection is outside a transaction and alive.
 `close()` in a transaction is `State` (the server rolls it back), and so is `pgWith` that returns inside one. If a copy of the connection is used in the block, `transaction()` is `false` (`Closed`, `mayHaveRun` true) and closes the socket, unless the copy has closed it; the copy is refused afterwards.
 
 ## Batches, pipelines and scripts
@@ -796,6 +796,182 @@ statement 2: 999
 
 The rule for each statement, the server's tag table and the state table are in [docs/DESIGN.md](docs/DESIGN.md).
 
+## A pool
+
+A login takes some milliseconds and a process of the server, so a program that has many short things to do keeps a few connections and hands them round. A pool does that, and with these calls nothing has to be given back:
+
+<!-- program: 14 -->
+```clever
+package p14
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  // makes the pool; the first call logs in
+  val pool = pgPool(net, rng, poolOptions(options).max(4u64), password)
+
+  // statements that belong together: all of them, or none
+  val e = pool.transaction(net, clock) { db, n, c ->
+    db.exec(n, c, b"UPDATE accounts SET balance = balance - 5 WHERE id = 1", params()) &&
+      db.exec(n, c, b"UPDATE accounts SET balance = balance + 5 WHERE id = 2", params())
+  }
+  if (e.failed()) { out.println("nothing was moved: ${e.describe()}") } else { out.println("moved") }
+
+  // one statement
+  var r = pool.one(net, clock, b"SELECT 'hello, ' || current_user", params())
+  if (r.ok()) { out.println(r.text(0u64)) }
+
+  var a = pool.maybe(net, clock, b"SELECT balance FROM accounts WHERE id = $1", params().int8(999i64))
+  if (a.ok() && !a.found()) { out.println("there is no account 999") }
+
+  pool.shut(net, clock, 1000u64)
+  if (e.failed()) { 1u8 } else { 0u8 }
+}
+```
+
+```text
+moved
+hello, app
+there is no account 999
+```
+
+| | |
+|---|---|
+| `pool.one(net, clock, sql, params)` | one statement with exactly one row |
+| `pool.maybe(..)` | at most one row; `found()` says whether there is one |
+| `pool.exec(..)` | a statement whose rows, if any, are dropped; `affected()` |
+| `pool.transaction(net, clock) { db, n, c -> .. }` | several statements in one transaction |
+| `pool.use(net, clock) { db, n, c -> .. }` | several statements on one connection |
+
+- **`one`, `maybe` and `exec` answer with a value of their own**: the row, `affected()`, `notice()`, `ok()` and `err()` stay for as long as you keep it, and the connection is back in the pool already. A failure to get a connection is in `err()` too. A statement on the answer is refused, for it has no connection. In a task: `oneAsync`, `maybeAsync`, `execAsync`.
+- **Each of these calls may have another connection.** So `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and the like are refused there with `Fail.Config`, and nothing is sent (`COMMIT PREPARED` and `ROLLBACK PREPARED` run on any connection and are let through; `PREPARE TRANSACTION` is not). A setting, a temporary table or a lock of one call is not there in the next. What belongs together goes into `transaction` or `use`.
+- **`transaction` answers with a `PgError`**, and it is none only when the server has taken the COMMIT. The rules are those of `db.transaction` (above). A block that returned `false` though nothing failed is `Fail.Aborted`, "the block returned false: the transaction was rolled back", with `mayHaveRun` false and not retryable. `db.transaction` answers `false` with `db.ok()` true there; the pool's form has no connection to ask, the failure is its only answer, and none would read as a commit. A failure in the block stays the answer, also when the block has looked at it, and when the ROLLBACK fails too. It never runs the block again by itself; do that when `e.isRetryable()`, as in program 7, and never when `e.mayHaveRun`.
+- **`use` answers with a failure that nobody looked at**, or with `State` for a transaction or a result left open. **What it says is about the whole block, not the last statement**: `mayHaveRun` is true, and `isRetryable()` false, when anything in the block may be stored. Whatever ran outside a transaction counts, a `SELECT` too, for the client cannot know what it called. A block that you want to run again belongs into `transaction`; a `db.transaction` alone in a `use` keeps its 40001 retryable. A `BEGIN` sent as text (`db.exec` with `BEGIN`) counts as something that ran, so a 40001 behind it is not retryable here, though nothing is stored; with `begin()` or `transaction()` it is.
+- **On every way out of the block the connection goes back**, or it is closed when it is not at rest. `db` belongs to the pool: do not keep it, do not give it back in the block, do not put another connection in its place, and do not use a copy of it; a copy that was used costs the connection, and the answer says so.
+- **In a block use `db`, not `pool`.** `pool.one` in a block takes a second connection, which is not in your transaction; and when every connection is in such a block, all of them wait for one until `wait` is over. The same holds for tasks that call `oneAsync` between `takeAsync` and `give`.
+- **`transaction` and `use` hold their thread** and have no suspended form. In a task take the connection yourself, as below.
+
+### Taking and giving yourself
+
+`take` a connection, use it, `give` it back. This is for tasks and for work that does not fit into a block. The mistake to avoid is a `return` between the two: a connection that is not given back is lost to the pool.
+
+<!-- program: 12 -->
+```clever
+package p12
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  // makes the pool; the first take() logs in
+  val pool = pgPool(net, rng, poolOptions(options).max(4u64), password)
+
+  var db = pool.take(net, clock)
+  if (db.one(net, clock, b"SELECT 'hello, ' || current_user", params())) { out.println(db.text(0u64)) }
+  // give() says what went wrong and was not looked at: no connection, a statement that failed
+  val e = pool.give(net, clock, db)
+  if (e.failed()) { out.println("no answer: ${e.describe()}") }
+
+  val left = pool.shut(net, clock, 1000u64)
+  out.println("$left connections are still out")
+  if (e.failed()) { 1u8 } else { 0u8 }
+}
+```
+
+```text
+hello, app
+0 connections are still out
+```
+
+`take` always answers. When there is no connection (`wait` is over, the server is away, the password is wrong, the pool is shut) the `Pg` holds the failure: `db.ok()` is false, each call on it fails, `db.err()` says why, and `give` takes it like any other. So the same three lines are right in every case, and `give` belongs behind every `take`.
+
+**`give` speaks for the last failure only, not for all that was done since the `take`**, as `err()` does and unlike `use`: after an `INSERT` by itself, a statement that fails with 40001 and a `give`, the answer can be retryable although the `INSERT` is stored. Work that you want to repeat belongs into one transaction (`db.transaction`, or `begin()` and `commit()`), and the answer to look at is that transaction's. In a task `begin()` and `commitAsync()` are the only form.
+
+**The options**, `poolOptions(options)` and then:
+
+| | |
+|---|---|
+| `max(n)` | connections at the most, 1 to 64; 10 unless told otherwise |
+| `wait(ms)` | how long a `take` lasts at the most, whatever it does: wait in line, log in, read the answer to a reset. 1 ms to one day; 5,000 unless told otherwise |
+| `reset(..)` | `PgReset.Always` (the default) or `Never`, see below |
+| `learnTypes()` | each connection learns the types of your database (enums, `citext`, domains) when it is opened, see below; off unless told |
+
+- **Who asks first is served first**, blocking or suspended. At most 256 wait; the next one gets `Fail.Busy` at once. At most two logins run at the same time, so a burst on a pool that is still empty meets the limit early: with `max(64)` and 320 tasks at the same moment, those behind the line of 256 are refused while the first logins are under way.
+- **After a failed login** nobody tries again for a short time (33 to 67 ms, twice as long after each further failure, 2.1 s at the most; 1 s when the server refused the password, the role, the database or a right). When no connection is open and none can be opened in time, a `take` fails at once and does not wait for nothing. Of those who are in line already only the first one learns it at once; one behind him with a shorter time learns it when his time is over, as a `Fail.Timeout`.
+- **The password** is kept in the pool as bytes, 256 at the most: a longer one is refused by every `take` with `Fail.Config`, and never cut. `shut` erases it. In between whoever can read the memory of the process can read it; the client erases every other copy that it makes.
+- **Handles.** A pool holds three of the system's handles for itself, two for each connection, and one for each place in the line that was ever used at the same time (320 at the most), until `shut`. When there is none left for a place in the line, that task looks every 5 ms and is served all the same.
+- **`shut(net, clock, ms)`** gives nothing out any more, tells all who wait, closes what rests, and waits up to `ms` for the connections that are out; the answer is how many still are. They are closed when they are given back.
+- **Idle connections stay open** until `shut`. One that the server ended meanwhile is found at the next `take`, which goes on with another or with a new login. Nothing is sent to test a connection before it is lent: one that a firewall dropped without a word is found by your first statement, which fails when its time limit is over.
+- **Types of your own.** Without `learnTypes()` among the options, what a user learned with `db.learnTypes(..)` ends with his `give`: otherwise it would depend on the connection you happen to get whether `text()` can read an enum. So turn the option on, or call it after each `take`, or write `::text` in the SQL. With the option each login asks for the types once, within the time of the `take` that opens the connection; if that fails, the login has failed. A type that is made later is known to the connections that are opened later, and to one where somebody calls `db.learnTypes(..)` again.
+
+### In tasks
+
+`takeAsync` and `shutAsync` are the suspended forms, as in "Suspended calls, for tasks"; `give` never waits for the server and has one form. A pool is lent to the tasks, a connection is not: each task takes its own.
+
+<!-- program: 13 -->
+```clever
+package p13
+
+import pgclient.*
+
+suspend fun work(pool: &PgPool, net0: Net, clock0: Clock, sum: &Atomic<U64>, id: U64) {
+  var net = net0
+  var clock = clock0
+  var db = pool.takeAsync(net, clock)
+  if (db.oneAsync(net, clock, b"SELECT $1 * 2", params().int8(id.truncI64()))) {
+    sum.fetchAdd(db.int8(0u64).truncU64())
+  }
+  pool.give(net, clock, db)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val pool = pgPool(net, rng, poolOptions(options).max(4u64), password)
+  val sum = Atomic<U64>(0u64)
+  // a hundred tasks, four connections
+  scope {
+    for (i in 1u64 until 101u64) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { work(pool, n1, c1, sum, i) }
+    }
+  }
+  pool.shutAsync(net, clock, 1000u64)
+  out.println("the sum is ${sum.load()}")
+  0u8
+}
+```
+
+```text
+the sum is 10100
+```
+
+**Use `takeAsync` in tasks.** A `take` that waits holds its thread, and the 129th that waits at the same time is refused with `Fail.Busy`. **With `--via-c` a program uses either `take` or `takeAsync` on a pool, not both:** there a thread that blocks can keep a task from running that is ready, and that may be the one that holds the connection; everybody then waits until his time is over. The default build has no such limit.
+
+### What the next user finds
+
+`give` sends a reset behind the last statement and does not wait for it; the next `take` reads the answer. A reset that fails, or has no answer within a second (that time is fixed: a server that is slower for a while costs new logins), closes the connection, and that `take` goes on with another one and keeps its place in line. Without a statement since the `take` no reset is sent. So the next user finds no setting, role, temporary table, advisory lock, `LISTEN`, cursor or sequence value of the last one, none of his notices, failures or time limits, and no cancel handle of his reaches the connection any more.
+
+- **The connection is closed, and not reset**, when a transaction or a result is open, when a cancel is under way or its outcome is not known, or when the connection is dead. An open transaction or result is also a failure that `give` returns. `begin()` alone, with no statement after it, has sent nothing: the connection stays.
+- **The reset is `DISCARD ALL`, and no prepared statement outlives `give`**, not even one of `prepare()`: the server reads a text in the types, tables and settings of the session that parses it, and keeps what it read. The price with the statement cache on: a text is parsed at its first use in each `take`, and once more, under a name, when the same `take` uses it again; that adds no round trip.
+- **What the reset does not undo:** a custom setting (`app.tenant`) that was never set before reads as an empty text and not as NULL; `setseed`; what an extension keeps for the session (`dblink` connections); a replication origin (`pg_replication_origin_session_setup`), which stays the session's; and a PL/pgSQL function that was called in the session, which keeps what it was compiled with: types by `%TYPE` found under another `search_path` or in a temporary table that hid another one, and `standard_conforming_strings`. If you change the `search_path` or hide a table and call such functions, close the connection before you give it back: `db.close(net)`, then `give`; the next user gets a new login.
+- **A listener does not belong in a pool.** `LISTEN` ends with `give`, and notifications that come while a connection rests are dropped, as notices are. Use a connection of its own.
+- **`reset(PgReset.Never)`** sends no reset, and the statements of the cache live on from user to user, those of `prepare()` too. Then everything crosses to the next user, without an error: settings, roles, temporary tables, and with the cache on also values that are read in the types and settings of the one who ran the text first (`'01/02/2026'` in his `DateStyle`, a parameter in the column type of his temporary table). Only for a program that changes nothing in its sessions. Open transactions are closed all the same.
+- **Behind a pooler in transaction mode** the reset reaches whichever server connection carries it, perhaps not the one that was used: change settings only with `SET LOCAL`, and leave the statement cache off (the next section says why). `Never` then loses nothing and saves the reset.
+- **A connection is given back once, by the copy that was used last.** A second `give`, a stale copy or a connection of another pool is refused with words of its own and changes nothing; a call on a copy after `give` is `Fail.Closed`. A user who does not give a connection back keeps it: the message of a `take` that ran out of time says how long the longest one has been out.
+
 ## The statement cache, and poolers
 
 `pgOptions(..).statementCache(n)` turns the cache on with n entries (at most 4,096; 256 is a good number). **It is off by default**, and with it off the bytes on the wire are those of a client without one. A statement that is used a second time
@@ -807,9 +983,9 @@ is parsed under a name of the connection and then run without a Parse. The key i
   server connection that carried it, so renew the pooler's server connections (`RECONNECT` on PgBouncer's console). Giving the parameter its type in the client (`params().float8(..)`) is not a remedy.
   The same entry works the other way too, and loudly: a statement that the connection refused as `Fail.Untyped` (a timestamp for a `timestamptz` column) stays refused after `ALTER TABLE .. ALTER COLUMN .. TYPE` has given the column the
   right type, until the entry is gone: `DISCARD ALL`, or a new connection. `uncached()` lets one call through and leaves the entry, so the next call is refused again.
-- **The same hazard when the session changes, also without an error.** The server reads a cached text once, at its second use, and keeps what it read: a **literal** in the `DateStyle`, `TimeZone` and `IntervalStyle` of that moment (`'01/02/2026'` stays a day in January when you go over to `DMY`), and the **type of a parameter** that the SQL leaves open, taken from the table that was found then. After `SET DateStyle`, a `SET LOCAL` in a transaction, another `search_path`, or a temporary table that hides another one or is dropped, the text goes on with the old reading, and the answer can be one that is right in neither setting. Names of tables, and the values of parameters, are read anew each time. What cures it: `uncached()` before the call, for this one call; `DISCARD ALL` and then your settings again (it ends everything the session has: settings, temporary tables, `LISTEN`); or the cache left off. Values as parameters with their type in the SQL (`$1::date`) do not have the hazard.
+- **The same hazard when the session changes, also without an error.** The server reads a cached text once, at its second use, and keeps what it read: a **literal** in the `DateStyle`, `TimeZone` and `IntervalStyle` of that moment (`'01/02/2026'` stays a day in January when you go over to `DMY`), and the **type of a parameter** that the SQL leaves open, taken from the table that was found then. After `SET DateStyle`, a `SET LOCAL` in a transaction, another `search_path`, or a temporary table that hides another one or is dropped, the text goes on with the old reading, and the answer can be one that is right in neither setting. Names of tables, and the values of parameters, are read anew each time. What cures it: `uncached()` before the call, for this one call; `DISCARD ALL` and then your settings again (it ends everything the session has: settings, temporary tables, `LISTEN`); or the cache left off. Values as parameters with their type in the SQL (`$1::date`) do not have the hazard. A pool with `PgReset.Always` forgets all statements at `give`.
 - **When the server says the entry is wrong** (0A000 after DDL, 26000 after a `DEALLOCATE` or another pooler session) the call is repeated once if nothing has run and the call still has time: the error came at Bind, the query was alone in its flight, and no transaction is open. The entry is forgotten all the same, and so are all entries when a `DISCARD` or `DEALLOCATE` has failed. A 57014 at Bind (a cancel) says nothing of the entry, and nothing is sent again after the time limit has struck.
-- **Behind PgBouncer in transaction mode leave the cache off**, unless all clients of the pooler work in the same settings. PgBouncer keeps a statement of the server by its text and gives it to every client: when one of them has used the text after `SET LOCAL DateStyle` or `SET LOCAL search_path`, another one gets an answer read in the first one's settings, without an error. With the cache off the answers were right. While nobody changes a setting they are the same with the cache on and off (transaction mode with the default `max_prepared_statements`, and session mode). With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must.
+- **Behind PgBouncer in transaction mode leave the cache off**, unless all clients of the pooler work in the same settings. PgBouncer keeps a statement of the server by its text and gives it to every client: when one of them has used the text after `SET LOCAL DateStyle` or `SET LOCAL search_path`, another one gets an answer read in the first one's settings, without an error, and the reset of a pool does not prevent it. With the cache off the answers were right. While nobody changes a setting they are the same with the cache on and off (transaction mode with the default `max_prepared_statements`, and session mode). With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must.
 - **What was run for the two points on settings** (`tests/settings.sh`, PostgreSQL 17, PgBouncer 1.24.1 with one server connection and its default of 200 statements). On one connection nine cases, each with the cache off and on: `DateStyle` (also by `SET LOCAL`), `TimeZone` and `IntervalStyle` with a literal; `search_path` and a dropped temporary table with an open parameter; `search_path` with a table name; `DateStyle` and `TimeZone` with the value as a parameter. The first six went wrong with the cache on, the last three did not; with the cache off, after `uncached()` and after `DISCARD ALL` all were right. Behind PgBouncer two clients and two cases (`SET LOCAL DateStyle` with a literal, `SET LOCAL search_path` with an open parameter): with the cache on the second client's answer was wrong in both, with the cache off right in both.
 - After a DDL that changes a cached statement's result type the statement is parsed again under a new text, so that a pooler that keeps its statements by the text cannot find the stale one (see [docs/DESIGN.md](docs/DESIGN.md)).
 
@@ -842,10 +1018,11 @@ tests/run.sh --suite NAME
 | `notices`, `listen`, `notsleak` | notices; LISTEN/NOTIFY (quoting, the room of 1 MiB, the order of `notification()`, bytes, a result open); the queue of notifications does not grow for good |
 | `smallkill`, `smallmodel`, `smallkept`, `smallk2`, `smallwk`, `serieswk`, `serieswall` | the cutting, killing and walking suites again with a window of 56 statements (`tests/seriessmall.sh`); random walks over the whole API, also with the wall of the loops raised |
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
-| `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with sixteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
+| `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
+| `book`, `pool`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler` and `settings`) on Linux was tested. This version ran on ARM64 with every suite of `tests/run.sh`, with the gate, and with `live` and `tx` through the suspended calls; the version before it, which differs only in how a socket is closed when a connection has copies, ran there with all of `--full` and on x86-64 with a part of the suites. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings` and `pool`) on Linux was tested. This version, the first one with a pool, ran on ARM64 with every suite of `tests/run.sh` and with the gate, but without the rest of `--full`; the version before it, without the pool, ran there with the gate too, and the one before that with all of `--full`, and on x86-64 with a part of the suites. Nothing of the pool has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

@@ -36,9 +36,11 @@ internal const OID_BPCHAR: U32 = 1042u32
 internal const OID_VARCHAR: U32 = 1043u32
 internal const OID_JSONB: U32 = 3802u32
 
-internal fun rowNew(size: U64): Row =
+internal fun rowNew(size: U64): Row = rowOn(Bytes.zeros(size))
+// a row over a buffer that is there already
+internal fun rowOn(buf: Bytes): Row =
   Row(
-    Bytes.zeros(size),
+    buf,
     Buf<U32>(),
     Buf<U32>(),
     Buf<Bytes>(),
@@ -72,6 +74,28 @@ internal fun rowUnlearn(r: &mut Row) {
   r.learnt = false
 }
 internal fun rowLearnt(r: &Row): Bool = r.learnt
+// the learned types as bytes for a connection that rests, and back (rest.clvr)
+internal fun rowPackLearnt(r: &Row, b: &mut Buf<U8>) {
+  b.pushBe64(r.lt.len)
+  for (i in 0u64 until r.lt.len) {
+    b.pushBe64(r.lt[i])
+    b.push(r.lc[i])
+    b.pushBe64(r.lr[i])
+  }
+}
+internal fun rowUnpackLearnt(r: &mut Row, b: &Bytes, from: U64) {
+  val n = b.loadBe64(from)
+  var lt = Buf<U64>()
+  var lc = Buf<U8>()
+  var lr = Buf<U64>()
+  for (i in 0u64 until n) {
+    val at = from + 8u64 + 17u64 * i
+    lt.push(b.loadBe64(at))
+    lc.push(b[at + 8u64])
+    lr.push(b.loadBe64(at + 9u64))
+  }
+  rowLearn(r, lt, lc, lr)
+}
 internal fun rowLearnedCount(r: &Row): U64 = r.lt.len
 
 // the place of an oid in the learned ones, or NONE
@@ -568,6 +592,31 @@ internal fun rowTakeBuf(r: &mut Row): Bytes {
   val b = r.buf.share()
   r.buf = Bytes()
   b
+}
+// The row leaves its connection, with the buffer it lies in (an answer of the pool, poolcalls.clvr). The
+// connection goes on with the buffer `fresh`, and keeps the types it has learned.
+internal fun rowPart(r: &mut Row, fresh: Bytes): Row {
+  val a = Row(
+    r.buf.share(),
+    r.spans.share(),
+    r.types.share(),
+    r.names.share(),
+    r.base,
+    r.width,
+    r.bad,
+    r.why.share(),
+    r.origin,
+    r.misses,
+    r.total.share(),
+    r.kinds.share(),
+    r.lt.share(),
+    r.lc.share(),
+    r.lr.share(),
+    r.learnt
+  )
+  r = rowOn(fresh)
+  if (a.learnt) { rowLearn(r, a.lt.share(), a.lc.share(), a.lr.share()) }
+  a
 }
 internal fun rowPutBuf(r: &mut Row, b: Bytes) {
   r.buf = b

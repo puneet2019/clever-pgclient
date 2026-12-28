@@ -1,6 +1,6 @@
 package pgclient
 
-import pgwire.{pgwire_init, pgwire_status}
+import pgwire.{pgwire_status}
 
 // The PostgreSQL client for CleverLang (docs/DESIGN.md; README.md has the programs). It opens the
 // socket, keeps the time and decides the policy; clever-pgwire reads and writes the protocol and
@@ -36,67 +36,57 @@ enum Tx { None, Open, Failed }
 // into `login`, which erases what it derived from it.
 fun pgConnect(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions,
   password: &Bytes): Pg {
-  var core = coreNew(optMaxMessage(options), optQueryMs(options))
-  val why = optProblem(options)
-  if (why != "") {
-    core.failWith(Fail.Config, why, false)
-    core.logging = false
-    return Pg(core)
-  }
-  val host = optHost(options)
-  if (!core.pumpOpen(net, clock, host, optPort(options), optConnectMs(options))) {
-    core.logging = false
-    return Pg(core)
-  }
-  var st = core.st
-  var q = core.q.share()
-  core.q = Buf<U64>()
-  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
-  core.st = st
-  core.q = q
-  if (started != 0u64) {
-    core.failWith(Fail.Config, "the options are refused by pgwire", false)
-    core.dead = true
-    core.settle(net)
-    core.logging = false
-    return Pg(core)
-  }
   var entropy = Bytes.zeros(24u64)
   rng.fill(entropy)
-  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
-  core.asked = optCache(options)
-  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
-  core.cache.hmask = optHashMask(options)
-  core.cancel.grace = optGrace(options)
-  var hex = Bytes()
-  for (i in 0u64 until 8u64) {
-    val b = entropy[i].toU64()
-    val hi = b / 16u64
-    val lo = b % 16u64
-    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
-    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
-  }
-  core.cache.prefix = hex
-  val user = optUser(options)
-  val database = optDatabase(options)
-  val startup = optStartup(options)
-  login(core, net, clock, user, database, startup, entropy, password, optLeast(options),
-    optMost(options))
-  core.logging = false
-  core.wall = false
-  Pg(core)
+  Pg(connectCore(net, clock, options, password, entropy, optConnectMs(options)))
 }
 
 // Connects, runs f, and closes on every way out of f. The error: why there was no connection, a
-// failure that f did not look at with err() (ok() is not looking), or a result that f left open.
+// failure that f did not look at with err() (ok() is not looking), or a result that f left open; State when f put another connection
+// in the place of its own (both are closed then). mayHaveRun is about all that f did, not about the last statement.
 fun pgWith(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions, password: &Bytes,
   f: (&mut Pg, &mut Net, &mut Clock) -> Unit): PgError {
   var db = pgConnect(net, rng, clock, options, password)
   if (!db.ok()) { return db.err() }
+  val own = poolLoan(db)
   f(db, net, clock)
+  var mine = false
+  var current = false
+  var ran = false
+  insideOf(db) { c ->
+      mine = sameConn(own.who, c.who)
+    current = c.lastUsed()
+    // asked before close(), as in poolEnd (poolcalls.clvr)
+    ran = blockKept(mine, current, c.kept != own.kept, c.unread())
+  }
   db.close(net)
-  db.unseen()
+  // the one that was opened here, when a copy of it was used last or another one stands there now
+  poolCut(net, own)
+  var e = db.unseen()
+  if (!mine) {
+    val why = "the block put another connection in the place of its own, which was closed"
+    e = failed(
+      Fail.State,
+      if (e.failed()) { "$why (on the other one: ${e.describe()})" } else { why },
+      false
+    )
+  }
+  if (!(mine && current)) {
+    // the block has looked at every failure, but not at what a copy did
+    if (!e.failed()) {
+      e = failed(
+        Fail.State,
+        "a copy of the connection was used in the block (share): the connection was closed",
+        false
+      )
+    }
+  }
+  if (ran && e.failed()) { e.mayHaveRun = true }
+  e
 }
+// for the pool (pool.clvr): the connection as a value of the client, and the inside of one
+internal fun corePg(c: Core): Pg = Pg(c)
+internal fun insideOf(db: &mut Pg, f: (&mut Core) -> Unit) { f(db.core) }
 // the failure nobody has looked at, or one of kind None
 fun Pg.unseen(&mut this): PgError {
   if (!this.core.blocked()) { return noError() }
@@ -219,54 +209,35 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
 // a place that is such a type, and the failure text of a parameter says what the type of its place is over. It is called by the program and by nothing else, and it replaces what was learned
 // before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It is no cost behind a pooler and works in a transaction. A type dropped and made again
 // has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
-fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)
+fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var lt = Buf<U64>()
   var lc = Buf<U8>()
   var lr = Buf<U64>()
-  this.uncached()
-  val started = this.core.cancel.calls.load()
-  val ok = this.each(net, clock, LEARN_SQL, params()) { row ->
-      val o = row.int8(0u64)
-    val k = row.int8(1u64)
-    val r = row.int8(2u64)
-    lt.push(o.truncU64())
-    lc.push(k.truncU8())
-    lr.push(r.truncU64())
-  }
-  if (!ok || !this.core.row.ok()) {
-    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
-    if (this.core.cancel.calls.load() != started) { rowUnlearn(this.core.row) }
-    return false
-  }
-  rowLearn(this.core.row, lt, lc, lr)
-  true
-}
-
-// The suspended form of learnTypes (by hand: the original reads its rows with each, which takes a lambda, and a lambda cannot suspend): the same query, the same rows, the same outcomes.
-suspend fun Pg.learnTypesAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
-  var lt = Buf<U64>()
-  var lc = Buf<U8>()
-  var lr = Buf<U64>()
-  this.uncached()
-  val started = this.core.cancel.calls.load()
-  var ok = this.queryAsync(net, clock, LEARN_SQL, params())
-  if (ok) {
-    for (k in 0u64 until 0xFFFF_FFFF_FFFF_FFFFu64) {
-      if (!this.nextAsync(net, clock)) { break }
-      val o = this.core.row.int8(0u64)
-      val kd = this.core.row.int8(1u64)
-      val r = this.core.row.int8(2u64)
+  this.cache.noCache = true
+  val started = this.cancel.calls.load()
+  if (this.runQuery(net, clock, LEARN_SQL, params())) {
+    for (k in 0u64 until FOREVER) {
+      if (this.i < this.n && this.clean() && this.inside) {
+        rowAt(this.row, this.i)
+        this.i = this.i + 1u64
+      } else if (!this.step(net, clock)) {
+        break
+      }
+      val o = this.row.int8(0u64)
+      val kd = this.row.int8(1u64)
+      val r = this.row.int8(2u64)
       lt.push(o.truncU64())
       lc.push(kd.truncU8())
       lr.push(r.truncU64())
     }
-    ok = this.core.look()
   }
-  if (!ok || !this.core.row.ok()) {
-    if (this.core.cancel.calls.load() != started) { rowUnlearn(this.core.row) }
+  if (!this.look() || !this.row.ok()) {
+    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+    if (this.cancel.calls.load() != started) { rowUnlearn(this.row) }
     return false
   }
-  rowLearn(this.core.row, lt, lc, lr)
+  rowLearn(this.row, lt, lc, lr)
   true
 }
 
@@ -276,6 +247,8 @@ fun Pg.one(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params)
   if (r == 0u64) { this.core.failWith(Fail.Count, "the statement gave no row", true) }
   r == 1u64
 }
+// is there a row of one() or maybe()? For what a pool answers (pool.maybe), where nothing else says it
+fun Pg.found(&this): Bool = this.core.hold && this.core.whole()
 // at most one row: true when there is one; false, and ok() true, when there is none
 fun Pg.maybe(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool =
   this.core.single(net, clock, sql, p) == 1u64
@@ -342,15 +315,18 @@ fun Pg.rollback(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 }
 // begin, f, commit: true only when f returned true, nothing is unseen, no result is open, f did not end the
 // transaction itself and it did not fail; else rollback, and false with err() saying why (or ok(), when f
-// returned false by itself). It always leaves the connection outside a transaction, or closed.
+// returned false by itself). It always leaves the connection outside a transaction, or closed. A block that
+// puts another connection in the place of `this` gets State, mayHaveRun true, whatever failed there, and the one it was given is closed.
 fun Pg.transaction(&mut this, net: &mut Net, clock: &mut Clock,
   f: (&mut Pg, &mut Net, &mut Clock) -> Bool): Bool {
   if (!this.core.txBegin()) { return false }
   val ended0 = this.core.ended
-  val h0 = this.core.h
+  val own = poolLoan(this)
   val kept0 = this.core.kept
   val r = f(this, net, clock)
-  val res = this.core.txFinish(net, clock, r, ended0, h0, kept0)
+  val res = this.core.txFinish(net, clock, r, ended0, own.who, kept0)
+  // another one stands there: nobody leads the one that the block was given out of its transaction, so it is closed, once
+  if (!sameConn(own.who, this.core.who)) { poolCut(net, own) }
   // the end of transaction() has ended the block, whatever it says: what the series of the block owed is spoken for
   this.core.spoke(true)
   res
@@ -532,55 +508,9 @@ private const LEARN_SQL: Bytes =
 
 suspend fun pgConnectAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions,
   password: &Bytes): Pg {
-  var core = coreNew(optMaxMessage(options), optQueryMs(options))
-  val why = optProblem(options)
-  if (why != "") {
-    core.failWith(Fail.Config, why, false)
-    core.logging = false
-    return Pg(core)
-  }
-  val host = optHost(options)
-  if (!core.pumpOpenAsync(net, clock, host, optPort(options), optConnectMs(options))) {
-    core.logging = false
-    return Pg(core)
-  }
-  var st = core.st
-  var q = core.q.share()
-  core.q = Buf<U64>()
-  val started = pgwire_init(st, q, optAccept(options), 0u64, optMaxMessage(options))
-  core.st = st
-  core.q = q
-  if (started != 0u64) {
-    core.failWith(Fail.Config, "the options are refused by pgwire", false)
-    core.dead = true
-    core.settle(net)
-    core.logging = false
-    return Pg(core)
-  }
   var entropy = Bytes.zeros(24u64)
   rng.fill(entropy)
-  // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
-  core.asked = optCache(options)
-  core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
-  core.cache.hmask = optHashMask(options)
-  core.cancel.grace = optGrace(options)
-  var hex = Bytes()
-  for (i in 0u64 until 8u64) {
-    val b = entropy[i].toU64()
-    val hi = b / 16u64
-    val lo = b % 16u64
-    hex.push((if (hi < 10u64) { 48u64 + hi } else { 87u64 + hi }).truncU8())
-    hex.push((if (lo < 10u64) { 48u64 + lo } else { 87u64 + lo }).truncU8())
-  }
-  core.cache.prefix = hex
-  val user = optUser(options)
-  val database = optDatabase(options)
-  val startup = optStartup(options)
-  loginAsync(core, net, clock, user, database, startup, entropy, password, optLeast(options),
-    optMost(options))
-  core.logging = false
-  core.wall = false
-  Pg(core)
+  Pg(connectCoreAsync(net, clock, options, password, entropy, optConnectMs(options)))
 }
 
 suspend fun Pg.queryAsync(
@@ -603,6 +533,40 @@ suspend fun Pg.nextAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 
 suspend fun Pg.skipAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
   this.core.skipAsync(net, clock)
+
+suspend fun Pg.learnTypesAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
+  this.core.learnAsync(net, clock)
+
+suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  var lt = Buf<U64>()
+  var lc = Buf<U8>()
+  var lr = Buf<U64>()
+  this.cache.noCache = true
+  val started = this.cancel.calls.load()
+  if (this.runQueryAsync(net, clock, LEARN_SQL, params())) {
+    for (k in 0u64 until FOREVER) {
+      if (this.i < this.n && this.clean() && this.inside) {
+        rowAt(this.row, this.i)
+        this.i = this.i + 1u64
+      } else if (!this.stepAsync(net, clock)) {
+        break
+      }
+      val o = this.row.int8(0u64)
+      val kd = this.row.int8(1u64)
+      val r = this.row.int8(2u64)
+      lt.push(o.truncU64())
+      lc.push(kd.truncU8())
+      lr.push(r.truncU64())
+    }
+  }
+  if (!this.look() || !this.row.ok()) {
+    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+    if (this.cancel.calls.load() != started) { rowUnlearn(this.row) }
+    return false
+  }
+  rowLearn(this.row, lt, lc, lr)
+  true
+}
 
 suspend fun Pg.oneAsync(
   &mut this,

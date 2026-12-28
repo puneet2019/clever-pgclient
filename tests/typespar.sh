@@ -24,6 +24,7 @@ name = "pgclient"
 [deps]
 pgwire = { path = "$deps/pgwire", caps = [] }
 sasl = { path = "$deps/sasl", caps = [] }
+kdf = { path = "$deps/kdf", caps = [] }
 
 [[bin]]
 name = "typespar"

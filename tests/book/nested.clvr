@@ -1,0 +1,20 @@
+package pgclient
+
+// Must not compile: a member of a locked class that takes a slot's lock while the book's is held. The
+// pool has two kinds of locks and no order between them, because the language lets nobody hold two.
+
+locked class Both(var n: U64) {
+  fun fill(s: &Locked<Slot>, x: &Array<U64, 48>): U64 {
+    var h = heldNew()
+    val r = s.lay(x, h)
+    n = n + 1u64
+    n
+  }
+}
+
+fun main(io: Io): U8 {
+  val s = Slot([0; 48], heldNew(), false).share()
+  val b = Both(0u64).share()
+  val x: Array<U64, 48> = [0; 48]
+  b.fill(s, x).truncU8()
+}

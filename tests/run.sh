@@ -54,6 +54,11 @@
 #   settings     what a cached text keeps when a setting, the search_path or a temporary table changes: on one connection, and between two clients of PgBouncer (README, "The statement cache, and poolers")
 #   twins        the suspended twins of the waiting calls are what tools/twins.pl derives (derived again, formatted, equal to src/), and the tool stops at an unknown receiver, a blocking
 #                primitive, a missing hand-written twin and a twin that would reach a call that has none
+#   book         the pool's book (src/book.clvr), which needs no server: the laws of src/booklaws.clvr proven and none vacuous, a lock inside a lock refused, single steps with their exact
+#                answers, `clever sim` over 28 ways to run seven tasks and a shut() (--full: three times the schedules), random worlds against a model in Perl, real threads, and a plant for each rule (tests/book/plants.txt), each red
+#   pool         the pool against PostgreSQL 17 and a scripted server (tests/pool.sh): what a user leaves behind, what the server fixed when it parsed his statements, behind PgBouncer, whose connection it is, every answer to a reset, the line without handles, a cancel of
+#                the last user, 1,000 takes with failures, the memory, the cost of the suspended form; blocking and suspended; then a plant for each rule (tests/pool/plants.txt), each red
+#   restlist     what becomes of every field of a connection in a pool is decided (tools/rest.list)
 #   scrub        what a login leaves in memory (Linux, /proc): the keys of the SCRAM exchange and the password forms in the dead stack and in the other writable memory, default and release
 #                build, and the plant (--release --no-zeroize-secrets) that must show them; refused where /proc cannot be read
 #   typesnum     numeric as a value (PgNumeric): the server as the oracle both ways, units() and pgNumeric(), every malformed form against the scripted server
@@ -138,7 +143,7 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings" "typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book" "restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
   # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
@@ -218,13 +223,19 @@ suite_secrets() {
   for f in $SRCS; do
     $C secrets "$f" > "$OUT/secrets.log" 2>&1 || { cat "$OUT/secrets.log"; fail "clever secrets $f"; }
   done
-  # only login.clvr has a function with a secret parameter or a secret local, and only the
-  # dependencies declassify (clever-sasl's two sites and clever-kdf's, tests/declassify.expect)
-  if grep -nE 'Secret<|declassify' $SRCS | grep -vE '^[^:]+:[0-9]+:\s*//' | grep -v '^src/login.clvr:'; then
-    fail "a secret type or a declassify outside src/login.clvr"
+  # only login.clvr and vault.clvr have a function with a secret parameter or a secret local. Of the two only
+  # vault.clvr declassifies, at one place: a random number that is made to be sent (numberOf). All other
+  # sites are the dependencies' (tests/declassify.expect)
+  if grep -nE 'Secret<|declassify' $SRCS | grep -vE '^[^:]+:[0-9]+:\s*//' | grep -vE '^src/(login|vault).clvr:'; then
+    fail "a secret type or a declassify outside src/login.clvr and src/vault.clvr"
   fi
   if grep -nE 'declassify\(' src/login.clvr | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "declassify in src/login.clvr"; fi
-  echo "   clever secrets clean; no secret and no declassify outside src/login.clvr and the dependencies"
+  [[ $(grep -vE '^\s*//' src/vault.clvr | grep -oE 'declassify\([^)]*\)') == 'declassify(tag[i])' ]] || fail "src/vault.clvr declassifies something else than the random number of numberOf"
+  # a type with a secret field makes each function that is given one a secret function
+  if perl -0ne 'while (/^(?:(?:internal|private|locked)\s+)*(?:data|class)\s+(\w+)\s*\((.*?)\)/msg) { print "$ARGV: $1\n" if $2 =~ /Secret/ }' src/vault.clvr src/pool.clvr src/rest.clvr src/book.clvr | grep .; then
+    fail "a type of the pool has a Secret field"
+  fi
+  echo "   clever secrets clean; no secret outside src/login.clvr, src/vault.clvr and the dependencies; one declassify (the random number of numberOf)"
 
   step "clever.lock is current"
   [[ -f tests/unit/clever.lock ]] || fail "tests/unit/clever.lock is missing: read the package, then clever lock tests/unit --accept"
@@ -236,8 +247,9 @@ suite_secrets() {
 }
 
 # the declassify sites of the whole program, dependencies included (about 3 minutes: the gate proves
-# their laws again, and says `prove fail` for two ensures of clever-pgwire that it shows unproven
-# from outside, docs/AGENT_NOTES.md)
+# their laws again, and says `prove fail` for what it shows unproven from outside: two ensures of
+# clever-pgwire, and the Eq and Ord laws of DateTime, Utf8Char and the value types of this package;
+# docs/AGENT_NOTES.md. The laws of this package are proven by the suites obligations and book)
 suite_gate() {
   step "gate: the declassify sites"
   $C gate src/api.clvr --declassify tests/declassify.expect -o "$OUT/receipt.json" > "$OUT/gate.log" 2>&1 || true
@@ -246,7 +258,7 @@ suite_gate() {
   for w in unsafe sorry axiom axioms; do
     grep -qE "^$w +pass " "$OUT/gate.log" || { cat "$OUT/gate.log"; fail "clever gate: $w (\"the prover did not run\" and \"unknown module prefix 'Model'\": Lean was killed, most often for want of memory)"; }
   done
-  echo "   $(wc -l < tests/declassify.expect | tr -d ' ') audited declassify sites, all in clever-sasl and clever-kdf; no unsafe, sorry or axiom"
+  echo "   $(wc -l < tests/declassify.expect | tr -d ' ') audited declassify sites: the random numbers of a pool (src/vault.clvr), the others in clever-sasl and clever-kdf; no unsafe, sorry or axiom"
 }
 
 suite_parts() {
@@ -357,6 +369,63 @@ suite_susp() {
   need "$OUT/susp.log" "^   susp \\(hold\\): hold: [0-9]+ checks, 0 wrong" 1 "susp (the last receive of a cancel, one thread)"
 }
 
+suite_restlist() {
+  step "restlist: what becomes of every field of a connection in a pool"
+  tests/restlist.sh > "$OUT/restlist.log" 2>&1 || { showred "$OUT/restlist.log" 20; fail "tests/restlist"; }
+  cat "$OUT/restlist.log"
+  need "$OUT/restlist.log" '^   restlist: (11 controls red|[0-9]+ fields, )' 2 "restlist"
+}
+
+suite_pool() {
+  step "pool: against the real server and a scripted one, blocking and suspended, and a plant for each rule"
+  local form cases="table types learn calls cases reset bouncer" log=$OUT/pool.log
+  : > "$log"
+  export PGPORT=5533 SRV_PORT=6533 STRIKES=$([[ $full == 1 ]] && echo 800 || echo 300)
+  for form in 0 1; do
+    ASYNC=$form tests/pool.sh "$OUT/pool$form" $cases >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool (ASYNC=$form)"; }
+  done
+  # these hold both forms in themselves
+  CHAOS=$([[ $full == 1 ]] && echo 14 || echo 4) FUZZ=$([[ $full == 1 ]] && echo '900 6' || echo '150 2') tests/pool.sh "$OUT/pool0" line blocks swap fuzz viac crowd strike chaos memory ratio plants >> "$log" 2>&1 || { showred "$log" 60; fail "tests/pool"; }
+  unset PGPORT SRV_PORT STRIKES
+  grep -vE '^left |^   pool plant' "$log" | cut -c1-240 | sed 's/^/   /'
+  need "$log" '^pool table: 68 rows ok' 2 "pool (the table)"
+  need "$log" '^pool types: 116 right, 0 wrong' 2 "pool (what the server fixed for one user)"
+  need "$log" '^pool bouncer: 12 right, 0 wrong' 2 "pool (behind PgBouncer that keeps statements)"
+  need "$log" '^pool bouncer: 11 right, 0 wrong' 2 "pool (behind PgBouncer that keeps none)"
+  need "$log" '^pool herd (blocking|suspended), (Always|Never), SET LOCAL: 11520 of 11520 right, 0 wrong .*: ok$' 8 "pool (24 tasks behind PgBouncer)"
+  need "$log" '^pool herd .*, control with (SET|the cache): .*: ok$' 6 "pool (24 tasks behind PgBouncer: the controls go wrong)"
+  need "$log" '^pool learn: 17 right, 0 wrong' 2 "pool (learnTypes)"
+  need "$log" '^pool cases: 36 right, 0 wrong' 2 "pool (the cases)"
+  need "$log" '^pool calls: 93 right, 0 wrong' 2 "pool (single calls)"
+  need "$log" '^pool blocks: 267 right, 0 wrong' 1 "pool (blocks)"
+  need "$log" '^pool swap: [0-9]+ blocks, 0 bad, .*: ok$' 2 "pool (another connection in the block's place)"
+  need "$log" '^pool fuzz: 0 bad, .*: ok$' 8 "pool (random blocks)"
+  need "$log" '^via C, (blocking|suspended): pool calls: 93 right, 0 wrong' 2 "pool (single calls through C)"
+  need "$log" '^via C, (blocking|suspended): pool cases: 36 right, 0 wrong' 2 "pool (the cases through C)"
+  need "$log" '^via C: pool blocks: 267 right, 0 wrong' 1 "pool (blocks through C)"
+  need "$log" '^via C: pool crowd (blocking|suspended).*: ok$' 2 "pool (the crowd through C)"
+  need "$log" '^pool chaos .*: ok$' 4 "pool (the chaos)"
+  need "$log" '^pool reset: 75 right, 0 wrong' 2 "pool (the reset)"
+  need "$log" '^pool line: 5 right, 0 wrong' 1 "pool (the line)"
+  need "$log" '^pool crowd (blocking|suspended).*: ok$' 2 "pool (the crowd)"
+  need "$log" '^pool strike .*, 0 the next user.s, .*: ok$' 6 "pool (a cancel of the last user)"
+  need "$log" '^pool memory .*: ok$' 4 "pool (the memory)"
+  need "$log" '^pool ratio: .*: ok$' 1 "pool (the ratio)"
+  need "$log" '^   pool plant .*: red \(' 84 "pool (the plants)"
+}
+
+suite_book() {
+  step "book: the pool's book: laws, single steps, the simulation with $([[ $full == 1 ]] && echo 100 || echo 30) schedules in each of 28 ways, a model in another language, real threads, a plant for each rule"
+  BOOK_OUT=$OUT/book SEEDS=$([[ $full == 1 ]] && echo 100 || echo 30) MODEL_SECS=$([[ $full == 1 ]] && echo 20 || echo 4) THREADS_LONG=$full tests/book.sh > "$OUT/book.log" 2>&1 || { showred "$OUT/book.log" 40; fail "tests/book"; }
+  grep "^   book" "$OUT/book.log"
+  need "$OUT/book.log" '^   book: [0-9]+ laws proven of [0-9]+' 1 "book (the laws)"
+  need "$OUT/book.log" '^   book cases: [0-9]+ checks, 0 wrong' 1 "book (single steps)"
+  need "$OUT/book.log" '^   book sim: ([0-9]+ schedules in 28 ways|all [0-9]+ events)' 2 "book (the simulation)"
+  need "$OUT/book.log" '^   book model: ([0-9]+ steps in|a ring that)' 2 "book (the model)"
+  need "$OUT/book.log" '^   book threads: ([0-9]+ ways, nobody late|a bell that)' 2 "book (the threads)"
+  need "$OUT/book.log" '^   plant .*: red \(' 89 "book (the plants)"
+}
+
 suite_closeonce() {
   step "closeonce: a socket is closed once, whichever copy of the connection closes it: 11 ways, by default and through C, blocking and suspended; without the repair other connections are hit"
   PGPORT=5570 tests/pg.sh tests/closeonce.sh > "$OUT/closeonce.log" 2>&1 || { showred "$OUT/closeonce.log" 60; fail "tests/closeonce"; }
@@ -364,7 +433,7 @@ suite_closeonce() {
   need "$OUT/closeonce.log" '^   closeonce \[(default|via-c), (blocking|suspended)\]: 142 checks, 0 wrong; [0-9]+ sessions were opened, the server saw [0-9]+ end: ok$' 4 "closeonce"
   PGPORT=5571 tests/pg.sh tests/closeonce.sh nofix > "$OUT/closeonce.nofix.log" 2>&1 || { showred "$OUT/closeonce.nofix.log" 40; fail "tests/closeonce nofix: other connections must be hit without the repair"; }
   grep "^   closeonce" "$OUT/closeonce.nofix.log"
-  need "$OUT/closeonce.nofix.log" '^   closeonce nofix \[(settle|transaction), (blocking|suspended)\]: in (9|15) of 33 cases another connection was hit$' 4 "closeonce nofix (red without the repair)"
+  need "$OUT/closeonce.nofix.log" '^   closeonce nofix \[(settle|transaction), (blocking|suspended)\]: in (12|15) of 33 cases another connection was hit$' 4 "closeonce nofix (red without the repair)"
 }
 
 suite_settings() {
@@ -380,7 +449,7 @@ suite_twins() {
   tests/twins.sh > "$OUT/twins.log" 2>&1 || { showred "$OUT/twins.log" 40; fail "tests/twins"; }
   grep "twins" "$OUT/twins.log"
   need "$OUT/twins.log" '^   twins: [0-9]+ functions in [0-9]+ files, derived again' 1 "twins (derived again, byte for byte)"
-  need "$OUT/twins.log" '^   twins control (changed|receiver|blocking|missing|notwin|helper|othername|notcore|instring|indented|public|digest|capname|innerbrace|handcall|handwait)' 16 "twins (the sixteen controls)"
+  need "$OUT/twins.log" '^   twins control (changed|receiver|blocking|missing|notwin|helper|othername|notcore|instring|indented|public|digest|capname|innerbrace|handcall|handwait|locked|hidden)' 18 "twins (the sixteen controls)"
 }
 
 suite_scrub() {
@@ -1136,7 +1205,7 @@ suite_bench() {
 run_suite() {
   case $1 in
     a-*) ( export ASYNC=1; OUT=out/async; full=0; mkdir -p "$OUT"; run_suite "${1#a-}" ) ;;
-    obligations | secrets | gate | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | restlist | pool | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | book | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

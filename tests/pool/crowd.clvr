@@ -1,0 +1,100 @@
+package pgclient
+
+// 48 tasks over a pool of 4 connections (tests/pool.sh): each asks 25 times for a connection, runs a
+// statement whose answer only it expects, and gives the connection back. Mode 0: blocking calls in the
+// tasks, 1: suspended ones. The server's count of sessions is the book's, and no handle is left over.
+
+const TASKS: U64 = 48u64
+const ROUNDS: U64 = 25u64
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun right(db: &mut Pg, x: I64): Bool = db.ok() && db.int8(0u64) == x
+
+suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool, good: &Atomic<U64>,
+  bad: &Atomic<U64>, most: &Atomic<U64>, now0: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  for (i in 0u64 until ROUNDS) {
+    val x = (me * 1000u64 + i).truncI64()
+    var db: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+    val out = now0.fetchAdd(1u64) + 1u64
+    if (out > 4u64) { most.store(out) }
+    if (hold) {
+      db.one(net, clock, b"SELECT $1 + 0", params().int8(x))
+    } else {
+      db.oneAsync(net, clock, b"SELECT $1 + 0", params().int8(x))
+    }
+    val ok = right(db, x)
+    now0.fetchSub(1u64)
+    val e = pool.give(net, clock, db)
+    if (!ok || e.failed()) {
+      // one is enough: a ring that is lost costs 20 s each time
+      bad.fetchAdd(1u64)
+      break
+    }
+    good.fetchAdd(1u64)
+  }
+}
+
+fun sessions(net: &mut Net, clock: &mut Clock, db: &mut Pg): U64 {
+  // a session that was closed is gone from the list a moment later
+  if (!db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'crowd'",
+    params()
+  )) { return 999u64 }
+  db.int8(0u64).truncU64()
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num(args.bytes(0u64))
+  val hold = num(args.bytes(1u64)) == 0u64
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust()
+  var watch = pgConnect(net, rng, clock, o, b"")
+  val pool = pgPool(
+    net,
+    rng,
+    poolOptions(o.set(b"application_name", b"crowd")).max(4u64).wait(20000u64),
+    b""
+  )
+  val good = Atomic<U64>(0u64)
+  val bad = Atomic<U64>(0u64)
+  val most = Atomic<U64>(0u64)
+  val now0 = Atomic<U64>(0u64)
+  val t0 = clock.now()
+  scope {
+    for (i in 0u64 until TASKS) {
+      val (n1, r1) = net.split()
+      val (c1, q1) = clock.split()
+      net = r1
+      clock = q1
+      spawn { worker(pool, n1, c1, i, hold, good, bad, most, now0) }
+    }
+  }
+  val us = (clock.now() - t0) / 1000u64
+  val s1 = sessions(net, clock, watch)
+  val left = pool.shut(net, clock, 1000u64)
+  var s2 = 999u64
+  for (i in 0u64 until 200u64) {
+    s2 = sessions(net, clock, watch)
+    if (s2 == 0u64) { break }
+    clock.sleepMs(50u64)
+  }
+  watch.close(net)
+  val ok = good.load() == TASKS * ROUNDS && bad.load() == 0u64 && most.load() == 0u64 &&
+    s1 >= 1u64 && s1 <= 4u64 && left == 0u64 && s2 == 0u64
+  val verdict = if (ok) { "ok" } else { "WRONG" }
+  val w = if (hold) { "blocking" } else { "suspended" }
+  out.println("pool crowd $w: ${good.load()} right, ${bad.load()} wrong in $us us, $s1 sessions, after shut $s2: $verdict")
+  if (ok) { 0u8 } else { 1u8 }
+}

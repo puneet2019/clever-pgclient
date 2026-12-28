@@ -30,9 +30,9 @@ fi
 # the waits of the runtime are in the hand-written roots only, and every wait for a socket passes the bound of 5 ms (pollAt: the C route's runtime sleeps until it)
 waits=$(grep -n 'clvWait' src/*.clvr | grep -v '^[^:]*:[0-9]*: *//' || true)
 nonbound=$(grep 'clvWaitReadUntil' <<< "$waits" | grep -vc 'pollAt(' || true)
-outside=$(grep -vE '^src/(pump|cancel)\.clvr:' <<< "$waits" | grep -c . || true)
-if [[ $nonbound == 0 && $outside == 0 ]]; then echo "   twins: $(grep -c . <<< "$waits") waits of the runtime ($(grep -c clvWaitReadUntil <<< "$waits") for a socket or a poller, each with the bound of 5 ms, the rest a timer), all in pump.clvr and cancel.clvr"
-else echo "   WRONG: a wait of the runtime outside pump.clvr and cancel.clvr ($outside), or without pollAt ($nonbound)"; bad=1; fi
+outside=$(grep -vE '^src/(pump|cancel|pool)\.clvr:' <<< "$waits" | grep -c . || true)
+if [[ $nonbound == 0 && $outside == 0 ]]; then echo "   twins: $(grep -c . <<< "$waits") waits of the runtime ($(grep -c clvWaitReadUntil <<< "$waits") for a socket or a poller, each with the bound of 5 ms, the rest a timer), all in pump.clvr, cancel.clvr and pool.clvr"
+else echo "   WRONG: a wait of the runtime outside pump.clvr, cancel.clvr and pool.clvr ($outside), or without pollAt ($nonbound)"; bad=1; fi
 # 2. controls
 # a changed twin is replaced by the derived one when the tool runs again, so that the comparison above would have found it
 fresh changed
@@ -74,11 +74,13 @@ control othername "is not a root" pump.clvr "s/$FILL/\$1  var ne = net\\n  var e
 control notcore "there is no such function" pump.clvr "s/$FILL/\$1  var c = this.share()\\n  c.exec(net, clock, b\"x\", params())\\n/"
 control instring "stands in the text of a string" pump.clvr "s/$FILL/\$1  val sx = \"\\\${this.pause(net, clock, 1u64)}\"\\n/"
 control indented "words and tools/twins.pl found" pump.clvr "s/(fun Core\\.fill\\()/  fun helperIndented() {\\n  }\\n\\n\$1/"
+control locked "names Net" pump.clvr "s/(fun Core\\.fill\\()/locked class Waits(var n: U64) {\\n  fun hold(net: \\&mut Net) {\\n    n = n + 1u64\\n  }\\n}\\n\\n\$1/"
+control hidden "holds the blocking primitive .wait" pump.clvr "s/(fun Core\\.fill\\()/data Kit(val net: Net, val p: U64)\\nlocked class Waits(var n: U64) {\\n  fun hold(k: \\&mut Kit) {\\n    var evs0: Array<U8, 16> = [0; 16]\\n    k.net.wait(k.p, evs0, 50u64)\\n  }\\n}\\n\\n\$1/"
 control public "neither an entry nor in NOTWIN" api.clvr "s/(fun Pg\\.one\\()/fun Pg.exists(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool = this.exec(net, clock, sql, params())\\n\\n\$1/"
 control digest "waitForAsync" pump.clvr 's/(fun Core\.waitFor\(&mut this, net: &mut Net, clock: &mut Clock, interest: U64, ns: U64\): U64 \{\n)/$1  this.ticks = this.ticks + 0u64\n/'
 control capname "does not know" pump.clvr "s/$FILL/\$1  var out = this.share()\\n  out.exec(net, clock, b\"x\", params())\\n/"
 control innerbrace "stands in the text of a string" pump.clvr "s/$FILL/\$1  val sx = \"\\\${if (true) { false } else { this.pause(net, clock, 1u64) }}\"\\n/"
-control handcall "calls the blocking" api.clvr 's/(suspend fun Pg\.learnTypesAsync\(.*?\n  this\.uncached\(\)\n)/$1  this.next(net, clock)\n/s'
+control handcall "calls the blocking" pool.clvr 's/(suspend fun PgPool\.takeAsync\([^\n]*\n  )poolTakeAsync\(/$1poolTake(/'
 control handwait "is not 0u64" pump.clvr 's/var r = net\.wait\(p, evs, 0u64\)/var r = net.wait(p, evs, 200u64)/'
-[[ $bad == 0 ]] && echo "   twins: 16 controls"
+[[ $bad == 0 ]] && echo "   twins: 18 controls"
 exit $bad

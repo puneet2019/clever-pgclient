@@ -1,0 +1,137 @@
+package pgclient
+
+// A cancel of one user must not reach the statement of the next user of the same connection. A pool of
+// one connection; in each round a user runs a statement of 3 ms, another task cancels it 1 to 4 ms after
+// the take, and three more users follow. The bound is 0. tests/pool.sh puts delays of 2 ms into its copy
+// of the handle, for a time limit of 2001 ms before the request is counted and for 2002 ms after the last
+// look at the running call: the two gaps in which the connection can change its user.
+// Arguments: PORT ROUNDS (0 blocking, 1 suspended)
+
+const MS1: U64 = 1000000u64
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+data Counts(
+  val sent: Atomic<U64>,
+  val own: Atomic<U64>,
+  val next: Atomic<U64>,
+  val odd: Atomic<U64>,
+  val fresh: Atomic<U64>
+)
+
+suspend fun canceller(
+  h: &PgCancel,
+  net0: Net,
+  clock0: Clock,
+  at: U64,
+  ms: U64,
+  hold: Bool,
+  n: &Counts
+) {
+  var net = net0
+  var clock = clock0
+  clvWaitTimer(at)
+  val r = if (hold) { h.cancel(net, clock, ms) } else { h.cancelAsync(net, clock, ms) }
+  if (r) { n.sent.fetchAdd(1u64) }
+}
+
+suspend fun takes(p: &PgPool, net: &mut Net, clock: &mut Clock, hold: Bool): Pg =
+  if (hold) { p.take(net, clock) } else { p.takeAsync(net, clock) }
+
+suspend fun strike(
+  p: &PgPool,
+  net9: Net,
+  clock9: Clock,
+  rounds: U64,
+  ms: U64,
+  hold: Bool,
+  n: &Counts
+) {
+  var net = net9
+  var clock = clock9
+  for (i in 0u64 until rounds) {
+    var db = takes(p, net, clock, hold)
+    val last = pgProcess(db)
+    val h = db.canceller()
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    val at = clock.now() + MS1 + (i % 60u64) * 50000u64
+    scope {
+      spawn { canceller(h, n1, c1, at, ms, hold, n) }
+      val r = if (hold) {
+        db.one(net, clock, b"SELECT pg_sleep(0.003)", params())
+      } else {
+        db.oneAsync(net, clock, b"SELECT pg_sleep(0.003)", params())
+      }
+      if (!r) {
+        val e = db.err()
+        if (e.sqlstate == "57014") { n.own.fetchAdd(1u64) } else { n.odd.fetchAdd(1u64) }
+      }
+      p.give(net, clock, db)
+      for (j in 0u64 until 3u64) {
+        var d2 = takes(p, net, clock, hold)
+        if (j == 0u64 && pgProcess(d2) != last) { n.fresh.fetchAdd(1u64) }
+        val r2 = if (hold) {
+          d2.one(net, clock, b"SELECT pg_sleep(0.002)", params())
+        } else {
+          d2.oneAsync(net, clock, b"SELECT pg_sleep(0.002)", params())
+        }
+        if (!r2) {
+          val e = d2.err()
+          if (e.sqlstate == "57014") { n.next.fetchAdd(1u64) } else { n.odd.fetchAdd(1u64) }
+        }
+        p.give(net, clock, d2)
+      }
+    }
+  }
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val port = num64(args.bytes(0u64))
+  val rounds = num64(args.bytes(1u64))
+  val hold = num64(args.bytes(2u64)) == 0u64
+  val w = if (hold) { "blocking" } else { "suspended" }
+  var bad = 0u64
+  for (k in 0u64 until 3u64) {
+    val p = pgPool(
+      net,
+      rng,
+      poolOptions(pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).port(port).database(b"shop").plaintext().trust()).max(1u64).wait(20000u64),
+      b""
+    )
+    val n = Counts(
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64),
+      Atomic<U64>(0u64)
+    )
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    strike(p, n1, c1, rounds, 2000u64 + k, hold, n)
+    p.shut(net, clock, 1000u64)
+    // the race was there: some cancels hit the statement they were meant for
+    val ok = n.next.load() == 0u64 && n.odd.load() == 0u64 && n.own.load() > 0u64
+    val verdict = if (ok) { "ok" } else { "WRONG" }
+    val gap =
+      if (k == 0u64) { "no delay" } else if (k == 1u64) { "2 ms before the count" } else { "2 ms after the last look" }
+    out.println("pool strike $w, $gap: $rounds rounds, ${n.sent.load()} sent, ${n.own.load()} hit their statement, ${n.next.load()} the next user's, ${n.odd.load()} other failures, ${n.fresh.load()} times the next one had a new connection: $verdict")
+    if (!ok) { bad = bad + 1u64 }
+  }
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

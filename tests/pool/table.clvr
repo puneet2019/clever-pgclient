@@ -1,0 +1,289 @@
+package pgclient
+
+// What one user of a pool did does not reach the next: a row for each thing (tests/pool.sh, inside tests/pg.sh).
+// The pool has one connection, so the next user has the last one's, or a new one in its place. Each row
+// says what give() answers, whether the connection rests or is closed, and what the next one finds. The
+// whole table runs with the statement cache off and with a statement of ours on the connection, blocking
+// and suspended (tests/asyncmain.sh).
+
+const ROWS: U64 = 34u64
+
+fun rowName(k: U64): String =
+  if (k == 0u64) { "temp table by CREATE AS" } else if (k == 1u64) { "temp table by SELECT INTO" } else if (k == 2u64) { "temp table by a function" } else if (k == 3u64) {
+    "set_config of a tenant"
+  } else if (k == 4u64) { "set_config of the role" } else if (k == 5u64) { "advisory lock" } else if (k == 6u64) { "search_path, then a failure" } else if (k == 7u64) {
+    "open transaction"
+  } else if (k == 8u64) { "open result" } else if (k == 9u64) { "unread notification" } else if (k == 10u64) { "unread notice" } else if (k == 11u64) { "setTimeout" } else if (k == 12u64) {
+    "timeoutOnce"
+  } else if (k == 13u64) { "cancel handle" } else if (k == 14u64) { "prepared by us" } else if (k == 15u64) { "prepared by SQL" } else if (k == 16u64) { "failed statement" } else if (k == 17u64) {
+    "COPY"
+  } else if (k == 18u64) { "uncached() without a call" } else if (k == 19u64) { "begin() without a call" } else if (k == 20u64) { "cursor WITH HOLD" } else if (k == 21u64) {
+    "session authorization"
+  } else if (k == 22u64) { "read-only by default" } else if (k == 23u64) { "currval of a sequence" } else if (k == 24u64) { "misfit of a getter" } else if (k == 25u64) { "open batch" } else if (k == 26u64) {
+    "failed transaction"
+  } else if (k == 27u64) { "row of one()" } else if (k == 28u64) { "nothing sent" } else if (k == 29u64) { "a large row" } else if (k == 30u64) { "batch read half" } else if (k == 31u64) {
+    "pipeline read half"
+  } else if (k == 32u64) { "script not read" } else { "autocommit, then begin() without a call" }
+
+// does the connection rest after it?
+fun rowRests(k: U64): Bool = k != 7u64 && k != 8u64 && k != 17u64 && k != 25u64 && k != 26u64 &&
+  k != 30u64 && k != 31u64 && k != 32u64
+
+// what give() must answer
+fun rowFail(k: U64): Fail =
+  if (k == 7u64 || k == 8u64 || k == 25u64 || k == 26u64 || k == 30u64 || k == 31u64 || k == 32u64) {
+    Fail.State
+  } else if (k == 6u64 || k == 16u64) { Fail.Server } else if (k == 24u64) { Fail.Decode } else if (k == 17u64) { Fail.Protocol } else { Fail.None }
+
+fun say(out: &mut Out, k: U64, what: &String, ok: Bool) {
+  val name = rowName(k)
+  val r = if (ok) { "ok" } else { "WRONG" }
+  out.println("pool table: $name: $what: $r")
+}
+
+fun num(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+fun word(db: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): String {
+  if (!db.one(net, clock, sql, params())) { return "(failed)" }
+  db.text(0u64)
+}
+
+fun first(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64) {
+  if (k == 0u64) { db.exec(
+    net,
+    clock,
+    b"CREATE TEMP TABLE accounts AS SELECT 1::int8 AS id, 999::int8 AS balance",
+    params()
+  ) }
+  if (k == 1u64) { db.exec(
+    net,
+    clock,
+    b"SELECT 1::int8 AS id, 998::int8 AS balance INTO TEMP accounts",
+    params()
+  ) }
+  if (k == 2u64) { db.exec(net, clock, b"SELECT make_temp()", params()) }
+  if (k == 3u64) { db.exec(net, clock, b"SELECT set_config('app.tenant', '7', false)", params()) }
+  if (k == 4u64) { db.exec(net, clock, b"SELECT set_config('role', 'app', false)", params()) }
+  if (k == 5u64) { db.exec(net, clock, b"SELECT pg_advisory_lock(42)", params()) }
+  if (k == 6u64) {
+    db.exec(net, clock, b"SET search_path = mine", params())
+    db.exec(net, clock, b"SELECT 1 / 0", params())
+  }
+  if (k == 7u64) {
+    db.begin()
+    db.exec(net, clock, b"UPDATE accounts SET balance = 5 WHERE id = 1", params())
+  }
+  if (k == 8u64) { db.query(net, clock, b"SELECT generate_series(1, 5000)::int8", params()) }
+  if (k == 9u64) {
+    db.listen(net, clock, "news")
+    db.exec(net, clock, b"SELECT pg_notify('news', 'for the last user')", params())
+  }
+  if (k == 10u64) { db.exec(
+    net,
+    clock,
+    b"DO $$ BEGIN RAISE WARNING 'for the last user'; END $$",
+    params()
+  ) }
+  if (k == 11u64) { db.setTimeout(40u64) }
+  if (k == 12u64) { db.timeoutOnce(40u64) }
+  if (k == 14u64) { db.prepare(net, clock, b"SELECT 14::int8 AS ours", params()) }
+  if (k == 15u64) { db.exec(net, clock, b"PREPARE mine AS SELECT 666::int8", params()) }
+  if (k == 16u64) { db.exec(net, clock, b"SELECT 1 / 0", params()) }
+  if (k == 17u64) { db.exec(net, clock, b"COPY accounts TO STDOUT", params()) }
+  if (k == 18u64) { db.uncached() }
+  if (k == 19u64) { db.begin() }
+  if (k == 20u64) { db.exec(net, clock, b"DECLARE held CURSOR WITH HOLD FOR SELECT 1", params()) }
+  if (k == 21u64) { db.exec(net, clock, b"SET SESSION AUTHORIZATION app", params()) }
+  if (k == 22u64) { db.exec(net, clock, b"SET default_transaction_read_only = on", params()) }
+  if (k == 23u64) { db.exec(net, clock, b"SELECT nextval('table_seq')", params()) }
+  if (k == 24u64) {
+    db.one(net, clock, b"SELECT NULL::int8", params())
+    db.int8(0u64)
+  }
+  if (k == 25u64) {
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    q.add(b"SELECT 2", params())
+    db.batch(net, clock, q)
+  }
+  if (k == 26u64) {
+    db.begin()
+    db.exec(net, clock, b"SELECT 1 / 0", params())
+    db.err()
+  }
+  if (k == 27u64) { db.one(net, clock, b"SELECT 'of the last user'", params()) }
+  if (k == 29u64) { db.exec(net, clock, b"SELECT repeat('x', 3000000)", params()) }
+  if (k == 30u64 || k == 31u64) {
+    var q = queries()
+    for (i in 0u64 until 20u64) { q.add(
+      b"SELECT 'of the last user' FROM generate_series(1, 400)",
+      params()
+    ) }
+    if (k == 30u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    db.nextResult(net, clock)
+    db.next(net, clock)
+  }
+  if (k == 32u64) { db.script(net, clock, b"SELECT 1; SELECT 2; SELECT 3") }
+  if (k == 33u64) {
+    db.exec(net, clock, b"SELECT 1", params())
+    db.begin()
+  }
+}
+
+// the next user, in whose session nothing of it may be
+fun second(db: &mut Pg, net: &mut Net, clock: &mut Clock, k: U64, h: &PgCancel): Bool {
+  if (k <= 2u64) { return num(
+    db,
+    net,
+    clock,
+    b"SELECT balance FROM accounts WHERE id = 1"
+  ) == 100i64 }
+  if (k == 3u64) { return word(
+    db,
+    net,
+    clock,
+    b"SELECT coalesce(current_setting('app.tenant', true), '')"
+  ) == "" }
+  if (k == 4u64 || k == 21u64) {
+    return word(db, net, clock, b"SELECT current_user || ' ' || session_user") ==
+      "postgres postgres"
+  }
+  if (k == 5u64) { return num(
+    db,
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
+  ) == 0i64 }
+  if (k == 6u64) { return word(
+    db,
+    net,
+    clock,
+    b"SELECT current_setting('search_path')"
+  ) == "\"\$user\", public" }
+  if (k == 7u64 || k == 26u64) {
+    val b = num(db, net, clock, b"SELECT balance FROM accounts WHERE id = 1")
+    return b == 100i64 && db.status() == Tx.None
+  }
+  if (k == 9u64) {
+    val n = db.notification(net, clock, 50u64)
+    if (n != null) { return false }
+    return num(db, net, clock, b"SELECT count(*) FROM pg_listening_channels()") == 0i64
+  }
+  if (k == 10u64) {
+    val n = db.notice()
+    return n == null && db.noticesLost() == 0u64
+  }
+  if (k == 11u64 || k == 12u64) { return db.exec(net, clock, b"SELECT pg_sleep(0.4)", params()) }
+  if (k == 13u64) {
+    // the handle of the last user while a statement of the next one runs
+    if (!db.query(net, clock, b"SELECT 13::int8 FROM pg_sleep(0.4)", params())) { return false }
+    h.cancel(net, clock, 300u64)
+    if (!db.next(net, clock)) { return false }
+    val v = db.int8(0u64)
+    db.next(net, clock)
+    return v == 13i64 && db.ok()
+  }
+  if (k == 14u64) { return num(db, net, clock, b"SELECT 14::int8 AS ours") == 14i64 }
+  if (k == 15u64) {
+    // the name is gone, and one of the same name can be made
+    db.exec(net, clock, b"EXECUTE mine", params())
+    val e = db.err()
+    return e.sqlstate == "26000" && db.exec(net, clock, b"PREPARE mine AS SELECT 1", params())
+  }
+  if (k == 19u64 || k == 33u64) { return db.status() == Tx.None && db.begin() && db.rollback(
+    net,
+    clock
+  ) }
+  if (k == 20u64) { return num(
+    db,
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_cursors WHERE name = 'held'"
+  ) == 0i64 }
+  if (k == 22u64) { return db.exec(
+    net,
+    clock,
+    b"UPDATE accounts SET balance = balance WHERE id = 2",
+    params()
+  ) }
+  if (k == 23u64) {
+    db.exec(net, clock, b"SELECT currval('table_seq')", params())
+    val e = db.err()
+    return e.sqlstate == "55000"
+  }
+  // the rest: nothing but a connection that works
+  num(db, net, clock, b"SELECT 1::int8") == 1i64
+}
+
+// one row of the table with one connection
+fun row(out: &mut Out, net: &mut Net, clock: &mut Clock, pool: &PgPool, k: U64, cached: Bool) {
+  var a: Pg = pool.take(net, clock)
+  if (!a.ok()) {
+    val e = a.err()
+    out.println(e.describe())
+    return say(out, k, "the first take", false)
+  }
+  val p0 = pgProcess(a)
+  val h = a.canceller()
+  if (k != 14u64 || cached) { first(a, net, clock, k) }
+  val e1 = pool.give(net, clock, a)
+  if (e1.kind != rowFail(k)) {
+    out.println(e1.describe())
+    say(out, k, "what give() answers", false)
+  }
+  var b: Pg = pool.take(net, clock)
+  if (!b.ok()) {
+    val e = b.err()
+    out.println(e.describe())
+    return say(out, k, "the second take", false)
+  }
+  val p1 = pgProcess(b)
+  if ((p0 == p1) != rowRests(k)) { say(out, k, "whether it rests", false) }
+  val clean = b.ok() && b.status() == Tx.None
+  val well = second(b, net, clock, k, h)
+  if (!well) {
+    val e = b.err()
+    out.println("  ${e.describe()}")
+  }
+  val e2 = pool.give(net, clock, b)
+  if (e2.failed()) { out.println("  ${e2.describe()}") }
+  say(out, k, "the next user", clean && well && !e2.failed())
+}
+
+fun table(out: &mut Out, net: &mut Net, clock: &mut Clock, pool: &PgPool, cached: Bool) {
+  for (k in 0u64 until ROWS) {
+    if (cached) {
+      // a statement of ours is on the connection
+      var c: Pg = pool.take(net, clock)
+      num(c, net, clock, b"SELECT 5::int8 AS known")
+      num(c, net, clock, b"SELECT 5::int8 AS known")
+      val h0 = pgHits(c)
+      val v = num(c, net, clock, b"SELECT 5::int8 AS known")
+      val hit = pgHits(c) == h0 + 1u64
+      val e = pool.give(net, clock, c)
+      if (v != 5i64 || !hit || e.failed()) { say(out, k, "the cache", false) }
+    }
+    row(out, net, clock, pool, k, cached)
+  }
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num64(args.bytes(0u64))
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).database(b"shop").plaintext().trust()
+  val p1: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  table(out, net, clock, p1, false)
+  out.println("left ${p1.shut(net, clock, 1000u64)}")
+  val p2: PgPool = pgPool(net, rng, poolOptions(o.statementCache(16u64)).max(1u64), b"")
+  table(out, net, clock, p2, true)
+  out.println("left ${p2.shut(net, clock, 1000u64)}")
+  0u8
+}
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}

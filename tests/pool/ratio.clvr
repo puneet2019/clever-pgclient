@@ -1,0 +1,72 @@
+package pgclient
+
+// What a suspended checkout costs beside a plain one: takeAsync() and give() against take() and give(),
+// nothing sent, on one connection. A type of the pool with a secret in it would make the compiler erase
+// the frame of each suspended function that is given the pool, which costs several times as much and
+// which no other test sees. The two take turns, 20 times 1,000 checkouts each, so what else the machine does falls on
+// both; nine times, and the least of the ratios counts. Argument: PORT
+
+const LOOPS: U64 = 1000u64
+const TURNS: U64 = 20u64
+
+fun num64(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun plain(p: &PgPool, net: &mut Net, clock: &mut Clock): U64 {
+  var good = 0u64
+  for (i in 0u64 until LOOPS) {
+    var db: Pg = p.take(net, clock)
+    if (db.ok()) { good = good + 1u64 }
+    p.give(net, clock, db)
+  }
+  good
+}
+suspend fun suspended(p: &PgPool, net: &mut Net, clock: &mut Clock): U64 {
+  var good = 0u64
+  for (i in 0u64 until LOOPS) {
+    var db: Pg = p.takeAsync(net, clock)
+    if (db.ok()) { good = good + 1u64 }
+    p.give(net, clock, db)
+  }
+  good
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng0, net0, args) = io
+  var net = net0
+  var clock = clock0
+  var rng = rng0
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num64(args.bytes(0u64))).database(b"shop").plaintext().trust()
+  val p = pgPool(net, rng, poolOptions(o).max(1u64), b"")
+  var good = plain(p, net, clock) + suspended(p, net, clock)
+  var least = 1000000u64
+  var ns = 0u64
+  for (i in 0u64 until 9u64) {
+    var a = 0u64
+    var b = 0u64
+    for (j in 0u64 until TURNS) {
+      val t0 = clock.now()
+      good = good + plain(p, net, clock)
+      val t1 = clock.now()
+      good = good + suspended(p, net, clock)
+      a = a + (t1 - t0)
+      b = b + (clock.now() - t1)
+    }
+    val r = b * 1000u64 / a
+    if (r < least) {
+      least = r
+      ns = a / (LOOPS * TURNS)
+    }
+  }
+  p.shut(net, clock, 1000u64)
+  val ok = least <= 1300u64 && good == (18u64 * TURNS + 2u64) * LOOPS
+  val verdict = if (ok) { "ok" } else { "WRONG" }
+  out.println("pool ratio: a suspended checkout costs $least thousandths of a plain one ($ns ns), 1300 are allowed: $verdict")
+  if (ok) { 0u8 } else { 1u8 }
+}

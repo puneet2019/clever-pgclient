@@ -17,6 +17,7 @@ name = "pgclient"
 [deps]
 pgwire = { path = "$deps/pgwire", caps = [] }
 sasl = { path = "$deps/sasl", caps = [] }
+kdf = { path = "$deps/kdf", caps = [] }
 
 [[bin]]
 name = "typeslearn"
@@ -37,8 +38,8 @@ tmo 200 "$bin" bad "$port" > "$D/bad.log" 2>&1 || bad=1
 grep -v '^ok' "$D/bad.log"
 echo "   $(tail -1 "$D/bad.log")"
 gone "$srv"
-# never in secret: the catalogue is read in one place, by the one function the program calls
+# never in secret: the catalogue is read in one place, by learnTypes() and by a pool whose options say learnTypes()
 n=$(cat src/*.clvr | grep -c 'pg_catalog.pg_type')
-u=$(cat src/*.clvr | grep '\.learnTypes(' | grep -vc 'fun Pg.learnTypes')
-if [[ $n == 1 && $u == 0 ]]; then echo "   learnTypes: the query of the catalogue is in one place and nothing in src calls the function"; else echo "   WRONG: learnTypes is run from the library or the catalogue is read in $n places (calls: $u)"; bad=1; fi
+u=$(for f in src/*.clvr; do sed '/^\/\/ ==== twins/,$d' "$f"; done | grep '\.learn(' | grep -v '^fun Core\.learn(' | sed 's/^ *//' | sort | tr '\n' '|')
+if [[ $n == 1 && $u == 'fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)|if (!c.learn(net, clock)) {|' ]]; then echo "   learnTypes: the query of the catalogue is in one place, called by the function and by a pool that is told to"; else echo "   WRONG: learnTypes is run from the library or the catalogue is read in $n places (calls: $u)"; bad=1; fi
 exit $bad

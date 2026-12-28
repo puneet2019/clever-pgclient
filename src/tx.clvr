@@ -141,39 +141,83 @@ fun Core.txRollback1(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   false
 }
 
+// At the end of a block: was this copy the last one used, and is the connection not given back to its pool (`stale` says that too)? Closed by this copy
+// counts as used last, closed by another one does not (isCurrent() answers for giving back, where any copy of a closed one will do).
+// `stale` and not `ghost`: an inner transaction() clears the ghost, and the block around it must still know.
+fun Core.lastUsed(&this): Bool {
+  val t = this.turns.load()
+  !this.stale && (this.h == 0u64 || t == this.turn)
+}
+
 // The end of transaction(): commit when and only when the block returned true, nothing is unseen, no
 // result is open, the block did not end the transaction itself (also with AND CHAIN) and it has not
 // failed; else rollback. false when it did not commit. It leaves the connection outside a transaction,
 // or closed, and when the block ended a transaction itself it always fails, whatever the block
-// returned, with mayHaveRun true on whatever failure is there. h0: the socket the block was given.
+// returned. mayHaveRun of whatever failure is there: blockKept (rules.clvr) alone, here; txFinish0 says nothing of it. who0: the connection that the block was given.
 fun Core.txFinish(
   &mut this,
   net: &mut Net,
   clock: &mut Clock,
   r: Bool,
   ended0: U64,
-  h0: U64,
+  who0: &Atomic<U64>,
   kept0: U64
 ): Bool {
-  val res = this.txFinish0(net, clock, r, ended0, h0, kept0)
+  val mine = sameConn(who0, this.who)
+  if (this.txFinish0(net, clock, r, ended0, mine, kept0)) { return true }
+  // what a copy did, a COMMIT too, is not known here; nor what was done after it was given back to its pool
+  val current = this.lastUsed()
+  val open = this.aliveNow() && (this.begun || this.txLive())
+  if (blockKept(mine, current, this.kept != kept0, open)) {
+    if (this.failure.kind == Fail.None) {
+      this.fail(failed(
+        Fail.State,
+        "the block ended the transaction itself: transaction() did not commit",
+        false
+      ))
+    }
+    this.mayHave()
+    // and a block around this one is not told that nothing was kept, though the failure is looked at in between
+    this.kept = this.kept + 1u64
+  }
   // a copy was used in the block: the socket is the copy's, and the session would stay open with its
   // locks. It is closed, and the copy finds it so.
   if (this.h == 0u64 && this.ghost != 0u64) {
-    // what the copy did, a COMMIT too, is not known here
-    this.mayHave()
-    // closed once, and every copy learns it
-    if (this.turns.load() < ENDED) {
-      net.close(this.ghostPoll)
-      net.close(this.ghost)
-      this.turns.store(ENDED)
+    // the socket of another connection is not ours to close: a copy of that one is in use
+    if (mine) {
+      // closed once, and every copy learns it
+      if (this.turns.load() < ENDED) {
+        net.close(this.ghostPoll)
+        net.close(this.ghost)
+        this.turns.store(ENDED)
+      }
+      // the session is gone: the handle sends nothing and says false
+      this.cancel.live.store(0u64)
+      this.cancel.running.store(0u64)
     }
-    // the session is gone: the handle sends nothing and says false
-    this.cancel.live.store(0u64)
-    this.cancel.running.store(0u64)
     this.ghost = 0u64
     this.ghostPoll = 0u64
   }
-  res
+  false
+}
+
+// Another connection stands in the place of the one that the block was given. What became of that one, a COMMIT
+// too, is not known here, and this one can say nothing of it: neither its counters nor its failure. A failure
+// there that nobody looked at is named and decides nothing. The one that stands here is led out of its
+// transaction, as every connection is that transaction() leaves.
+fun Core.txOther(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  val there = if (this.blocked()) { this.errNow() } else { noError() }
+  this.txRollback(net, clock)
+  this.serOver()
+  if (this.blocked()) { this.errNow() }
+  val why =
+    "the block put another connection in the place of its own: transaction() did not commit, and what the block did before may be stored"
+  this.fail(failed(
+    Fail.State,
+    if (there.failed()) { "$why (on the other one: ${there.describe()})" } else { why },
+    false
+  ))
+  false
 }
 
 fun Core.txFinish0(
@@ -182,9 +226,11 @@ fun Core.txFinish0(
   clock: &mut Clock,
   r: Bool,
   ended0: U64,
-  h0: U64,
+  mine: Bool,
   kept0: U64
 ): Bool {
+  // before anything of it is looked at: is it the connection of the block at all?
+  if (!mine) { return this.txOther(net, clock) }
   // a copy that took over is found out first, so that nothing of the copy's result is read
   if (this.h != 0u64) { this.current() }
   // a series that the block left open is led out first, on every way out (the ROLLBACK or COMMIT below needs a clean protocol)
@@ -199,27 +245,17 @@ fun Core.txFinish0(
       this.fail(failed(
         Fail.State,
         "the connection was closed in the block: transaction() did not commit",
-        this.kept != kept0
+        false
       ))
     }
-    if (this.kept != kept0) { this.mayHave() }
     return false
   }
   var ok = r
-  if (this.h != h0) {
-    // another connection in the place of ours
-    this.fail(failed(
-      Fail.State,
-      "the block put another connection in the place of its own: transaction() did not commit",
-      true
-    ))
-    ok = false
-  }
   if (ok && openSeries) {
     this.fail(failed(
       Fail.State,
       "the block returned with a batch, pipeline or script open: the outcome of its statements was not read",
-      this.kept != kept0
+      false
     ))
     ok = false
   }
@@ -228,7 +264,7 @@ fun Core.txFinish0(
     this.fail(failed(
       Fail.State,
       "the block returned with a result open: its outcome was not read",
-      true
+      false
     ))
     ok = false
   }
@@ -238,12 +274,9 @@ fun Core.txFinish0(
       this.fail(failed(
         Fail.State,
         "the block ended the transaction itself (commit, rollback, COMMIT, ROLLBACK): transaction() did not commit",
-        this.kept != kept0
+        false
       ))
     }
-    // mayHaveRun only when something of the block may have been kept: an honest 40001 followed by the block's own
-    // rollback() is run again
-    if (this.kept != kept0) { this.mayHave() }
     ok = false
   }
   if (ok && this.aliveNow() && pgwire_status(this.st) == 69u64) {
@@ -259,9 +292,8 @@ fun Core.txFinish0(
     this.fail(failed(
       Fail.State,
       "the transaction ended inside the block: transaction() did not commit",
-      this.kept != kept0
+      false
     ))
-    if (this.kept != kept0) { this.mayHave() }
     ok = false
   }
   if (ok) {
