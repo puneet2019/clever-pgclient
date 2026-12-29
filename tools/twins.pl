@@ -37,7 +37,7 @@ my %BYHAND = map { $_ => 1 } ('PgPool.take');
 my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each', 'Pg.transaction', 'Pg.nextResult', 'Pg.endResult', 'Pg.finish', 'pgWith', 'PgPool.use', 'PgPool.transaction');
 # the interface the twins are made for: a twin is made of what these reach, nothing else
 my @ENTRIES = ('pgConnect', 'Pg.query', 'Pg.next', 'Pg.skip', 'Pg.one', 'Pg.maybe', 'Pg.exec', 'Pg.commit', 'Pg.rollback',
-  'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
+  'Pg.copyFrom', 'Pg.put', 'Pg.copyEnd', 'Pg.copyStop', 'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
   'poolTake', 'PgPool.shut', 'PgPool.tend', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
 # receivers: the type of what stands left of the dot (`this` is the owner of the function)
 my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core', 'z' => 'Core', 'pool' => 'PgPool');
@@ -46,6 +46,8 @@ $RECV{$_} = '-' for ('this.book', 'pool.book', 'pool.vault', 'pool.last', 'pool.
 # receivers that are not of the client: the capabilities and the library's own values (a call on them is no call of a waiting function of ours)
 for my $o (qw(net clock rng out err inp fs args io)) { $RECV{$o} = '-' }
 my @BLOCKING = ('net.wait(', 'net.connect', 'connectTimeout(', '.sleepMs(', '.sleep(', 'clock.sleep');
+# methods that bear the name of a waiting call and are told from it by the number of their arguments: `a.copyFrom(b)` of a slice and Pg.copyFrom(net, clock, sql), `vault.put(password)` and Pg.put(net, clock, bytes)
+my %OTHER = ('copyFrom' => 1, 'put' => 1);
 my %KEYWORD = map { $_ => 1 } qw(if while for fun when return else val var match in until);
 
 sub stop { my ($file, $line, $why) = @_; print STDERR "$file:$line: $why\n"; exit 2; }
@@ -163,6 +165,19 @@ sub load_file {
   }
 }
 
+# the number of arguments of the call whose ( stands at $i of the blanked text
+sub args_of {
+  my ($b, $i) = @_;
+  my ($d, $n, $any) = (0, 1, 0);
+  for (my $k = $i; $k < length $b; $k++) {
+    my $c = substr($b, $k, 1);
+    if ($c =~ /[(\[{]/) { $d++ } elsif ($c =~ /[)\]}]/) { $d--; return $any ? $n : 0 if $d == 0 }
+    elsif ($c eq ',' && $d == 1) { $n++ }
+    $any = 1 if $k > $i && $c =~ /\S/;
+  }
+  return $any ? $n : 0;
+}
+
 # the calls of a function: [pos, recv ('' none), name, inlambda] over the blanked body (after the parameter list)
 sub calls_of {
   my ($f) = @_;
@@ -189,6 +204,7 @@ sub calls_of {
     my $name = $1;
     my $pos = $-[1] + $body_from;
     next if $KEYWORD{$name};
+    next if $OTHER{$name} && args_of($body, pos($body) - 1) == $OTHER{$name};
     my $before = $pos > 0 ? substr($b, 0, $pos) : '';
     my $recv = '';
     if ($before =~ /\.$/) {
@@ -594,7 +610,7 @@ if ($mode eq '--program') {
     push @parts, $cur if $cur =~ /\S/;
     for my $p (@parts) { if ($p =~ /(\w+)\s*:\s*&?\s*(?:mut\s+)?(\w+)/) { $env{$1} = $2 } }
     my $body = substr($f->{btext}, $f->{parlen});
-    while ($body =~ /\b(?:val|var)\s+(\w+)\s*(?::\s*&?\s*(?:mut\s+)?(\w+))?[ \t]*=[ \t]*([^\n]*)/g) {
+    while ($body =~ /\b(?:val|var)\s+(\w+)\s*(?::\s*&?\s*(?:mut\s+)?(\w+))?[ \t]*=[ \t]*(?:\n[ \t]*(?=pgConnect\())?([^\n]*)/g) {   # the formatter breaks a long line behind the `=`; only this call is looked for there, for a string is blanked here and looks the same
       my ($v, $ty, $init) = ($1, $2, $3);
       print STDERR "  decl $k: $v ty=", $ty // "-", " init=$init\n" if $ENV{TWINS_DEBUG} && $k eq "bad";
       if (!defined $ty) {

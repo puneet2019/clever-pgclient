@@ -1,0 +1,376 @@
+package copyfake
+
+// COPY FROM against a scripted server (srv.pl), which says what PostgreSQL says too rarely or never: an error at every place while the client sends, a server that does not read, notices
+// without end meanwhile, messages in the wrong place, and every way to end behind the end of the data. The server also judges the client: exactly one Sync for each COPY, none while
+// it reads, no message that was cut. CPG_FAKE is its port.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+data Tally(val right: U64, val wrong: U64, val key: U64, val port: U64)
+
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+
+const SQL: Bytes = b"COPY t (id, x) FROM STDIN"
+
+partial fun dial(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  script: &String,
+  limit: U64
+): Pg {
+  t.key = t.key + 1u64
+  val user = "$script:k${t.key}"
+  val o = pgOptions(
+    b"127.0.0.1",
+    user.utf8
+  ).port(t.port).plaintext().trust().timeout(limit).cancelGrace(200u64)
+  pgConnect(net, rng, clock, o, b"")
+}
+// what the server says of the connection with the newest key, once that connection has ended
+partial fun ask(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  word: &String
+): String {
+  val of = "k${t.key}"
+  val o = pgOptions(b"127.0.0.1", b"G:0:asks").port(t.port).plaintext().trust().timeout(20000u64)
+  var q = pgConnect(net, rng, clock, o, b"")
+  val sql = "SELECT '$word $of'"
+  val ok = q.one(net, clock, sql.utf8, params())
+  val said = if (ok) { q.text(0u64) } else { "no answer" }
+  q.close(net)
+  said
+}
+
+// one COPY of n bytes in rows, given in pieces: 0 failed before copyEnd(), 1 copyEnd() was false, 2 all true
+partial fun load(net: &mut Net, clock: &mut Clock, db: &mut Pg, n: U64, piece: U64): U64 {
+  if (!db.copyFrom(net, clock, SQL)) { return 0u64 }
+  var b = Buf<U8>()
+  for (i in 0u64 until piece) { b.push(if (i % 8u64 == 7u64) { 10u8 } else { 49u8 }) }
+  var left = n
+  for (i in 0u64 until n / piece + 1u64) {
+    val m = if (left < piece) { left } else { piece }
+    if (m > 0u64 && !db.put(net, clock, b.sub(0u64, m))) { return 0u64 }
+    left = left - m
+  }
+  if (!db.copyEnd(net, clock)) { return 1u64 }
+  2u64
+}
+
+fun pour(net: &mut Net, clock: &mut Clock, db: &mut Pg): Bool {
+  if (!db.copyFrom(net, clock, SQL)) { return false }
+  db.put(net, clock, b"1\t2\n")
+  db.copyEnd(net, clock)
+}
+
+partial fun one(out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, t: &mut Tally, script: &String, n: U64, piece: U64,
+  kind: Fail, state: &String, ran: Bool, alive: Bool) {
+  // a client that waits for what will not come costs the whole limit of 20 s: at most ten of them, that is red enough
+  if (t.wrong >= 10u64) { return }
+  val t0 = clock.now()
+  var db = dial(net, rng, clock, t, script, 20000u64)
+  // twice on one connection when it stays: the second COPY meets what the first has left
+  for (round in 0u64 until 2u64) {
+    val step = load(net, clock, db, n, piece)
+    val e = db.err()
+    val lives = db.alive()
+    val good = kind == Fail.None
+    check(out, t, "$script with $n bytes in pieces of $piece, round $round", (step == 2u64) == good && e.kind == kind && e.sqlstate == state && e.mayHaveRun == ran && lives == alive,
+      "step $step alive=$lives mayHaveRun=${e.mayHaveRun} ${e.describe()}")
+    if (step == 0u64) { check(
+      out,
+      t,
+      "$script: copyEnd after it is false",
+      !db.copyEnd(net, clock),
+      "true"
+    ) }
+    if (!lives) { break }
+    check(
+      out,
+      t,
+      "$script: usable",
+      db.exec(net, clock, b"SELECT 1", params()),
+      db.err().describe()
+    )
+  }
+  db.close(net)
+  // a Sync that is sent only when the limit strikes brings the same answers, 20 s late
+  val took = (clock.now() - t0) / 1000000u64
+  check(out, t, "$script with $n bytes: no wait for the limit", took < 10000u64, "$took ms")
+  val said = ask(net, rng, clock, t, "last")
+  // each COPY had one Sync, unless the connection was given up before
+  val want = if (alive) { "copies 2 syncs 2 end" } else { "copies 1 syncs" }
+  check(out, t, "$script with $n bytes: the server", has(said, want.utf8) && endsClean(said), said)
+}
+// the line of the server ends behind `wrong `: it has nothing to say
+fun endsClean(s: &String): Bool {
+  val b = s.utf8
+  b.len > 6u64 && b[b.len - 1u64] == 32u8 && b[b.len - 2u64] == 103u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  var t = Tally(0u64, 0u64, 0u64, num(args.env(b"CPG_FAKE") ?: b"6133"))
+  // ---- good, in pieces of every kind
+  val pieces: Array<U64, 6> = [1u64, 7u64, 4096u64, 65531u64, 65532u64, 200000u64]
+  for (p in 0u64 until 6u64) {
+    val piece = pieces[p]
+    one(
+      out,
+      net,
+      rng,
+      clock,
+      t,
+      "G:0",
+      if (piece < 8u64) { 70000u64 } else { 400000u64 },
+      piece,
+      Fail.None,
+      "",
+      false,
+      true
+    )
+  }
+  one(out, net, rng, clock, t, "G:0", 0u64, 1u64, Fail.None, "", false, true)
+  // the end finds the buffer full to the last byte, or nearly
+  for (n in 65515u64 until 65540u64) { one(
+    out,
+    net,
+    rng,
+    clock,
+    t,
+    "G:0",
+    n,
+    65536u64,
+    Fail.None,
+    "",
+    false,
+    true
+  ) }
+  one(out, net, rng, clock, t, "S:0", 200000u64, 3000u64, Fail.None, "", false, true)
+  // ---- an error at every place
+  one(out, net, rng, clock, t, "A:0", 1000u64, 100u64, Fail.Server, "42P01", false, true)
+  one(out, net, rng, clock, t, "A:120", 1000u64, 100u64, Fail.Server, "42P01", false, true)
+  one(out, net, rng, clock, t, "B:0", 1000u64, 100u64, Fail.Server, "22P02", false, true)
+  one(out, net, rng, clock, t, "B:0", 300000u64, 100000u64, Fail.Server, "22P02", false, true)
+  for (k in 0u64 until 24u64) {
+    val at = k * 30011u64
+    one(out, net, rng, clock, t, "E:$at", 700000u64, 5000u64, Fail.Server, "22P02", false, true)
+    one(out, net, rng, clock, t, "E:$at", 700000u64, 300000u64, Fail.Server, "22P02", false, true)
+  }
+  // ---- a server that does not read, and sends 8 MiB meanwhile: neither side waits for the other
+  for (k in 0u64 until 4u64) {
+    val at = 1u64 + k * 100000u64
+    one(out, net, rng, clock, t, "P:$at", 3000000u64, 20000u64, Fail.None, "", false, true)
+    one(out, net, rng, clock, t, "Q:$at", 3000000u64, 900000u64, Fail.Server, "22P02", false, true)
+  }
+  // ---- what does not belong there
+  for (k in 0u64 until 4u64) { one(
+    out,
+    net,
+    rng,
+    clock,
+    t,
+    "C:$k",
+    300000u64,
+    5000u64,
+    Fail.Protocol,
+    "",
+    false,
+    false
+  ) }
+  one(out, net, rng, clock, t, "O:0", 1000u64, 100u64, Fail.Config, "", false, false)
+  // ---- the session ends among the data
+  for (k in 0u64 until 5u64) {
+    val at = 1u64 + k * 60000u64
+    one(out, net, rng, clock, t, "K:$at", 700000u64, 5000u64, Fail.Closed, "57P01", false, false)
+  }
+  // .. while the program pauses between two put(): the next send fails, and the reason is still there to be read
+  for (k in 0u64 until 10u64) {
+    var c = dial(net, rng, clock, t, "R:1", 20000u64)
+    var some = Buf<U8>()
+    for (i in 0u64 until 65540u64) { some.push(49u8) }
+    val went = c.copyFrom(net, clock, SQL)
+    c.put(net, clock, some)
+    nap(net, 300u64)
+    c.put(net, clock, some)
+    val ended = c.copyEnd(net, clock)
+    val e = c.err()
+    check(
+      out,
+      t,
+      "ended in a pause $k",
+      went && !ended && e.kind == Fail.Closed && e.sqlstate == "57P01" && !e.mayHaveRun,
+      "$went $ended ${e.describe()}"
+    )
+    c.close(net)
+  }
+  // ---- behind the end
+  one(out, net, rng, clock, t, "F:0", 1000u64, 100u64, Fail.Closed, "57P01", true, false)
+  one(out, net, rng, clock, t, "F:1", 1000u64, 100u64, Fail.Closed, "57P01", true, false)
+  one(out, net, rng, clock, t, "F:2", 1000u64, 100u64, Fail.Closed, "", true, false)
+  one(out, net, rng, clock, t, "F:3", 1000u64, 100u64, Fail.Server, "23505", false, true)
+  one(out, net, rng, clock, t, "F:5", 1000u64, 100u64, Fail.Closed, "08P01", true, false)
+  one(out, net, rng, clock, t, "F:6", 1000u64, 100u64, Fail.Server, "23505", false, false)
+  one(out, net, rng, clock, t, "F:7", 1000u64, 100u64, Fail.Server, "23505", false, false)
+  // the same out of pgWith() and pool.use(), which add up what a connection may have kept: a FATAL or a loss alone behind the end is not known, one behind an error that has undone the COPY adds nothing
+  for (i in 0u64 until 6u64) {
+    // F:0, 1, 2 and 5: unknown; 6 and 7: an error came first
+    val k = if (i < 3u64) { i } else { i + 2u64 }
+    val ran = k < 6u64
+    t.key = t.key + 1u64
+    val user = "F:$k:k${t.key}"
+    val o = pgOptions(b"127.0.0.1", user.utf8).port(t.port).plaintext().trust().timeout(20000u64)
+    val a = pgWith(net, rng, clock, o.share(), b"") { d, n, c -> pour(n, c, d) }
+    check(
+      out,
+      t,
+      "F:$k out of pgWith()",
+      a.failed() && a.mayHaveRun == ran,
+      "mayHaveRun=${a.mayHaveRun} ${a.describe()}"
+    )
+    val pool: PgPool = pgPool(net, rng, poolOptions(o).max(1u64), b"")
+    val b = pool.use(net, clock) { d, n, c -> pour(n, c, d) }
+    check(
+      out,
+      t,
+      "F:$k out of pool.use()",
+      b.failed() && b.mayHaveRun == ran,
+      "mayHaveRun=${b.mayHaveRun} ${b.describe()}"
+    )
+    pool.shut(net, clock, 100u64)
+  }
+  // ---- one limit for the whole COPY: 60 messages, 100 ms for each. No single wait comes near the limit of 1.5 s, their sum is four times as long. With time enough the same COPY is good
+  for (k in 0u64 until 2u64) {
+    var c = dial(net, rng, clock, t, "W:100", if (k == 0u64) { 1500u64 } else { 60000u64 })
+    val step = load(net, clock, c, 60u64 * 65531u64, 65531u64)
+    val e = c.err()
+    if (k == 0u64) {
+      check(
+        out,
+        t,
+        "a slow server and a limit for the whole COPY",
+        step < 2u64 && e.kind == Fail.Timeout && !e.mayHaveRun,
+        "step $step ${e.describe()}"
+      )
+    } else {
+      check(
+        out,
+        t,
+        "a slow server and time enough",
+        step == 2u64 && !e.failed(),
+        "step $step ${e.describe()}"
+      )
+    }
+    c.close(net)
+  }
+  // close() with the COPY open: a CopyFail goes before the Terminate, which would be a broken protocol among the data
+  for (k in 0u64 until 3u64) {
+    var c = dial(net, rng, clock, t, "G:0", 8000u64)
+    var some = Buf<U8>()
+    for (i in 0u64 until k * 100000u64) { some.push(49u8) }
+    val went = c.copyFrom(net, clock, SQL) && c.put(net, clock, some)
+    c.close(net)
+    val e = c.err()
+    check(
+      out,
+      t,
+      "close $k",
+      went && e.kind == Fail.State && !e.mayHaveRun,
+      "$went ${e.describe()}"
+    )
+    val said = ask(net, rng, clock, t, "last")
+    check(
+      out,
+      t,
+      "close $k: the server",
+      has(said, b"copies 1 syncs 0 end 0") && endsClean(said),
+      said
+    )
+  }
+  // silence behind the end: the limit
+  var d = dial(net, rng, clock, t, "F:4", 500u64)
+  val s4 = load(net, clock, d, 1000u64, 100u64)
+  val e4 = d.err()
+  check(
+    out,
+    t,
+    "silence behind COPY 3",
+    s4 == 1u64 && e4.kind == Fail.Timeout && e4.mayHaveRun && !d.alive(),
+    "$s4 mayHaveRun=${e4.mayHaveRun} ${e4.describe()}"
+  )
+  // ---- a server that reads no more: the limit strikes wherever the client is, and mayHaveRun is true exactly when a byte of the end has left (the server reads on afterwards and says so)
+  var inPut = 0u64
+  var before = 0u64
+  var behind = 0u64
+  for (k in 0u64 until 400u64) {
+    if (inPut >= 3u64) { break }
+    val n = 100000u64 + k * 5003u64
+    var db = dial(net, rng, clock, t, "D:1", 250u64)
+    val step = load(net, clock, db, n, 9000u64)
+    val e = db.err()
+    val lives = db.alive()
+    if (step == 0u64) { inPut = inPut + 1u64 }
+    ask(net, rng, clock, t, "go")
+    val said = ask(net, rng, clock, t, "last")
+    val came = has(said, b"end 1")
+    if (step == 1u64 && !came) { before = before + 1u64 }
+    if (came) { behind = behind + 1u64 }
+    check(
+      out,
+      t,
+      "deaf after $n bytes",
+      step < 2u64 && e.kind == Fail.Timeout && !lives && e.mayHaveRun == came && endsClean(said),
+      "step $step alive=$lives mayHaveRun=${e.mayHaveRun} ${e.describe()} | $said"
+    )
+    if (step == 0u64 && inPut == 1u64) { check(
+      out,
+      t,
+      "the text of the limit",
+      has(e.message, b"timeoutOnce()") && has(e.message, b"bytes"),
+      e.message
+    ) }
+  }
+  out.println("deaf: $inPut in put(), $before in copyEnd() before its end left, $behind behind it")
+  check(
+    out,
+    t,
+    "the three places of the limit were all met",
+    inPut >= 3u64 && before >= 1u64 && behind >= 1u64,
+    "$inPut $before $behind"
+  )
+  out.println("copyfake: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

@@ -208,7 +208,7 @@ partial fun postStep(p: &mut Pg, n: &mut Net, c: &mut Clock, k: U64): Bool {
   ) } }
   true
 }
-fun noErrShow(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+fun noErrShow(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false, "")
 fun kn(k: U64): String =
   if (k == 1u64) { "batch" } else if (k == 2u64) { "pipeline" } else { "script" }
 fun show(e: &PgError): String =

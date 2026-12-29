@@ -12,7 +12,7 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
 - **No encryption.** `pgConnect` refuses without `plaintext()`, and `db.encrypted()` is always false. SCRAM does not send the
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
-- **No COPY.** A COPY statement ends the connection with `Fail.Protocol`.
+- **COPY only into a table**, with rows that the program writes as text, CSV or binary itself ("Load many rows with COPY"). `COPY .. TO STDOUT` is not read yet: it ends the connection.
 - **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and lists of
   one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
 
@@ -352,8 +352,8 @@ call sends nothing once the statement is an entry (from the third use), while a 
 ## Failures
 
 - `ok()` is true when nothing has failed and changes nothing. `err()` returns the failure (a value of its own: `kind`, `sqlstate`, `message`, `detail`, `hint`,
-  `constraint`, `position`, `step`, `query`, `mayHaveRun`) and is the one call that counts as looking at it. `describe()` is for logs: it leaves out the message of class 22,
-  because the server quotes the parameter there; `err().message` has it.
+  `constraint`, `position`, `step`, `query`, `mayHaveRun`, `context`) and is the one call that counts as looking at it. `describe()` is for logs: it leaves out the message of class 22,
+  because the server quotes the parameter there; `err().message` has it. `context` says where the server was: for a COPY the table, the line and the column, with the refused value, so `describe()` leaves it out too.
 - **A failure stays until `err()`** has been called. Until then no call that starts something sends anything, so a mistake cannot reach the next statement; `pgWith` and `close()` report it.
 - **A getter that does not fit fails the connection** (NULL where none was expected, another type, a column that is not there, a row that is over). It gives 0, `false` or `""`, and that
   value cannot reach the database, because no later call is sent until `err()` has been called for each. It can reach a file or a screen; `row.ok()` prevents that.
@@ -517,6 +517,7 @@ Every call of one connection that waits has a suspended twin with the same name 
 | `db.query`, `next`, `skip` | `queryAsync`, `nextAsync`, `skipAsync` |
 | `db.commit`, `rollback` | `commitAsync`, `rollbackAsync` |
 | `db.prepare`, `queryPrepared` | `prepareAsync`, `queryPreparedAsync` |
+| `db.copyFrom`, `put`, `copyEnd`, `copyStop` | `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync` |
 | `db.listen`, `unlisten`, `notify`, `notification` | `listenAsync`, `unlistenAsync`, `notifyAsync`, `notificationAsync` |
 | `db.learnTypes` | `learnTypesAsync` |
 | `handle.cancel` (a `PgCancel`) | `handle.cancelAsync` |
@@ -591,7 +592,8 @@ suspend fun main(io: Io): U8 {
 **The time of a wait counts as the server's.** A task that waits for a thread (the other tasks hold them all, or one computes for a long time) counts that time against the limit of its call, as it counts the server's: with fewer threads than busy tasks a statement can strike its limit that the server had answered in time, and `cancelAsync` can, rarely, say false for a cancel that the server took when its own end comes after the limit (the call then ended with 57014 and the next call finds the connection closed). With enough threads neither happens.
 
 Two things to know. A suspended function that holds many connections builds slowly and needs much memory in the compiler (every `Pg` is a large value in its frame): one connection to a function, as above. And the time of a wait on the C route (`clever build --via-c`) is looked at again every 5 ms by the client, so a
-call ends when the server answers and not at its time limit (tests/susp.sh builds it both ways).
+call ends when the server answers and not at its time limit (tests/susp.sh builds it both ways). That is the price of a suspended call there: in one measurement (ARM64, the server on the same machine, release build) an `exec` took 7.1 ms and a COPY of one row,
+which waits twice, 14.1 ms; blocking through C they took 0.03 and 0.05 ms, suspended in the default build 0.04 and 0.05 ms.
 
 ## Notices and LISTEN
 
@@ -796,6 +798,73 @@ statement 2: 999
 - **What the strike says.** The 57014 of the statement that was running is a `Fail.Timeout`, and so is every 57014 from the first unanswered statement on. What ends without an error from there on (a pipeline statement before the first 57014, the end of a batch or a script) is a `Timeout` with `mayHaveRun` true: never a success, and `finish()` is false. `mayHaveRun` is false only with positive evidence that nothing was kept.
 
 The rule for each statement, the server's tag table and the state table are in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Load many rows with COPY
+
+`copyFrom` starts a `COPY .. FROM STDIN`, `put` gives it bytes, and **`copyEnd` is the only call that says that the rows are stored.** The bytes are what the statement asks for: without options, one line for a row and a tab between the columns.
+
+<!-- program: 16 -->
+```clever
+package p16
+
+import pgclient.*
+
+fun load(db: &mut Pg, net: &mut Net, clock: &mut Clock, title: &Bytes): Bool {
+  // one time limit for the whole COPY: here ten minutes
+  db.timeoutOnce(600000u64)
+  if (!db.copyFrom(net, clock, b"COPY visits (id, page, title) FROM STDIN")) { return false }
+  for (i in 0u64 until 100000u64) {
+    val row = "$i\t/page/${i % 7u64}\t"
+    db.put(net, clock, row.utf8)
+    db.put(net, clock, pgCopyField(title))
+    if (!db.put(net, clock, b"\n")) { break }
+  }
+  db.copyEnd(net, clock)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"CREATE TEMP TABLE visits (id int8, page text, title text)", params())
+    if (load(db, n, c, b"a tab\tand a \\")) { out.println("${db.affected()} rows are stored") }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+100000 rows are stored
+```
+
+- **One time limit counts for the whole COPY**, up to the end of `copyEnd`: 30 s unless told otherwise. It counts the time in which the client waits for the server or the network, not the program's own. Say `timeoutOnce()` with a generous number before `copyFrom`, as above. When the limit strikes before `copyEnd` has sent the end, nothing is stored; behind it `mayHaveRun` says whether that is certain. `NO_LIMIT` is a bad choice: when the network is lost without a word the program hangs for ever.
+- **`pgCopyField` writes one field of the text format**: a tab, a newline or a backslash in a value would otherwise break the row or change it. Use it for every text that you did not write yourself, and only for the format without options. NULL is `\N`, written without it. A line that is only `\.` ends the data, and the rows behind it are left out without an error.
+- **`put` takes pieces of any size** and copies them; it sends when 64 KiB are together. So a refused row shows some calls later, at the latest in `copyEnd`. Once a COPY has failed, `put` and `copyEnd` stay false.
+- **`copyStop()` gives up**: nothing is stored, and the connection can go on. In a transaction the block has failed then, as after every error.
+- **Meanwhile the connection does nothing else.** Every other call is `Fail.Busy`. If the program looks at it with `err()` the COPY goes on; if not, the next `put` or `copyEnd` is false and nothing is stored. `rollback()`, `close()` and the end of a block end an open COPY, and nothing of it is stored; the last two say so with `Fail.State`.
+
+| the call | returned | then you know |
+|---|---|---|
+| `copyFrom()` | true | the server waits for the rows |
+| | false | `err()` says why, and `copyEnd()` will be false too |
+| `put()` | true | the bytes were taken, nothing more |
+| `copyEnd()` | true | every row was taken without an error; outside a transaction they are stored, in one with `commit()` |
+| | false | nothing is stored when `mayHaveRun` is false; when it is true (the connection was lost, or the limit struck, behind the end of the data) it is not known: look into the table. A getter that did not fit, called during the COPY and not looked at, also says true (`Fail.Decode`), and nothing is stored |
+| `copyStop()` | true | nothing is stored, and the connection works |
+
+- **It is all rows or none**, whatever goes wrong. What a trigger did outside the database (a file, `dblink`) and the numbers a sequence has given stay, as with INSERT.
+- **`copyEnd()` true does not say that each line became a row.** A `WHERE`, `ON_ERROR ignore` or a trigger can leave some out without an error: `affected()` is the number of rows stored. `copySent()` is the number of bytes given.
+- **Do not pause between two `put`.** The transaction is open and holds the table's lock, and while the server waits for data neither a cancel nor `statement_timeout` ends it: both strike only with the next bytes. Have the rows ready before `copyFrom`.
+- **What COPY does not do as INSERT does.** It refuses a table with row security for a role that is subject to it (`0A000`). It takes the given value for an identity column that is `GENERATED ALWAYS`, and the sequence does not follow, so that a later INSERT can meet a unique violation. Rules are not run, triggers are. It knows no `ON CONFLICT` and no `RETURNING`: copy into a temporary table and then `INSERT INTO .. SELECT .. ON CONFLICT ..`, both in one `transaction()`.
+- **Only `COPY .. FROM STDIN`.** `copyFrom` refuses a statement whose first word is not COPY before it sends anything. A `COPY .. TO STDOUT` or a COPY of a file on the server is `Fail.Config` and costs the connection, and nothing is stored in the database; `mayHaveRun` is true when a file or a program may have been written or run, also when the connection is lost, the limit strikes or the program fails. The client goes by the words TO and PROGRAM in the text: a `COPY .. FROM STDIN` with a column called `to` says true as well when it fails before the server has asked for the rows, and nothing is stored then.
+- **A commit that waits for a synchronous standby.** When the server ends the session during that wait, PostgreSQL 17 has already committed and gives the client no reason, only the end of the connection: `Fail.Closed` without an SQLSTATE, `mayHaveRun` true, and the rows are stored.
+- **Behind PgBouncer** COPY was tested with 1.24.1 in transaction mode, inside transactions, and in session mode how a loss behind the end is told. Its change log says that COPY outside one works in that mode since 1.26.0, and that before 1.26.2 a server connection could go back to its pool in the middle of a large message, so that the rest reached another session. So 1.26.2 or later is the one to use in transaction mode; it was not tested here.
+- In tasks: `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync`. In a pool: with `take`, `use` or `transaction`; a connection that is given back with a COPY open is closed.
 
 ## A pool
 
@@ -1078,7 +1147,7 @@ tests/run.sh --full
 tests/run.sh --suite NAME
 ```
 
-`--full` needs 6 GB of memory: the gate, which proves the dependencies' laws again, peaks at about 5.5 GB, and runs alone at the end.
+`--full` needs much memory: the gate, which proves the dependencies' laws again, peaks at about 5.5 GB and runs alone at the end; the compiler takes about 4 GB for the suspended form of `cache`, which runs beside three other lanes. This version did not run `--full` in one piece: its lanes ran one by one with 4 GB, and `gate` and `a-cache` with 7 GB.
 
 `tests/run.sh` runs lanes side by side and ends with the list of the suites that were red. It checks the sources (`clever check`, `clever fmt --check`), proves the laws of `src/laws.clvr` and checks them for vacuity, runs the programs of this README (`tests/programs.sh`), and runs the suites below. `--full` adds the `gate` and samples more (more cut points and seeds for `cancelkill` and `cancelmodel`). `tests/unit/clever.lock` pins the public surface and must be current.
 
@@ -1098,9 +1167,10 @@ tests/run.sh --suite NAME
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
+| `copycut`, `copycalls`, `copyfake`, `copyout`, `copymem`, `poolcopy`, `copyplants1` and `2` | COPY FROM: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 200 MB on a heap of 4 MiB; with a pool, directly and behind PgBouncer; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings` and `pool`) on Linux was tested. This version ran on ARM64 with every suite of `tests/run.sh` and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool yet. Nothing of the pool has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings`, `pool`, `poolcopy` and `copycut`) on Linux was tested. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

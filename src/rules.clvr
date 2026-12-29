@@ -16,6 +16,25 @@ internal fun mayRun(sent: Bool, reported: Bool, early: Bool, before: Bool, block
   plain: Bool): Bool =
   sent && !(block && (reported || plain)) && !(reported && !before && (early || plain))
 
+// COPY FROM: may its rows be stored? Its end, CopyDone and Sync, is ten bytes that nothing else sends, and only behind them the server commits.
+// endLeft: a byte of the ten has left. reported: an error that is not FATAL was read (it undoes the COPY; a FATAL does not say so: the server can end
+// after the commit, and a pooler tells the loss of its server so). block: in a transaction, which only its own end keeps.
+internal fun copyMayRun(endLeft: Bool, reported: Bool, block: Bool): Bool =
+  endLeft && !reported && !block
+
+// The letter behind the backslash for a byte that the text format of COPY does not take as it is, 0 for every other byte.
+internal fun copyEscape(c: U8): U8 =
+  if (c == 92u8) { 92u8 } else if (c == 9u8) { 116u8 } else if (c == 10u8) { 110u8 } else if (c == 13u8) { 114u8 }
+else if (c == 8u8) { 98u8 } else if (c == 12u8) { 102u8 } else if (c == 11u8) { 118u8 } else { 0u8 }
+
+// Is the word w (in capitals) anywhere in s, also in a name, a string or a comment? For a question whose careful answer is yes.
+internal fun wordIn(s: &Bytes, w: &Bytes): Bool {
+  for (i in 0u64 until s.len) {
+    if (wordAt(s, i, w) != NO_WORD) { return true }
+  }
+  false
+}
+
 // the letter in capitals
 internal fun upper(b: U8): U8 = if (b >= 97u8 && b <= 122u8) { b -% 32u8 } else { b }
 

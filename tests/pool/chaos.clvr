@@ -46,7 +46,7 @@ suspend fun worker(
   for (i in 0u64 until 1000000u64) {
     if (clock.now() >= end) { break }
     x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
-    val k = (x >> 8u32) % 24u64
+    val k = (x >> 8u32) % 28u64
     val t0 = clock.now()
     var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
     most(t.longest, clock.now() - t0)
@@ -92,6 +92,21 @@ suspend fun worker(
       ) }
       if (k == 11u64) { pool.setPassword(net, clock, b"") }
       if (k == 9u64) { a.execAsync(net, clock, b"SELECT pg_sleep(0.02)", params()) }
+      if (k >= 12u64 && k <= 15u64) {
+        // 12 a good COPY, 13 a refused row, 14 left open, 15 left open behind 100,000 bytes (in rows of 100: they stay in the table as dead ones, and short ones filled the disk of the test)
+        a.copyFromAsync(net, clock, b"COPY points (x) FROM STDIN")
+        a.putAsync(net, clock, b"1\n")
+        if (k == 13u64) { a.putAsync(net, clock, b"bad\n") }
+        if (k == 15u64) {
+          var many = Buf<U8>()
+          for (z in 0u64 until 1000u64) {
+            for (y in 0u64 until 98u64) { many.push(48u8) }
+            many.append(b"2\n")
+          }
+          a.putAsync(net, clock, many)
+        }
+        if (k <= 13u64) { a.copyEndAsync(net, clock) }
+      }
       out[pid].fetchSub(1u64)
       val e = pool.give(net, clock, a)
       if (k == 10u64) {

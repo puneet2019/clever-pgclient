@@ -29,12 +29,12 @@ if [[ $cmd == build ]]; then
     (cd "$out/$n" && clever build --no-lock -o "../bin-$n" > "../$n.build.log" 2>&1) \
       || { cat "$out/$n.build.log"; exit 1; }
   done
-  [[ $(ls "$out"/p*.want | wc -l) == 15 ]] || { echo "README.md: expected fifteen programs with their output"; exit 1; }
+  [[ $(ls "$out"/p*.want | wc -l) == 16 ]] || { echo "README.md: expected sixteen programs with their output"; exit 1; }
   exit 0
 fi
 export PGPASSWORD=${3:-correct horse}
 bad=0
-for n in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15; do
+for n in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16; do
   "$out/bin-$n/$n" > "$out/$n.got" 2>&1 || true
   if diff -u "$out/$n.want" "$out/$n.got" > "$out/$n.diff"; then
     echo "program $n: its output is what the README says"

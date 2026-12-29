@@ -218,7 +218,7 @@ private fun steps(core: &mut Core, net: &mut Net, clock: &mut Clock, user: &Byte
       val e = PgError(Fail.Connect, rowField(core.row, ev[EV_AT], ev[EV_LEN], 67u64),
         rowField(core.row, ev[EV_AT], ev[EV_LEN], 77u64),
         rowField(core.row, ev[EV_AT], ev[EV_LEN], 68u64),
-        rowField(core.row, ev[EV_AT], ev[EV_LEN], 72u64), "", 0u64, 0u64, 0u64, false)
+        rowField(core.row, ev[EV_AT], ev[EV_LEN], 72u64), "", 0u64, 0u64, 0u64, false, "")
       core.fail(e)
       core.dead = true
       core.open = false
@@ -469,7 +469,7 @@ private suspend fun stepsAsync(core: &mut Core, net: &mut Net, clock: &mut Clock
       val e = PgError(Fail.Connect, rowField(core.row, ev[EV_AT], ev[EV_LEN], 67u64),
         rowField(core.row, ev[EV_AT], ev[EV_LEN], 77u64),
         rowField(core.row, ev[EV_AT], ev[EV_LEN], 68u64),
-        rowField(core.row, ev[EV_AT], ev[EV_LEN], 72u64), "", 0u64, 0u64, 0u64, false)
+        rowField(core.row, ev[EV_AT], ev[EV_LEN], 72u64), "", 0u64, 0u64, 0u64, false, "")
       core.fail(e)
       core.dead = true
       core.open = false

@@ -1,0 +1,64 @@
+package copymem
+
+// A COPY of 200 MB on a heap of 4 MiB: nothing of the data is kept. Half of it in pieces of 100 bytes, half in pieces of 100,000 (larger than the buffer of a CopyData).
+// The server keeps every thousandth row and counts them; copySent() counts the bytes. Then ten COPYs that fail and one that works: the connection does not grow with them.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+@limits(heap = 4 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(300000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  // a row of 100 bytes with its newline: a number of 8 digits, a tab, 90 letters
+  var one = Buf<U8>()
+  one.append(b"00000000\t")
+  for (i in 0u64 until 90u64) { one.push(120u8) }
+  one.push(10u8)
+  var many = Buf<U8>()
+  for (i in 0u64 until 1000u64) { many.append(one) }
+  var bad = 0u64
+  db.exec(net, clock, b"CREATE TEMP TABLE m (id int8, t text)", params())
+  val sql = b"COPY m FROM STDIN WHERE nextval('n') % 1000 = 0"
+  db.exec(net, clock, b"CREATE TEMP SEQUENCE n", params())
+  db.copyFrom(net, clock, sql)
+  for (i in 0u64 until 1000000u64) { if (!db.put(net, clock, one)) { break } }
+  for (i in 0u64 until 1000u64) { if (!db.put(net, clock, many)) { break } }
+  val good = db.copyEnd(net, clock)
+  if (!good || db.affected() != 2000u64 || db.copySent() != 200000000u64) {
+    bad = bad + 1u64
+    out.println("WRONG 200 MB: $good, ${db.affected()} rows, ${db.copySent()} bytes: ${db.err().describe()}")
+  }
+  for (k in 0u64 until 10u64) {
+    db.copyFrom(net, clock, b"COPY m FROM STDIN")
+    for (i in 0u64 until 50u64) { db.put(net, clock, many) }
+    db.put(net, clock, b"no number\tx\n")
+    val ended = db.copyEnd(net, clock)
+    val e = db.err()
+    if (ended || e.sqlstate != "22P02" || e.mayHaveRun) {
+      bad = bad + 1u64
+      out.println("WRONG failure $k: $ended ${e.describe()}")
+    }
+  }
+  if (!db.one(
+    net,
+    clock,
+    b"SELECT count(*), sum(length(t)) FROM m",
+    params()
+  ) || db.int8(0u64) != 2000i64 || db.int8(1u64) != 180000i64) {
+    bad = bad + 1u64
+    out.println("WRONG the table: ${db.err().describe()}")
+  }
+  db.close(net)
+  if (db.err().failed()) { bad = bad + 1u64 }
+  out.println("copymem: 200 MB on a heap of 4 MiB, $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

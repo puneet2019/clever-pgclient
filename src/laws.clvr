@@ -82,6 +82,33 @@ law an_open_transaction_is_not_committed_by_the_end(w: Bool, k: Bool): keptEnd(t
 law work_is_committed_by_the_end_of_an_implicit_transaction(k: Bool): keptEnd(false, true, k)
   proof by bv
 
+// ---- COPY FROM -------------------------------------------------------------------------------
+
+// without a byte of its end the server cannot have stored a COPY
+law a_copy_without_a_byte_of_its_end_is_not_stored(r: Bool, b: Bool): !copyMayRun(false, r, b)
+  proof by bv
+
+// an error that is not FATAL undoes it
+law a_copy_with_a_plain_error_is_not_stored(e: Bool, b: Bool): !copyMayRun(e, true, b)
+  proof by bv
+
+// a FATAL, or no word at all, behind the end: nobody knows
+law a_copy_whose_end_left_is_unknown_without_a_plain_error(): copyMayRun(true, false, false)
+  proof by bv
+
+// in a transaction the COMMIT decides, not the COPY
+law a_copy_in_a_transaction_is_not_stored_by_itself(e: Bool, r: Bool): !copyMayRun(e, r, true)
+  proof by bv
+
+// a byte that needs no escape is not touched, and an escape is never one of the bytes that need one, but for the backslash
+law an_escape_is_a_letter_or_the_backslash(c: U8): copyEscape(c) == 0u8 || copyEscape(c) >= 92u8
+  proof by bv
+
+law what_ends_a_field_or_a_row_is_escaped(): copyEscape(9u8) == 116u8 &&
+  copyEscape(10u8) == 110u8 &&
+  copyEscape(13u8) == 114u8 && copyEscape(92u8) == 92u8
+  proof by bv
+
 // ---- which calls start -----------------------------------------------------------------------
 
 law starts_only_clean(u: Bool, a: Bool, i: Bool): (meets(u, a, i) == 0u64) == (!u && a && !i)

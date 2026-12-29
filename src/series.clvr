@@ -79,7 +79,7 @@ internal const PLACE_NONE: U64 = 18446744073709551615u64
 // a failure of ours at the place q of the series
 internal fun failedQ(kind: Fail, why: &String, ran: Bool, q: U64): PgError {
   val m = "$why"
-  PgError(kind, "", m, "", "", "", 0u64, q, 0u64, ran)
+  PgError(kind, "", m, "", "", "", 0u64, q, 0u64, ran, "")
 }
 
 // The start of a series. While one is open the start is refused with Busy (guard()) and the open one stays. In every other case the series before is not the last thing the program

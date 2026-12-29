@@ -390,7 +390,8 @@ fun partsErrors(out: &mut Out, t: &mut Tally) {
     3u64,
     0u64,
     69u64,
-    false
+    false,
+    ""
   )
   t.check(
     out,
@@ -408,7 +409,8 @@ fun partsErrors(out: &mut Out, t: &mut Tally) {
     0u64,
     0u64,
     66u64,
-    false
+    false,
+    ""
   )
   t.check(
     out,
@@ -428,9 +430,10 @@ fun partsErrors(out: &mut Out, t: &mut Tally) {
       0u64,
       0u64,
       0u64,
-      false
+      false,
+      ""
     ).isRetryable() &&
-      PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false).isRetryable()
+      PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false, "").isRetryable()
   )
   val f = failed(Fail.Timeout, "the server did not answer in time", true)
   t.check(
@@ -787,13 +790,13 @@ fun partsFixes(out: &mut Out, t: &mut Tally) {
       executeSent(true, 0u64, 1u64)
   )
   // The codes that are retryable: 40001 and 40P01, a statement the server reported, and nothing else
-  val serial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, false)
-  val dead = PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false)
-  val lockout = PgError(Fail.Server, "55P03", "", "", "", "", 0u64, 0u64, 0u64, false)
-  val dup = PgError(Fail.Server, "23505", "", "", "", "", 0u64, 0u64, 0u64, false)
-  val cancelled = PgError(Fail.Server, "57014", "", "", "", "", 0u64, 0u64, 0u64, false)
-  val ranSerial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, true)
-  val noCode = PgError(Fail.Closed, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+  val serial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+  val dead = PgError(Fail.Server, "40P01", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+  val lockout = PgError(Fail.Server, "55P03", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+  val dup = PgError(Fail.Server, "23505", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+  val cancelled = PgError(Fail.Server, "57014", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+  val ranSerial = PgError(Fail.Server, "40001", "", "", "", "", 0u64, 0u64, 0u64, true, "")
+  val noCode = PgError(Fail.Closed, "", "", "", "", "", 0u64, 0u64, 0u64, false, "")
   t.check(
     out,
     "isRetryable: 40001 and 40P01 that cannot have run, and nothing else (not a lock timeout, not a cancel)",

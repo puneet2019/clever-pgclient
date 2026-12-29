@@ -7,13 +7,13 @@ package pgclient
 
 enum Fail {
   None,
-  Config,      // the options, or a parameter that cannot be sent; nothing was sent
+  Config,      // the options, or a parameter that cannot be sent; nothing was sent (but for a COPY that is not FROM STDIN: copyFrom())
   Connect,     // no connection, or the login was refused
   Server,      // an ErrorResponse: sqlstate and what follows
   Decode,      // a getter that does not fit the column, NULL where none was expected, or bad UTF-8
   Untyped,     // the server took a parameter that went as text with its type open (a float, a timestamp, a list) for another type: write the cast
   Count,       // one() found no row or more than one, maybe() more than one
-  Busy,        // a result is open: read it to its end or skip() it; nothing was sent
+  Busy,        // a result is open: read it to its end or skip() it; or a COPY: copyEnd() or copyStop(); nothing was sent
   State,       // begin() in a transaction, commit() outside one, next() without a result, close() in one
   Aborted,     // COMMIT of a failed transaction: the server rolled it back
   TooLarge,    // a message over maxMessage()
@@ -25,17 +25,19 @@ enum Fail {
 // A value of its own: its fields can be read, and changing them changes no connection.
 // mayHaveRun: the statement may have taken effect; false only when it certainly did not
 // (sequences advance all the same). query: its place in a batch or pipeline, from 0. step: the
-// message that failed (P, B, E, S ..).
+// message that failed (P, B, E, S ..). context: where the server was, as it says it: for a COPY the table, the line and the column,
+// and in the text formats the value itself, so describe() leaves it out.
 data PgError(val kind: Fail, val sqlstate: String, val message: String, val detail: String,
   val hint: String, val constraint: String, val position: U64, val query: U64, val step: U64,
-  val mayHaveRun: Bool)
+  val mayHaveRun: Bool, val context: String)
 
-internal fun noError(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+internal fun noError(): PgError =
+  PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false, "")
 
 // a failure of ours: kind, what happened (no parameter values), and whether it may have run
 internal fun failed(kind: Fail, why: &String, ran: Bool): PgError {
   val m = "$why"
-  PgError(kind, "", m, "", "", "", 0u64, 0u64, 0u64, ran)
+  PgError(kind, "", m, "", "", "", 0u64, 0u64, 0u64, ran, "")
 }
 fun PgError.failed(&this): Bool = this.kind != Fail.None
 fun PgError.isUniqueViolation(&this): Bool = this.sqlstate == "23505"

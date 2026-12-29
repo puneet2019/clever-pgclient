@@ -21,6 +21,7 @@
 #   line   those who wait: a failed reset keeps the place, no handles left, the 129th blocking one, a pool without handles (its main is suspended by hand)
 #   strike a cancel of the last user never reaches the statement of the next one: STRIKES rounds (800) without and with a delay in each of the two gaps
 #   memory what a pool leaves in memory (tests/pool/memory.sh): blocking and suspended, default and release build, whatever ASYNC says
+#   copy   COPY FROM in a pool, directly and behind PgBouncer: what a user leaves open, and 16 tasks whose every COPY is compared with the rows (tests/pool/copy.sh)
 #   ratio  a suspended checkout costs at most 1.3 times a plain one (its main is suspended by hand)
 #   plants one broken rule at a time (tests/pool/plants.txt): its case must turn red
 # POOL_SRC: other sources than src/ (the plants)
@@ -236,6 +237,18 @@ for c in "$@"; do
       # runs in which nothing was silent, dead, too old or lost prove nothing
       for w in 'too old' dead silent; do grep -qE ", $w [1-9]" "$out/once.all" || { echo "WRONG: tests/pool once: nothing was $w"; exit 1; }; done
       grep -qE ' [1-9][0-9]* may have run' "$out/once.all" || { echo 'WRONG: tests/pool once: no call was lost'; exit 1; }
+      ;;
+    copy)
+      # its main is suspended by hand; by default and through C
+      : > "$out/copy.log"
+      for FLAGS in "" --via-c; do
+        export FLAGS
+        build copy asis
+        tmo 600 tests/pg.sh bash tests/pool/copy.sh "$D/copy/out/copy" "$([[ -n $FLAGS ]] && echo 'through C,' || echo 'by default,')" >> "$out/copy.log" 2>&1 \
+          || { grep -v LOG: "$out/copy.log" | tail -40; echo "WRONG: tests/pool copy"; exit 1; }
+      done
+      unset FLAGS
+      grep '^pool copy' "$out/copy.log"
       ;;
     reset)
       build reset

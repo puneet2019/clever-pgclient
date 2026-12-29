@@ -9,6 +9,7 @@
 #   5600 to 5715  serieswk, six runs side by side: PGPORT 5600 + 5 * i and its +300, +301, +302; 5700 to 5715 the same for the repeated runs of script
 #   5510 to 5514  seriespieces, seriesfail, cancelkey, notices (one PostgreSQL each); 6171 the scripted server of notices (login), 6174 that of cancelkey, 6172 and 6173 its proxy for the shapes (PGPORT + 659, also 6156 under serieswall); 5515 cancel, whose scripted servers are 6740 to 6759 the scripted servers of canceller (PGPORT 5516), 6760 and 6761 its PgBouncers, 6770 to 6773 the scripted servers of cancelser (PGPORT 5517); 6700 to 6730 the scripted servers of cancel, 6731 its PgBouncer, 6732 and 6733 the servers of cancelkey block (none of them in the range of the series suites, which run beside)
 #   5563 susp (PostgreSQL), 5763 its proxy tests/susp/slow.pl, 5863 its server on ::1 tests/susp/six.pl, 5764 and 5864 (the program and its control) tests/susp/hold.pl
+#   5575 copycut (6130 its proxy, 6131 its PgBouncer, 6132 a proxy in front of it), 5576 copycalls, 5577 copyfake (6133 the scripted server), 5578 poolcopy, 5582 copyout (6142 its proxy), 5579 copymem, 5580 and 5581 copyplants1 and 2 (their proxies 6134 to 6136 and 6138 to 6140, the scripted servers 6137 and 6141)
 #   5499 and 5799 the second server and proxy of seriesd2 (phase 6)
 #   5701 to 5710  tx, 5801 to 5838 cache, 5840 to 5850 seriesx and bytes (5845 to 5849 seriesx servers, 5850 + c bytes), 5900 serieswk px (old)
 #   6000 to 6122  tx and serieskill servers (6101, 6110, 6120, 6122)

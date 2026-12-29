@@ -210,7 +210,7 @@ fun Core.waitNotification(&mut this, net: &mut Net, clock: &mut Clock, ms0: U64)
   if (!this.current()) { return null }
   // a result or a series that is open is touched by NOTHING of this call: not its row, not its buffer, not `affected`, not its failure state: a kept notification is given, else the number that is missing, else Busy, and
   // the result goes on as if the call had not been made
-  val open = this.inside || this.serOpen()
+  val open = this.inside || this.serOpen() || this.cpOpen()
   if (!open) {
     this.failure = noError()
     this.seen = false
@@ -228,6 +228,10 @@ fun Core.waitNotification(&mut this, net: &mut Net, clock: &mut Clock, ms0: U64)
   }
   if (this.inside) {
     this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    return null
+  }
+  if (this.cpOpen()) {
+    this.cpBusy()
     return null
   }
   if (this.serOpen()) {
@@ -356,7 +360,7 @@ suspend fun Core.waitNotificationAsync(
   if (!this.current()) { return null }
   // a result or a series that is open is touched by NOTHING of this call: not its row, not its buffer, not `affected`, not its failure state: a kept notification is given, else the number that is missing, else Busy, and
   // the result goes on as if the call had not been made
-  val open = this.inside || this.serOpen()
+  val open = this.inside || this.serOpen() || this.cpOpen()
   if (!open) {
     this.failure = noError()
     this.seen = false
@@ -374,6 +378,10 @@ suspend fun Core.waitNotificationAsync(
   }
   if (this.inside) {
     this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    return null
+  }
+  if (this.cpOpen()) {
+    this.cpBusy()
     return null
   }
   if (this.serOpen()) {

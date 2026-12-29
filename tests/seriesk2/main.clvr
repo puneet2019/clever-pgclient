@@ -183,7 +183,7 @@ partial fun main(io: Io): U8 {
     val t0 = clock.now()
     var last = false
     var rb = false
-    var e = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false)
+    var e = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false, "")
     if (ctx <= 2u64) {
       go(db, net, clock, kind, q, sc)
       if (!quiet) { db.err() }

@@ -63,6 +63,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   stale           this copy found out that another one was used, or gave the connection back: for good, a copy is never current again
 //   ghost, ghostPoll  the socket and poller this copy gave up when another copy was used: transaction() closes them
 //   ser             the batch, pipeline or script that is being read (series.clvr)
+//   cp              the COPY that is open (copy.clvr)
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
 internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
@@ -75,7 +76,7 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
   val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots,
   val leasePool: U64, val leaseSlot: U64, val leaseTicket: U64, val resetAt: U64,
-  val who: Atomic<U64>, val stale: Bool)
+  val who: Atomic<U64>, val stale: Bool, val cp: Cp)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -162,7 +163,8 @@ internal fun coreOn(maxMsg: U64, queryMs: U64, buf: Bytes, snd: Bytes, q: Buf<U6
     0u64,
     0u64,
     Atomic<U64>(0u64),
-    false
+    false,
+    cpNew()
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -368,6 +370,14 @@ fun Core.land(&mut this) {
 fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
   if (!this.open) { return false }
   if (this.serOpen()) { return this.serLossKept() }
+  // a COPY whose text has TO or PROGRAM can have done something outside the database that no loss undoes: until the server asks for data the rule is that of every other statement
+  if (this.cp.phase != CP_NONE && this.cp.phase != CP_FAILED && !this.cp.outside) {
+    return copyMayRun(
+      this.cp.phase == CP_ENDING && this.pushed > this.cp.endAt,
+      reported,
+      this.block
+    )
+  }
   val sent = executeSent(this.isCommit, this.flight, this.pushed)
   mayRun(sent, reported, early, this.done > 0u64, this.block, this.plain)
 }
@@ -380,7 +390,8 @@ fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
 internal const ENDED: U64 = 0xFFFF_FFFF_FFFF_FFFDu64
 
 // Has something been sent whose outcome was not read: a flight, a result or a series left open? It can be a COMMIT.
-fun Core.unread(&this): Bool = this.open || this.inside || this.serOpen()
+// A COPY that waits for data is none: its end was not sent, so nothing of it is kept.
+fun Core.unread(&this): Bool = (this.open && !this.cpOpen()) || this.inside || this.serOpen()
 
 // Is it one and the same connection? mine: the `who` of the one that is meant, kept from before; there: the
 // `who` of what stands in its place now. What is written through the one is read through the other only when
@@ -462,9 +473,13 @@ fun Core.guard(&mut this): Bool {
   rowForget(this.row)
   this.seen = false
   this.affected = 0u64
-  val a = meets(false, this.aliveNow(), this.inside)
+  val a = meets(false, this.aliveNow(), this.inside || this.cpOpen())
   if (a == 2u64) {
     this.fail(failed(Fail.Closed, "the connection is closed", false))
+    return false
+  }
+  if (a == 3u64 && this.cpOpen()) {
+    this.cpBusy()
     return false
   }
   if (a == 3u64) {
@@ -492,6 +507,8 @@ fun Core.guard(&mut this): Bool {
   this.n = 0u64
   this.i = 0u64
   this.hold = false
+  // the claim of a COPY that failed ends with the next call that starts something
+  this.cp.phase = CP_NONE
   this.takeCallNo()
   true
 }
@@ -731,6 +748,10 @@ fun Core.badMessage(&mut this, m: U64, buf: &Bytes, at: U64, end: U64) {
   } else if (m == E_ENDED) {
     kind = Fail.Closed
     why = "the server ended the session"
+  } else if (m == E_UNSUPPORTED && at < buf.len && buf[at] == 71u8) {
+    why = "a COPY .. FROM STDIN outside copyFrom(): start it with copyFrom()"
+  } else if (m == E_UNSUPPORTED && at < buf.len && buf[at] == 72u8) {
+    why = "a COPY .. TO STDOUT, which this client does not read"
   }
   if (this.logging && kind == Fail.Protocol) { kind = Fail.Connect }
   val ran = this.mayRunNow(false, false)
@@ -785,7 +806,8 @@ private fun errorOf(buf: &Bytes, ev: &Array<U64, 12>, ran: Bool): PgError {
     position(buf, at, n),
     0u64,
     step,
-    ran
+    ran,
+    field(buf, at, n, 87u64)
   )
 }
 
@@ -983,6 +1005,22 @@ fun Core.parse0(&mut this, most: U64) {
       this.cache.dropRepeat()
     } else if (kind == MSG_CLOSED) {
       this.cache.closedN = this.cache.closedN + 1u64
+    } else if (kind == MSG_COPY_IN) {
+      this.cp.phase = CP_DATA
+      // it is a COPY .. FROM STDIN, whatever words its text has
+      this.cp.outside = false
+    } else if (kind == MSG_COPY_OUT || (kind == MSG_COMPLETE && this.cp.phase == CP_ASKED && ev[EV_DONE] == 1u64)) {
+      // no stream to the server: the statement runs, or has run, without a Sync, so closing the connection undoes it; what it did outside the database stays
+      this.pend = failed(
+        Fail.Config,
+        if (kind == MSG_COPY_OUT) {
+        "copyFrom() was given a COPY .. TO STDOUT: the connection was closed, nothing was stored"
+      } else {
+        "copyFrom() was given a COPY of a file or program on the server, which takes no data: the connection was closed, nothing was stored in the database"
+      },
+        kind != MSG_COPY_OUT && this.cp.outside
+      )
+      this.endForGood(false, false)
     } else if (kind == MSG_COMPLETE) {
       if (isBytes(
         buf,
@@ -1016,7 +1054,12 @@ fun Core.parse0(&mut this, most: U64) {
       // mayHaveRun as the single flight works it out: once the tag COMMIT has been seen, whatever follows says nothing of what the COMMIT did
       val stepE = ev[EV_STEP]
       val earlyE = stepE == 80u64 || stepE == 66u64 || stepE == 68u64
-      val ranE = this.mayRunNow(ev[EV_C] != 1u64, earlyE) || this.committed
+      // a FATAL behind an error that has undone the COPY says nothing more about it
+      val undone =
+        this.cp.phase != CP_NONE && this.pend.kind == Fail.Server && !this.pend.mayHaveRun
+      val ranE = (!undone && this.mayRunNow(ev[EV_C] != 1u64, earlyE)) || this.committed
+      // the COPY takes no more data: it can have come in one piece with the CopyInResponse
+      if (this.cp.phase == CP_DATA) { this.cp.phase = CP_ASKED }
       var e = errorOf(buf, ev, ranE)
       // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
       if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }

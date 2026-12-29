@@ -19,7 +19,7 @@ fun failure(e: &PgError): U64 =
   e.position + e.query + e.step + (if (e.failed()) { 1u64 } else { 0u64 }) +
   (if (e.isUniqueViolation() || e.isRetryable() || e.mayHaveRun) { 1u64 } else { 0u64 }) +
   e.describe().utf8.len + e.sqlstate.utf8.len + e.message.utf8.len + e.detail.utf8.len +
-  e.hint.utf8.len + e.constraint.utf8.len
+  e.hint.utf8.len + e.constraint.utf8.len + e.context.utf8.len
 
 fun use(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   var n = 0u64
@@ -84,6 +84,18 @@ fun connected(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
     Fail.Aborted == e.kind || Fail.TooLarge == e.kind || Fail.Timeout == e.kind ||
     Fail.Closed == e.kind || Fail.Protocol == e.kind
   use(db, net, clock) + (if (kinds) { 1u64 } else { 0u64 })
+}
+
+fun copied(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  if (!db.copyFrom(net, clock, b"COPY t FROM STDIN")) { return failure(db.err()) }
+  if (!db.put(net, clock, pgCopyField(b"a\tb"))) { db.copyStop(net, clock) }
+  if (db.copyEnd(net, clock)) { db.copySent() } else { 0u64 }
+}
+suspend fun copiedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
+  var db = pgConnect(net, rng, clock, options(), b"pw")
+  db.copyFromAsync(net, clock, b"COPY t FROM STDIN")
+  if (!db.putAsync(net, clock, b"a\n")) { db.copyStopAsync(net, clock) }
+  if (db.copyEndAsync(net, clock)) { 1u64 } else { 0u64 }
 }
 
 // the suspended login: its twins (loginAsync, stepsAsync, sentAsync) are in the lock when this function is

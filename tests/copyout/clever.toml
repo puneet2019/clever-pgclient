@@ -1,0 +1,9 @@
+[package]
+name = "copyout"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "copyout"
+entry = "main.clvr"

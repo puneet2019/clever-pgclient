@@ -51,7 +51,7 @@ suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool,
   for (i in 0u64 until EACH) {
     if (clock.now() >= end) { break }
     x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
-    val k = (x >> 8u32) % 5u64
+    val k = (x >> 8u32) % 7u64
     val n = me * EACH + i
     val p = params().int8(n.truncI64())
     val ins = b"INSERT INTO once VALUES ($1)"
@@ -71,6 +71,23 @@ suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool,
       ) }
     } else if (k == 3u64 && hold) {
       e = pool.transaction(net, clock) { db, n2, c2 -> db.exec(n2, c2, ins, p) }
+    } else if (k >= 5u64) {
+      // by COPY, outside a transaction and in one
+      val row = "$n\n"
+      var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
+      if (k == 6u64) { a.begin() }
+      val cp = b"COPY once FROM STDIN"
+      if (hold) {
+        a.copyFrom(net, clock, cp)
+        a.put(net, clock, row.utf8)
+        if (a.copyEnd(net, clock) && k == 6u64) { a.commit(net, clock) }
+      } else {
+        a.copyFromAsync(net, clock, cp)
+        a.putAsync(net, clock, row.utf8)
+        if (a.copyEndAsync(net, clock) && k == 6u64) { a.commitAsync(net, clock) }
+      }
+      e = a.err()
+      pool.give(net, clock, a)
     } else {
       // taken, used and given back by hand; sometimes with a pause before the statement
       var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }

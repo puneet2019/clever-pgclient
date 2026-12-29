@@ -48,7 +48,7 @@ fun Lot.roll(&mut this, n: U64): U64 {
   (this.x >> 8u32) % n
 }
 
-const OPS: U64 = 38u64
+const OPS: U64 = 43u64
 fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare: &Pg, k: U64) {
   // half of the blocks break no rule: no copy, no close, no give, and nothing else in the place of db
   if (l.polite && ((k >= 12u64 && k <= 18u64) || k == 25u64 || (k >= 28u64 && k <= 34u64))) { return }
@@ -155,6 +155,12 @@ fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare
     b"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'fuzz' AND pid <> pg_backend_pid() AND state = 'idle'",
     params()
   ) }
+  // COPY: a whole one, and its parts in any order
+  val id = "${l.id}\n"
+  if (k == 38u64 || k == 42u64) { db.copyFrom(n, c, b"COPY marks FROM STDIN") }
+  if (k == 39u64 || k == 42u64) { db.put(n, c, id.utf8) }
+  if (k == 40u64 || k == 42u64) { db.copyEnd(n, c) }
+  if (k == 41u64) { db.copyStop(n, c) }
   if (k == 29u64) {
     // given back, and the next user has it already
     p.give(n, c, db.share())
@@ -241,7 +247,7 @@ fun main(io: Io): U8 {
   var commits = 0u64
   var swapped = 0u64
   var again = 0u64
-  var kinds: Array<U64, 40> = [0; 40]
+  var kinds: Array<U64, 48> = [0; 48]
   var l = Lot(
     num64(args.bytes(1u64)) * 7919u64 + 1u64,
     0u64,

@@ -1,0 +1,9 @@
+[package]
+name = "copymem"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "copymem"
+entry = "main.clvr"

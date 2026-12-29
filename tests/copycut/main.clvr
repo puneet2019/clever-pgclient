@@ -1,0 +1,304 @@
+package copycut
+
+// COPY FROM against the truth. A proxy (tests/kill/cut.pl) cuts the connection after K bytes to the server or to the client, or ends the server's session behind the K-th message;
+// afterwards the table says what is stored: none of the rows or all of them, never some; none when mayHaveRun is false; all when copyEnd() (in a transaction: commit()) was true.
+//   copycut cut MODE FROM TO   MODE c, s, m or n of the proxy; every kind for each K
+//   copycut big MODE           one COPY of 210,000 bytes in several messages, cut every 4,999 bytes and at each of the last 40
+//   copycut held MODE          the same COPY, and after its first full message the program waits until the cut has ended the server's session: every such loss is certain, mayHaveRun is false
+//   copycut whole              nothing is cut: each kind ends as it must
+//   copycut silent PORT N      N times: the commit waits for a standby that does not exist, and the session is ended meanwhile (tests/copycut.sh): the rows are stored. PostgreSQL has turned its
+//                              output off by then, so that the client sees the end of the stream and no reason
+//   copycut fatal PORT N       the same behind PgBouncer, which says it with a FATAL of its own: a FATAL behind the end of a COPY must not be taken for "nothing is stored"
+//   copycut limit N            the same wait, ended by the client's own time limit
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+// kinds: 0 alone, 1 a deferred constraint that breaks at the commit, 2 in a transaction with begin() and commit(), 3 the second row is refused, 4 given up by copyStop(),
+// 5 in a transaction that a statement before it has opened, 6 no row at all is broken but each row runs a trigger
+const KINDS: U64 = 7u64
+fun inBlock(kind: U64): Bool = kind == 2u64 || kind == 5u64
+fun tableOf(kind: U64): String =
+  if (kind == 1u64) { "cd" } else if (kind == 6u64) { "ct" } else { "cc" }
+
+data Tally(
+  val n: U64,
+  val lost: U64,
+  val good: U64,
+  val stored: U64,
+  val yes: U64,
+  val idle: U64,
+  val wrong: U64
+)
+
+// what the table holds of the id: 0 or all (3), and 9 for anything else
+partial fun held(
+  net: &mut Net,
+  clock: &mut Clock,
+  ck: &mut Pg,
+  table: &String,
+  id: I64,
+  all: I64
+): U64 {
+  val sql = "SELECT count(*) FROM $table WHERE id = $id"
+  if (!ck.one(net, clock, sql.utf8, params())) { return 8u64 }
+  val n = ck.int8(0u64)
+  if (n == 0i64) { 0u64 } else if (n == all) { 3u64 } else { 9u64 }
+}
+
+// the server has no session under a name of this test any more
+partial fun quiet(net: &mut Net, clock: &mut Clock, ck: &mut Pg): Bool {
+  for (z in 0u64 until 5000u64) {
+    ck.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_stat_activity WHERE application_name ~ '^[ncsm-][0-9]+$'",
+      params()
+    )
+    if (ck.int8(0u64) == 0i64) { return true }
+    nap(net, 2u64)
+  }
+  false
+}
+
+partial fun judge(
+  out: &mut Out,
+  t: &mut Tally,
+  what: &String,
+  r: Bool,
+  e: &PgError,
+  there: U64,
+  never: Bool,
+  sure: Bool
+) {
+  t.n = t.n + 1u64
+  if (r) { t.good = t.good + 1u64 }
+  if (e.kind == Fail.Closed) { t.lost = t.lost + 1u64 }
+  if (there == 3u64) { t.stored = t.stored + 1u64 }
+  if (!r && e.mayHaveRun) { t.yes = t.yes + 1u64 }
+  if (!r && e.mayHaveRun && there == 0u64) { t.idle = t.idle + 1u64 }
+  var bad = there > 3u64                             // some of the rows, or no answer
+  if (r && there != 3u64) { bad = true }             // success, and not stored
+  if (!r && there == 3u64 && !e.mayHaveRun) { bad = true }  // "certainly not", and stored
+  if (!r && !e.failed()) { bad = true }
+  if (never && (r || there != 0u64)) { bad = true }  // a COPY that nothing can store
+  if (never && !r && e.kind == Fail.Server && e.mayHaveRun) { bad = true }
+  if (sure && !r && e.mayHaveRun) { bad = true }     // nothing that could store it had left
+  if (bad) {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 30u64) { out.println("WRONG $what: r=$r held=$there mayHaveRun=${e.mayHaveRun} ${e.describe()}") }
+  }
+}
+
+// one COPY of the kind, and how far it came: 0 failed before copyEnd(), 1 copyEnd() was false, 2 commit() was false, 3 all was true, 4 copyStop() was true
+partial fun work(net: &mut Net, clock: &mut Clock, db: &mut Pg, kind: U64, id: I64): U64 {
+  val table = tableOf(kind)
+  val sql = "COPY $table (id, x) FROM STDIN"
+  if (inBlock(kind) && !db.begin()) { return 0u64 }
+  if (kind == 5u64 && !db.exec(net, clock, b"SELECT 1", params())) { return 0u64 }
+  if (!db.copyFrom(net, clock, sql.utf8)) { return 0u64 }
+  val a = "$id\t1\n$id"
+  val b = if (kind == 3u64) { "\tno number\n$id\t3\n" } else { "\t2\n$id\t3\n" }
+  if (!db.put(net, clock, a.utf8) || !db.put(net, clock, b.utf8)) {
+    db.copyEnd(net, clock)
+    return 0u64
+  }
+  if (kind == 4u64) { return if (db.copyStop(net, clock)) { 4u64 } else { 0u64 } }
+  if (!db.copyEnd(net, clock)) { return 1u64 }
+  if (inBlock(kind) && !db.commit(net, clock)) { return 2u64 }
+  3u64
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cutPort = num(args.env(b"CPG_CUTPORT") ?: b"6100")
+  val what = args.bytes(0u64)
+  val base = pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(20000u64)
+  var ck = pgConnect(net, rng, clock, base.share().port(port), b"")
+  if (!ck.ok()) {
+    out.println("no server ${ck.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  // the ids of a run are its own
+  ck.one(net, clock, b"SELECT nextval('runs') * 1000000", params())
+  var id = ck.int8(0u64)
+  if (what == b"whole") {
+    // nothing is cut: each kind ends as it must, twice on one connection, which stays usable
+    var db =
+      pgConnect(net, rng, clock, base.share().port(cutPort).set(b"application_name", b"-0"), b"")
+    for (n in 0u64 until 2u64 * KINDS) {
+      val kind = n % KINDS
+      id = id + 1i64
+      val step = work(net, clock, db, kind, id)
+      val e = db.err()
+      val table = tableOf(kind)
+      val there = held(net, clock, ck, table, id, 3i64)
+      val right = if (kind == 1u64) {
+        // behind "COPY 3", at the commit
+        step == 1u64 && e.sqlstate == "23503" && !e.mayHaveRun && there == 0u64
+      } else if (kind == 3u64) {
+        step == 1u64 && e.sqlstate == "22P02" && !e.mayHaveRun && there == 0u64
+      } else if (kind == 4u64) {
+        step == 4u64 && !e.failed() && there == 0u64
+      } else {
+        step == 3u64 && !e.failed() && there == 3u64
+      }
+      val alive = db.one(net, clock, b"SELECT 41 + 1", params()) && db.int4(0u64) == 42i32
+      t.n = t.n + 1u64
+      if (!right || !alive) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG kind $kind whole: step $step, held=$there, usable $alive, mayHaveRun=${e.mayHaveRun} ${e.describe()}")
+      }
+    }
+  } else if (what == b"cut") {
+    val mode = args.bytes(1u64)
+    for (kind in 0u64 until KINDS) {
+      for (k in num(args.bytes(2u64)) until num(args.bytes(3u64))) {
+        id = id + 1i64
+        var app = Bytes()
+        app.append(mode)
+        val ks = "$k"
+        app.append(ks.utf8)
+        var db =
+          pgConnect(net, rng, clock, base.share().port(cutPort).set(b"application_name", app), b"")
+        if (!db.ok()) {
+          out.println("WRONG no connection: ${db.err().describe()}")
+          return 1u8
+        }
+        val step = work(net, clock, db, kind, id)
+        val r = step == 3u64
+        val e = db.err()
+        db.close(net)
+        if (!quiet(net, clock, ck)) {
+          out.println("WRONG: a session of the test stays at the server")
+          return 1u8
+        }
+        val table = tableOf(kind)
+        val there = held(net, clock, ck, table, id, 3i64)
+        if (step == 4u64) {
+          t.n = t.n + 1u64
+          if (there != 0u64) {
+            t.wrong = t.wrong + 1u64
+            out.println("WRONG kind 4 at $k: given up, and held=$there")
+          }
+        } else {
+          judge(
+            out,
+            t,
+            "kind $kind at $k",
+            r,
+            e,
+            there,
+            kind == 1u64 || kind == 3u64 || kind == 4u64,
+            step == 0u64 || (step == 1u64 && inBlock(kind))
+          )
+        }
+      }
+    }
+  } else if (what == b"big" || what == b"held") {
+    val mode = args.bytes(1u64)
+    var text = Buf<U8>()
+    for (i in 0u64 until 69990u64) { text.push(97u8) }
+    // Parse 14 and the text, Bind 16, Execute 10, Flush 5; the data; CopyDone and Sync
+    val sql = b"COPY cl (id, t) FROM STDIN"
+    var ks = Buf<U64>()
+    val total = 45u64 - 7u64 + sql.len + 3u64 * 70000u64 + 4u64 * 5u64 + 10u64
+    for (i in 0u64 until 43u64) { ks.push(i * 4999u64) }
+    for (i in 0u64 until 60u64) { ks.push(total - 50u64 + i) }
+    for (k in ks) {
+      id = id + 1i64
+      var app = Bytes()
+      app.append(mode)
+      val kt = "$k"
+      app.append(kt.utf8)
+      var db =
+        pgConnect(net, rng, clock, base.share().port(cutPort).set(b"application_name", app), b"")
+      if (!db.ok()) {
+        out.println("WRONG no connection: ${db.err().describe()}")
+        return 1u8
+      }
+      var r = db.copyFrom(net, clock, sql)
+      val started = r
+      // held: the cut is inside the first full message, and the program goes on only when the server's session has gone: what comes then can store nothing, and the client must know it
+      val waits = what == b"held"
+      if (waits && k >= 65000u64) { break }
+      if (r) {
+        val head = "$id\t"
+        for (i in 0u64 until 3u64) {
+          r = r && db.put(net, clock, head.utf8) && db.put(net, clock, text) &&
+            db.put(net, clock, b"\n")
+          if (waits && i == 0u64 && !quiet(net, clock, ck)) {
+            out.println("WRONG: the session was not cut")
+            return 1u8
+          }
+          if (waits) { nap(net, 3u64) }
+        }
+        val z = db.copyEnd(net, clock)
+        r = r && z
+      }
+      val e = db.err()
+      db.close(net)
+      if (!quiet(net, clock, ck)) {
+        out.println("WRONG: a session of the test stays at the server")
+        return 1u8
+      }
+      val there = held(net, clock, ck, "cl", id, 3i64)
+      judge(out, t, "big at $k", r, e, there, false, waits || !started)
+    }
+  } else {
+    // the commit waits for a standby that is not there
+    val to = if (what == b"limit") { port } else { num(args.bytes(1u64)) }
+    val rounds = num(args.bytes(if (what == b"limit") { 1u64 } else { 2u64 }))
+    for (k in 0u64 until rounds) {
+      id = id + 1i64
+      var db =
+        pgConnect(net, rng, clock, base.share().port(to).set(b"application_name", b"-1"), b"")
+      if (!db.ok()) {
+        out.println("WRONG no connection: ${db.err().describe()}")
+        return 1u8
+      }
+      db.exec(net, clock, b"SET synchronous_commit = on", params())
+      if (what == b"limit") { db.timeoutOnce(700u64) }
+      val r = work(net, clock, db, 0u64, id) == 3u64
+      val e = db.err()
+      db.close(net)
+      val there = held(net, clock, ck, "cc", id, 3i64)
+      if (what == b"silent" && !(e.kind == Fail.Closed && e.sqlstate == "")) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG round $k: the server said something, which it did not in 17: ${e.describe()}")
+      }
+      if (what == b"fatal" && !(e.kind == Fail.Closed && e.sqlstate != "")) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG round $k: no FATAL of the server was read, so this round shows nothing: ${e.describe()}")
+      }
+      if (what == b"limit" && e.kind != Fail.Timeout) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG round $k: no Timeout: ${e.describe()}")
+      }
+      if (there != 3u64 || !e.mayHaveRun) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG round $k: the commit was made (held=$there), and mayHaveRun=${e.mayHaveRun} ${e.describe()}")
+      }
+      if (k == 0u64) { out.println("first: ${e.describe()}") }
+      judge(out, t, "round $k", r, e, there, false, false)
+    }
+  }
+  if (!ck.ok()) {
+    out.println("WRONG the checking connection: ${ck.err().describe()}")
+    return 1u8
+  }
+  out.println("${t.n} cases, ${t.lost} lost, ${t.good} succeeded, ${t.stored} stored, ${t.wrong} wrong; mayHaveRun true ${t.yes} times, of these nothing was stored ${t.idle} times")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

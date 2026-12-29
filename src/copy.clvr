@@ -1,0 +1,631 @@
+package pgclient
+
+import pgwire.*
+
+// COPY FROM STDIN (docs/DESIGN.md "COPY"): the program pushes its bytes with put(), and copyEnd() is the only call that says that they
+// are stored. The flight that starts it ends with a Flush and has no Sync: so a COPY that turns out to be no stream to the server is given
+// up with nothing stored, and the server never gets a Sync while it reads data (it would ignore it, and the client would wait for ever).
+//
+//   CP_ASKED     Parse, Bind, Execute and Flush are out, the answer has not come (the server may wait for a lock)
+//   CP_DATA      the server reads data: the only phase in which a COPY is open between two calls of the program
+//   CP_STOPPING  CopyFail and Sync are out: what the server still says about this COPY is of no interest, it stores nothing
+//   CP_ENDING    CopyDone and Sync are out, or on their way: they alone can store the rows
+//   CP_FAILED    the COPY is over and failed: put() and copyEnd() stay false until copyEnd(), copyStop() or a call that starts something
+//
+// Exactly one Sync for each COPY: pgwire asks for it (WAIT_SYNC) when an error came and none is out, and refuses every other one.
+
+internal const CP_NONE: U64 = 0u64
+internal const CP_ASKED: U64 = 1u64
+internal const CP_DATA: U64 = 2u64
+internal const CP_STOPPING: U64 = 3u64
+internal const CP_ENDING: U64 = 4u64
+internal const CP_FAILED: U64 = 5u64
+
+// the send buffer of a COPY: one CopyData with its head
+internal const COPY_ROOM: U64 = 65536u64
+internal const COPY_HEAD: U64 = 5u64
+
+//   phase    see above
+//   sent     the bytes of the program that were taken
+//   fill     the bytes of data in `out` behind the room for the head, not sent yet
+//   endAt    where CopyDone begins in the flight of CP_ENDING
+//   outside  the text has the word TO or PROGRAM, and the server has not asked for data: the statement can have an effect outside the database, which no error undoes
+internal data Cp(val phase: U64, val sent: U64, val fill: U64, val endAt: U64, val outside: Bool)
+internal fun cpNew(): Cp = Cp(CP_NONE, 0u64, 0u64, 0u64, false)
+
+// does the server wait for data of the program?
+fun Core.cpOpen(&this): Bool = this.cp.phase == CP_DATA
+
+internal const COPY_BUSY: String =
+  "a COPY is open: end it with copyEnd() or give it up with copyStop()"
+
+// What a call says that is not one of the COPY's own while one is open: nothing is sent, the COPY stays open. When nobody looks at it, the next put() or copyEnd() gives the COPY up.
+fun Core.cpBusy(&mut this) { this.fail(failed(Fail.Busy, COPY_BUSY, false)) }
+
+// ---- starting --------------------------------------------------------------------------------
+
+// BEGIN when it is due, then Parse, Bind and Execute of the COPY, then Flush; announced to pgwire. Its length, or 0 with the failure set.
+fun Core.cpBuild(&mut this, sql: &Bytes): U64 {
+  var out = this.out.share()
+  this.out = Bytes()
+  val need = if (sql.len + 700u64 > COPY_ROOM) { sql.len + 700u64 } else { COPY_ROOM }
+  if (out.len < need) { out.resize(need, 0u8) }
+  val none = params()
+  val types = parTypes(none)
+  val formats = parFormats(none)
+  val values = parValues(none)
+  val bin: Array<U16, 1> = [1u16]
+  var n = 0u64
+  if (this.begun) {
+    n = pgwire_put_parse(out, n, b"", b"BEGIN", types)
+    n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)
+    n = pgwire_put_execute(out, n, b"", 0u64)
+  }
+  n = pgwire_put_parse(out, n, b"", sql, types)
+  n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)
+  n = pgwire_put_execute(out, n, b"", 0u64)
+  n = pgwire_put_flush(out, n)
+  this.out = out
+  if (isErr(n)) {
+    val why = if (n == E_NUL) {
+      "a zero byte in the statement"
+    } else {
+      "the statement is longer than the server reads"
+    }
+    this.failWith(Fail.Config, why, false)
+    return 0u64
+  }
+  if (!this.cpTrack(0u64, n, true)) { return 0u64 }
+  // the statement cache never sees a COPY
+  this.cache.mode = 0u64
+  this.cache.learn = false
+  this.cache.fprom = false
+  this.cache.ftext = 0u64
+  this.cache.parsed = 0u64
+  this.cache.parseAt = 0u64
+  this.cache.closedN = 0u64
+  this.cache.closeSent = 0u64
+  this.cache.dropRepeat()
+  val s = pgwire_status(this.st)
+  this.block = s == 84u64 || s == 69u64 || this.begun
+  this.flightBegin = this.begun
+  this.begun = false
+  this.srvErr = false
+  this.endsText = false
+  this.committed = false
+  this.plain = false
+  this.keeps = true
+  this.floats = Buf<U8>()
+  this.flight = n
+  this.pushed = 0u64
+  this.done = 0u64
+  this.open = true
+  n
+}
+
+// Announces out[at, end) to pgwire; start: the flight that starts the COPY. False with Protocol when pgwire refuses it, which would be a fault of this file.
+fun Core.cpTrack(&mut this, at: U64, end: U64, start: Bool): Bool {
+  var st = this.st
+  var q = this.q.share()
+  this.q = Buf<U64>()
+  val r = if (start) {
+    pgwire_track_copy(st, q, this.out, at, end)
+  } else {
+    pgwire_track(st, q, this.out, at, end)
+  }
+  this.st = st
+  this.q = q
+  if (isErr(r)) {
+    this.failWith(Fail.Protocol, "internal: pgwire refused a message of a COPY", false)
+    return false
+  }
+  true
+}
+
+// Sends out[0, n) whole. When the server has said an error meanwhile, the message that has begun is still sent to its end: a cut one would make the server read our Sync as data.
+fun Core.cpSend(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
+  this.flight = n
+  this.pushed = 0u64
+  this.leaving(clock)
+  this.sendOut(net, clock, n)
+}
+
+// The Sync that is owed after an error, when none is out. True: go on reading.
+fun Core.cpSync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cpOwes()) { return true }
+  val n = this.cpSyncBuild()
+  if (n == 0u64) {
+    this.lose(net, Fail.Protocol, "internal: no Sync could be sent after an error")
+    return false
+  }
+  this.cpSend(net, clock, n)
+}
+fun Core.cpOwes(&this): Bool =
+  this.cp.phase != CP_NONE && this.open && !this.dead && pgwire_wait(this.st) == WAIT_SYNC
+// writes and announces a Sync: its length, 0 when pgwire refuses it
+fun Core.cpSyncBuild(&mut this): U64 {
+  var out = this.out.share()
+  this.out = Bytes()
+  if (out.len < 16u64) { out.resize(16u64, 0u8) }
+  val n = pgwire_put_sync(out, 0u64)
+  this.out = out
+  if (this.cpTrack(0u64, n, false)) { n } else { 0u64 }
+}
+
+// The same where nothing may wait (strike.clvr). Only a COPY that waits for its first answer can owe a Sync there: all it sent was one small flight, which the server has read,
+// so five bytes find room. Should they not, the connection is given up.
+fun Core.cpSyncNow(&mut this, net: &mut Net): Bool {
+  if (!this.cpOwes()) { return true }
+  val n = this.cpSyncBuild()
+  if (n > 0u64) {
+    this.flight = n
+    this.pushed = 0u64
+    val r = net.send(this.h, this.out.sub(0u64, n))
+    if (r == n) {
+      this.pushed = n
+      this.ticks = this.ticks + 1u64
+      return true
+    }
+  }
+  this.lose(net, Fail.Closed, "no Sync could be sent after an error")
+  false
+}
+
+// Reads on: to the CopyInResponse (asked), or to the ReadyForQuery. What the server says of a COPY that we give up is dropped; every other failure lands.
+fun Core.cpRead(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    if (!this.open || this.dead || this.cp.phase == CP_DATA) { break }
+    this.parse(ROWS_MAX)
+    if (!this.cpSync(net, clock)) { break }
+    if (!this.open || this.dead || this.cp.phase == CP_DATA) { break }
+    if (this.need > 0u64 && !this.fill(net, clock)) { break }
+  }
+  if (this.cp.phase == CP_DATA) { return }
+  if (this.cp.phase == CP_STOPPING && !this.dead && this.h != 0u64) {
+    // CopyFail is answered with 57014, the number of a cancel; a refused row that nobody had seen, or a cancel, says the same: nothing is stored
+    this.pend = noError()
+    this.pendLoss = false
+  }
+  this.land()
+  this.settle(net)
+  this.cp.fill = 0u64
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  this.trim()
+}
+
+// Starts a COPY and waits for the server to ask for the data.
+fun Core.cpStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
+  if (!this.guard()) { return false }
+  // whatever comes of it: copyEnd() after a start that failed is false with this failure
+  this.cp = cpNew()
+  this.cp.phase = CP_FAILED
+  if (!firstWord(sql, b"COPY")) {
+    this.failWith(Fail.Config, "copyFrom() takes a COPY .. FROM STDIN: nothing was sent", false)
+    return false
+  }
+  if (!this.flightStart(net, clock, sql)) {
+    this.cp.phase = CP_FAILED
+    return false
+  }
+  val n = this.cpBuild(sql)
+  if (n == 0u64) {
+    this.cp.phase = CP_FAILED
+    return false
+  }
+  this.cp.outside = wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM")
+  this.cp.phase = CP_ASKED
+  this.cancel.running.store(this.cancel.callNo)
+  if (this.cpSend(net, clock, n)) { this.cpRead(net, clock) }
+  if (this.cp.phase == CP_DATA) { return true }
+  this.cp.phase = CP_FAILED
+  false
+}
+
+// ---- data ------------------------------------------------------------------------------------
+
+// Sends what is in the buffer as one CopyData and looks once, without waiting, at what the server says: false when the COPY has failed or the connection is lost.
+fun Core.cpFlush(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.cp.fill == 0u64) { return true }
+  var out = this.out.share()
+  this.out = Bytes()
+  pgwire_put_copy_head(out, 0u64, this.cp.fill)
+  this.out = out
+  val n = COPY_HEAD + this.cp.fill
+  this.cp.fill = 0u64
+  if (!this.cpSend(net, clock, n)) { return false }
+  if (pgwire_wait(this.st) == WAIT_SYNC) { return false }
+  val r = this.recvSome(net)
+  if (r == netAgain) { return true }
+  if (r == 0u64 || r == fsFail) {
+    this.lose(net, Fail.Closed, "the connection ended during a COPY")
+    return false
+  }
+  if (r == NOROOM) {
+    this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+    return false
+  }
+  this.parse(ROWS_MAX)
+  if (this.dead) {
+    this.land()
+    this.settle(net)
+    return false
+  }
+  pgwire_wait(this.st) != WAIT_SYNC
+}
+
+// The COPY has failed: the Sync that is owed, the ReadyForQuery, the failure.
+fun Core.cpFailed(&mut this, net: &mut Net, clock: &mut Clock) {
+  if (this.open && !this.dead && this.h != 0u64) {
+    this.cp.phase = CP_ASKED
+    this.cpRead(net, clock)
+  }
+  this.cp.fill = 0u64
+  this.cp.phase = CP_FAILED
+}
+
+// What put(), copyEnd() and copyStop() say when no COPY is open.
+fun Core.cpNone(&mut this) {
+  if (this.blocked()) { return }
+  if (this.h == 0u64) {
+    this.fail(failed(Fail.Closed, "the connection is closed", false))
+  } else {
+    this.fail(failed(Fail.State, "no COPY is open: start one with copyFrom()", false))
+  }
+}
+
+// put() and copyEnd() begin: is there a COPY to go on with? A failure that nobody has looked at gives it up (the rule of next() for an open result); one that err() has shown is forgotten.
+fun Core.cpGoesOn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.begin(clock)
+  if (this.cp.phase == CP_FAILED) { return false }
+  if (this.cp.phase != CP_DATA) {
+    this.cpNone()
+    return false
+  }
+  if (this.blocked()) {
+    this.cpStop(net, clock)
+    return false
+  }
+  if (this.failure.kind != Fail.None) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  true
+}
+
+fun Core.cpPut(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool {
+  if (!this.cpGoesOn(net, clock)) { return false }
+  var at = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (at >= b.len) { break }
+    if (COPY_HEAD + this.cp.fill >= COPY_ROOM && !this.cpFlush(net, clock)) {
+      this.cpFailed(net, clock)
+      return false
+    }
+    val room = COPY_ROOM - COPY_HEAD - this.cp.fill
+    val m = if (b.len - at < room) { b.len - at } else { room }
+    var out = this.out.share()
+    this.out = Bytes()
+    out.sub(COPY_HEAD + this.cp.fill, m).copyFrom(b.sub(at, m))
+    this.out = out
+    this.cp.fill = this.cp.fill + m
+    at = at + m
+  }
+  this.cp.sent = this.cp.sent + b.len
+  true
+}
+
+// ---- the end ---------------------------------------------------------------------------------
+
+// true only when the server has finished the COPY without an error and its ReadyForQuery was read
+fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cpGoesOn(net, clock)) {
+    this.cp.phase = CP_NONE
+    return false
+  }
+  if (COPY_HEAD + this.cp.fill + 10u64 > COPY_ROOM && !this.cpFlush(net, clock)) {
+    this.cpFailed(net, clock)
+    this.cp.phase = CP_NONE
+    return false
+  }
+  var out = this.out.share()
+  this.out = Bytes()
+  var n = 0u64
+  if (this.cp.fill > 0u64) {
+    n = pgwire_put_copy_head(out, 0u64, this.cp.fill) + this.cp.fill
+    this.cp.fill = 0u64
+  }
+  val at = n
+  n = pgwire_put_copy_done(out, n)
+  n = pgwire_put_sync(out, n)
+  this.out = out
+  if (!this.cpTrack(at, n, false)) {
+    this.lose(net, Fail.Protocol, "internal: the end of a COPY could not be sent")
+    this.cp.phase = CP_NONE
+    return false
+  }
+  this.cp.endAt = at
+  this.cp.phase = CP_ENDING
+  // the end is a flight of its own for the last look at the limit
+  this.cancel.looked = false
+  if (this.cpSend(net, clock, n)) { this.cpRead(net, clock) }
+  this.cp.phase = CP_NONE
+  !this.blocked() && !this.open && this.h != 0u64
+}
+
+// Gives the open COPY up: CopyFail and Sync, or the Sync alone when the server has failed it already. Nothing of it is stored. An unseen failure stays.
+fun Core.cpStop(&mut this, net: &mut Net, clock: &mut Clock) {
+  this.cp.fill = 0u64
+  this.cp.phase = CP_STOPPING
+  var ok = true
+  if (this.open && !this.dead && pgwire_wait(this.st) != WAIT_SYNC) {
+    var out = this.out.share()
+    this.out = Bytes()
+    var n = pgwire_put_copy_fail(out, 0u64, b"given up by the client")
+    n = pgwire_put_sync(out, n)
+    this.out = out
+    if (this.cpTrack(0u64, n, false)) {
+      ok = this.cpSend(net, clock, n)
+    } else {
+      this.lose(net, Fail.Protocol, "internal: a COPY could not be given up")
+      ok = false
+    }
+  }
+  if (ok) { this.cpRead(net, clock) }
+  this.cp.phase = CP_FAILED
+}
+
+// copyStop(): true when the connection is at rest. Like rollback() it is not stopped by an unseen failure, which stays; one that was seen is forgotten.
+fun Core.cpLeave(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.begin(clock)
+  if (this.cp.phase == CP_NONE) {
+    this.cpNone()
+    return false
+  }
+  if (!this.blocked()) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  if (this.cp.phase == CP_DATA) { this.cpStop(net, clock) }
+  this.cp.phase = CP_NONE
+  this.aliveNow()
+}
+
+// One field for the text format of COPY: a backslash, a tab (the delimiter unless the statement names another), a newline and the like are written with a backslash.
+// A NULL is not a value: write \N for it, without this function.
+fun pgCopyField(b: &Bytes): Bytes {
+  var out = Buf<U8>()
+  for (c in b) {
+    val e = copyEscape(c)
+    if (e != 0u8) {
+      out.push(92u8)
+      out.push(e)
+    } else {
+      out.push(c)
+    }
+  }
+  out
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.cpSendAsync(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
+  this.flight = n
+  this.pushed = 0u64
+  this.leaving(clock)
+  this.sendOutAsync(net, clock, n)
+}
+
+suspend fun Core.cpSyncAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cpOwes()) { return true }
+  val n = this.cpSyncBuild()
+  if (n == 0u64) {
+    this.lose(net, Fail.Protocol, "internal: no Sync could be sent after an error")
+    return false
+  }
+  this.cpSendAsync(net, clock, n)
+}
+
+suspend fun Core.cpReadAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    if (!this.open || this.dead || this.cp.phase == CP_DATA) { break }
+    this.parse(ROWS_MAX)
+    if (!this.cpSyncAsync(net, clock)) { break }
+    if (!this.open || this.dead || this.cp.phase == CP_DATA) { break }
+    if (this.need > 0u64 && !this.fillAsync(net, clock)) { break }
+  }
+  if (this.cp.phase == CP_DATA) { return }
+  if (this.cp.phase == CP_STOPPING && !this.dead && this.h != 0u64) {
+    // CopyFail is answered with 57014, the number of a cancel; a refused row that nobody had seen, or a cancel, says the same: nothing is stored
+    this.pend = noError()
+    this.pendLoss = false
+  }
+  this.land()
+  this.settle(net)
+  this.cp.fill = 0u64
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  this.trim()
+}
+
+suspend fun Core.cpStartAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
+  if (!this.guard()) { return false }
+  // whatever comes of it: copyEnd() after a start that failed is false with this failure
+  this.cp = cpNew()
+  this.cp.phase = CP_FAILED
+  if (!firstWord(sql, b"COPY")) {
+    this.failWith(Fail.Config, "copyFrom() takes a COPY .. FROM STDIN: nothing was sent", false)
+    return false
+  }
+  if (!this.flightStartAsync(net, clock, sql)) {
+    this.cp.phase = CP_FAILED
+    return false
+  }
+  val n = this.cpBuild(sql)
+  if (n == 0u64) {
+    this.cp.phase = CP_FAILED
+    return false
+  }
+  this.cp.outside = wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM")
+  this.cp.phase = CP_ASKED
+  this.cancel.running.store(this.cancel.callNo)
+  if (this.cpSendAsync(net, clock, n)) { this.cpReadAsync(net, clock) }
+  if (this.cp.phase == CP_DATA) { return true }
+  this.cp.phase = CP_FAILED
+  false
+}
+
+suspend fun Core.cpFlushAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (this.cp.fill == 0u64) { return true }
+  var out = this.out.share()
+  this.out = Bytes()
+  pgwire_put_copy_head(out, 0u64, this.cp.fill)
+  this.out = out
+  val n = COPY_HEAD + this.cp.fill
+  this.cp.fill = 0u64
+  if (!this.cpSendAsync(net, clock, n)) { return false }
+  if (pgwire_wait(this.st) == WAIT_SYNC) { return false }
+  val r = this.recvSome(net)
+  if (r == netAgain) { return true }
+  if (r == 0u64 || r == fsFail) {
+    this.lose(net, Fail.Closed, "the connection ended during a COPY")
+    return false
+  }
+  if (r == NOROOM) {
+    this.lose(net, Fail.TooLarge, "a message of the server does not fit the receive buffer")
+    return false
+  }
+  this.parse(ROWS_MAX)
+  if (this.dead) {
+    this.land()
+    this.settle(net)
+    return false
+  }
+  pgwire_wait(this.st) != WAIT_SYNC
+}
+
+suspend fun Core.cpFailedAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  if (this.open && !this.dead && this.h != 0u64) {
+    this.cp.phase = CP_ASKED
+    this.cpReadAsync(net, clock)
+  }
+  this.cp.fill = 0u64
+  this.cp.phase = CP_FAILED
+}
+
+suspend fun Core.cpGoesOnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.begin(clock)
+  if (this.cp.phase == CP_FAILED) { return false }
+  if (this.cp.phase != CP_DATA) {
+    this.cpNone()
+    return false
+  }
+  if (this.blocked()) {
+    this.cpStopAsync(net, clock)
+    return false
+  }
+  if (this.failure.kind != Fail.None) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  true
+}
+
+suspend fun Core.cpPutAsync(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool {
+  if (!this.cpGoesOnAsync(net, clock)) { return false }
+  var at = 0u64
+  for (k in 0u64 until FOREVER) {
+    if (at >= b.len) { break }
+    if (COPY_HEAD + this.cp.fill >= COPY_ROOM && !this.cpFlushAsync(net, clock)) {
+      this.cpFailedAsync(net, clock)
+      return false
+    }
+    val room = COPY_ROOM - COPY_HEAD - this.cp.fill
+    val m = if (b.len - at < room) { b.len - at } else { room }
+    var out = this.out.share()
+    this.out = Bytes()
+    out.sub(COPY_HEAD + this.cp.fill, m).copyFrom(b.sub(at, m))
+    this.out = out
+    this.cp.fill = this.cp.fill + m
+    at = at + m
+  }
+  this.cp.sent = this.cp.sent + b.len
+  true
+}
+
+suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cpGoesOnAsync(net, clock)) {
+    this.cp.phase = CP_NONE
+    return false
+  }
+  if (COPY_HEAD + this.cp.fill + 10u64 > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
+    this.cpFailedAsync(net, clock)
+    this.cp.phase = CP_NONE
+    return false
+  }
+  var out = this.out.share()
+  this.out = Bytes()
+  var n = 0u64
+  if (this.cp.fill > 0u64) {
+    n = pgwire_put_copy_head(out, 0u64, this.cp.fill) + this.cp.fill
+    this.cp.fill = 0u64
+  }
+  val at = n
+  n = pgwire_put_copy_done(out, n)
+  n = pgwire_put_sync(out, n)
+  this.out = out
+  if (!this.cpTrack(at, n, false)) {
+    this.lose(net, Fail.Protocol, "internal: the end of a COPY could not be sent")
+    this.cp.phase = CP_NONE
+    return false
+  }
+  this.cp.endAt = at
+  this.cp.phase = CP_ENDING
+  // the end is a flight of its own for the last look at the limit
+  this.cancel.looked = false
+  if (this.cpSendAsync(net, clock, n)) { this.cpReadAsync(net, clock) }
+  this.cp.phase = CP_NONE
+  !this.blocked() && !this.open && this.h != 0u64
+}
+
+suspend fun Core.cpStopAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  this.cp.fill = 0u64
+  this.cp.phase = CP_STOPPING
+  var ok = true
+  if (this.open && !this.dead && pgwire_wait(this.st) != WAIT_SYNC) {
+    var out = this.out.share()
+    this.out = Bytes()
+    var n = pgwire_put_copy_fail(out, 0u64, b"given up by the client")
+    n = pgwire_put_sync(out, n)
+    this.out = out
+    if (this.cpTrack(0u64, n, false)) {
+      ok = this.cpSendAsync(net, clock, n)
+    } else {
+      this.lose(net, Fail.Protocol, "internal: a COPY could not be given up")
+      ok = false
+    }
+  }
+  if (ok) { this.cpReadAsync(net, clock) }
+  this.cp.phase = CP_FAILED
+}
+
+suspend fun Core.cpLeaveAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.current()) { return false }
+  this.begin(clock)
+  if (this.cp.phase == CP_NONE) {
+    this.cpNone()
+    return false
+  }
+  if (!this.blocked()) {
+    this.failure = noError()
+    rowForget(this.row)
+    this.seen = false
+  }
+  if (this.cp.phase == CP_DATA) { this.cpStopAsync(net, clock) }
+  this.cp.phase = CP_NONE
+  this.aliveNow()
+}

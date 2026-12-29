@@ -1,0 +1,201 @@
+package copyout
+
+// What a COPY did outside the database: a file or a program on the server, given to copyFrom() by mistake. No loss of the connection undoes that, so copyFrom() must say of it what exec() says of the
+// same text. Each case runs by both, alone, by pgWith() and in a block, and is compared with the file on the server. Then the other side: a COPY .. FROM STDIN whose text has the word TO.
+//   PGPORT the server, CPG_CUTPORT tests/kill/cut.pl in front of it: a connection named s1 is cut at the first byte of the answer
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+
+partial fun count(net: &mut Net, clock: &mut Clock, ck: &mut Pg, sql: &String): I64 {
+  if (!ck.one(net, clock, sql.utf8, params())) { return -1i64 }
+  ck.int8(0u64)
+}
+// has the program written its file? It can still be at it when the client has gone: up to 10 s
+partial fun written(net: &mut Net, clock: &mut Clock, ck: &mut Pg, f: &String): Bool {
+  for (z in 0u64 until 500u64) {
+    if (count(
+      net,
+      clock,
+      ck,
+      "SELECT count(*) FROM pg_stat_file('$f', true) WHERE size > 0"
+    ) == 1i64) { return true }
+    nap(net, 20u64)
+  }
+  false
+}
+
+const WAYS: U64 = 7u64
+fun name(k: U64): String =
+  if (k == 0u64) { "lost before any answer" }
+else if (k == 1u64) { "TO PROGRAM that writes and fails" }
+else if (k == 2u64) { "FROM PROGRAM that writes and fails" }
+else if (k == 3u64) { "the limit strikes while it runs, with a cancel" }
+else if (k == 4u64) { "the limit strikes while it runs, without a cancel" }
+else if (k == 5u64) { "the session is ended while it runs" }
+else { "a file, lost before any answer" }
+fun text(k: U64, f: &String): String =
+  if (k == 0u64) { "COPY (SELECT 1) TO PROGRAM 'cat > $f'" }
+else if (k == 1u64) { "COPY (SELECT 1) TO PROGRAM 'cat > $f; exit 1'" }
+else if (k == 2u64) { "COPY cc (id) FROM PROGRAM 'echo x > $f; exit 1'" }
+else if (k == 3u64 || k == 4u64) { "COPY (SELECT 1) TO PROGRAM 'cat > $f; sleep 1'" }
+else if (k == 5u64) { "COPY (SELECT ended('$f')) TO PROGRAM 'echo x > $f; cat > /dev/null'" }
+else { "COPY (SELECT 1) TO '$f'" }
+
+fun send(net: &mut Net, clock: &mut Clock, db: &mut Pg, way: U64, sql: &String, limit: U64) {
+  db.timeoutOnce(limit)
+  if (way == 0u64) { db.copyFrom(net, clock, sql.utf8) } else { db.exec(
+    net,
+    clock,
+    sql.utf8,
+    params()
+  ) }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cut = num(args.env(b"CPG_CUTPORT") ?: b"6100")
+  val base = pgOptions(b"127.0.0.1", b"postgres").plaintext().trust().timeout(20000u64)
+  var ck = pgConnect(net, rng, clock, base.share().port(port), b"")
+  if (!ck.ok()) {
+    out.println("no server ${ck.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  for (k in 0u64 until WAYS) {
+    val lost = k == 0u64 || k == 6u64
+    var o = if (lost) {
+      base.share().port(cut).set(b"application_name", b"s1")
+    } else {
+      base.share().port(port)
+    }
+    if (k == 4u64) { o = o.share().cancelGrace(0u64) }
+    val limit = if (k == 3u64 || k == 4u64) { 300u64 } else { 20000u64 }
+    // place 0 alone, 1 by pgWith(), 2 in a block
+    for (place in 0u64 until 3u64) {
+      var said: Array<Bool, 2> = [false; 2]
+      var words: Array<String, 2> = ["", ""]
+      for (way in 0u64 until 2u64) {
+        val f = "/tmp/copyout.$port.$k.$place.$way"
+        val sql = text(k, f)
+        val e = if (place == 1u64) {
+          pgWith(net, rng, clock, o.share(), b"") { d, n, c ->
+              send(n, c, d, way, sql, limit)
+          }
+        } else {
+          var d = pgConnect(net, rng, clock, o.share(), b"")
+          if (place == 2u64) { d.begin() }
+          send(net, clock, d, way, sql, limit)
+          val e1 = d.err()
+          d.close(net)
+          e1
+        }
+        said[way] = e.mayHaveRun
+        words[way] = "${e.sqlstate} ${e.describe()}"
+        check(
+          out,
+          t,
+          "${name(k)}, place $place, way $way: the file is there",
+          written(net, clock, ck, f),
+          words[way]
+        )
+        check(out, t, "${name(k)}, place $place, way $way: a failure", e.failed(), "none")
+      }
+      check(
+        out,
+        t,
+        "${name(k)}, place $place: copyFrom() says what exec() says",
+        said[0u64] == said[1u64],
+        "copyFrom ${said[0u64]} ${words[0u64]} | exec ${said[1u64]} ${words[1u64]}"
+      )
+      // alone nothing undoes it: it ran, and must not be denied
+      if (place < 2u64) { check(
+        out,
+        t,
+        "${name(k)}, place $place: not denied",
+        said[0u64],
+        words[0u64]
+      ) }
+    }
+  }
+  // ---- COPY .. FROM STDIN with a column "to". Lost before the answer: nobody knows which kind of COPY it was, the careful word is true
+  val sql = b"COPY tt (id, \"to\") FROM STDIN"
+  var a = pgConnect(net, rng, clock, base.share().port(cut).set(b"application_name", b"s1"), b"")
+  check(
+    out,
+    t,
+    "the word TO, lost before the answer",
+    !a.copyFrom(net, clock, sql) && a.err().mayHaveRun,
+    "false"
+  )
+  // the same without the word: certain
+  var b = pgConnect(net, rng, clock, base.share().port(cut).set(b"application_name", b"s1"), b"")
+  check(
+    out,
+    t,
+    "without the word, lost before the answer",
+    !b.copyFrom(net, clock, b"COPY tt FROM STDIN") && b.err().failed() && !b.err().mayHaveRun,
+    "true"
+  )
+  // once the server has asked for data it is a COPY like every other: 0 a refused row, 1 the session ended among the data, 2 well
+  for (k in 0u64 until 3u64) {
+    var d = pgConnect(net, rng, clock, base.share().port(port), b"")
+    d.one(net, clock, b"SELECT pg_backend_pid()::int8", params())
+    val pid = d.int8(0u64)
+    val id = 10i64 + k.checkedI64()
+    val went = d.copyFrom(net, clock, sql)
+    val row = if (k == 0u64) { "$id\tno number\n" } else { "$id\t1\n" }
+    d.put(net, clock, row.utf8)
+    if (k == 1u64) {
+      count(net, clock, ck, "SELECT pg_terminate_backend($pid)::int4::int8")
+      for (z in 0u64 until 500u64) {
+        if (count(
+          net,
+          clock,
+          ck,
+          "SELECT count(*) FROM pg_stat_activity WHERE pid = $pid"
+        ) == 0i64) { break }
+        nap(net, 20u64)
+      }
+      // more than one message: the client reads the FATAL before it sends the end, so it is certain that nothing is stored
+      var many = Buf<U8>()
+      for (i in 0u64 until 20000u64) { many.append(row.utf8) }
+      d.put(net, clock, many)
+    }
+    val ended = d.copyEnd(net, clock)
+    val e = d.err()
+    val there = count(net, clock, ck, "SELECT count(*) FROM tt WHERE id = $id")
+    val good = k == 2u64
+    check(
+      out,
+      t,
+      "the word TO, case $k behind the CopyInResponse",
+      went && ended == good && !e.mayHaveRun && there == (if (good) { 1i64 } else { 0i64 }),
+      "$went $ended rows=$there mayHaveRun=${e.mayHaveRun} ${e.sqlstate} ${e.describe()}"
+    )
+    d.close(net)
+  }
+  out.println("copyout: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

@@ -294,6 +294,24 @@ fun Pg.bytesOrNull(&mut this, c: U64): Bytes? = this.core.row.bytesOrNull(c)
 fun Pg.lend(&mut this, c: U64, f: (&Bytes) -> Unit) { this.core.row.lend(c, f) }
 fun Pg.column(&mut this, name: &Bytes): U64 = this.core.row.column(name)
 
+// ---- COPY ------------------------------------------------------------------------------------
+
+// Starts a COPY .. FROM STDIN: true when the server waits for the data. Then put() until all is given, then copyEnd(), which alone says that it is stored.
+// Every other call is Busy meanwhile. The bytes are what the statement says: text (the default), CSV or binary. The time limit is one for the whole COPY,
+// up to the end of copyEnd(): it counts the waits, not the program's own time; a long load says timeoutOnce() with a generous number before copyFrom().
+fun Pg.copyFrom(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
+  this.core.cpStart(net, clock, sql)
+// Gives bytes to the open COPY, in pieces of any size: a row can be cut anywhere. They are copied, and sent when 64 KiB are together. False: the COPY has failed, err() says why; copyEnd() is then false too.
+fun Pg.put(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool =
+  this.core.cpPut(net, clock, b)
+// The end of the data: true when the server has taken it all without an error, outside a transaction also stored. affected() is the number of rows that the server stored (a trigger, WHERE and
+// ON_ERROR can leave some out without an error). After a COPY that failed, or never started, false with its failure.
+fun Pg.copyEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpEnd(net, clock)
+// Gives the COPY up: nothing of it is stored. True when the connection can go on (inside a transaction the block has failed, as after every error: rollback(), or back to a savepoint).
+fun Pg.copyStop(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpLeave(net, clock)
+// how many bytes put() has taken for the last COPY
+fun Pg.copySent(&this): U64 = this.core.cp.sent
+
 // ---- transactions ----------------------------------------------------------------------------
 
 // begin(): no I/O, so no net and no clock. BEGIN goes with the next statement, in the same flight. State
@@ -597,6 +615,18 @@ suspend fun Pg.execAsync(
   p: &Params
 ): Bool =
   this.core.runExecAsync(net, clock, sql, p)
+
+suspend fun Pg.copyFromAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
+  this.core.cpStartAsync(net, clock, sql)
+
+suspend fun Pg.putAsync(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool =
+  this.core.cpPutAsync(net, clock, b)
+
+suspend fun Pg.copyEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
+  this.core.cpEndAsync(net, clock)
+
+suspend fun Pg.copyStopAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
+  this.core.cpLeaveAsync(net, clock)
 
 suspend fun Pg.commitAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val r = this.core.txCommitAsync(net, clock)

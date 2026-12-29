@@ -31,6 +31,8 @@ fun Core.takeAll(&mut this, net: &mut Net): U64 {
     this.i = 0u64
     this.parse(ROWS_MAX)
     if (!this.open || this.dead) { return TA_AGAIN }
+    // an error of a COPY whose Sync is not out: the server says nothing more before it has one
+    if (!this.cpSyncNow(net)) { return TA_LOST }
     if (this.n == 0u64) {
       val g = this.recvSome(net)
       if (g == netAgain) { return TA_AGAIN }
@@ -250,6 +252,10 @@ internal suspend fun cancelOnAsync(
 // The time limit is reached (called by expired and pause, which know the time is up). The LAST LOOK, one for each flight (`cancel.looked`, cleared by flight()): a receive without waiting, nothing parsed here: if bytes came, the caller's own
 // loop parses them as always (rows the program may still get are never parsed in this file), and the limit is looked at again when it asks for more. Nothing came, or the look is used up: strike(). With no grace time, in a series, in a
 // login, with no flight open or a flight that is still being sent: no look, the connection is closed as it always was. A result that never ends is still cut: the look is one.
+fun Core.limitText(&this): String {
+  if (this.cp.phase != CP_DATA) { return "the server did not answer in time" }
+  "the time limit struck while a COPY was being sent (put() had taken ${this.cp.sent} bytes): it counts the waits of the whole COPY; say timeoutOnce() with a generous number before copyFrom()"
+}
 fun Core.atLimit(&mut this, net: &mut Net, clock: &mut Clock): U64 {
   this.cancel.got = false
   // a series is struck only while it runs and no rest of a piece waits; a grace time that is used up (the series was struck already) closes the connection as it always was
@@ -257,7 +263,7 @@ fun Core.atLimit(&mut this, net: &mut Net, clock: &mut Clock): U64 {
     this.serOpen() && (this.ser.phase != PH_RUN || this.ser.restN > 0u64 || this.cancel.serSent)
   val oneBad = !this.serOpen() && this.pushed < this.flight
   if (this.cancel.grace == 0u64 || serBad || oneBad || this.logging || !this.open || this.dead || this.h == 0u64) {
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, this.limitText())
     return STRIKE_ENDED
   }
   if (!this.cancel.looked) {
@@ -522,7 +528,7 @@ suspend fun Core.atLimitAsync(&mut this, net: &mut Net, clock: &mut Clock): U64 
     this.serOpen() && (this.ser.phase != PH_RUN || this.ser.restN > 0u64 || this.cancel.serSent)
   val oneBad = !this.serOpen() && this.pushed < this.flight
   if (this.cancel.grace == 0u64 || serBad || oneBad || this.logging || !this.open || this.dead || this.h == 0u64) {
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, this.limitText())
     return STRIKE_ENDED
   }
   if (!this.cancel.looked) {

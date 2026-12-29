@@ -187,6 +187,7 @@ Busy, a call starts only with no unseen failure, an open socket and no open resu
 (what is left never exceeds the limit, nothing is left when it is spent, NO_LIMIT stays), `iterOk`
 (below the least, above the most and too slow for the time are refused; the rest is taken), `iterRule`
 (refused exactly when the count is outside the options, late exactly when only the time is too short), the
+answer for a COPY (`copyMayRun`: false without a byte of its end, after a plain error and in a block; true otherwise), the letters of `pgCopyField`, the
 buffer arithmetic (the tail keeps its bytes, a buffer never outgrows its cap and holds the message
 it grows for) and `rowsCap` (1 to 64 rows, at most 4,096 values). One law is tested, not proven
 (`tests/tested_laws.txt`): that a wait of a time that is left is never 0 ms; the solver times out on
@@ -443,9 +444,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 
 ## What the library does not have
 
-No dates, times or
-arrays as values, no TLS or channel binding, no COPY (pgwire has none
-either). `Row.text` refuses a type made in the database and proposes `::text`.
+No TLS or channel binding, no `COPY .. TO STDOUT`, no typed rows for COPY. `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
 (Net has none): the default time limit of 30 s is what notices a peer that vanished.
 
@@ -727,6 +726,49 @@ silence; it names `$n::interval` only for a comparison or a computation (`tests/
 outcome (a hit after a miss, the infinity at every place that is not an interval), 2,011 intervals read and written back in each style (three numbers equal, text equal), the infinities, NULL, every other getter, and the scripted server for
 widths 0 to 20, the edges of the range and 8 and 16 bytes of other types.
 
+## COPY
+
+src/copy.clvr, with hooks in core, pump, strike, tx and notify. The program pushes bytes (`put`), and `copyEnd()` is the only call that says that they are stored.
+
+**The flight.** `copyFrom` sends Parse, Bind, Execute and **Flush, no Sync**: a server that reads data ignores a Sync, and a client that had sent one would wait for ever; and a statement that turns out to be no COPY FROM STDIN
+can be given up before anything commits. Each COPY gets exactly one Sync: behind CopyDone, behind CopyFail, or alone after an error of the server. clever-pgwire counts them: `pgwire_wait` is WAIT_SYNC when one is owed, and it refuses any other.
+The phases (`Cp.phase`): ASKED (no answer yet, the server may wait for a lock), DATA (the only one in which the program has the word), STOPPING, ENDING, FAILED. **An ErrorResponse ends DATA in the parser**, also when it comes in one read with the CopyInResponse.
+
+**Sending.** One CopyData of at most 64 KiB is filled in place behind the room for its head. After each one the client looks once at the socket without waiting. While the socket takes nothing it reads, so that a server that
+wants to be rid of its notices first does not stand still with us. After an error of the server the message that has begun is still sent to its end: the Sync behind a cut one would be read as data.
+
+**What may be stored.** `copyMayRun(endLeft, reported, block)` in rules.clvr, with laws: true only when a byte of the ten of CopyDone and Sync has left, no ErrorResponse of the server spoke for the COPY, and no transaction block is open. A FATAL behind
+"COPY n" does not speak for it: the commit is made by then, or waits for a standby.
+
+| what happens | the call says | `mayHaveRun` | the connection |
+|---|---|---|---|
+| `copyFrom` with another first word | `Config`, nothing sent | false | stays |
+| the statement is refused (no table, no right, row security) | `copyFrom` false: `Server` | false (*) | stays |
+| `COPY .. TO STDOUT` | `Config` | false | closed: it cannot be stopped otherwise |
+| a COPY of a file or a program on the server | `Config` | true when the text has the word TO or PROGRAM | closed without a Sync, so nothing commits |
+| another call while the COPY is open | `Busy`, nothing sent | false | COPY open; unseen, the next `put` or `copyEnd` gives it up |
+| the server refuses a row | a later `put`, or `copyEnd`: `Server`, the row in `context` | false | stays |
+| a deferred constraint fails | `copyEnd`: `Server` | false | stays |
+| `copyStop()`, `rollback()` | true | - | stays |
+| `close()`, the end of `pgWith`, `transaction` or `use` | `State` | false | closed (CopyFail, then Terminate), or rolled back |
+| the limit strikes in `copyFrom` | `Timeout` after a cancel, 57014 | false (*) | stays |
+| lost before the server has asked for data | `Closed` | false (*) | closed |
+| the limit strikes while data waits to leave | `Timeout`, names `timeoutOnce` | false | closed |
+| the limit strikes behind the end | `Timeout` after a cancel | false after its 57014, else true | stays when the end was read |
+| a cancel of another task, `statement_timeout` | 57014 with the next bytes, never in a pause | false | stays |
+| FATAL or the end of the stream among the data | `Closed`, with the SQLSTATE of the FATAL when one came | false | closed |
+| the same behind the end | the same | **true** outside a block | closed |
+| a session ended while its commit waits for a standby | `Closed`: PostgreSQL 17 sends no reason; PgBouncer says 08P01 | true, and it is stored | closed |
+
+(*) With the word TO or PROGRAM in the text, also as a name, the rule of `exec()` holds until the CopyInResponse comes (`Cp.outside`): alone it says true, for a program may have run or a file may have been written, and no loss undoes that. The words are looked for, the statement is not parsed: a
+`COPY .. FROM STDIN` with a column `to` says true there as well. From the CopyInResponse on it is a COPY like every other. A FATAL behind an error that has undone the COPY adds nothing, also in what `pgWith` and a pool add up.
+
+`copyStop()` drops the 57014 that answers CopyFail. A failure of `put` stays until `err()`; `put` and `copyEnd` are false until the COPY is ended (FAILED), also when `err()` was called in between: a loop that looks at the failure and goes on must not end with true.
+
+**Tests.** `copycut` cuts the connection after every byte and ends the session behind every message, against the table; `copycalls` has a case for each line above, `copyfake` a scripted server that also judges what the client sends (an error at every place, one that stops reading, notices
+that must be read first); `copymem` sends 200 MB on a heap of 4 MiB; `poolcopy` works with a pool, directly and behind PgBouncer, each COPY compared with the rows; `copyout` compares what is said of a file or a program with `exec()` and with the file; the random suites of the pool have COPY among their calls. `copyplants1` and `2` break each rule once (`tests/copyplants.txt`).
+**Not tested:** that `copyEnd` gets a last look at the limit of its own (`cancel.looked`).
+
 ## Suspended calls (the twins)
 
 What the language gives (CleverLang 0.4.3): a `suspend fun` can call a plain function, a plain function cannot call a suspended one, a lambda cannot suspend, and one body for both forms was refused in every shape tried (a suspended function with a
@@ -738,7 +780,7 @@ asks the runtime to wait: `clvWaitReadUntil(handle, deadline, look)` on the sock
 Every wait passes `pollAt(now, dl)` as its third argument: at most 5 ms from now, never past the deadline. The runtime of the C route cannot join a wait for a socket with a wait for a time and sleeps until that moment, so without the bound a call there takes its whole limit
 (measured: 30 s for each of five lookups, with right answers); the default runtime ignores the argument. `tests/susp` is built both ways. The look-up of a host name is not suspended: `connectStart` blocks the thread for it (README says so, and nothing works around it). `connectStart` also starts only the first address of a name; when it fails at once and time is left, `dialAsync` asks `connectTimeout` once with what is left, which tries every address and holds the thread for that time at the most (a first address that never answers has used up the limit by then: the blocking call gives each address its share). The loop of `dialAsync` is bounded as the others are (`NO_PROGRESS_MAX`).
 
-**Derived (`tools/twins.pl --write`, then `clever fmt`):** 50 functions in 8 files (api, cancel, login, notify, pump, series, strike, tx), about 1,470 lines. A twin has the body of its original, in which every call of a waiting function is a call of its twin (`NameAsync`), and stands in the file of its original after a marker line,
+**Derived (`tools/twins.pl --write`, then `clever fmt`):** 82 functions in 13 files, about 2,100 lines. A twin has the body of its original, in which every call of a waiting function is a call of its twin (`NameAsync`), and stands in the file of its original after a marker line,
 with the visibility of its original: nothing became public or internal for it (`Pg.core`, the fields of `PgCancel`, `Queries.a` and `Prepared.sql` stay private, which `tests/refused` shows: `h.key`, `h.pid`, `h.hostLen` and `q.a` do not compile). The tool derives what the entries reach and nothing else (the entries are in the tool: connect, one, maybe, exec, query,
 next, skip, commit, rollback, prepare, queryPrepared, listen, unlisten, notify, notification, learnTypes, `PgCancel.cancel`), so the series internals that `step` reaches have twins and no public series call has. It **stops** (exit 2 and `file:line: reason`) at anything it does not know: a call by the name of a waiting
 function whose receiver is not in its table; a waiting call inside a lambda; a twin that would reach a function that has no twin (`batch`, `pipeline`, `script`, `each`, `transaction`, `nextResult`, `endResult`, `finish`, `pgWith`: listed in the tool); a blocking primitive in a twin (`net.wait`, `net.connect`, `connectTimeout`, a sleep); a hand-written twin that is missing;

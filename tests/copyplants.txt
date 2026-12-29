@@ -1,0 +1,50 @@
+# One broken rule of COPY FROM per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh). The suite must turn red, by a WRONG line of its own. The first place is the blocking function, which the suites run.
+what a lost COPY may have stored is never said|rules.clvr|copycut|s/endLeft && !reported && !block/false \&\& endLeft \&\& !reported \&\& !block/
+a COPY without a byte of its end may have run|rules.clvr|copycut|s/endLeft && !reported && !block/!reported \&\& !block/
+a COPY with a plain error may have run|rules.clvr|copycut|s/endLeft && !reported && !block/endLeft \&\& !block/
+a FATAL behind the end says that nothing is stored|core.clvr|copycut|s/this\.mayRunNow\(ev\[EV_C\] != 1u64, earlyE\)/this.mayRunNow(true, earlyE)/
+a COPY in a transaction may be stored by itself|rules.clvr|copycut|s/endLeft && !reported && !block/endLeft \&\& !reported/
+copyEnd() is true although its answer was a failure|copy.clvr|copycut|s/  !this\.blocked\(\) && !this\.open && this\.h != 0u64\n/  true\n/
+copyEnd() is true when the end was only sent|copy.clvr|copycut|s/(  this\.cancel\.looked = false\n)  if \(this\.cpSend\(net, clock, n\)\) \{ this\.cpRead\(net, clock\) \}\n/$1  if (this.cpSend(net, clock, n)) {\n    this.cp.phase = CP_NONE\n    return true\n  }\n/
+what is in the buffer is not sent with the end|copy.clvr|copycut|s/(    n = )pgwire_put_copy_head\(out, 0u64, this\.cp\.fill\) \+ this\.cp\.fill\n/${1}0u64\n/
+copyStop() sends CopyDone|copy.clvr|copycalls|s/pgwire_put_copy_fail\(out, 0u64, b"given up by the client"\)/pgwire_put_copy_done(out, 0u64)/
+the end begins at the front of the last flight|copy.clvr|copyfake|s/  this\.cp\.endAt = at\n/  this.cp.endAt = 0u64\n/
+no Sync after an error before the end|copy.clvr|copyfake|s/(fun Core\.cpSync\(&mut this[^\n]*\n)/$1  if (this.open) { return true }\n/
+no Sync after a cancel at the limit|copy.clvr|copycalls|s/(fun Core\.cpSyncNow\(&mut this[^\n]*\n)/$1  if (this.open) { return true }\n/
+an error in one piece with the CopyInResponse leaves the COPY open|core.clvr|copyfake|s/      if \(this\.cp\.phase == CP_DATA\) \{ this\.cp\.phase = CP_ASKED \}\n//
+a message that has begun is cut after an error|pump.clvr|copyfake|s/(          this\.parse\(ROWS_MAX\)\n)(          if \(this\.dead\))/$1          if (this.cp.phase == CP_ASKED \&\& pgwire_wait(this.st) == WAIT_SYNC) { return true }\n$2/
+nothing is read while the server does not read|pump.clvr|copyfake|s/if \(this\.open && this\.n == 0u64\) \{\n        val g/if (this.open \&\& this.n == 0u64 \&\& this.cp.phase == CP_NONE) {\n        val g/
+no look at the server between the messages|copy.clvr|copycalls|s/  val r = this\.recvSome\(net\)\n  if \(r == netAgain\) \{ return true \}\n/  val r = netAgain\n  if (r == netAgain) { return true }\n/
+the reason of a FATAL among the data is lost|pump.clvr|copyfake|s{      this\.lastWords\(net\)\n}{}
+an unseen failure does not give the COPY up|copy.clvr|copycalls|s/  if \(this\.blocked\(\)\) \{\n    this\.cpStop\(net, clock\)\n    return false\n  \}\n//
+a failure that was seen gives the COPY up|copy.clvr|copycalls|s/  if \(this\.failure\.kind != Fail\.None\) \{\n    this\.failure = noError\(\)\n/  if (this.failure.kind != Fail.None) {\n    this.cpStop(net, clock)\n    return false\n/
+another call goes on while a COPY is open|core.clvr|copycalls|s/this\.inside \|\| this\.cpOpen\(\)\)\n/this.inside)\n/
+next() reads while a COPY is open|pump.clvr|copycalls|s/  if \(this\.cpOpen\(\)\) \{\n    this\.cpBusy\(\)\n    return false\n  \}\n//
+skip() reads while a COPY is open|pump.clvr|copycalls|s/ else if \(this\.cpOpen\(\)\) \{\n      this\.cpBusy\(\)\n    \}//
+notification() waits while a COPY is open|notify.clvr|copycalls|s/  if \(this\.cpOpen\(\)\) \{\n    this\.cpBusy\(\)\n    return null\n  \}\n//
+copyFrom() takes any statement|copy.clvr|copycalls|s/if \(!firstWord\(sql, b"COPY"\)\)/if (false)/
+COPY TO STDOUT leaves the connection open|core.clvr|copycalls|s/kind == MSG_COPY_OUT \|\| \(/(/
+a COPY of a file is told as a success|core.clvr|copycalls|s/ \|\| \(kind == MSG_COMPLETE && this\.cp\.phase == CP_ASKED && ev\[EV_DONE\] == 1u64\)//
+what a COPY did outside the database is not said|copy.clvr|copycalls|s/wordIn\(sql, b"TO"\) \|\| wordIn\(sql, b"PROGRAM"\)/false/
+copyEnd() after a failure that was seen forgets it|copy.clvr|copycalls|s/  if \(this\.cp\.phase == CP_FAILED\) \{ return false \}\n//
+the claim of a failed COPY never ends|copy.clvr|copycalls|s/(  if \(!this\.cpGoesOn\(net, clock\)\) \{\n)    this\.cp\.phase = CP_NONE\n/$1/
+giving up is told as a cancel|copy.clvr|copycalls|s/    this\.pend = noError\(\)\n    this\.pendLoss = false\n//
+transaction() commits with a COPY open|tx.clvr|copycalls|s/  if \(ok && openCopy\) \{\n.*?\n    ok = false\n  \}\n//s
+rollback() does not end the COPY|tx.clvr|copycalls|s/  if \(this\.cpOpen\(\)\) \{\n    this\.begin\(clock\)\n    this\.cpStop\(net, clock\)\n  \}\n//
+close() says nothing of an open COPY|pump.clvr|copycalls|s/ else if \(wasCopy\) \{\n[^\n]*\n  \}//
+close() sends a Terminate among the data|pump.clvr|copyfake|s/    if \(wasCopy\) \{ n = pgwire_put_copy_fail[^\n]*\n//
+a block that leaves a COPY open may have run|core.clvr|copycalls|s/\(this\.open && !this\.cpOpen\(\)\)/this.open/
+the place of a refused row is lost|core.clvr|copycalls|s/field\(buf, at, n, 87u64\)/""/
+describe() quotes the row|error.clvr|copycalls|s/(fun PgError\.describe\(&this\): String \{\n)/$1  if (this.context != "") { return "\${this.context}" }\n/
+the bytes are not counted|copy.clvr|copycalls|s/  this\.cp\.sent = this\.cp\.sent \+ b\.len\n//
+the limit does not name the way out|strike.clvr|copyfake|s/  if \(this\.cp\.phase != CP_DATA\) \{ return ("[^\n]*") \}/  if (this.cp.phase != CP_DATA || this.h != 0u64) { return $1 }/
+a tab is not escaped|rules.clvr|copycalls|s/c == 9u8/false/
+a backslash is not escaped|rules.clvr|copycalls|s/c == 92u8/false/
+a newline is not escaped|rules.clvr|copycalls|s/c == 10u8/false/
+a carriage return is not escaped|rules.clvr|copycalls|s/c == 13u8/false/
+COPY FROM STDIN of another call names no way|core.clvr|copycalls|s/at < buf\.len && buf\[at\] == 71u8/false/
+what a program did is denied when the answer is lost|core.clvr|copyout|s/ && !this\.cp\.outside\) \{/) {/
+a COPY FROM STDIN with the word TO is taken for one of a program for good|core.clvr|copyout|s/      this\.cp\.outside = false\n//
+a FATAL behind the error that undid the COPY counts|core.clvr|copyfake|s/\(!undone && this\.mayRunNow/(this.mayRunNow/
+the limit begins anew with each put|copy.clvr|copyfake|s/(fun Core\.cpGoesOn\(&mut this[^\n]*\n  if \(!this\.current\(\)\) \{ return false \}\n)/$1  this.spent = 0u64\n/
+a full buffer is not sent before the end|copy.clvr|copyfake|s/COPY_HEAD \+ this\.cp\.fill \+ 10u64 > COPY_ROOM && /false \&\& /

@@ -356,6 +356,7 @@ fun Core.sendOut(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
         return false
       }
     } else if (r == 0u64 || r == fsFail) {
+      this.lastWords(net)
       this.lose(net, Fail.Closed, "the connection ended while sending")
       return false
     } else {
@@ -365,6 +366,17 @@ fun Core.sendOut(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
     }
   }
   false
+}
+
+// A send of a COPY has failed: what the server said before it went (a FATAL, a refused row) may still be there, and it is the reason. Nothing is waited for.
+fun Core.lastWords(&mut this, net: &mut Net) {
+  if (this.cp.phase == CP_NONE) { return }
+  for (z in 0u64 until 64u64) {
+    if (!this.open || this.dead) { break }
+    val g = this.recvSome(net)
+    if (g == netAgain || g == NOROOM || g == 0u64 || g == fsFail) { break }
+    this.parse(ROWS_MAX)
+  }
 }
 
 // ---- connecting ------------------------------------------------------------------------------
@@ -588,7 +600,20 @@ fun Core.trim(&mut this) {
 // A flight for the statement: the idle look, the messages built and announced, sent. False with
 // the failure set; true: the replies are to be read.
 fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool {
+  if (!this.flightStart(net, clock, sql)) { return false }
+  val n = this.build(sql, p)
+  if (n == 0u64) { return false }
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  val ok = this.sendOut(net, clock, n)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  ok
+}
+
+// What comes before every flight of a single statement: the state of the one before is put away, the limit is set, the socket is looked at, and no cancel is under way. False with the failure set, and nothing was sent.
+fun Core.flightStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
   this.trim()
+  this.cp.phase = CP_NONE
   this.flight = 0u64
   this.pushed = 0u64
   this.noFlight()
@@ -612,14 +637,7 @@ fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Pa
     if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
   if (!this.idleLook(net)) { return false }
   // no cancel of a PgCancel may be under way when the statement goes out
-  if (!this.cancelsQuiet(net, clock)) { return false }
-  val n = this.build(sql, p)
-  if (n == 0u64) { return false }
-  this.cancel.running.store(this.cancel.callNo)
-  this.leaving(clock)
-  val ok = this.sendOut(net, clock, n)
-  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
-  ok
+  this.cancelsQuiet(net, clock)
 }
 
 // Reads on to the flight's ReadyForQuery and drops the rows; the failure held back lands.
@@ -653,6 +671,10 @@ fun Core.drain(&mut this, net: &mut Net, clock: &mut Clock) {
 fun Core.step(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.current()) { return false }
   if (this.serOpen()) { return this.serStep(net, clock) }
+  if (this.cpOpen()) {
+    this.cpBusy()
+    return false
+  }
   this.begin(clock)
   if (this.blocked()) {
     this.drain(net, clock)
@@ -778,6 +800,8 @@ fun Core.skip(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (this.serOpen()) {
       // a series: the rest of this result only
       if (this.inside) { this.serDropRows(net, clock) }
+    } else if (this.cpOpen()) {
+      this.cpBusy()
     } else {
       this.drain(net, clock)
     }
@@ -791,6 +815,7 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
   if (!this.current()) { return !this.blocked() }
   // the series is ended FIRST, from the bytes that are there (no I/O): all that was received is parsed, a loss is placed, kept is final, every failure of the series speaks for the whole series
   val wasOpen = this.serEndShut(net)
+  val wasCopy = this.cpOpen()
   if (!wasOpen) { this.serOwes() }
   if (wasOpen) {
     this.fail(failed(
@@ -801,6 +826,8 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
     ))
   } else if (this.inside) {
     this.fail(failed(Fail.State, "closed with a result open: its outcome was not read", true))
+  } else if (wasCopy) {
+    this.fail(failed(Fail.State, "closed with a COPY open: nothing of it was stored", false))
   }
   if (this.aliveNow() && this.txLive()) {
     // what the transaction did is rolled back; but a series that ran just before may have kept something (a CALL that commits, a statement outside a block): its failures were passed on one by one, and this one must not say that nothing was kept
@@ -822,8 +849,11 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
   if (this.h != 0u64) {
     var out = this.out.share()
     this.out = Bytes()
-    if (out.len < 16u64) { out.resize(16u64, 0u8) }
-    val n = pgwire_put_terminate(out, 0u64)
+    if (out.len < 64u64) { out.resize(64u64, 0u8) }
+    var n = 0u64
+    // while the server reads data it takes a Terminate for a broken COPY
+    if (wasCopy) { n = pgwire_put_copy_fail(out, 0u64, b"the client closes") }
+    n = pgwire_put_terminate(out, n)
     // after a message that was cut no byte may follow, on any path: the bytes of a Terminate would complete it. With a rest of a piece waiting the socket is closed and nothing is written
     // (the server sees the end of the stream inside a message and discards it)
     if (!isErr(n) && this.ser.restN == 0u64) { net.send(this.h, out.sub(0u64, n)) }
@@ -832,6 +862,7 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
     this.settle(net)
   }
   this.noFlight()
+  this.cp.phase = CP_NONE
   this.inside = false
   this.n = 0u64
   this.i = 0u64
@@ -951,6 +982,7 @@ suspend fun Core.sendOutAsync(&mut this, net: &mut Net, clock: &mut Clock, n: U6
         return false
       }
     } else if (r == 0u64 || r == fsFail) {
+      this.lastWords(net)
       this.lose(net, Fail.Closed, "the connection ended while sending")
       return false
     } else {
@@ -1035,7 +1067,19 @@ suspend fun Core.flightAsync(
   sql: &Bytes,
   p: &Params
 ): Bool {
+  if (!this.flightStartAsync(net, clock, sql)) { return false }
+  val n = this.build(sql, p)
+  if (n == 0u64) { return false }
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  val ok = this.sendOutAsync(net, clock, n)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  ok
+}
+
+suspend fun Core.flightStartAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
   this.trim()
+  this.cp.phase = CP_NONE
   this.flight = 0u64
   this.pushed = 0u64
   this.noFlight()
@@ -1059,14 +1103,7 @@ suspend fun Core.flightAsync(
     if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
   if (!this.idleLook(net)) { return false }
   // no cancel of a PgCancel may be under way when the statement goes out
-  if (!this.cancelsQuietAsync(net, clock)) { return false }
-  val n = this.build(sql, p)
-  if (n == 0u64) { return false }
-  this.cancel.running.store(this.cancel.callNo)
-  this.leaving(clock)
-  val ok = this.sendOutAsync(net, clock, n)
-  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
-  ok
+  this.cancelsQuietAsync(net, clock)
 }
 
 suspend fun Core.drainAsync(&mut this, net: &mut Net, clock: &mut Clock) {
@@ -1098,6 +1135,10 @@ suspend fun Core.drainAsync(&mut this, net: &mut Net, clock: &mut Clock) {
 suspend fun Core.stepAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.current()) { return false }
   if (this.serOpen()) { return this.serStepAsync(net, clock) }
+  if (this.cpOpen()) {
+    this.cpBusy()
+    return false
+  }
   this.begin(clock)
   if (this.blocked()) {
     this.drainAsync(net, clock)
@@ -1235,6 +1276,8 @@ suspend fun Core.skipAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (this.serOpen()) {
       // a series: the rest of this result only
       if (this.inside) { this.serDropRowsAsync(net, clock) }
+    } else if (this.cpOpen()) {
+      this.cpBusy()
     } else {
       this.drainAsync(net, clock)
     }

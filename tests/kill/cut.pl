@@ -6,6 +6,7 @@
 # mK: the SERVER session is killed behind the K-th WHOLE message to the server (a point in the walk, not a time: the same on a slow machine; used by serieswk mode n). aK: the connection is cut behind the K-th WHOLE message to the server (the messages are forwarded whole, one after the other), bK: behind the K-th whole message to the client.
 # CUT_NEVER=1: the proxy only forwards (a tool broken on purpose: every suite that needs a cut must turn red, tests/sabotage.sh).
 # CUT_PIECES=FILE: after every Flush message that the client sends (a batch sends one after each piece but its last) one line `app NAME flush N` is appended to FILE: the number of pieces of a batch, counted at the proxy (tests/serieskill.sh).
+# CUT_TAGS=FILE: the letter of every message of the server after the login, one line `app NAME X` each, before it is passed on (tests/copycut.sh: did "COPY n" come before the error?).
 # gK: like sK, but the bytes are counted from the answer to the first flight with /*go*/ in it (after its ReadyForQuery), so that what came before does not count.
 use strict; use warnings; use IO::Socket::INET; use IO::Select; use Socket; use Time::HiRes qw(time sleep);
 $SIG{CHLD}='IGNORE'; $SIG{PIPE}='IGNORE'; my($lp,$dp)=@ARGV;
@@ -27,11 +28,12 @@ while(1){ my $c=$L->accept or next; if(fork){ close $c; next } close $L;
     sleep($cn/1000) if $cm eq 'd'; wr($s,$in); my $b; if($cm eq 'h'){ sysread($s,$b,65536); sleep 3600; exit } sysread($s,$b,65536); if($cm eq 'e'){ setsockopt($c,SOL_SOCKET,SO_LINGER,pack('ii',1,0)) } exit }
   my($m,$k)=$in=~/application_name\0(.)(\d+)\0/; $m='-' if $ENV{CUT_NEVER}; wr($s,$in); my $pid=0; my $lg='';
   while($lg!~/Z\x00\x00\x00\x05I$/){ my $b; sysread($s,$b,65536) or exit; $lg.=$b; wr($c,$b) } $pid=unpack('N',$1) if $lg=~/K\0\0\0\x0c(....)/s;
-  my $sel=IO::Select->new($c,$s); my ($pb,$pn)=('',0); my($up,$down)=(0,0); my $skip=0; my $t0; my ($ab,$bb,$am,$bm)=('','',0,0); my $go=0; my $msk=0; my $armed=($m eq 'g')?0:1;
+  my $sel=IO::Select->new($c,$s); my $tb=''; my ($pb,$pn)=('',0); my($up,$down)=(0,0); my $skip=0; my $t0; my ($ab,$bb,$am,$bm)=('','',0,0); my $go=0; my $msk=0; my $armed=($m eq 'g')?0:1;
   while(1){ my $to; if($m eq 'n'&&$t0){ $to=$t0+$k*0.0002-time; if($to<=0){ kill 'TERM',$pid; $m='-'; next } }
     my @r=$sel->can_read($to);
     for my $f (@r){ my $b; my $n=sysread($f,$b,65536);
       if(!$n){ exit }
+      if($ENV{CUT_TAGS} && $f==$s){ $tb.=$b; open(my $tf,'>>',$ENV{CUT_TAGS}) or die; while(length($tb)>=5){ my $l=1+unpack('N',substr($tb,1,4)); last if length($tb)<$l; print $tf "app $m$k ",substr($tb,0,1),"\n"; substr($tb,0,$l)='' } close $tf }
       if($m eq 'a' && $f==$c){ $ab.=$b; while(length($ab)>=5){ my $l=1+unpack('N',substr($ab,1,4)); last if length($ab)<$l; wr($s,substr($ab,0,$l)); substr($ab,0,$l)=''; $am++; if($am>=$k){ exit } } next }
       if($m eq 'm' && $f==$c){ if($b=~m{/\*skip\*/}){ $msk=1; wr($s,$b); next } $ab.=$b; while(length($ab)>=5){ my $l=1+unpack('N',substr($ab,1,4)); last if length($ab)<$l; wr($s,substr($ab,0,$l)); substr($ab,0,$l)=''; $am++; if($am>=$k){ cutlog('term',$pid); kill 'TERM',$pid; $m='-'; last } } if($m eq '-'){ wr($s,$ab); $ab='' } next }
       if($m eq 'b' && $f==$s){ $bb.=$b; while(length($bb)>=5){ my $l=1+unpack('N',substr($bb,1,4)); last if length($bb)<$l; wr($c,substr($bb,0,$l)); substr($bb,0,$l)=''; $bm++; if($bm>=$k){ exit } } next }

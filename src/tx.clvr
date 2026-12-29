@@ -92,6 +92,11 @@ fun Core.txRollback(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 fun Core.txRollback1(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.current()) { return false }
   this.serEnd(net, clock)
+  if (this.cpOpen()) {
+    this.begin(clock)
+    this.cpStop(net, clock)
+  }
+  this.cp.phase = CP_NONE
   this.beginFailed = false
   if (!this.aliveNow()) {
     // lost or closed: false, and never with an empty err(); what the series still owes comes first
@@ -236,6 +241,12 @@ fun Core.txFinish0(
   // a series that the block left open is led out first, on every way out (the ROLLBACK or COMMIT below needs a clean protocol)
   val openSeries = this.serOpen()
   this.serEnd(net, clock)
+  // so is a COPY: nothing of it is stored
+  val openCopy = this.cpOpen()
+  if (openCopy) {
+    this.begin(clock)
+    this.cpStop(net, clock)
+  }
   // the block is over, and with it the claim of the series that it ran (finish() and nextResult() are State afterwards, as after any other call)
   if (!this.aliveNow()) { this.serOwes() }
   this.serOver()
@@ -255,6 +266,14 @@ fun Core.txFinish0(
     this.fail(failed(
       Fail.State,
       "the block returned with a batch, pipeline or script open: the outcome of its statements was not read",
+      false
+    ))
+    ok = false
+  }
+  if (ok && openCopy) {
+    this.fail(failed(
+      Fail.State,
+      "the block returned with a COPY open: it was given up, nothing of it was stored",
       false
     ))
     ok = false
@@ -363,6 +382,11 @@ suspend fun Core.txRollbackAsync(&mut this, net: &mut Net, clock: &mut Clock): B
 suspend fun Core.txRollback1Async(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.current()) { return false }
   this.serEndAsync(net, clock)
+  if (this.cpOpen()) {
+    this.begin(clock)
+    this.cpStopAsync(net, clock)
+  }
+  this.cp.phase = CP_NONE
   this.beginFailed = false
   if (!this.aliveNow()) {
     // lost or closed: false, and never with an empty err(); what the series still owes comes first
