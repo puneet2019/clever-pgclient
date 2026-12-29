@@ -1,0 +1,1382 @@
+package copyto
+
+// COPY TO STDOUT, call by call: the table of failures of docs/DESIGN.md "COPY TO STDOUT", each line of it against PostgreSQL. After every case: the kind, the SQLSTATE, mayHaveRun, whether the connection is
+// alive (and then usable), and what the statement did to the table. Needs PGPORT; the tables come from tests/copyto.sh.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun nap(net: &mut Net, ms: U64) {
+  var evs: Array<U8, 16> = [0; 16]
+  val p = net.poller()
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+data Tally(val right: U64, val wrong: U64, val id: I64)
+// the pieces are dropped: how many there are before a failure is for the server to say, and no check
+partial fun eat(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg
+) { while (db.next(net, clock)) { db.ok() } }
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+
+fun count(net: &mut Net, clock: &mut Clock, ck: &mut Pg, sql: &String): I64 {
+  if (!ck.one(net, clock, sql.utf8, params())) { return -1i64 }
+  ck.int8(0u64)
+}
+fun pidOf(net: &mut Net, clock: &mut Clock, db: &mut Pg): I64 {
+  db.one(net, clock, b"SELECT pg_backend_pid()::int8", params())
+  db.int8(0u64)
+}
+
+// what a case must leave: the failure, the connection, and (kd) how many rows of the case's id are still there
+partial fun after(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  ck: &mut Pg,
+  t: &mut Tally,
+  db: &mut Pg,
+  what: &String,
+  kind: Fail,
+  state: &String,
+  ran: Bool,
+  alive: Bool,
+  held: I64
+) {
+  val e = db.err()
+  val lives = db.alive()
+  var usable = lives
+  if (lives) {
+    if (db.status() != Tx.None) { db.rollback(net, clock) }
+    usable = db.one(net, clock, b"SELECT 42", params()) && db.int4(0u64) == 42i32
+  }
+  val there = count(net, clock, ck, "SELECT count(*) FROM kd WHERE id = ${t.id}")
+  val ok = e.kind == kind && e.sqlstate == state && e.mayHaveRun == ran && lives == alive &&
+    usable == alive && there == held
+  check(
+    out,
+    t,
+    what,
+    ok,
+    "${e.describe()} state=${e.sqlstate} mayHaveRun=${e.mayHaveRun} alive=$lives usable=$usable rows=$there"
+  )
+  t.id = t.id + 1i64
+}
+fun fresh(net: &mut Net, rng: &mut Rng, clock: &mut Clock, o: &PgOptions): Pg =
+  pgConnect(net, rng, clock, o, b"")
+
+// n rows of the case's id in kd, for a statement that deletes them
+fun seed(net: &mut Net, clock: &mut Clock, ck: &mut Pg, id: I64, n: U64) {
+  ck.exec(net, clock, "INSERT INTO kd SELECT $id, g FROM generate_series(1, $n) g".utf8, params())
+}
+fun away(id: I64): String = "COPY (DELETE FROM kd WHERE id = $id RETURNING x) TO STDOUT"
+
+// all pieces, put together; how many there were
+data Got(val bytes: Buf<U8>, val pieces: U64, val lines: U64, val ok: Bool)
+partial fun rest(net: &mut Net, clock: &mut Clock, db: &mut Pg, bytes: Bool): Got {
+  var g = Got(Buf<U8>(), 0u64, 0u64, false)
+  while (db.next(net, clock)) {
+    g.pieces = g.pieces + 1u64
+    db.lend(0u64) { b ->
+        if (bytes) { g.bytes.append(b) }
+      if (b.len > 0u64 && b[b.len - 1u64] == 10u8) { g.lines = g.lines + 1u64 }
+    }
+  }
+  g.ok = db.ok()
+  g
+}
+
+// ---- what comes, against what the server writes into a file by the same statement
+fun formAt(k: U64): String =
+  if (k == 0u64) { "" } else if (k == 1u64) { " (FORMAT csv, HEADER, FORCE_QUOTE *)" } else if (k == 2u64) { " (FORMAT binary)" }
+else { " (DELIMITER '|', NULL 'no')" }
+fun fromAt(k: U64): String =
+  if (k == 0u64) { "src" } else if (k == 1u64) { "(SELECT * FROM src WHERE id <= 3)" } else if (k == 2u64) { "none" }
+else if (k == 3u64) { "(SELECT id, repeat('0123456789', (id * 997 % 2000)::int) FROM generate_series(1, 300) id)" }
+else { "(SELECT FROM generate_series(1, 70))" }
+
+partial fun content(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  ck: &mut Pg,
+  t: &mut Tally,
+  db: &mut Pg,
+  port: U64
+) {
+  for (f in 0u64 until 4u64) {
+    for (s in 0u64 until 5u64) {
+      // a row without a column has no CSV header
+      val form = formAt(f)
+      val src = fromAt(s)
+      val file = "/tmp/copyto.$port.$f.$s"
+      val wrote = ck.exec(net, clock, "COPY $src TO '$file'$form".utf8, params())
+      val rows = ck.affected()
+      ck.one(net, clock, "SELECT pg_read_binary_file('$file')".utf8, params())
+      val want = ck.bytes(0u64)
+      val opened = db.copyTo(net, clock, "COPY $src TO STDOUT$form".utf8)
+      val g = rest(net, clock, db, true)
+      check(
+        out,
+        t,
+        "content: $src$form",
+        wrote && opened && g.ok && g.bytes == want && db.affected() == rows &&
+          db.copySent() == 0u64,
+        "$wrote $opened ${g.ok} ${g.bytes.len} bytes of ${want.len}, ${db.affected()} of $rows rows: ${db.err().describe()} ${ck.err().describe()}"
+      )
+      // what README says of the pieces of this server: a row each, the header of CSV one, the end mark of binary one
+      val more = if (f == 1u64) { 1u64 } else if (f == 2u64) { 1u64 } else { 0u64 }
+      check(
+        out,
+        t,
+        "pieces: $src$form",
+        g.pieces == rows + more && (f == 2u64 || g.lines == g.pieces),
+        "${g.pieces} pieces, ${g.lines} with a newline, $rows rows"
+      )
+    }
+  }
+}
+
+partial fun ends(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally,
+  port: U64
+) {
+  var db = fresh(net, rng, clock, o)
+  // ---- refused before or at the start
+  check(
+    out,
+    t,
+    "another first word",
+    !db.copyTo(net, clock, b"SELECT 1") && has(db.err().message, b"copyTo()"),
+    "taken"
+  )
+  after(out, net, clock, ck, t, db, "another first word", Fail.Config, "", false, true, 0i64)
+  check(out, t, "no table: false", !db.copyTo(net, clock, b"COPY nosuch TO STDOUT"), "true")
+  check(out, t, "no table: next() too", !db.next(net, clock), "true")
+  after(out, net, clock, ck, t, db, "no table", Fail.Server, "42P01", false, true, 0i64)
+  db.copyTo(net, clock, b"COPY src TO STDOUT (FORMAT nosuch)")
+  after(out, net, clock, ck, t, db, "no format", Fail.Server, "22023", false, true, 0i64)
+  db.copyTo(net, clock, b"COPY src TO STDOUT (")
+  after(out, net, clock, ck, t, db, "no SQL", Fail.Server, "42601", false, true, 0i64)
+  // the other direction: the server would wait for data for ever
+  check(
+    out,
+    t,
+    "FROM STDIN: false",
+    !db.copyTo(net, clock, b"COPY kd FROM STDIN") && has(db.err().message, b"copyFrom()"),
+    "true"
+  )
+  after(out, net, clock, ck, t, db, "FROM STDIN", Fail.Config, "", false, true, 0i64)
+  // files and programs: there is no stream. What was written stays
+  for (k in 0u64 until 4u64) {
+    val f = "/tmp/copyto.$port.out$k"
+    val sql =
+      if (k == 0u64) { "COPY src TO '$f'" } else if (k == 1u64) { "COPY src TO PROGRAM 'cat > $f'" }
+    else if (k == 2u64) { "COPY kd FROM '/tmp/copyto.$port.in'" } else { "COPY kd (x) FROM PROGRAM 'echo x > $f; echo 1'" }
+    if (k == 2u64) { ck.exec(
+      net,
+      clock,
+      "COPY (SELECT ${t.id}, 1) TO '/tmp/copyto.$port.in'".utf8,
+      params()
+    ) }
+    var d = fresh(net, rng, clock, o)
+    check(out, t, "file $k: false", !d.copyTo(net, clock, sql.utf8), "true")
+    if (k != 2u64) {
+      var size = 0i64
+      for (z in 0u64 until 500u64) {
+        size =
+          count(net, clock, ck, "SELECT coalesce((SELECT size FROM pg_stat_file('$f', true)), 0)")
+        if (size > 0i64) { break }
+        nap(net, 20u64)
+      }
+      check(out, t, "file $k: it was written", size > 0i64, "$size")
+    }
+    after(out, net, clock, ck, t, d, "file $k", Fail.Config, "", k != 2u64, false, 0i64)
+  }
+  // ---- an error in the middle: the pieces before it are given out, and the end is no success
+  check(
+    out,
+    t,
+    "an error in the middle: copyTo()",
+    db.copyTo(
+      net,
+      clock,
+      b"COPY (SELECT 100 / (30001 - g) FROM generate_series(1, 60000) g) TO STDOUT"
+    ),
+    "false"
+  )
+  var g = rest(net, clock, db, false)
+  check(
+    out,
+    t,
+    "an error in the middle",
+    g.pieces == 30000u64 && !g.ok && !db.next(net, clock) && !db.ok(),
+    "${g.pieces} ${g.ok}"
+  )
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "an error in the middle",
+    Fail.Server,
+    "22012",
+    false,
+    true,
+    0i64
+  )
+  // unseen, nothing else starts
+  db.copyTo(net, clock, b"COPY (SELECT 1 / (2 - g) FROM generate_series(1, 3) g) TO STDOUT")
+  eat(net, clock, db)
+  check(
+    out,
+    t,
+    "an error in the middle, unseen",
+    !db.exec(net, clock, b"SELECT 1", params()) && !db.copyTo(net, clock, b"COPY src TO STDOUT"),
+    "true"
+  )
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "an error in the middle, unseen",
+    Fail.Server,
+    "22012",
+    false,
+    true,
+    0i64
+  )
+  // of a statement that changes something: undone
+  seed(net, clock, ck, t.id, 30000u64)
+  db.copyTo(
+    net,
+    clock,
+    "COPY (DELETE FROM kd WHERE id = ${t.id} RETURNING 1 / (x - 29999)) TO STDOUT".utf8
+  )
+  g = rest(net, clock, db, false)
+  check(out, t, "a DELETE that fails", !g.ok, "${g.ok} ${g.pieces}")
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "a DELETE that fails",
+    Fail.Server,
+    "22012",
+    false,
+    true,
+    30000i64
+  )
+  // and one that works
+  seed(net, clock, ck, t.id, 30000u64)
+  db.copyTo(net, clock, away(t.id).utf8)
+  g = rest(net, clock, db, false)
+  check(
+    out,
+    t,
+    "a DELETE that works",
+    g.ok && g.pieces == 30000u64 && db.affected() == 30000u64,
+    "${g.ok} ${g.pieces}"
+  )
+  after(out, net, clock, ck, t, db, "a DELETE that works", Fail.None, "", false, true, 0i64)
+  // a constraint that fails at the commit, behind the last piece: what query() says of the same INSERT
+  for (k in 0u64 until 2u64) {
+    val sql = "INSERT INTO ku SELECT -1 FROM generate_series(1, 5) RETURNING id"
+    if (k == 0u64) { db.query(
+      net,
+      clock,
+      sql.utf8,
+      params()
+    ) } else { db.copyTo(net, clock, "COPY ($sql) TO STDOUT".utf8) }
+    g = rest(net, clock, db, false)
+    check(
+      out,
+      t,
+      "a deferred constraint, way $k",
+      g.pieces == 5u64 && !g.ok && !db.ok(),
+      "${g.pieces} ${g.ok}"
+    )
+    after(
+      out,
+      net,
+      clock,
+      ck,
+      t,
+      db,
+      "a deferred constraint, way $k",
+      Fail.Server,
+      "23505",
+      true,
+      true,
+      0i64
+    )
+  }
+  // ---- the session ends, a cancel, the limit
+  for (k in 0u64 until 2u64) {
+    seed(net, clock, ck, t.id, 100000u64)
+    var d = fresh(net, rng, clock, o)
+    val pid = pidOf(net, clock, d)
+    d.copyTo(net, clock, away(t.id).utf8)
+    // the server is held by a full socket: it is not at its end
+    val first = d.next(net, clock)
+    val sig = if (k == 0u64) { "pg_cancel_backend" } else { "pg_terminate_backend" }
+    count(net, clock, ck, "SELECT $sig($pid)::int4::int8")
+    g = rest(net, clock, d, false)
+    check(
+      out,
+      t,
+      "$sig",
+      first && !g.ok && g.pieces < 99999u64 && d.err().isCanceled() == (k == 0u64),
+      "$first ${g.ok} ${g.pieces}"
+    )
+    if (k == 0u64) {
+      after(out, net, clock, ck, t, d, sig, Fail.Server, "57014", false, true, 100000i64)
+    } else {
+      after(out, net, clock, ck, t, d, sig, Fail.Closed, "57P01", true, false, 100000i64)
+    }
+  }
+  seed(net, clock, ck, t.id, 3u64)
+  db.timeoutOnce(300u64)
+  check(
+    out,
+    t,
+    "the limit among the pieces: copyTo()",
+    db.copyTo(
+      net,
+      clock,
+      "COPY (DELETE FROM kd WHERE id = ${t.id} RETURNING CASE WHEN x = 3 THEN pg_sleep(30)::text ELSE repeat('x', 9000) END) TO STDOUT".utf8
+    ),
+    "false"
+  )
+  g = rest(net, clock, db, false)
+  check(
+    out,
+    t,
+    "the limit among the pieces",
+    !g.ok && g.pieces < 3u64 && has(db.err().message, b"timeoutOnce()"),
+    "${g.pieces} ${db.err().message.share()}"
+  )
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "the limit among the pieces",
+    Fail.Timeout,
+    "57014",
+    false,
+    true,
+    3i64
+  )
+  // while it waits for a lock: nothing was answered, and no Sync is out
+  ck.begin()
+  ck.exec(net, clock, b"LOCK TABLE locked", params())
+  db.timeoutOnce(300u64)
+  check(out, t, "the limit in copyTo()", !db.copyTo(net, clock, b"COPY locked TO STDOUT"), "true")
+  ck.rollback(net, clock)
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "the limit in copyTo()",
+    Fail.Timeout,
+    "57014",
+    false,
+    true,
+    0i64
+  )
+  // ---- a piece that is longer than maxMessage, and one that is just taken, larger than the buffer, among small ones
+  for (k in 0u64 until 2u64) {
+    var d = fresh(
+      net,
+      rng,
+      clock,
+      o.share().maxMessage(if (k == 0u64) { 1000000u64 } else { 3000100u64 })
+    )
+    d.copyTo(
+      net,
+      clock,
+      b"COPY (SELECT CASE WHEN g = 100 THEN repeat('x', 3000000) ELSE 'small' END FROM generate_series(1, 200) g) TO STDOUT"
+    )
+    g = rest(net, clock, d, true)
+    if (k == 0u64) {
+      check(out, t, "a piece over maxMessage", g.pieces == 99u64 && !g.ok, "${g.pieces} ${g.ok}")
+      after(
+        out,
+        net,
+        clock,
+        ck,
+        t,
+        d,
+        "a piece over maxMessage",
+        Fail.TooLarge,
+        "",
+        true,
+        false,
+        0i64
+      )
+    } else {
+      check(
+        out,
+        t,
+        "a long piece",
+        g.pieces == 200u64 && g.ok && g.bytes.len == 199u64 * 6u64 + 3000001u64,
+        "${g.pieces} ${g.ok} ${g.bytes.len}"
+      )
+      after(out, net, clock, ck, t, d, "a long piece", Fail.None, "", false, true, 0i64)
+    }
+    d.close(net)
+  }
+  db.close(net)
+}
+
+const ENDLESS: Bytes =
+  b"COPY (SELECT generate_series(1, 1000000000), repeat('x', 100)) TO STDOUT"
+// ---- a program that stops in the middle. ENDLESS would take many minutes: a way that reads on to its end meets the limit of 20 s and is false
+partial fun leaves(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally
+) {
+  val long = o.share().timeout(20000u64)
+  var db = fresh(net, rng, clock, long)
+  // skip(): read to the end, and it has run
+  seed(net, clock, ck, t.id, 50000u64)
+  db.copyTo(net, clock, away(t.id).utf8)
+  db.next(net, clock)
+  check(out, t, "skip()", db.skip(net, clock) && db.affected() == 50000u64, "${db.affected()}")
+  after(out, net, clock, ck, t, db, "skip()", Fail.None, "", false, true, 0i64)
+  // copyStop(): a cancel; what the statement did is undone
+  seed(net, clock, ck, t.id, 5u64)
+  db.copyTo(
+    net,
+    clock,
+    "COPY (WITH d AS (DELETE FROM kd WHERE id = ${t.id}) SELECT generate_series(1, 1000000000), repeat('x', 100)) TO STDOUT".utf8
+  )
+  db.next(net, clock)
+  check(out, t, "copyStop()", db.copyStop(net, clock) && db.ok(), "false: ${db.err().describe()}")
+  after(out, net, clock, ck, t, db, "copyStop()", Fail.None, "", false, true, 5i64)
+  // twice, and with none open
+  db.copyTo(net, clock, ENDLESS)
+  check(out, t, "copyStop() before a piece", db.copyStop(net, clock), "false")
+  check(out, t, "copyStop() again", !db.copyStop(net, clock), "true")
+  after(out, net, clock, ck, t, db, "copyStop() again", Fail.State, "", false, true, 0i64)
+  // at the end of the loop, when all was read: harmless
+  db.copyTo(net, clock, b"COPY (SELECT 1) TO STDOUT")
+  var g = rest(net, clock, db, false)
+  check(out, t, "copyStop() behind the end", g.ok && db.copyStop(net, clock), "false")
+  after(out, net, clock, ck, t, db, "copyStop() behind the end", Fail.None, "", false, true, 0i64)
+  // behind an error that nobody has seen: it stays
+  db.copyTo(net, clock, b"COPY (SELECT 1 / (2 - g) FROM generate_series(1, 3) g) TO STDOUT")
+  eat(net, clock, db)
+  check(out, t, "copyStop() behind an error", db.copyStop(net, clock), "false")
+  after(
+    out,
+    net,
+    clock,
+    ck,
+    t,
+    db,
+    "copyStop() behind an error",
+    Fail.Server,
+    "22012",
+    false,
+    true,
+    0i64
+  )
+  // without cancels it reads the rest
+  seed(net, clock, ck, t.id, 50000u64)
+  var nc = fresh(net, rng, clock, long.share().cancelGrace(0u64))
+  nc.copyTo(net, clock, away(t.id).utf8)
+  nc.next(net, clock)
+  check(out, t, "copyStop() without cancels", nc.copyStop(net, clock) && nc.ok(), "false")
+  after(out, net, clock, ck, t, nc, "copyStop() without cancels", Fail.None, "", false, true, 0i64)
+  nc.close(net)
+  // in a transaction: the block has failed; a savepoint leads back
+  db.begin()
+  db.copyTo(net, clock, ENDLESS)
+  db.next(net, clock)
+  val s1 = db.copyStop(net, clock)
+  val failed1 = db.status() == Tx.Failed
+  check(
+    out,
+    t,
+    "copyStop() in a transaction",
+    s1 && failed1 && !db.commit(net, clock) && db.err().kind == Fail.Aborted,
+    "$s1 $failed1"
+  )
+  db.begin()
+  seed(net, clock, db, t.id, 2u64)
+  db.exec(net, clock, b"SAVEPOINT s", params())
+  db.copyTo(net, clock, ENDLESS)
+  db.next(net, clock)
+  db.copyStop(net, clock)
+  val back = db.exec(net, clock, b"ROLLBACK TO s", params())
+  check(
+    out,
+    t,
+    "copyStop() and a savepoint",
+    back && db.commit(net, clock),
+    "$back ${db.err().describe()}"
+  )
+  after(out, net, clock, ck, t, db, "copyStop() and a savepoint", Fail.None, "", false, true, 2i64)
+  // rollback()
+  for (k in 0u64 until 2u64) {
+    if (k == 1u64) {
+      db.begin()
+      seed(net, clock, db, t.id, 2u64)
+    }
+    db.copyTo(net, clock, ENDLESS)
+    db.next(net, clock)
+    check(
+      out,
+      t,
+      "rollback() $k",
+      db.rollback(net, clock) && db.ok() && db.status() == Tx.None,
+      "false ${db.err().describe()}"
+    )
+    after(out, net, clock, ck, t, db, "rollback() $k", Fail.None, "", false, true, 0i64)
+  }
+  // the end of a block
+  for (k in 0u64 until 2u64) {
+    val r = db.transaction(net, clock) { d, n, c ->
+        seed(n, c, d, t.id, 2u64)
+      d.copyTo(n, c, ENDLESS)
+      d.next(n, c)
+      k == 0u64
+    }
+    check(out, t, "the end of a block $k", !r && db.status() == Tx.None, "$r")
+    after(
+      out,
+      net,
+      clock,
+      ck,
+      t,
+      db,
+      "the end of a block $k",
+      if (k == 0u64) { Fail.State } else { Fail.None },
+      "",
+      false,
+      true,
+      0i64
+    )
+  }
+  // close(), the end of pgWith(): the session is gone soon, for the server cannot write any more
+  for (k in 0u64 until 2u64) {
+    var pid = 0i64
+    seed(net, clock, ck, t.id, 5u64)
+    val text =
+      "COPY (WITH d AS (DELETE FROM kd WHERE id = ${t.id}) SELECT generate_series(1, 1000000000), repeat('x', 100)) TO STDOUT"
+    val sql: Bytes = text.utf8
+    val e = if (k == 0u64) {
+      var d = fresh(net, rng, clock, long)
+      pid = pidOf(net, clock, d)
+      d.copyTo(net, clock, sql)
+      d.next(net, clock)
+      d.close(net)
+      d.err()
+    } else {
+      pgWith(net, rng, clock, long.share(), b"") { d, n, c ->
+          pid = pidOf(n, c, d)
+        d.copyTo(n, c, sql)
+        d.next(n, c)
+      }
+    }
+    var gone = false
+    for (z in 0u64 until 1000u64) {
+      if (count(net, clock, ck, "SELECT count(*) FROM pg_stat_activity WHERE pid = $pid") == 0i64) {
+        gone = true
+        break
+      }
+      nap(net, 20u64)
+    }
+    check(
+      out,
+      t,
+      "closed in the middle $k",
+      gone && e.kind == Fail.State && e.mayHaveRun,
+      "$gone ${e.describe()}"
+    )
+    after(out, net, clock, ck, t, db, "closed in the middle $k", Fail.None, "", false, true, 5i64)
+  }
+  db.close(net)
+}
+
+// ---- other calls while it is open, and COPY given to other calls
+partial fun others(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally
+) {
+  var db = fresh(net, rng, clock, o)
+  val sql = b"COPY (SELECT generate_series(1, 5000)) TO STDOUT"
+  // Busy, and State for the calls of the other direction. Seen: the COPY goes on and is whole. Unseen: next() is false, and the failure is that one, which then speaks of the COPY too (mayHaveRun)
+  for (k in 0u64 until 9u64) {
+    for (seen in 0u64 until 2u64) {
+      db.copyTo(net, clock, sql)
+      db.next(net, clock)
+      var r = false
+      if (k == 0u64) { r = db.exec(net, clock, b"SELECT 1", params()) }
+      if (k == 1u64) { r = db.query(net, clock, b"SELECT 1", params()) }
+      if (k == 2u64) { r = db.copyTo(net, clock, sql) }
+      if (k == 3u64) { r = db.copyFrom(net, clock, b"COPY kd FROM STDIN") }
+      if (k == 4u64) { r = db.commit(net, clock) }
+      if (k == 5u64) { r = db.put(net, clock, b"x") }
+      if (k == 6u64) { r = db.copyEnd(net, clock) }
+      if (k == 7u64) {
+        var row = db.newRow()
+        r = db.putRow(net, clock, row)
+      }
+      if (k == 8u64) { r = db.text(0u64) == "x" }
+      val kind = if (k < 5u64) { Fail.Busy } else if (k < 8u64) { Fail.State } else { Fail.Decode }
+      if (seen == 1u64) {
+        val e = db.err()
+        val g = rest(net, clock, db, false)
+        check(
+          out,
+          t,
+          "call $k, seen",
+          !r && e.kind == kind && !e.mayHaveRun == (k != 8u64) && g.ok && g.pieces == 4999u64 &&
+            db.affected() == 5000u64,
+          "$r ${e.describe()} ${g.ok} ${g.pieces}"
+        )
+        after(out, net, clock, ck, t, db, "call $k, seen", Fail.None, "", false, true, 0i64)
+      } else {
+        val n = db.next(net, clock)
+        check(out, t, "call $k, unseen", !r && !n, "$r $n")
+        after(out, net, clock, ck, t, db, "call $k, unseen", kind, "", true, true, 0i64)
+      }
+    }
+  }
+  // what the message of a wrong getter says
+  db.copyTo(net, clock, sql)
+  db.next(net, clock)
+  db.text(0u64)
+  check(out, t, "text(0) names the way", has(db.err().message, b"bytes()"), "no")
+  check(out, t, "bytes(0)", db.bytes(0u64) == b"1\n", "no")
+  check(out, t, "column()", db.column(b"copy") == 0u64, "no")
+  db.skip(net, clock)
+  // COPY TO STDOUT in the calls that do not know it: the connection ends, and the call is named
+  for (k in 0u64 until 5u64) {
+    var d = fresh(net, rng, clock, o)
+    var q = queries()
+    q.add(b"COPY src TO STDOUT", params())
+    if (k == 0u64) { d.query(net, clock, b"COPY src TO STDOUT", params()) }
+    if (k == 1u64) { d.exec(net, clock, b"COPY src TO STDOUT", params()) }
+    if (k == 2u64) { d.batch(net, clock, q) }
+    if (k == 3u64) { d.pipeline(net, clock, q) }
+    if (k == 4u64) { d.script(net, clock, b"COPY src TO STDOUT") }
+    if (k == 0u64) { d.next(net, clock) }
+    if (k > 1u64) { d.finish(net, clock) }
+    val e = d.err()
+    check(
+      out,
+      t,
+      "COPY TO STDOUT in call $k",
+      e.kind == Fail.Protocol && has(e.message, b"copyTo()") && !d.alive(),
+      e.describe()
+    )
+    d.close(net)
+  }
+  // notices among the pieces are kept, and no piece is lost
+  db.copyTo(net, clock, b"COPY (SELECT tell(g) FROM generate_series(1, 40) g) TO STDOUT")
+  val g = rest(net, clock, db, false)
+  var notes = 0u64
+  while (db.notice() != null) { notes = notes + 1u64 }
+  check(
+    out,
+    t,
+    "notices among the pieces",
+    g.ok && g.pieces == 40u64 && notes == 40u64,
+    "${g.pieces} $notes"
+  )
+  // in a transaction, with its BEGIN in the flight
+  db.begin()
+  seed(net, clock, ck, t.id, 3u64)
+  db.copyTo(net, clock, away(t.id).utf8)
+  val g2 = rest(net, clock, db, false)
+  check(
+    out,
+    t,
+    "in a transaction",
+    g2.ok && g2.pieces == 3u64 && db.status() == Tx.Open && db.commit(net, clock),
+    "${g2.pieces}"
+  )
+  after(out, net, clock, ck, t, db, "in a transaction", Fail.None, "", false, true, 0i64)
+  // its BEGIN alone in the flight, rolled back
+  seed(net, clock, ck, t.id, 3u64)
+  db.begin()
+  db.copyTo(net, clock, away(t.id).utf8)
+  rest(net, clock, db, false)
+  db.rollback(net, clock)
+  after(out, net, clock, ck, t, db, "rolled back", Fail.None, "", false, true, 3i64)
+  // a copy of the connection takes over (ENDLESS: the end is not among what both have read already)
+  db.copyTo(net, clock, ENDLESS)
+  db.next(net, clock)
+  var two = db.share()
+  // 2,000 pieces: more than were parsed when it was made, so that it must read, which is what takes over
+  var n2 = true
+  for (z in 0u64 until 2000u64) { n2 = n2 && two.next(net, clock) }
+  // what both had read already each may give out; then the first copy is refused
+  eat(net, clock, db)
+  val n1 = db.next(net, clock)
+  check(
+    out,
+    t,
+    "a copy of the connection",
+    n2 && !n1 && db.err().kind == Fail.Closed,
+    "$n2 $n1 ${db.err().describe()}"
+  )
+  // looked at, and called again and again: it has no COPY any more, and does not disturb the one that has
+  var yes = 0u64
+  var kinds = 0u64
+  for (z in 0u64 until 15u64) {
+    val w = z % 5u64
+    val r = if (w == 0u64) { db.next(
+      net,
+      clock
+    ) } else if (w == 1u64) { db.copyEnd(
+      net,
+      clock
+    ) } else if (w == 2u64) { db.skip(net, clock) } else if (w == 3u64) { db.put(
+      net,
+      clock,
+      b"x\n"
+    ) } else { db.copyStop(net, clock) }
+    // (skip() with nothing open is true when no failure waits to be looked at, as behind query())
+    if (r != (w == 2u64)) { yes = yes + 1u64 }
+    val e = db.err()
+    if (e.kind != Fail.Closed && e.kind != Fail.State) { kinds = kinds + 1u64 }
+  }
+  val goes = two.next(net, clock)
+  val left = two.copyStop(net, clock)
+  val lives = two.one(net, clock, b"SELECT 1", params())
+  check(
+    out,
+    t,
+    "the first copy goes on calling",
+    yes == 0u64 && kinds == 0u64 && goes && left && lives,
+    "$yes $kinds $goes $left $lives ${two.err().describe()}"
+  )
+  two.close(net)
+}
+
+// ---- the cancel by which an open COPY is left, and what can become of it: tests/copyto/px.pl. A way that waits for the end of ENDLESS meets the limit of 20 s, and is a Timeout then
+fun px(o: &PgOptions, port: U64, mode: &Bytes): PgOptions =
+  o.share().port(port).set(b"application_name", mode).timeout(20000u64)
+partial fun cancels(net: &mut Net, clock: &mut Clock, ck: &mut Pg, port: U64): I64 =
+  count(net, clock, ck, "SELECT (length(pg_read_file('/tmp/copyto.$port.cancels')) / 2)::int8")
+fun wayName(k: U64): String =
+  if (k == 0u64) { "copyStop()" } else if (k == 1u64) { "rollback()" } else { "the end of a block" }
+// leaves an open ENDLESS by way k; what it returned
+fun leave(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64): Bool {
+  if (k == 2u64) {
+    db.transaction(net, clock) { d, n, c ->
+        d.copyTo(n, c, ENDLESS)
+      d.next(n, c)
+      false
+    }
+    return db.alive()
+  }
+  if (k == 1u64) { db.begin() }
+  db.copyTo(net, clock, ENDLESS)
+  db.next(net, clock)
+  if (k == 0u64) { db.copyStop(net, clock) } else { db.rollback(net, clock) }
+}
+partial fun cut(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally,
+  port: U64,
+  at: U64
+) {
+  // the end is here already: no cancel goes out
+  var db = fresh(net, rng, clock, px(o, at, b"p"))
+  var n0 = cancels(net, clock, ck, port)
+  for (k in 0u64 until 3u64) {
+    db.copyTo(
+      net,
+      clock,
+      "COPY (INSERT INTO kd SELECT ${t.id}, g FROM generate_series(1, 5000) g RETURNING x) TO STDOUT".utf8
+    )
+    db.next(net, clock)
+    nap(net, 500u64)
+    val r = db.copyStop(net, clock)
+    val n1 = cancels(net, clock, ck, port)
+    check(out, t, "copyStop() with the end in the buffer", r && n1 == n0, "$r ${n1 - n0} cancels")
+    after(
+      out,
+      net,
+      clock,
+      ck,
+      t,
+      db,
+      "copyStop() with the end in the buffer",
+      Fail.None,
+      "",
+      false,
+      true,
+      5000i64
+    )
+  }
+  // with the rest still to come: one cancel is enough
+  leave(net, clock, db, 0u64)
+  val n2 = cancels(net, clock, ck, port)
+  check(out, t, "the cancel of copyStop()", n2 > n0, "${n2 - n0}")
+  db.close(net)
+  // a cancel that comes 1.5 s late, when the COPY is long over (it had 0.2 s to go): copyStop() is true, what the statement did STAYS, and the next statement, which runs while the cancel arrives, is not struck
+  db = fresh(net, rng, clock, px(o, at, b"d"))
+  n0 = cancels(net, clock, ck, port)
+  for (k in 0u64 until 2u64) {
+    db.copyTo(
+      net,
+      clock,
+      "COPY (WITH i AS (INSERT INTO kd VALUES (${t.id}, 1) RETURNING x) SELECT repeat('x', 20000), CASE g WHEN 2 THEN pg_sleep(0.2)::text END FROM i, generate_series(1, 2) g) TO STDOUT".utf8
+    )
+    val first = db.next(net, clock)
+    val r = db.copyStop(net, clock)
+    val e = db.err()
+    val slept = db.exec(net, clock, b"SELECT pg_sleep(3)", params())
+    check(
+      out,
+      t,
+      "a late cancel",
+      first && r && !e.failed() && slept,
+      "$first $r $slept ${e.describe()} ${db.err().describe()}"
+    )
+    after(out, net, clock, ck, t, db, "a late cancel", Fail.None, "", false, true, 1i64)
+  }
+  check(out, t, "a late cancel: there was one", cancels(net, clock, ck, port) >= n0 + 2i64, "none")
+  db.close(net)
+  // no cancel comes through: the call ends within cancelGrace (2 s), by closing, and says so; the server's session ends too. 20 s are allowed, no wrong way takes less than the suite has
+  for (m in 0u64 until 4u64) {
+    // red enough
+    if (t.wrong >= 10u64) { return }
+    for (k in 0u64 until 3u64) {
+      val mode = if (m == 0u64) { b"h" } else if (m == 1u64) { b"o" } else { b"r" }
+      val to = if (m == 3u64) { at + 1u64 + k } else { at }
+      val fate =
+        if (m == 0u64) { "is never answered" } else if (m == 1u64) { "is dropped" } else if (m == 2u64) { "is reset" } else { "finds no connection" }
+      val what = "${wayName(k)}, the cancel $fate"
+      var d = fresh(net, rng, clock, px(o, to, mode))
+      val pid = pidOf(net, clock, d)
+      val t0 = clock.now()
+      val r = leave(net, clock, d, k)
+      val ms = (clock.now() - t0) / 1000000u64
+      val e = d.err()
+      check(
+        out,
+        t,
+        what,
+        !r && !d.alive() && e.kind == Fail.Closed && has(e.message, b"cancelGrace") &&
+          e.mayHaveRun == (k == 0u64) && ms < 20000u64,
+        "$r alive ${d.alive()} $ms ms mayHaveRun=${e.mayHaveRun} ${e.describe()}"
+      )
+      var gone = false
+      for (z in 0u64 until 1000u64) {
+        if (count(
+          net,
+          clock,
+          ck,
+          "SELECT count(*) FROM pg_stat_activity WHERE pid = $pid"
+        ) == 0i64) {
+          gone = true
+          break
+        }
+        nap(net, 20u64)
+      }
+      check(out, t, "$what: the session", gone, "is still there")
+    }
+  }
+  // the server has no connection left (max_connections): it still takes a cancel
+  for (k in 0u64 until 3u64) {
+    var d = fresh(net, rng, clock, px(o, at, b"p"))
+    var held = Buf<Pg>()
+    var full = false
+    for (z in 0u64 until 200u64) {
+      var c = fresh(net, rng, clock, o)
+      if (!c.ok()) {
+        val ce = c.err()
+        full = ce.sqlstate == "53300"
+        break
+      }
+      held.push(c)
+    }
+    val t0 = clock.now()
+    val r = leave(net, clock, d, k)
+    val ms = (clock.now() - t0) / 1000000u64
+    val works = d.exec(net, clock, b"SELECT 1", params())
+    check(
+      out,
+      t,
+      "${wayName(k)} at max_connections",
+      full && r && works && ms < 20000u64,
+      "full $full $r $works $ms ms ${d.err().describe()}"
+    )
+    for (z in 0u64 until held.len) { held[z].close(net) }
+    d.close(net)
+    // until the server has room again
+    for (z in 0u64 until 1000u64) {
+      if (count(
+        net,
+        clock,
+        ck,
+        "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'"
+      ) < 10i64) { break }
+      nap(net, 20u64)
+    }
+  }
+}
+
+// ---- which row is current, and what a refused call changes. How a result is opened: 0 query(), 1 copyTo(), 2 the result of a batch
+fun openName(w: U64): String =
+  if (w == 0u64) { "query()" } else if (w == 1u64) { "copyTo()" } else { "nextResult()" }
+fun begins(net: &mut Net, clock: &mut Clock, db: &mut Pg, w: U64, sql: &String): Bool {
+  if (w == 0u64) { return db.query(net, clock, sql.utf8, params()) }
+  if (w == 1u64) { return db.copyTo(net, clock, "COPY ($sql) TO STDOUT".utf8) }
+  var q = queries()
+  q.add(sql.utf8, params())
+  db.pipeline(net, clock, q) && db.nextResult(net, clock)
+}
+// every getter finds no row: nothing is given out, and each is a failure
+fun noRow(out: &mut Out, t: &mut Tally, db: &mut Pg, what: &String) {
+  for (g in 0u64 until 5u64) {
+    var n = 0u64
+    if (g == 0u64) { n = db.bytes(0u64).len } else if (g == 1u64) { n = db.text(0u64).utf8.len } else if (g == 2u64) {
+      db.lend(0u64) { b -> n = b.len + 1u64 }
+    } else if (g == 3u64) { n = db.int8(0u64).truncU64() } else {
+      val b = db.bytesOrNull(0u64)
+      if (b != null) { n = b.len + 1u64 }
+    }
+    val good = !db.ok()
+    val e = db.err()
+    check(
+      out,
+      t,
+      "$what, getter $g",
+      n == 0u64 && good && e.kind == Fail.Decode,
+      "$n $good ${e.describe()}"
+    )
+  }
+}
+partial fun current(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  t: &mut Tally
+) {
+  val mine = "SELECT 'mine-' || g FROM generate_series(1, 70) g"
+  for (w in 0u64 until 3u64) {
+    // before the first next(): on a fresh connection, behind three rows of a query and behind a large COPY
+    for (before in 0u64 until 3u64) {
+      var db = fresh(net, rng, clock, o)
+      if (before == 1u64) { db.query(
+        net,
+        clock,
+        b"SELECT 'secret-' || g FROM generate_series(1, 3) g",
+        params()
+      ) }
+      if (before == 2u64) { db.copyTo(
+        net,
+        clock,
+        b"COPY (SELECT repeat('secret ', 600) FROM generate_series(1, 3000)) TO STDOUT"
+      ) }
+      if (before != 0u64) { eat(net, clock, db) }
+      val opened = begins(net, clock, db, w, mine)
+      noRow(out, t, db, "${openName(w)} before next(), case $before")
+      var n = 0u64
+      while (db.next(net, clock)) { n = n + db.bytes(0u64).len }
+      check(
+        out,
+        t,
+        "${openName(w)} goes on behind them, case $before",
+        opened && n == (if (w == 1u64) { 551u64 } else { 481u64 }) && db.ok(),
+        "$opened $n ${db.err().describe()}"
+      )
+      noRow(out, t, db, "${openName(w)} behind the last next(), case $before")
+      if (w == 2u64) { db.finish(net, clock) }
+      db.close(net)
+    }
+    // the next owner of a connection of a pool
+    for (before in 0u64 until 2u64) {
+      val pool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+      pool.use(net, clock) { p, n, c ->
+          if (before == 0u64) { p.query(
+            n,
+            c,
+            b"SELECT 'secret-' || g FROM generate_series(1, 3) g",
+            params()
+          ) } else { p.copyTo(
+            n,
+            c,
+            b"COPY (SELECT repeat('secret ', 600) FROM generate_series(1, 3000)) TO STDOUT"
+          ) }
+        p.next(n, c)
+        p.skip(n, c)
+      }
+      var len = 1u64
+      var why = ""
+      val e = pool.use(net, clock) { p, n, c ->
+          begins(n, c, p, w, "SELECT 'mine'")
+        len = p.bytes(0u64).len
+        why = p.err().describe()
+        p.skip(n, c)
+        if (w == 2u64) { p.finish(n, c) }
+      }
+      check(
+        out,
+        t,
+        "${openName(w)} before next(), the next owner, case $before",
+        len == 0u64 && has(why, b"no row is current") && !e.failed(),
+        "$len $why ${e.describe()}"
+      )
+    }
+    // 0 skip(), 1 copyStop(), 2 a start that fails, 3 another copy of the connection was used
+    for (k in 0u64 until 4u64) {
+      if (k != 1u64 || w == 1u64) {
+        var db = fresh(net, rng, clock, o)
+        begins(net, clock, db, w, mine)
+        db.next(net, clock)
+        if (k == 0u64) { db.skip(net, clock) }
+        if (k == 1u64) { db.copyStop(net, clock) }
+        if (k == 2u64) {
+          db.skip(net, clock)
+          if (w == 2u64) { db.finish(net, clock) }
+          begins(net, clock, db, w, "SELECT nosuch")
+          eat(net, clock, db)
+        }
+        if (k == 3u64) {
+          var c = db.share()
+          c.skip(net, clock)
+          db.exec(net, clock, b"SELECT 1", params())
+          val e = db.err()
+          check(out, t, "${openName(w)}: a stale copy", e.kind == Fail.Closed, e.describe())
+          c.close(net)
+        }
+        db.err()
+        noRow(out, t, db, "${openName(w)}, no row is left, case $k")
+        db.close(net)
+      }
+    }
+  }
+}
+partial fun refused(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally
+) {
+  // looked at at once, it changes nothing of the result: the count is that of the statement
+  for (w in 0u64 until 4u64) {
+    var db = fresh(net, rng, clock, o)
+    val how = if (w == 3u64) { 2u64 } else { w }
+    begins(net, clock, db, how, "SELECT g::text FROM generate_series(1, 5) g")
+    db.next(net, clock)
+    // (3: nextResult() with a result open)
+    val r = if (w == 3u64) { db.nextResult(net, clock) } else { db.exec(
+      net,
+      clock,
+      b"SELECT 1",
+      params()
+    ) }
+    val e = db.err()
+    val n = rest(net, clock, db, false).pieces
+    check(
+      out,
+      t,
+      "${openName(how)}, a refused call between, case $w: affected()",
+      !r && e.kind == Fail.Busy && !e.mayHaveRun && n == 4u64 && db.ok() && db.affected() == 5u64,
+      "$r ${e.describe()} $n rows ${db.ok()} ${db.affected()}"
+    )
+    db.close(net)
+  }
+  // an INSERT whose rows are read, and a refused call that nobody looked at: the failure must not say that nothing ran. leave 0 the loop, 1 skip(), 2 close()
+  for (w in 0u64 until 3u64) {
+    for (block in 0u64 until 2u64) {
+      for (leave in 0u64 until 3u64) {
+        for (many in 0u64 until 2u64) {
+          if (block == 0u64 || leave < 2u64) {
+            val n = if (many == 0u64) { 3i64 } else { 20000i64 }
+            val sql = "INSERT INTO kd SELECT ${t.id}, g FROM generate_series(1, $n) g RETURNING x"
+            // the same looked at at once: it was not sent, and says so
+            var db = fresh(net, rng, clock, o)
+            if (block == 1u64) { db.begin() }
+            begins(net, clock, db, w, sql)
+            db.next(net, clock)
+            db.exec(net, clock, b"SELECT 1", params())
+            if (leave == 0u64) { eat(
+              net,
+              clock,
+              db
+            ) } else if (leave == 1u64) { db.skip(net, clock) } else { db.close(net) }
+            val e = db.err()
+            if (w == 2u64 && leave < 2u64) { db.finish(net, clock) }
+            if (block == 1u64) { db.commit(net, clock) }
+            db.close(net)
+            var there = 0i64
+            for (z in 0u64 until 500u64) {
+              there = count(net, clock, ck, "SELECT count(*) FROM kd WHERE id = ${t.id}")
+              if (there == n || leave == 2u64) { break }
+              nap(net, 20u64)
+            }
+            check(
+              out,
+              t,
+              "${openName(w)}, INSERT of $n rows, block $block, left by $leave: a refused call nobody looked at",
+              e.kind == Fail.Busy && e.mayHaveRun && (there == n || leave == 2u64),
+              "${e.mayHaveRun} ${e.describe()}, $there rows"
+            )
+            t.id = t.id + 1i64
+          }
+        }
+      }
+    }
+    // what ends the statement decides: 0 an error of the server (nothing is kept), 1 the end of the session, 2 the limit without a cancel (both unknown, unless a transaction was open: its loss undoes it)
+    for (z in 0u64 until 6u64) {
+      val k = z % 3u64
+      val block = z >= 3u64
+      val last =
+        if (k == 0u64) { "(1 / (g - 5000))::text" } else if (k == 1u64) { "pg_terminate_backend(pg_backend_pid())::text" } else { "pg_sleep(3)::text" }
+      var db = fresh(net, rng, clock, o.share().cancelGrace(0u64))
+      if (block) { db.begin() }
+      if (k == 2u64) { db.timeoutOnce(500u64) }
+      begins(
+        net,
+        clock,
+        db,
+        w,
+        "SELECT CASE WHEN g = 5000 THEN $last ELSE repeat('x', 100) END FROM generate_series(1, 5000) g"
+      )
+      db.next(net, clock)
+      db.exec(net, clock, b"SELECT 1", params())
+      eat(net, clock, db)
+      val e = db.err()
+      check(
+        out,
+        t,
+        "${openName(w)} ended by $k behind a refused call, in a transaction $block",
+        e.kind == Fail.Busy && e.mayHaveRun == (k != 0u64 && !block),
+        "${e.mayHaveRun} ${e.describe()}"
+      )
+      db.err()
+      db.close(net)
+    }
+  }
+  // copyStop() drops no failure that nobody has looked at: 0 a refused call, 1 a getter that does not fit
+  for (k in 0u64 until 2u64) {
+    var db = fresh(net, rng, clock, o)
+    db.copyTo(net, clock, ENDLESS)
+    db.next(net, clock)
+    if (k == 0u64) { db.exec(net, clock, b"SELECT 1", params()) } else { db.int8(0u64) }
+    val r = db.copyStop(net, clock)
+    val e = db.err()
+    val kind = if (k == 0u64) { Fail.Busy } else { Fail.Decode }
+    check(
+      out,
+      t,
+      "copyStop() behind a failure nobody looked at, case $k",
+      r && e.kind == kind && db.alive(),
+      "$r ${e.describe()}"
+    )
+    db.close(net)
+  }
+  // copyStop() behind it: a cancel undoes a large DELETE, a small one has worked
+  for (many in 0u64 until 2u64) {
+    val n = if (many == 0u64) { 3u64 } else { 200000u64 }
+    seed(net, clock, ck, t.id, n)
+    var db = fresh(net, rng, clock, o)
+    db.copyTo(net, clock, away(t.id).utf8)
+    db.next(net, clock)
+    db.exec(net, clock, b"SELECT 1", params())
+    db.copyStop(net, clock)
+    val e = db.err()
+    db.close(net)
+    val there = count(net, clock, ck, "SELECT count(*) FROM kd WHERE id = ${t.id}")
+    check(
+      out,
+      t,
+      "copyStop() of a DELETE of $n rows behind a refused call",
+      e.kind == Fail.Busy && e.mayHaveRun == (there == 0i64) && (there == 0i64) == (many == 0u64),
+      "${e.mayHaveRun} ${e.describe()} $there rows"
+    )
+    t.id = t.id + 1i64
+  }
+}
+
+// ---- a cancel and statement_timeout while the program stands still ------------------------------------------------
+fun activity(net: &mut Net, clock: &mut Clock, ck: &mut Pg, pid: I64): String {
+  val q =
+    b"SELECT state || ' ' || coalesce(wait_event, 'none') FROM pg_stat_activity WHERE pid = $1"
+  if (ck.maybe(net, clock, q, params().int8(pid))) { ck.text(0u64) } else { "gone" }
+}
+// waits until the state of the session has the word w (20 s at the most)
+partial fun awaits(net: &mut Net, clock: &mut Clock, ck: &mut Pg, pid: I64, w: &Bytes): Bool {
+  var n = 0u64
+  while (n < 2000u64) {
+    if (has(activity(net, clock, ck, pid), w)) { return true }
+    nap(net, 10u64)
+    n = n + 1u64
+  }
+  false
+}
+partial fun still(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally
+) {
+  val kill = b"SELECT pg_cancel_backend($1::int4)"
+  for (k in 0u64 until 2u64) {
+    val who = if (k == 0u64) { "a cancel" } else { "statement_timeout" }
+    // the network takes data (a small row every 10 ms): the COPY is over while nobody reads, and the pieces and 57014 come afterwards
+    var a = fresh(net, rng, clock, o)
+    val pid = pidOf(net, clock, a)
+    if (k == 1u64) { a.exec(net, clock, b"SET statement_timeout = 1000", params()) }
+    a.copyTo(net, clock, b"COPY (SELECT generate_series(1, 100000), pg_sleep(0.01)) TO STDOUT")
+    if (k == 0u64) {
+      a.next(net, clock)
+      ck.one(net, clock, kill, params().int8(pid))
+    }
+    val over = awaits(net, clock, ck, pid, b"idle")
+    var n = 0u64
+    while (a.next(net, clock)) { n = n + 1u64 }
+    val e = a.err()
+    check(
+      out,
+      t,
+      "$who while the network takes data",
+      over && e.sqlstate == "57014" && a.alive(),
+      "over $over, $n pieces, ${e.describe()}"
+    )
+    a.close(net)
+    // the server waits for the program to read: it ends when the program reads on, if not before
+    var b = fresh(net, rng, clock, o)
+    val pid2 = pidOf(net, clock, b)
+    if (k == 1u64) { b.exec(net, clock, b"SET statement_timeout = 1000", params()) }
+    b.copyTo(net, clock, ENDLESS)
+    b.next(net, clock)
+    val full = k == 1u64 || awaits(net, clock, ck, pid2, b"ClientWrite")
+    if (k == 0u64) { ck.one(net, clock, kill, params().int8(pid2)) } else { nap(net, 1200u64) }
+    var m = 0u64
+    while (b.next(net, clock)) { m = m + 1u64 }
+    val e2 = b.err()
+    check(
+      out,
+      t,
+      "$who while the server waits for the program",
+      full && e2.sqlstate == "57014" && b.alive(),
+      "full $full, $m pieces, ${e2.describe()}"
+    )
+    b.close(net)
+    // loading: the server waits for data, and neither ends it before the next bytes
+    var c = fresh(net, rng, clock, o)
+    val pid3 = pidOf(net, clock, c)
+    c.exec(net, clock, b"CREATE TEMP TABLE still (x text)", params())
+    if (k == 1u64) { c.exec(net, clock, b"SET statement_timeout = 300", params()) }
+    c.copyFrom(net, clock, b"COPY still FROM STDIN")
+    if (k == 0u64) { ck.one(net, clock, kill, params().int8(pid3)) }
+    nap(net, 700u64)
+    val now = activity(net, clock, ck, pid3)
+    c.put(net, clock, b"x\n")
+    val r = c.copyEnd(net, clock)
+    val e3 = c.err()
+    check(
+      out,
+      t,
+      "$who while copyFrom() pauses",
+      now == "active ClientRead" && !r && e3.sqlstate == "57014" && c.alive(),
+      "$now, $r ${e3.describe()}"
+    )
+    c.close(net)
+  }
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64)
+  var ck = fresh(net, rng, clock, o)
+  if (!ck.ok()) {
+    out.println("no server ${ck.err().describe()}")
+    return 1u8
+  }
+  ck.exec(net, clock, b"CREATE INDEX ON kd (id)", params())
+  var t = Tally(0u64, 0u64, 1i64)
+  var db = fresh(net, rng, clock, o)
+  content(out, net, clock, ck, t, db, port)
+  db.close(net)
+  ends(out, net, rng, clock, o, ck, t, port)
+  leaves(out, net, rng, clock, o, ck, t)
+  others(out, net, rng, clock, o, ck, t)
+  refused(out, net, rng, clock, o, ck, t)
+  still(out, net, rng, clock, o, ck, t)
+  cut(out, net, rng, clock, o, ck, t, port, num(args.env(b"CPG_PX") ?: b"6161"))
+  current(out, net, rng, clock, o, t)
+  if (!ck.ok()) {
+    out.println("WRONG the checking connection: ${ck.err().describe()}")
+    return 1u8
+  }
+  out.println("copyto: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

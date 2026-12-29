@@ -8,6 +8,11 @@ package copyspeed
 //   bytes  the same bytes of the binary format, one row made once, by copyFrom() and put(), row by row
 //   insert a pipeline of INSERTs, 1,000 with one Sync, for a tenth of the rows
 //   idle   connect and close: what is subtracted
+// For tests/copytospeed.sh, the table is there: copyspeed MODE ROWS FILE text|binary
+//   to-file  copyTo() into the file, gathered in 64 KiB; to-each: every piece written by itself
+//   to-lend  the pieces are only counted
+//   to-query query() of the same rows, each value read by its getter; the last word is the shape
+//   to-skip, to-stop  leaves by skip() or copyStop() behind the first piece, and prints how many ms that took
 import pgclient.*
 
 fun num(b: &Bytes): U64 {
@@ -53,8 +58,88 @@ fun fillAny(
   wide: Bool
 ) { if (wide) { fillWide(r, i, w) } else { fillRow(r, i, t) } }
 
+partial fun readOut(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  fs: &mut Fs,
+  db: &mut Pg,
+  mode: &Bytes,
+  rows: U64,
+  file: &Bytes,
+  form: &Bytes
+): Bool {
+  if (mode == b"to-query") {
+    var sum = 0u64
+    if (!db.query(net, clock, b"SELECT * FROM sp", params())) { return false }
+    if (form == b"wide") {
+      while (db.next(net, clock)) {
+        sum = sum +% db.int8(0u64).truncU64() +% db.text(1u64).utf8.len +% db.text(2u64).utf8.len +%
+          db.numeric(3u64).scale().toU64() +% db.numeric(4u64).scale().toU64()
+        sum = sum +% db.int4(5u64).truncU32().toU64() +% db.timestamptz(6u64).micros.truncU64()
+        if (db.bool(7u64)) { sum = sum +% 1u64 }
+        if (db.float8(8u64) > 5.0f64) { sum = sum +% 1u64 }
+        sum = sum +% db.text(9u64).utf8.len
+      }
+    } else {
+      while (db.next(net, clock)) {
+        sum = sum +% db.int8(0u64).truncU64() +% db.int4(1u64).truncU32().toU64() +%
+          db.text(3u64).utf8.len
+        if (db.float8(2u64) > 5.0f64) { sum = sum +% 1u64 }
+      }
+    }
+    return db.ok() && db.affected() == rows && sum != 0u64
+  }
+  var sql = Bytes()
+  if (form == b"binary") {
+    sql.append(b"COPY sp TO STDOUT (FORMAT binary)")
+  } else if (form == b"text") {
+    sql.append(b"COPY sp TO STDOUT")
+  } else {
+    // the table so many times: hundreds of MB without a larger table
+    sql.append(b"COPY (SELECT * FROM sp")
+    for (i in 1u64 until num(form)) { sql.append(b" UNION ALL SELECT * FROM sp") }
+    sql.append(b") TO STDOUT")
+  }
+  if (!db.copyTo(net, clock, sql)) { return false }
+  if (mode == b"to-skip" || mode == b"to-stop") {
+    db.next(net, clock)
+    val t0 = clock.now()
+    val r = if (mode == b"to-skip") { db.skip(net, clock) } else { db.copyStop(net, clock) }
+    val us = (clock.now() - t0) / 1000u64
+    val ms = us / 1000u64
+    val part = 1000u64 + us % 1000u64
+    val zeros = if (part < 1010u64) { "00" } else if (part < 1100u64) { "0" } else { "" }
+    out.println("$ms.$zeros${part - 1000u64}")
+    return r && db.exec(net, clock, b"SELECT 1", params())
+  }
+  if (mode == b"to-lend") {
+    var n = 0u64
+    while (db.next(net, clock)) { db.lend(0u64) { b -> n = n + b.len } }
+    return db.ok() && db.affected() == rows && n > rows
+  }
+  val h = fs.open(file, 1u64)
+  var good = h != 0u64
+  var some = Buf<U8>()
+  val limit = if (mode == b"to-each") { 0u64 } else { 65536u64 }
+  while (good && db.next(net, clock)) {
+    if (limit == 0u64) {
+      db.lend(0u64) { b -> good = fs.write(h, b) == b.len }
+    } else {
+      db.lend(0u64) { b -> some.append(b) }
+      if (some.len >= limit) {
+        good = fs.write(h, some) == some.len
+        some.clear()
+      }
+    }
+  }
+  if (some.len > 0u64) { good = good && fs.write(h, some) == some.len }
+  fs.close(h)
+  good && db.ok() && db.affected() == rows
+}
+
 partial fun main(io: Io): U8 {
-  val (out, _, _, _, clock, rng, net, args) = io
+  val (out, _, _, fs, clock, rng, net, args) = io
   val mode = args.bytes(0u64)
   val rows = num(args.bytes(1u64))
   val o = pgOptions(
@@ -62,6 +147,12 @@ partial fun main(io: Io): U8 {
     b"postgres"
   ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(300000u64)
   var db = pgConnect(net, rng, clock, o, b"")
+  if (mode.len > 3u64 && mode[0u64] == 116u8 && mode[1u64] == 111u8 && mode[2u64] == 45u8) {
+    val good = readOut(out, net, clock, fs, db, mode, rows, args.bytes(2u64), args.bytes(3u64))
+    if (!good) { out.println("WRONG: ${db.affected()} rows: ${db.err().describe()}") }
+    db.close(net)
+    return if (good) { 0u8 } else { 1u8 }
+  }
   val t = "abcdefghijklmnopqrst"
   val wide = args.bytes(2u64) == b"wide"
   val w = wideOf()

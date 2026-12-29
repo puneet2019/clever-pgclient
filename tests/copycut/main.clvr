@@ -2,7 +2,7 @@ package copycut
 
 // COPY FROM against the truth. A proxy (tests/kill/cut.pl) cuts the connection after K bytes to the server or to the client, or ends the server's session behind the K-th message;
 // afterwards the table says what is stored: none of the rows or all of them, never some; none when mayHaveRun is false; all when copyEnd() (in a transaction: commit()) was true.
-//   copycut cut MODE FROM TO [typed]   MODE c, s, m or n of the proxy; every kind for each K; typed: those of copyRows()
+//   copycut cut MODE FROM TO [typed|reads]   MODE c, s, m or n of the proxy; every kind for each K; typed: those of copyRows(); reads: those of copyTo()
 //   copycut big MODE           one COPY of 210,000 bytes in several messages, cut every 4,999 bytes and at each of the last 40
 //   copycut bigrows MODE       the same with three typed rows of 70,000 bytes
 //   copycut held MODE          the same COPY, and after its first full message the program waits until the cut has ended the server's session: every such loss is certain, mayHaveRun is false
@@ -27,12 +27,14 @@ fun nap(net: &mut Net, ms: U64) {
 
 // kinds: 0 alone, 1 a deferred constraint that breaks at the commit, 2 in a transaction with begin() and commit(), 3 the second row is refused, 4 given up by copyStop(),
 // 5 in a transaction that a statement before it has opened, 6 no row at all is broken but each row runs a trigger; typed rows:
-// 7 alone, 8 in a transaction, 9 the second row does not fit and is put
+// 7 alone, 8 in a transaction, 9 the second row does not fit and is put; copyTo() with an INSERT, whose three rows it reads while they are stored:
+// 10 alone, 11 in a transaction, 12 a deferred constraint that breaks behind the last piece, 13 left by copyStop() at the first piece: none or all of its rows are stored then
 const KINDS: U64 = 7u64
 const ALL: U64 = 10u64
-fun inBlock(kind: U64): Bool = kind == 2u64 || kind == 5u64 || kind == 8u64
+const READS: U64 = 14u64
+fun inBlock(kind: U64): Bool = kind == 2u64 || kind == 5u64 || kind == 8u64 || kind == 11u64
 fun tableOf(kind: U64): String =
-  if (kind == 1u64) { "cd" } else if (kind == 6u64) { "ct" } else { "cc" }
+  if (kind == 1u64 || kind == 12u64) { "cd" } else if (kind == 6u64) { "ct" } else { "cc" }
 
 data Tally(
   val n: U64,
@@ -103,12 +105,32 @@ partial fun judge(
   }
 }
 
-// one COPY of the kind, and how far it came: 0 failed before copyEnd(), 1 copyEnd() was false, 2 commit() was false, 3 all was true, 4 copyStop() was true
+// one COPY of the kind, and how far it came: 0 failed before copyEnd(), 1 copyEnd() was false, 2 commit() was false, 3 all was true, 4 copyStop() was true; copyTo(): 0 it was false, 1 ok() was false
+// behind the pieces, 9 pieces that are not those of the rows, or success with fewer of them
 partial fun work(net: &mut Net, clock: &mut Clock, db: &mut Pg, kind: U64, id: I64): U64 {
   val table = tableOf(kind)
   val sql = "COPY $table (id, x) FROM STDIN"
   if (inBlock(kind) && !db.begin()) { return 0u64 }
   if (kind == 5u64 && !db.exec(net, clock, b"SELECT 1", params())) { return 0u64 }
+  if (kind >= ALL) {
+    if (!db.copyTo(
+      net,
+      clock,
+      "COPY (INSERT INTO $table (id, x) SELECT $id, g FROM generate_series(1, 3) g RETURNING x) TO STDOUT".utf8
+    )) { return 0u64 }
+    var n = 0u64
+    var good = true
+    while (db.next(net, clock)) {
+      n = n + 1u64
+      val want = "$n\n"
+      if (db.bytes(0u64) != want.utf8) { good = false }
+      if (kind == 13u64) { return if (db.copyStop(net, clock)) { 4u64 } else { 1u64 } }
+    }
+    if (!good || n > 3u64 || (db.ok() && n != 3u64)) { return 9u64 }
+    if (!db.ok()) { return 1u64 }
+    if (inBlock(kind) && !db.commit(net, clock)) { return 2u64 }
+    return 3u64
+  }
   if (kind >= KINDS) {
     if (!db.copyRows(net, clock, pgTable(b"cc").column(b"id").column(b"x"))) { return 0u64 }
     var w = db.newRow()
@@ -156,8 +178,8 @@ partial fun main(io: Io): U8 {
     // nothing is cut: each kind ends as it must, twice on one connection, which stays usable
     var db =
       pgConnect(net, rng, clock, base.share().port(cutPort).set(b"application_name", b"-0"), b"")
-    for (n in 0u64 until 2u64 * ALL) {
-      val kind = n % ALL
+    for (n in 0u64 until 2u64 * READS) {
+      val kind = n % READS
       id = id + 1i64
       val step = work(net, clock, db, kind, id)
       val e = db.err()
@@ -170,6 +192,11 @@ partial fun main(io: Io): U8 {
         step == 1u64 && e.sqlstate == "22P02" && !e.mayHaveRun && there == 0u64
       } else if (kind == 9u64) {
         step == 0u64 && e.kind == Fail.Untyped && !e.mayHaveRun && there == 0u64
+      } else if (kind == 12u64) {
+        // the same INSERT by query() says the same
+        step == 1u64 && e.sqlstate == "23503" && e.mayHaveRun && there == 0u64
+      } else if (kind == 13u64) {
+        step == 4u64 && !e.failed() && (there == 0u64 || there == 3u64)
       } else if (kind == 4u64) {
         step == 4u64 && !e.failed() && there == 0u64
       } else {
@@ -185,7 +212,10 @@ partial fun main(io: Io): U8 {
   } else if (what == b"cut") {
     val mode = args.bytes(1u64)
     val typed = args.bytes(4u64) == b"typed"
-    for (kind in (if (typed) { KINDS } else { 0u64 }) until (if (typed) { ALL } else { KINDS })) {
+    val reads = args.bytes(4u64) == b"reads"
+    val first = if (reads) { ALL } else if (typed) { KINDS } else { 0u64 }
+    val last = if (reads) { READS } else if (typed) { ALL } else { KINDS }
+    for (kind in first until last) {
       for (k in num(args.bytes(2u64)) until num(args.bytes(3u64))) {
         id = id + 1i64
         var app = Bytes()
@@ -210,10 +240,14 @@ partial fun main(io: Io): U8 {
         val there = held(net, clock, ck, table, id, 3i64)
         if (step == 4u64) {
           t.n = t.n + 1u64
-          if (there != 0u64) {
+          if (there != 0u64 && !(kind == 13u64 && there == 3u64)) {
             t.wrong = t.wrong + 1u64
-            out.println("WRONG kind 4 at $k: given up, and held=$there")
+            out.println("WRONG kind $kind at $k: given up, and held=$there")
           }
+        } else if (step == 9u64) {
+          t.n = t.n + 1u64
+          t.wrong = t.wrong + 1u64
+          out.println("WRONG kind $kind at $k: the pieces are not those of the rows: ${e.describe()}")
         } else {
           judge(
             out,
@@ -222,8 +256,9 @@ partial fun main(io: Io): U8 {
             r,
             e,
             there,
-            kind == 1u64 || kind == 3u64 || kind == 4u64 || kind == 9u64,
-            step == 0u64 || (step == 1u64 && inBlock(kind))
+            kind == 1u64 || kind == 3u64 || kind == 4u64 || kind == 9u64 ||
+              (kind == 12u64 && (e.kind != Fail.Server || there != 0u64)),
+            (step == 0u64 && kind < ALL) || (step <= 1u64 && inBlock(kind))
           )
         }
       }

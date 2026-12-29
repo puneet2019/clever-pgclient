@@ -105,7 +105,7 @@ partial fun same(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally,
   if (db.query(
     net,
     clock,
-    b"SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'v', 'm', 'p', 'f') AND relname NOT IN ('fired', 'own', 'held', 'notxy') ORDER BY 1",
+    b"SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'v', 'm', 'p', 'f') AND relname NOT IN ('fired', 'own', 'deep', 'held', 'notxy') ORDER BY 1",
     params()
   )) { while (db.next(net, clock)) { names.push(db.bytes(0u64)) } }
   val roles: Array<Bytes, 6> = [b"postgres", b"ins", b"cols", b"sel", b"nob", b"pol"]
@@ -129,7 +129,8 @@ partial fun same(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally,
           t,
           "$what, only copyFrom() takes it",
           plain && name[0u64] == 100u8 && name[1u64] == 95u8 && b.state == "0A000" &&
-            has(b.text, b"load the table with copyFrom()"),
+            has(b.text, b"a table can be loaded with copyFrom()") &&
+            has(b.text, b"a view only when it has an INSTEAD OF INSERT trigger"),
           "${b.text}"
         )
       } else if (a.done) {
@@ -152,7 +153,11 @@ partial fun same(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally,
           out,
           t,
           "$what is refused",
-          !b.done && plain && told && a.effects == b.effects,
+          !b.done && plain && told && a.effects == b.effects &&
+            (b.state != "0A000" || a.state == "0A000" || has(
+              b.text,
+              b"a view only when it has an INSTEAD OF INSERT trigger"
+            )),
           "${b.done} ${b.text}, copyFrom() ${a.text}"
         )
       }
@@ -162,7 +167,7 @@ partial fun same(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally,
     out,
     t,
     "the tables",
-    ruled == 12u64 && stored >= 60u64 && refused >= 100u64,
+    ruled == 15u64 && stored >= 60u64 && refused >= 100u64,
     "$ruled $stored $refused"
   )
   // names, a schema without the right, a transaction that only reads, a limit for a lock
@@ -280,11 +285,53 @@ partial fun swap(
   out.println("copyask: swap $k: $how")
 }
 
+// domains one over the other, 13 to 18 of them, over jt (an input function of its own) and over ct (a plain one), and lists of them. A column of a domain comes as its base type in the description, so the depth
+// counts in a list only. What is over jt is never written; a list over ct is written up to 15 domains deep, deeper it is not known as text, and that is no reason to name an input function
+partial fun deep(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  for (n in 13u64 until 19u64) {
+    for (w in 0u64 until 4u64) {
+      val list = w % 2u64 == 1u64
+      val plain = w >= 2u64
+      val base = if (plain) { "c" } else { "j" }
+      val col = if (list) { "${base}l$n" } else { "$base$n" }
+      val began = db.copyRows(net, clock, pgTable(b"deep").column(col.utf8))
+      val e = db.err()
+      if (began) {
+        var r = db.newRow()
+        if (list) {
+          var l = Buf<String>()
+          l.push("no json")
+          r.textArray(l)
+        } else { r.text("no json") }
+        db.putRow(net, clock, r)
+      }
+      val end = db.copyEnd(net, clock)
+      val ee = db.err()
+      val rows = count(net, clock, db, b"SELECT count(*) FROM deep")
+      db.exec(net, clock, b"TRUNCATE deep", params())
+      val taken = plain && (!list || n <= 15u64)
+      val named = has(e.message, b"the input function of this type is its own")
+      check(
+        out,
+        t,
+        "$col: domains one over the other",
+        began == taken && end == taken && rows == (if (taken) { 1i64 } else { 0i64 }) &&
+          (taken || (e.kind == Fail.Untyped && !e.mayHaveRun)) && !(plain && named) &&
+          (plain || (list && n > 15u64) || named),
+        "$began $end $rows ${e.describe()}; ${ee.describe()}"
+      )
+    }
+  }
+}
+
 partial fun own(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
   // c: citext's way, the plain input function; s: takes only JSON as text; its list, a domain over it, a list of the domain, a domain over the list
   val cols: Array<Bytes, 6> = [b"c", b"s", b"sa", b"d", b"da", b"ds"]
   for (learnt in 0u64 until 2u64) {
-    if (learnt == 1u64) { db.learnTypes(net, clock) }
+    if (learnt == 1u64) {
+      db.learnTypes(net, clock)
+      deep(out, net, clock, t, db)
+    }
     for (k in 0u64 until 6u64) {
       val col = cols[k].share()
       val began = db.copyRows(net, clock, pgTable(b"own").column(col))

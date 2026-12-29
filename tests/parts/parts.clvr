@@ -469,6 +469,7 @@ fun partsRows(out: &mut Out, t: &mut Tally) {
   val nm = [b"a", b"b", b"c", b"d", b"d", b"f", b"g", b"h", b"i", b"j", b"k"]
   for (i in 0u64 until nm.len) { names.push(nm[i].toBuf()) }
   rowShape(r, types, names)
+  rowAt(r, 0u64)
   rowOrigin(r, 5u64)
   var spans = Buf<U32>()
   val sp = [
@@ -682,6 +683,7 @@ fun partsFixes(out: &mut Out, t: &mut Tally) {
   val nm = b"a"
   names.push(nm.toBuf())
   rowShape(r, types, names)
+  rowAt(r, 0u64)
   var spans = Buf<U32>()
   spans.push(0u32)
   spans.push(0xFFFFFFFFu32)

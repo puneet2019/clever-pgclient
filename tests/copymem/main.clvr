@@ -3,6 +3,7 @@ package copymem
 // A COPY of 200 MB on a heap of 4 MiB: nothing of the data is kept. Half of it in pieces of 100 bytes, half in pieces of 100,000 (larger than the buffer of a CopyData).
 // Then 108 MB in a million typed rows, and 100 MB in a hundred typed rows of ten columns.
 // The server keeps every thousandth row and counts them; copySent() counts the bytes. Then ten COPYs that fail and one that works: the connection does not grow with them.
+// Then COPY TO: 400 MB in rows of 100 bytes, 40 MB by a program that is slower than the server, and 100 rows of 1 MB.
 import pgclient.*
 
 fun num(b: &Bytes): U64 {
@@ -115,8 +116,33 @@ partial fun main(io: Io): U8 {
     bad = bad + 1u64
     out.println("WRONG rows of 1 MB: $wide ${db.err().describe()}")
   }
+  for (k in 0u64 until 3u64) {
+    val n = if (k == 0u64) { 4000000u64 } else if (k == 1u64) { 400000u64 } else { 100u64 }
+    val each = if (k == 2u64) { 999999u64 } else { 99u64 }
+    db.copyTo(
+      net,
+      clock,
+      "COPY (SELECT repeat('x', $each) FROM generate_series(1, $n)) TO STDOUT".utf8
+    )
+    var got = 0u64
+    var rows = 0u64
+    while (db.next(net, clock)) {
+      db.lend(0u64) { b -> got = got + b.len }
+      rows = rows + 1u64
+      if (k == 1u64 && rows % 1000u64 == 0u64) {
+        var evs: Array<U8, 16> = [0; 16]
+        val p = net.poller()
+        net.wait(p, evs, 5u64)
+        net.close(p)
+      }
+    }
+    if (!db.ok() || got != n * (each + 1u64) || db.affected() != n) {
+      bad = bad + 1u64
+      out.println("WRONG copyTo $k: $got bytes, $rows pieces, ${db.affected()} rows: ${db.err().describe()}")
+    }
+  }
   db.close(net)
   if (db.err().failed()) { bad = bad + 1u64 }
-  out.println("copymem: 200 MB of bytes and 208 MB in typed rows on a heap of 4 MiB, $bad wrong")
+  out.println("copymem: 200 MB of bytes and 208 MB in typed rows in, 540 MB out, on a heap of 4 MiB, $bad wrong")
   if (bad == 0u64) { 0u8 } else { 1u8 }
 }

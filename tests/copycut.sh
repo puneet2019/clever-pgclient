@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# COPY FROM against the table (tests/copycut): the connection cut after every byte to the server and to the client, the server's session ended behind each message and at many moments,
+# COPY FROM, and a COPY TO that inserts, against the table (tests/copycut): the connection cut after every byte to the server and to the client, the server's session ended behind each message and at many moments,
 # a COPY of several messages cut in its middle and at each of its last bytes; and a commit that waits for a standby that does not exist, whose session is ended (directly, and behind
 # PgBouncer, which says it in its own words) or whose client's limit strikes: the rows are stored then, and the failure must not say that they are not.
 # tests/copycut.sh BINARY: runs inside tests/pg.sh. Ports: CUT_PORT the proxy, CUT_PORT + 1 the PgBouncer, CUT_PORT + 2 a proxy in front of it. Exits 1 on a wrong case.
@@ -53,6 +53,13 @@ if [[ ${CC_TYPED:-1} == 1 ]]; then
   run rows-message cut m 1 ${CC_MSG:-16} typed
   run rows-moment cut n 0 ${CC_MOM:-40} typed
   run rows-big bigrows c
+fi
+# COPY TO: at most 57 of BEGIN + 190 + 5 + 70 of COMMIT to the server; to the client the answers and three pieces
+if [[ ${CC_READS:-1} == 1 ]]; then
+  run reads-c2s cut c 0 ${CC_C2S:-330} reads
+  run reads-s2c cut s 0 ${CC_RS2C:-260} reads
+  run reads-message cut m 1 ${CC_MSG:-16} reads
+  run reads-moment cut n 0 ${CC_MOM:-40} reads
 fi
 run held held c
 "$here/gone.sh" "$cutter" || { echo "   WRONG: the proxy is still there"; bad=1; }

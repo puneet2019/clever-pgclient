@@ -12,7 +12,7 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
 - **No encryption.** `pgConnect` refuses without `plaintext()`, and `db.encrypted()` is always false. SCRAM does not send the
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
-- **COPY only into a table**, with rows of typed values or with the program's own text, CSV or binary ("Load many rows with COPY"). `COPY .. TO STDOUT` is not read yet: it ends the connection.
+- **COPY** into a table, with rows of typed values or with the program's own text, CSV or binary ("Load many rows with COPY"), and out of one, as the bytes that the server sends ("Write a table or a query out with COPY").
 - **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and lists of
   one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
 
@@ -351,17 +351,22 @@ call sends nothing once the statement is an entry (from the third use), while a 
 
 ## Failures
 
-- `ok()` is true when nothing has failed and changes nothing. `err()` returns the failure (a value of its own: `kind`, `sqlstate`, `message`, `detail`, `hint`,
+- `ok()` is true when nothing has failed and changes nothing. When `next()` has become false and `ok()` is true, with no `skip()` before, every row was read. `err()` returns the failure (a value of its own: `kind`, `sqlstate`, `message`, `detail`, `hint`,
   `constraint`, `position`, `step`, `query`, `mayHaveRun`, `context`) and is the one call that counts as looking at it. `describe()` is for logs: it leaves out the message of class 22,
   because the server quotes the parameter there; `err().message` has it. `context` says where the server was: for a COPY the table, the line and the column, with the refused value, so `describe()` leaves it out too.
 - **A failure stays until `err()`** has been called. Until then no call that starts something sends anything, so a mistake cannot reach the next statement; `pgWith` and `close()` report it.
-- **A getter that does not fit fails the connection** (NULL where none was expected, another type, a column that is not there, a row that is over). It gives 0, `false` or `""`, and that
+- **A call that is refused because a result is open** (`Busy`) sends nothing. Look at it with `err()` and go on with `next()`, or with `finish()` in a series: then the result goes on as if the call had not been made, `affected()` at its end included. (A `skip()` or `endResult()` as the first call behind it still has the `Busy`: `skip()` is true, but `affected()` is 0 and `err()` gives the `Busy` again, and `endResult()` is false although the statement worked.) If nobody looks, the next `next()` is false and the rest is dropped; the failure then speaks of the statement of that result too, and its
+  `mayHaveRun` is true when an `INSERT .. RETURNING`, say, may have stored its rows.
+- **A getter that does not fit fails the connection** (NULL where none was expected, another type, a column that is not there, no row before the first `next()` or behind the last). It gives 0, `false` or `""`, and that
   value cannot reach the database, because no later call is sent until `err()` has been called for each. It can reach a file or a screen; `row.ok()` prevents that.
 - **`mayHaveRun`** is false only when it is certain that the statement had no effect. It is true for a lost connection with the statement sent, and for a statement that the client does not know
   to be harmless (a `CALL` that commits and then fails). It speaks of what a rollback would have undone, rows and DDL; it does not speak of `nextval`, a session-level `SET`, `LISTEN`,
   `PREPARE`, advisory locks and the like. `isRetryable()` is true for a deadlock (40P01) and a serialization failure (40001) that certainly had no effect, and for nothing else.
+- **A COPY that writes a file or runs a program on the server** (`COPY .. TO '/file'`, `TO PROGRAM`, `FROM PROGRAM`) does something that no rollback undoes. When it fails, `mayHaveRun` is true inside a transaction too, whichever call sent it, unless the server refused the statement before running it.
+  Only the failure of the COPY itself says so: **a transaction that contains such a COPY must not be repeated on `isRetryable()`**, for a later statement, or the COMMIT, can fail with 40001 when the file is already written, and that failure speaks of its own statement. The client looks for the words TO and
+  PROGRAM in the text and does not parse it, so a COPY with a name like `to` can say true without a file. Of a script it knows only the whole text: the word COPY and a TO without STDOUT or STDIN behind it, anywhere in it and in a comment too, are enough, and then no failure of that script in a transaction is `isRetryable()`.
 - **Memory.** A program that sends or reads large values needs a heap larger than the default: it says `@limits(heap = ..)` on `main`, and `maxMessage(..)` for the longest message it accepts (a list of N text elements needs about 40 bytes of heap for each, see Lists) (16 MiB by default; a longer one ends the call with `TooLarge`). A result left open (`query()` and no `next()` to its end) is a failure when the connection is closed.
-- **A copy of the connection** (`share()`) is noticed: the one used second is refused (`Closed`) and gives up, and it gives out nothing that it had kept. When one copy has closed the connection, or it ended, the others are refused too, and none of them touches the socket again.
+- **A copy of the connection** (`share()`) is noticed: the one used second is refused (`Closed`) and gives up, and it gives out nothing that it had kept: no notification and no row. Only `next()` does not ask first: it can still be true for rows that this copy had received already. They are the right ones, and `ok()` is false behind them. When one copy has closed the connection, or it ended, the others are refused too, and none of them touches the socket again.
 
 <!-- program: 3 -->
 ```clever
@@ -518,6 +523,7 @@ Every call of one connection that waits has a suspended twin with the same name 
 | `db.commit`, `rollback` | `commitAsync`, `rollbackAsync` |
 | `db.prepare`, `queryPrepared` | `prepareAsync`, `queryPreparedAsync` |
 | `db.copyFrom`, `put`, `copyEnd`, `copyStop` | `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync` |
+| `db.copyTo` | `copyToAsync` |
 | `db.listen`, `unlisten`, `notify`, `notification` | `listenAsync`, `unlistenAsync`, `notifyAsync`, `notificationAsync` |
 | `db.learnTypes` | `learnTypesAsync` |
 | `handle.cancel` (a `PgCancel`) | `handle.cancelAsync` |
@@ -709,6 +715,8 @@ moved
 
 Inside the block the connection is `tx`.
 
+This loop is for work that a rollback undoes. Files written and programs run by a COPY on the server are not undone: a block that contains such a COPY must not be repeated on `isRetryable()`, also when a later statement was the one that failed.
+
 If the block ends the transaction itself (`commit()`, `rollback()`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, also with AND CHAIN) `transaction()` always fails, whatever the block returns, and its `mayHaveRun` is true unless it is known
 that nothing of the block was kept. A block works on the connection it was given: when it puts another one in its place (`db = ..`), nothing is committed at the end and the answer is always a failure (`State`, `mayHaveRun` true, never retryable), also when all went well there, and the one it was given is closed. `pgWith` does the same, and closes the other one too. What `pgWith` answers is about its whole block, not the last statement: `mayHaveRun` is true when anything in it may be stored, and whatever ran outside a transaction counts, a `SELECT` too; so what you want to run again goes into `transaction()` (or behind `begin()`: a `BEGIN` sent as text counts as something that ran). `ROLLBACK TO SAVEPOINT` is not an end. `rollback()` leads out of every state, whatever is unseen, drops an open result, and is true when the connection is outside a transaction and alive.
 `close()` in a transaction is `State` (the server rolls it back), and so is `pgWith` that returns inside one. If a copy of the connection is used in the block, `transaction()` is `false` (`Closed`, `mayHaveRun` true) and closes the socket, unless the copy has closed it; the copy is refused afterwards.
@@ -872,7 +880,7 @@ fun main(io: Io): U8 {
 | ten columns, 177 bytes: `int8`, three texts (12, 9 and 60 letters), two `numeric`, `int4`, `timestamptz`, `bool`, `float8` | 0.39 and 0.43 s | 0.40 and 0.39 s | 0.64 and 0.63 s |
 
   The server is the limit there, so the ratio depends on your rows and your table; indexes, triggers and a table that is logged make the client's part smaller. The second row was measured twice.
-- **A table with a rule `ON INSERT DO INSTEAD` refuses `copyRows`** (`0A000`), also when the rule has a condition; `copyFrom` loads it, for COPY passes rules by. The types are asked with an `INSERT` that is described and never run, so no trigger, default or sequence sees it. It has the lock of the COPY, and so a table cannot be exchanged for another of the same name while the COPY waits for somebody else's lock.
+- **A table or view with a rule `ON INSERT DO INSTEAD` refuses `copyRows`** (`0A000`), also when the rule has a condition. `copyFrom` loads such a table, for COPY passes rules by; a view it loads only when that has an `INSTEAD OF INSERT` trigger. The types are asked with an `INSERT` that is described and never run, so no trigger, default or sequence sees it. It has the lock of the COPY, and so a table cannot be exchanged for another of the same name while the COPY waits for somebody else's lock.
 - **What remains:** another session that puts a table of the same name in this one's place, earlier on the search path or by renaming a schema, in the moment between two messages that the server reads one after the other. If its column has another type of the same length, such as `timestamptz` for `timestamp`, the value is stored as another one, without an error. Do not exchange tables in that way while they are loaded.
 - `copySent()` is the number of rows that `putRow` took.
 
@@ -938,13 +946,103 @@ fun main(io: Io): U8 {
 
 - **It is all rows or none**, whatever goes wrong. What a trigger did outside the database (a file, `dblink`) and the numbers a sequence has given stay, as with INSERT.
 - **`copyEnd()` true does not say that each line became a row.** A `WHERE`, `ON_ERROR ignore` or a trigger can leave some out without an error: `affected()` is the number of rows stored. `copySent()` is the number of bytes given.
-- **Do not pause between two `put`.** The transaction is open and holds the table's lock, and while the server waits for data neither a cancel nor `statement_timeout` ends it: both strike only with the next bytes. Have the rows ready before `copyFrom`.
+- **Do not pause between two `put`.** The transaction is open and holds the table's lock, and while the server waits for data neither a cancel nor `statement_timeout` ends it: both strike only when the next bytes reach it (`put` gathers small pieces, so that can be a later call). Have the rows ready before `copyFrom`.
 - **What COPY does not do as INSERT does.** It refuses a table with row security for a role that is subject to it (`0A000`). It takes the given value for an identity column that is `GENERATED ALWAYS`, and the sequence does not follow, so that a later INSERT can meet a unique violation. Rules are not run, triggers are (`copyRows` refuses a table with a rule `DO INSTEAD`, see above). It knows no `ON CONFLICT` and no `RETURNING`: copy into a temporary table and then `INSERT INTO .. SELECT .. ON CONFLICT ..`, both in one `transaction()`.
-- **Only `COPY .. FROM STDIN`.** `copyFrom` refuses a statement whose first word is not COPY before it sends anything. A `COPY .. TO STDOUT` or a COPY of a file on the server is `Fail.Config` and costs the connection, and nothing is stored in the database; `mayHaveRun` is true when a file or a program may have been written or run, also when the connection is lost, the limit strikes or the program fails. The client goes by the words TO and PROGRAM in the text: a `COPY .. FROM STDIN` with a column called `to` says true as well when it fails before the server has asked for the rows, and nothing is stored then.
+- **Only `COPY .. FROM STDIN`.** `copyFrom` refuses a statement whose first word is not COPY before it sends anything. A `COPY .. TO STDOUT` (that is for `copyTo`) or a COPY of a file on the server is `Fail.Config` and costs the connection, and nothing is stored in the database; `mayHaveRun` is true when a file or a program may have been written or run, also when the connection is lost, the limit strikes or the program fails, and also inside a transaction. The client goes by the words TO and PROGRAM in the text: a `COPY .. FROM STDIN` with a column called `to` says true as well when it fails before the server has asked for the rows, and nothing is stored then.
 - **A commit that waits for a synchronous standby.** When the server ends the session during that wait, PostgreSQL 17 has already committed and gives the client no reason, only the end of the connection: `Fail.Closed` without an SQLSTATE, `mayHaveRun` true, and the rows are stored.
 - **Behind PgBouncer** in transaction mode, 1.26.2 or later is the one to use for COPY. It was tested, for bytes and typed rows: outside a transaction with twelve clients at once on three connections to the server, with values of up to 900,000 letters, refused rows, and clients that leave or are killed in the middle; and inside transactions. Its change log says that COPY outside a transaction works in that mode since 1.26.0, and that before 1.26.2 a server connection could go back to its pool in the middle of a large message, so that the rest reached another session. With 1.24.1 COPY was tested inside transactions.
 - **A copy of the connection** (`share()`) that calls `put` or `putRow` takes the COPY over. The other copy is of no use from then on: each of its calls is false, also after `err()`, and only the copy that took over can say with `copyEnd` that the rows are stored.
 - In tasks: `copyRowsAsync`, `putRowAsync`, `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync`. In a pool: with `take`, `use` or `transaction`; a connection that is given back with a COPY open is closed.
+
+## Write a table or a query out with COPY
+
+`copyTo` starts a `COPY .. TO STDOUT` that you write yourself. What the server sends is read like the result of `query()` with one column of bytes: `next()`, then `lend(0)`, and **`ok()` behind the last piece says whether that was all.**
+
+<!-- program: 18 -->
+```clever
+package p18
+
+import pgclient.*
+
+// true only when the file holds the whole table. It is written under another name first: what `path` held before stays until then
+partial fun save(db: &mut Pg, net: &mut Net, clock: &mut Clock, fs: &mut Fs, path: &Bytes): Bool {
+  // one time limit for the whole COPY: here ten minutes
+  db.timeoutOnce(600000u64)
+  if (!db.copyTo(net, clock, b"COPY visits TO STDOUT (FORMAT csv, HEADER)")) { return false }
+  val part = b"visits.part"
+  val file = fs.open(part, 1u64)
+  var written = file != 0u64
+  while (written && db.next(net, clock)) {
+    db.lend(0u64) { piece -> written = fs.write(file, piece) == piece.len }
+  }
+  // the disk is full, say: the server need not send the rest
+  if (!written) { db.copyStop(net, clock) }
+  // close() answers 0 when it is well. An error can come behind any number of good pieces
+  if (file != 0u64 && fs.close(file) != 0u64) { written = false }
+  if (written && db.ok() && fs.rename(part, path) == 0u64) { return true }
+  if (file != 0u64) { fs.remove(part) }
+  false
+}
+
+// `while` makes a function partial, and a block of pgWith() cannot call one: so pgConnect(), err() and close()
+partial fun main(io: Io): U8 {
+  val (out, _, _, fs, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  var db = pgConnect(net, rng, clock, options, password)
+  db.exec(net, clock, b"CREATE TEMP TABLE visits AS SELECT g AS id, '/page/' || g % 7 AS page FROM generate_series(1, 100000) g", params())
+  val saved = save(db, net, clock, fs, b"visits.csv")
+  if (saved) {
+    out.println("${db.affected()} rows are written")
+  } else {
+    out.println("there is no new file")
+  }
+  val e = db.err()
+  if (e.failed()) { out.println(e.describe()) }
+  if (!db.close(net) || e.failed() || !saved) { return 1u8 }
+  0u8
+}
+```
+
+```text
+100000 rows are written
+```
+
+- **Everything was read when `next()` has become false and `ok()` is true, with no `skip()` or `copyStop()` before.** What was written before a failure is not the table: a row can fail after gigabytes of good ones, and a CSV that ends too early looks like a whole one. So give the file its name only then. If nobody asks, the next call is refused with that failure, and `pgWith` and `close()` report it.
+- **One time limit counts for the whole COPY**, as for loading: 30 s unless told otherwise, only the time in which the client waits, not the program's own. Say `timeoutOnce()` with a generous number before `copyTo`, as above.
+- **A piece is what the server sends, and nobody promises what that is.** From PostgreSQL 17 it is one row with its line end; the header of a CSV is a piece, and in binary the end mark is one too. So put the pieces together as they come, and do not count them or take one for a row: `affected()` is the number of rows, behind the end. Most pieces are small, so gather some before you write them: for the rows of 43 bytes below, a file written in blocks of 64 KiB took 0.16 s, and 0.24 s when every piece was written by itself.
+- **`lend(0)` lends the bytes, `bytes(0)` copies them.** They are what the statement asks for: text with tabs, CSV or binary, in UTF-8. Other getters do not fit (`Fail.Decode`). For values and not text, `query()` is as fast and has the getters.
+- **It is about as fast as `\copy .. to` of `psql`.** Measured with this version on ARM64, one million rows of an unlogged table into a file in memory, over the loopback interface, five rounds (median; the client on one core, the server on two; blocks of 64 KiB). The rows are those of the table under "Load many rows with COPY":
+
+| the row | `copyTo`, binary | `\copy`, binary | `copyTo`, text | `\copy`, text | `query()`, every value read |
+|---|---|---|---|---|---|
+| four columns: 58 bytes in binary, 43 as text | 0.15 s | 0.17 s | 0.16 s | 0.16 s | 0.16 s |
+| ten columns: 177 bytes in binary, 143 as text | 0.42 s | 0.42 s | 0.42 s | 0.45 s | 0.37 s |
+
+- **Memory:** one receive buffer, whatever the number of rows, also when the program is slow; the server waits then. A row must fit `maxMessage` (16 MiB unless told otherwise), or the connection is closed with `Fail.TooLarge`. In text and CSV a `bytea` takes twice its size.
+- **To leave early,** there are two ways:
+
+| the call | what it does | how long | what became of the statement |
+|---|---|---|---|
+| `skip()` | reads the rest and drops it | as long as reading it: here 0.16 s for a rest of 43 MB, 1.3 s for one of 430 MB | true, when it was called with the COPY open: it has worked. As after `query()`, it is also true when nothing is open and no failure waits for `err()` |
+| `copyStop()` | sends a cancel, and reads what is on its way | here less than 1 ms, with 43 MB to come as with 430. Over a network: a new connection for the cancel, and what is on its way | true does not say: see below |
+
+  So `skip()` for a small rest or a statement that is to work, `copyStop()` for a large one.
+- **`copyStop()` says two things that differ.** After `copyFrom` and `copyRows` it means that nothing is stored. After `copyTo` its true means only: the reading has ended, and the connection works. Mostly the cancel has undone what the statement did, but a `COPY (INSERT .. RETURNING ..) TO STDOUT` can have finished before the cancel came, and then its rows are stored; no call tells you which it was, and `err()` has no failure. When that matters, start it behind `begin()` and end with `rollback()`, which undoes it for certain, or read to the end. In a transaction the block counts as failed after `copyStop()`, as after every error.
+- **When the cancel does not get through** (a firewall, a pooler that drops it, a server that does not stop), `copyStop()` is false after `cancelGrace` (2 s) at the latest: the connection is closed, `err()` is `Fail.Closed` and says so, and outside a transaction its `mayHaveRun` is true. With `cancelGrace(0)` there are no cancels, and it reads the rest. `rollback()` and the end of a `transaction()` give an open COPY up in the same way, within the same time; `close()`, the end of `pgWith` and of a pool's `use` close the connection.
+- **While it is open the server is in a transaction,** and a program that reads slowly keeps it and its snapshot open: vacuum cannot remove what other sessions have deleted since, and an `ALTER TABLE` on what it reads waits. The time limit does not end that, for it counts only the waits of the client; a cancel or `statement_timeout` ends it at once while the network still takes data, and when the server waits for the program to read, either at once or only when the program reads on. What was sent before comes all the same, and 57014 behind it.
+- **The other calls:** any that sends something is `Fail.Busy`. If the program looks at it with `err()` the COPY goes on; if not, the next `next()` is false and the rest is dropped, as with `query()`, and `mayHaveRun` speaks of the COPY too.
+
+| the call | returned | then you know |
+|---|---|---|
+| `copyTo()` | true | the server sends, nothing more |
+| | false | `err()` says why |
+| `next()` | true | here is a piece |
+| | false | it is over: `ok()` true is the end, all of it; `ok()` false is a failure, and `err()` says which |
+
+- **`mayHaveRun` is that of `query()`:** after an error of the server among the pieces false, and what the statement did is undone; true when the connection was lost, for a `COPY (DELETE .. RETURNING ..) TO STDOUT` is kept without another word from the client.
+- **Only `COPY .. TO STDOUT`.** Another first word is refused before anything is sent. A `COPY .. FROM STDIN` is given up at once, with nothing stored. A COPY of a file or a program on the server sends nothing to read: `Fail.Config`, the connection is closed, and nothing is stored in the database; `mayHaveRun` is true when a file may have been written or a program run, also inside a transaction. In `query()`, `exec()` and the calls for many statements a `COPY .. TO STDOUT` ends the connection, and the failure names `copyTo()`.
+- In tasks: `copyToAsync`, with `nextAsync`, `skipAsync` and `copyStopAsync`.
 
 ## A pool
 
@@ -1197,7 +1295,7 @@ the sum is 10100
 - **A listener does not belong in a pool.** `LISTEN` ends with `give`, and notifications that come while a connection rests are dropped, as notices are. Use a connection of its own.
 - **`reset(PgReset.Never)`** sends no reset, and the statements of the cache live on from user to user, those of `prepare()` too. Then everything crosses to the next user, without an error: settings, roles, temporary tables, and with the cache on also values that are read in the types and settings of the one who ran the text first (`'01/02/2026'` in his `DateStyle`, a parameter in the column type of his temporary table). Only for a program that changes nothing in its sessions. Open transactions are closed all the same.
 - **Behind a pooler in transaction mode** the reset reaches whichever server connection carries it, perhaps not the one that was used: change settings only with `SET LOCAL`, and leave the statement cache off (the next section says why). `Never` then loses nothing and saves the reset.
-- **A connection is given back once, by the copy that was used last.** A second `give`, a stale copy or a connection of another pool is refused with words of its own and changes nothing; a call on a copy after `give` is `Fail.Closed`. A user who does not give a connection back keeps it: the message of a `take` that ran out of time says how long the longest one has been out.
+- **A connection is given back once, by the copy that was used last.** A second `give`, a stale copy or a connection of another pool is refused with words of its own and changes nothing; a call on a copy after `give` is `Fail.Closed` (`next()` once the rows are used up that this copy had received). A user who does not give a connection back keeps it: the message of a `take` that ran out of time says how long the longest one has been out.
 
 ## The statement cache, and poolers
 
@@ -1249,8 +1347,9 @@ tests/run.sh --suite NAME
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
 | `copyrows` | typed rows: random rows of 33 columns against `INSERT` with `params()` and with literals, compared by the server; every function of the row against every type of column; the rules one by one |
 | `copyrules` | typed rows: a value that is refused at any place among random rows, and what the table holds then; rows, and copies of rows and of the connection, used twice, and random calls on three copies of a connection, for bytes too; the limits of a value, a row and the time |
-| `copyask` | what `copyRows` asks the server first: 41 tables and views as six roles, with triggers, rules, policies, partitions, defaults and sequences, each against `copyFrom`; a table that is exchanged while the COPY waits for it; text types with an input function of their own |
-| `copycut`, `copycalls`, `copyfake`, `copyout`, `copymem`, `poolcopy`, `copytx`, `copyplants1` to `3` | COPY FROM, of bytes and of typed rows: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 400 MB on a heap of 4 MiB, and one row of 200 MB; with a pool, directly and behind PgBouncer; twelve clients behind PgBouncer outside transactions; a plant for each rule |
+| `copyask` | what `copyRows` asks the server first: 43 tables and views as six roles, with triggers, rules, policies, partitions, defaults and sequences, each against `copyFrom`; a table that is exchanged while the COPY waits for it; text types with an input function of their own |
+| `loopend` | a loop over `next()` that ended before the end of the data is never followed by `ok()` true: `copyTo` and `query`, also from the statement cache and in a transaction, ended in 17 ways (another copy of the connection, a loss with and without a word of the server, `close()`, the time limit, an error of the server, `rollback()` and others) behind 0, 1 and 700 rows, and the loop entered again |
+| `copycut`, `copycalls`, `copyfake`, `copyto`, `copyout`, `copymem`, `poolcopy`, `copytx`, `copyplants1` to `3` | COPY, in with bytes and typed rows and out: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 400 MB in and 540 MB out on a heap of 4 MiB, and one row of 200 MB in; out: four formats against the file that the server writes, a cancel that comes late, is lost or cannot be sent, and a cancel and `statement_timeout` while the program stands still; a file or a program of the server, alone and in a transaction, by every call, with the loop that repeats; with a pool, directly and behind PgBouncer; twelve clients behind PgBouncer outside transactions; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
 Only PostgreSQL 17 on Linux was tested, and PgBouncer 1.24.1 and 1.26.2: the suites `pooler`, `settings`, `pool`, `poolcopy`, `copycut`, `cancel`, `cancelrace` and `serieswk` with both, `copytx` with 1.26.2. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).

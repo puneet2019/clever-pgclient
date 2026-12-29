@@ -1,7 +1,7 @@
 package copyout
 
 // What a COPY did outside the database: a file or a program on the server, given to copyFrom() by mistake. No loss of the connection undoes that, so copyFrom() must say of it what exec() says of the
-// same text. Each case runs by both, alone, by pgWith() and in a block, and is compared with the file on the server. Then the other side: a COPY .. FROM STDIN whose text has the word TO.
+// same text. Each case runs by both, alone, by pgWith(), in a block and by transaction(), and is compared with the file on the server. Then the other side: a COPY .. FROM STDIN whose text has the word TO.
 //   PGPORT the server, CPG_CUTPORT tests/kill/cut.pl in front of it: a connection named s1 is cut at the first byte of the answer
 import pgclient.*
 
@@ -72,6 +72,363 @@ fun send(net: &mut Net, clock: &mut Clock, db: &mut Pg, way: U64, sql: &String, 
   ) }
 }
 
+// ---- the ways to spell the target of a COPY .. TO given to copyTo(). # stands for the name of a file, @ for it without /tmp/, % for FAILS. The first FILES of them write one, and copyTo() must never say that nothing has run
+const FAILS: Bytes =
+  b"COPY (SELECT CASE WHEN g < 20000 THEN g ELSE 1 / (g - 20000) END FROM generate_series(1, 30000) g)"
+const FILES: U64 = 30u64
+const SPELLED: U64 = 46u64
+fun spell(k: U64): Bytes =
+  if (k == 0u64) { b"% TO '#'" }
+else if (k == 1u64) { b"% to '#'" }
+else if (k == 2u64) { b"%tO'#'" }
+else if (k == 3u64) { b"% TO E'#'" }
+else if (k == 4u64) { b"% TO e'\\057\\x74mp/@'" }
+else if (k == 5u64) { b"% TO U&'#'" }
+else if (k == 6u64) { b"% TO u&'\\002ftmp/@'" }
+else if (k == 7u64) { b"% TO U&'!002ftmp/@' UESCAPE '!'" }
+else if (k == 8u64) { b"% TO $$#$$" }
+else if (k == 9u64) { b"% TO $a_1$#$a_1$" }
+else if (k == 10u64) { b"% TO $\xc3\xa9$#$\xc3\xa9$" }
+else if (k == 11u64) { b"% TO/**/'#'" }
+else if (k == 12u64) { b"% TO /* a /* STDOUT */ ' */ '#'" }
+else if (k == 13u64) { b"% TO -- STDOUT\n'#'" }
+else if (k == 14u64) { b"% TO -- STDOUT\r$$#$$" }
+else if (k == 15u64) { b"% /* TO STDOUT */ TO '#'" }
+else if (k == 16u64) { b"% TO '#' /* TO STDOUT */" }
+else if (k == 17u64) { b"% -- TO STDOUT\nTO\t\x0c\n'#' -- TO STDOUT" }
+else if (k == 18u64) { b"% TO '/tmp/'\n'@'" }
+else if (k == 19u64) { b"COPY (SELECT 'TO /*') TO '#' -- */ STDOUT" }
+else if (k == 20u64) { b"COPY (SELECT 'TO --\n STDOUT') TO '#'" }
+else if (k == 21u64) { b"COPY (SELECT $$ TO STDOUT $$ AS \"TO STDOUT\") TO '#' WITH (FORMAT csv)" }
+else if (k == 22u64) { b"COPY \"to stdout\"TO'#'" }
+else if (k == 23u64) { b"COPY U&\"t!006f stdout\" UESCAPE $$!$$TO '#'" }
+else if (k == 24u64) { b"COPY \"to stdout\" (id)TO E'#'" }
+else if (k == 25u64) { b"% TO PROGRAM 'cat > #'" }
+else if (k == 26u64) { b"% TO/**/pRoGrAm/**/$$cat > #$$" }
+else if (k == 27u64) { b"% TO -- STDOUT\n program E'cat > #'" }
+else if (k == 28u64) { b"%TO PROGRAM/* TO STDOUT */U&'cat > #'" }
+else if (k == 29u64) { b"COPY cc (id) FROM PROGRAM 'echo x > #; exit 1'" }
+// ---- no file: a failure says false, like query(). Of nosuch the text alone says it, for the error comes instead of the CopyOutResponse
+else if (k == 30u64) { b"% TO STDOUT" }
+else if (k == 31u64) { b"% to stdout" }
+else if (k == 32u64) { b"COPY nosuch TO/* '#' */STDOUT" }
+else if (k == 33u64) { b"COPY nosuch TO -- '#'\n sTdOuT" }
+else if (k == 34u64) { b"COPY nosuch TO STDIN" }
+else if (k == 35u64) { b"% TO STDOUT WITH (FORMAT csv, DELIMITER ';')" }
+else if (k == 36u64) { b"COPY nosuch TO STDOUT" }
+else if (k == 37u64) { b"COPY nosuch (photo, auto) TO STDOUT" }
+else if (k == 38u64) { b"COPY nosuch\xc3\xa9to TO STDOUT" }
+else if (k == 39u64) { b"COPY (SELECT photo FROM nosuch) TO STDOUT" }
+// ---- no SQL: nothing runs, whatever is said
+else if (k == 40u64) { b"% TO N'#'" }
+else if (k == 41u64) { b"% TO \"#\"" }
+else if (k == 42u64) { b"% TO$$#$$" }
+else if (k == 43u64) { b"% TO B'#'" }
+else if (k == 44u64) { b"% TO /* '#'" }
+else { b"% TO ('#')" }
+fun filled(s: &Bytes, f: &String): Bytes {
+  var b = Buf<U8>()
+  val path = f.utf8
+  for (c in s) {
+    if (c == 37u8) {
+      b.append(FAILS)
+    } else if (c == 35u8) {
+      b.append(path)
+    } else if (c == 64u8) {
+      b.append(path.sub(5u64, path.len - 5u64))
+    } else {
+      b.push(c)
+    }
+  }
+  var r = Bytes()
+  r.append(b)
+  r
+}
+
+partial fun spelled(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally,
+  port: U64
+) {
+  ck.exec(net, clock, b"CREATE TABLE \"to stdout\" (id int8)", params())
+  ck.exec(net, clock, b"INSERT INTO \"to stdout\" VALUES (1)", params())
+  for (k in 0u64 until SPELLED) {
+    val f = "/tmp/copyout.$port.s$k"
+    val sql = filled(spell(k), f)
+    var d = pgConnect(net, rng, clock, o.share(), b"")
+    if (d.copyTo(net, clock, sql)) { while (d.next(net, clock)) { t.right = t.right + 0u64 } }
+    val e = d.err()
+    val file = if (k < FILES) { written(net, clock, ck, f) } else {
+      count(net, clock, ck, "SELECT count(*) FROM pg_stat_file('$f', true) WHERE size > 0") == 1i64
+    }
+    val words = String.fromUtf8(sql.share()) ?: "?"
+    check(
+      out,
+      t,
+      "spelling $k: a failure, and the file",
+      e.failed() && file == (k < FILES),
+      "file $file ${e.describe()} | $words"
+    )
+    check(
+      out,
+      t,
+      "spelling $k: mayHaveRun",
+      if (k < FILES) { e.mayHaveRun } else { k >= 40u64 || !e.mayHaveRun },
+      "${e.mayHaveRun} ${e.describe()} | $words"
+    )
+    if (k >= 40u64) { check(
+      out,
+      t,
+      "spelling $k is no SQL",
+      e.sqlstate == "42601",
+      "${e.describe()} | $words"
+    ) }
+    d.close(net)
+  }
+  // a function with an effect outside: copyTo() says of it what query() says. 0 it writes a file and fails, 1 it writes a file and ends its session
+  for (k in 0u64 until 2u64) {
+    var said: Array<Bool, 2> = [false; 2]
+    var words: Array<String, 2> = ["", ""]
+    for (way in 0u64 until 2u64) {
+      val f = "/tmp/copyout.$port.f$k$way"
+      val q = "SELECT outside('$f', $k)"
+      var d = pgConnect(net, rng, clock, o.share(), b"")
+      if (way == 0u64) { d.copyTo(net, clock, "COPY ($q) TO STDOUT".utf8) } else { d.query(
+        net,
+        clock,
+        q.utf8,
+        params()
+      ) }
+      while (d.next(net, clock)) { t.right = t.right + 0u64 }
+      val e = d.err()
+      said[way] = e.mayHaveRun
+      words[way] = "${e.sqlstate} ${e.describe()}"
+      check(
+        out,
+        t,
+        "a function that writes, case $k, way $way",
+        e.failed() && written(net, clock, ck, f),
+        words[way]
+      )
+      d.close(net)
+    }
+    check(
+      out,
+      t,
+      "a function that writes, case $k: as query()",
+      said[0u64] == said[1u64],
+      "copyTo ${said[0u64]} ${words[0u64]} | query ${said[1u64]} ${words[1u64]}"
+    )
+  }
+}
+
+// ---- inside a transaction: the rollback undoes the rows and not the file. Every way to send a COPY that fails, with the loop of the README: again while isRetryable() says so, three times at most
+const STATES: U64 = 4u64
+const SENDS: U64 = 8u64
+fun stateName(s: U64): String =
+  if (s == 0u64) { "40001" } else if (s == 1u64) { "40P01" } else if (s == 2u64) { "22012" } else { "38000" }
+fun sendName(w: U64): String =
+  if (w == 0u64) { "copyFrom()" } else if (w == 1u64) { "copyTo()" } else if (w == 2u64) { "exec()" } else if (w == 3u64) { "query()" }
+else if (w == 4u64) { "queryPrepared()" } else if (w == 5u64) { "batch()" } else if (w == 6u64) { "pipeline()" } else { "script()" }
+fun placeName(p: U64): String =
+  if (p == 0u64) { "alone" } else if (p == 1u64) { "begin()" } else if (p == 2u64) { "transaction()" } else { "the pool's transaction()" }
+// one statement; its failure is left for the caller
+fun sendBy(net: &mut Net, clock: &mut Clock, db: &mut Pg, w: U64, sql: &String): Bool {
+  val s = sql.utf8
+  if (w == 0u64) { return db.copyFrom(net, clock, s) }
+  if (w == 1u64) { return db.copyTo(net, clock, s) && db.skip(net, clock) }
+  if (w == 2u64) { return db.exec(net, clock, s, params()) }
+  if (w == 3u64) { return db.query(net, clock, s, params()) && db.skip(net, clock) }
+  if (w == 4u64) {
+    val st = db.prepare(net, clock, s, params())
+    if (st == null) { return false }
+    return db.queryPrepared(net, clock, st, params()) && db.skip(net, clock)
+  }
+  if (w == 7u64) { db.script(net, clock, s) } else {
+    var q = queries()
+    q.add(s, params())
+    if (w == 5u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  }
+  db.finish(net, clock)
+}
+// the same at a place, on a connection of its own (the pool's at place 3): the failure as the program gets it there
+fun sendAt(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  pool: &PgPool,
+  place: U64,
+  w: U64,
+  sql: &String
+): PgError {
+  if (place == 3u64) { return pool.transaction(net, clock) { tx, n, c -> sendBy(
+    n,
+    c,
+    tx,
+    w,
+    sql
+  ) } }
+  var d = pgConnect(net, rng, clock, o.share(), b"")
+  if (place == 1u64) { d.begin() }
+  if (place == 2u64) { d.transaction(net, clock) { tx, n, c -> sendBy(
+    n,
+    c,
+    tx,
+    w,
+    sql
+  ) } } else { sendBy(net, clock, d, w, sql) }
+  val e = d.err()
+  if (place == 1u64) { d.rollback(net, clock) }
+  d.close(net)
+  e
+}
+partial fun undone(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  ck: &mut Pg,
+  t: &mut Tally,
+  port: U64
+) {
+  val pool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"")
+  for (s in 0u64 until STATES) {
+    for (w in 0u64 until SENDS) {
+      for (place in 0u64 until 4u64) {
+        for (target in 0u64 until 2u64) {
+          if (s < 3u64 || target == 0u64) {
+            val f = "/tmp/copyout.$port.u$s$w$place$target"
+            val code = stateName(s)
+            // each run of the program adds its lines to the file
+            val each = if (s == 3u64) { 1i64 } else { 3999i64 }
+            val from =
+              if (s == 3u64) { "COPY (SELECT 1)" } else { "COPY (SELECT fails(g, '$code') FROM generate_series(1, 5000) g)" }
+            val last = if (s == 3u64) { "; exit 3" } else { "" }
+            val sql =
+              if (target == 0u64) { "$from TO PROGRAM 'cat >> $f$last'" } else { "$from TO '$f'" }
+            var tries = 0u64
+            var first = ck.err()
+            for (z in 0u64 until 3u64) {
+              tries = tries + 1u64
+              val e = sendAt(net, rng, clock, o, pool, place, w, sql)
+              if (z == 0u64) { first = e.share() }
+              if (!e.isRetryable()) { break }
+            }
+            val lines = count(
+              net,
+              clock,
+              ck,
+              "SELECT (length(x) - length(replace(x, E'\\n', '')))::int8 FROM pg_read_file('$f', true) x"
+            )
+            val kind = if (target == 0u64) { "a program" } else { "a file" }
+            val what = "${sendName(w)}, ${placeName(place)}, $kind, $code"
+            check(
+              out,
+              t,
+              "$what: it ran once, and that is said",
+              first.sqlstate == code && first.mayHaveRun && tries == 1u64 && lines == each,
+              "$tries times, $lines lines of $each, mayHaveRun ${first.mayHaveRun}, ${first.sqlstate} ${first.describe()}"
+            )
+          }
+        }
+      }
+    }
+  }
+  // the certain no stays: a COPY to the client, a text that the server does not parse, a transaction that has failed before it
+  // (with a column "to" only the CopyOutResponse says that there is no file)
+  for (z in 2u64 until 8u64) {
+    val place = z / 2u64
+    val q =
+      if (z % 2u64 == 0u64) { "SELECT fails(g, '40001')" } else { "SELECT fails(g, '40001') AS \"to\"" }
+    val e = sendAt(
+      net,
+      rng,
+      clock,
+      o,
+      pool,
+      place,
+      1u64,
+      "COPY ($q FROM generate_series(1, 5000) g) TO STDOUT"
+    )
+    check(
+      out,
+      t,
+      "copyTo() TO STDOUT, ${placeName(place)}, $q: may be repeated",
+      e.sqlstate == "40001" && !e.mayHaveRun && e.isRetryable(),
+      "${e.mayHaveRun} ${e.describe()}"
+    )
+  }
+  for (w in 0u64 until SENDS - 1u64) {
+    for (place in 1u64 until 4u64) {
+      val e = sendAt(net, rng, clock, o, pool, place, w, "COPY (SELECT 1) TO PROGRAM cat")
+      check(
+        out,
+        t,
+        "${sendName(w)}, ${placeName(place)}: not parsed, nothing ran",
+        e.sqlstate == "42601" && !e.mayHaveRun,
+        "${e.mayHaveRun} ${e.sqlstate} ${e.describe()}"
+      )
+    }
+    var d = pgConnect(net, rng, clock, o.share(), b"")
+    d.begin()
+    d.exec(net, clock, b"SELECT 1 / 0", params())
+    d.err()
+    sendBy(net, clock, d, w, "COPY (SELECT 1) TO PROGRAM 'cat > /tmp/copyout.$port.no'")
+    val e = d.err()
+    check(
+      out,
+      t,
+      "${sendName(w)} in a failed transaction: nothing ran",
+      e.sqlstate == "25P02" && !e.mayHaveRun,
+      "${e.mayHaveRun} ${e.sqlstate} ${e.describe()}"
+    )
+    d.rollback(net, clock)
+    d.close(net)
+  }
+  // a statement behind it speaks for itself, as the README says: 0 the next one fails, 1 a COMMIT of the failed transaction; in a batch the failure is that of all its statements
+  for (k in 0u64 until 3u64) {
+    val f = "/tmp/copyout.$port.l$k"
+    val last = if (k == 1u64) { "; exit 1" } else { "" }
+    val copy = "COPY (SELECT 1) TO PROGRAM 'cat >> $f$last'"
+    var d = pgConnect(net, rng, clock, o.share(), b"")
+    d.begin()
+    if (k == 2u64) {
+      var q = queries()
+      q.add(copy.utf8, params())
+      q.add(b"SELECT fails(4000, '40001')", params())
+      d.batch(net, clock, q)
+      d.finish(net, clock)
+    } else {
+      d.exec(net, clock, copy.utf8, params())
+      if (k == 1u64) {
+        d.err()
+        d.commit(net, clock)
+      } else {
+        d.exec(net, clock, b"SELECT fails(4000, '40001')", params())
+      }
+    }
+    val e = d.err()
+    val good =
+      if (k == 0u64) { e.isRetryable() } else if (k == 1u64) { e.kind == Fail.Aborted && !e.isRetryable() } else { e.mayHaveRun && !e.isRetryable() }
+    check(
+      out,
+      t,
+      "behind a COPY that ran, case $k",
+      good && written(net, clock, ck, f),
+      "${e.mayHaveRun} ${e.describe()}"
+    )
+    d.rollback(net, clock)
+    d.close(net)
+  }
+}
+
 partial fun main(io: Io): U8 {
   val (out, _, _, _, clock, rng, net, args) = io
   val port = num(args.env(b"PGPORT") ?: b"5432")
@@ -92,8 +449,8 @@ partial fun main(io: Io): U8 {
     }
     if (k == 4u64) { o = o.share().cancelGrace(0u64) }
     val limit = if (k == 3u64 || k == 4u64) { 300u64 } else { 20000u64 }
-    // place 0 alone, 1 by pgWith(), 2 in a block
-    for (place in 0u64 until 3u64) {
+    // place 0 alone, 1 by pgWith(), 2 in a block, 3 by transaction()
+    for (place in 0u64 until 4u64) {
       var said: Array<Bool, 2> = [false; 2]
       var words: Array<String, 2> = ["", ""]
       for (way in 0u64 until 2u64) {
@@ -106,7 +463,14 @@ partial fun main(io: Io): U8 {
         } else {
           var d = pgConnect(net, rng, clock, o.share(), b"")
           if (place == 2u64) { d.begin() }
-          send(net, clock, d, way, sql, limit)
+          if (place == 3u64) {
+            d.transaction(net, clock) { tx, n, c ->
+                send(n, c, tx, way, sql, limit)
+              true
+            }
+          } else {
+            send(net, clock, d, way, sql, limit)
+          }
           val e1 = d.err()
           d.close(net)
           e1
@@ -129,16 +493,18 @@ partial fun main(io: Io): U8 {
         said[0u64] == said[1u64],
         "copyFrom ${said[0u64]} ${words[0u64]} | exec ${said[1u64]} ${words[1u64]}"
       )
-      // alone nothing undoes it: it ran, and must not be denied
-      if (place < 2u64) { check(
+      // nothing undoes it, a rollback neither: it ran, and must not be denied
+      check(
         out,
         t,
         "${name(k)}, place $place: not denied",
         said[0u64],
         words[0u64]
-      ) }
+      )
     }
   }
+  undone(out, net, rng, clock, base.share().port(port).statementCache(16u64), ck, t, port)
+  spelled(out, net, rng, clock, base.share().port(port), ck, t, port)
   // ---- COPY .. FROM STDIN with a column "to". Lost before the answer: nobody knows which kind of COPY it was, the careful word is true
   val sql = b"COPY tt (id, \"to\") FROM STDIN"
   var a = pgConnect(net, rng, clock, base.share().port(cut).set(b"application_name", b"s1"), b"")

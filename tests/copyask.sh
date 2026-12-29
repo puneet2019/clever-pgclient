@@ -42,6 +42,8 @@ CREATE VIEW v_check AS SELECT x, y FROM plain WHERE x > 3 WITH CHECK OPTION; CRE
 CREATE VIEW v_barrier WITH (security_barrier) AS SELECT x, y FROM plain; CREATE TRIGGER t INSTEAD OF INSERT ON v_barrier FOR EACH ROW EXECUTE FUNCTION io();
 CREATE VIEW v_inv WITH (security_invoker) AS SELECT x, y FROM plain; CREATE TRIGGER t INSTEAD OF INSERT ON v_inv FOR EACH ROW EXECUTE FUNCTION io();
 CREATE VIEW v_rule AS SELECT x, y FROM plain; CREATE RULE r AS ON INSERT TO v_rule DO INSTEAD INSERT INTO plain VALUES (NEW.x, NEW.y);
+CREATE VIEW v_expr AS SELECT x + 1 AS x, y FROM plain;
+CREATE VIEW d_vtrg AS SELECT x, y FROM plain; CREATE RULE r AS ON INSERT TO d_vtrg DO INSTEAD INSERT INTO plain VALUES (NEW.x, NEW.y); CREATE TRIGGER t INSTEAD OF INSERT ON d_vtrg FOR EACH ROW EXECUTE FUNCTION io();
 CREATE MATERIALIZED VIEW mv AS SELECT x, y FROM plain;
 CREATE TABLE rls (x int, y text); ALTER TABLE rls ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON rls USING (x > 3) WITH CHECK (x > 3);
 CREATE TABLE rlsf (x int, y text); ALTER TABLE rlsf OWNER TO pol; ALTER TABLE rlsf ENABLE ROW LEVEL SECURITY; ALTER TABLE rlsf FORCE ROW LEVEL SECURITY;
@@ -58,6 +60,14 @@ CREATE TYPE ct; CREATE FUNCTION ct_in(cstring) RETURNS ct LANGUAGE internal IMMU
 CREATE FUNCTION ct_recv(internal) RETURNS ct LANGUAGE internal IMMUTABLE STRICT AS 'textrecv'; CREATE FUNCTION ct_send(ct) RETURNS bytea LANGUAGE internal IMMUTABLE STRICT AS 'textsend';
 CREATE TYPE ct (INPUT = ct_in, OUTPUT = ct_out, RECEIVE = ct_recv, SEND = ct_send, LIKE = text);
 CREATE DOMAIN jd AS jt; CREATE DOMAIN jds AS jt[]; CREATE TABLE own (c ct, s jt, sa jt[], d jd, da jd[], ds jds);
+CREATE TABLE deep ();
+DO $$ DECLARE b text; BEGIN
+  FOREACH b IN ARRAY ARRAY['j', 'c'] LOOP
+    EXECUTE format('CREATE DOMAIN dj_%s1 AS %st', b, b);
+    FOR n IN 2..18 LOOP EXECUTE format('CREATE DOMAIN dj_%s%s AS dj_%s%s', b, n, b, n - 1); END LOOP;
+    FOR n IN 13..18 LOOP EXECUTE format('ALTER TABLE deep ADD %s%s dj_%s%s, ADD %sl%s dj_%s%s[]', b, n, b, n, b, n, b, n); END LOOP;
+  END LOOP;
+END $$;
 S
 red=0
 tmo 300 "$1" own || red=1

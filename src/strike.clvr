@@ -252,8 +252,15 @@ internal suspend fun cancelOnAsync(
 // The time limit is reached (called by expired and pause, which know the time is up). The LAST LOOK, one for each flight (`cancel.looked`, cleared by flight()): a receive without waiting, nothing parsed here: if bytes came, the caller's own
 // loop parses them as always (rows the program may still get are never parsed in this file), and the limit is looked at again when it asks for more. Nothing came, or the look is used up: strike(). With no grace time, in a series, in a
 // login, with no flight open or a flight that is still being sent: no look, the connection is closed as it always was. A result that never ends is still cut: the look is one.
+// for a copyTo(): one limit counts for all of it
+fun Core.limitHint(&this): String =
+  if (this.cp.phase == CP_OUT) {
+    " (the limit counts the waits of the whole COPY: say timeoutOnce() with a generous number before copyTo())"
+  } else {
+    ""
+  }
 fun Core.limitText(&this): String {
-  if (this.cp.phase != CP_DATA) { return "the server did not answer in time" }
+  if (this.cp.phase != CP_DATA) { return "the server did not answer in time${this.limitHint()}" }
   val taken =
     if (this.cp.typed) { "putRow() had taken ${this.cp.sent} rows" } else { "put() had taken ${this.cp.sent} bytes" }
   "the time limit struck while a COPY was being sent ($taken): it counts the waits of the whole COPY; say timeoutOnce() with a generous number before it starts"
@@ -313,13 +320,13 @@ fun Core.turnToTimeout(&mut this) {
     var e = this.pend.share()
     val m = e.message.share()
     e.kind = Fail.Timeout
-    e.message = "the time limit struck and the query was cancelled: $m"
+    e.message = "the time limit struck and the query was cancelled: $m${this.limitHint()}"
     this.pend = e
   } else if (this.pend.kind == Fail.None && this.failure.kind == Fail.Server) {
     var e = this.failure.share()
     val m = e.message.share()
     e.kind = Fail.Timeout
-    e.message = "the time limit struck and the query was cancelled: $m"
+    e.message = "the time limit struck and the query was cancelled: $m${this.limitHint()}"
     this.failure = e
   }
 }
@@ -336,7 +343,7 @@ fun Core.strike0(&mut this, net: &mut Net, clock: &mut Clock): U64 {
     this.turns.load() == this.turn
   )
   if (!may) {
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
   // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
@@ -382,7 +389,7 @@ fun Core.strike0(&mut this, net: &mut Net, clock: &mut Clock): U64 {
   val ready = !this.open
   if (!ready) {
     // no ReadyForQuery within the grace time (or the cancel could not be sent, or did not end cleanly): no proof, the connection is closed, mayHaveRun by the state of the flight
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
   val out = cancelOutcome(
@@ -574,7 +581,7 @@ suspend fun Core.strike0Async(&mut this, net: &mut Net, clock: &mut Clock): U64 
     this.turns.load() == this.turn
   )
   if (!may) {
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
   // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
@@ -620,7 +627,7 @@ suspend fun Core.strike0Async(&mut this, net: &mut Net, clock: &mut Clock): U64 
   val ready = !this.open
   if (!ready) {
     // no ReadyForQuery within the grace time (or the cancel could not be sent, or did not end cleanly): no proof, the connection is closed, mayHaveRun by the state of the flight
-    this.lose(net, Fail.Timeout, "the server did not answer in time")
+    this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
   val out = cancelOutcome(

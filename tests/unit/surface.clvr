@@ -87,6 +87,13 @@ fun connected(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
 }
 
 fun copied(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  if (!db.copyTo(net, clock, b"COPY t TO STDOUT")) { return failure(db.err()) }
+  var read = 0u64
+  for (z in 0u64 until 1000u64) {
+    if (!db.next(net, clock)) { break }
+    db.lend(0u64) { b -> read = read + b.len }
+  }
+  if (!db.ok()) { return read }
   if (!db.copyFrom(net, clock, b"COPY t FROM STDIN")) { return failure(db.err()) }
   if (!db.put(net, clock, pgCopyField(b"a\tb"))) { db.copyStop(net, clock) }
   if (db.copyEnd(net, clock)) { db.copySent() } else { 0u64 }
@@ -124,6 +131,7 @@ fun rowed(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
 }
 suspend fun copiedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
   var db = pgConnect(net, rng, clock, options(), b"pw")
+  if (db.copyToAsync(net, clock, b"COPY t TO STDOUT")) { db.copyStopAsync(net, clock) }
   db.copyFromAsync(net, clock, b"COPY t FROM STDIN")
   if (!db.putAsync(net, clock, b"a\n")) { db.copyStopAsync(net, clock) }
   if (db.copyEndAsync(net, clock)) { 1u64 } else { 0u64 }

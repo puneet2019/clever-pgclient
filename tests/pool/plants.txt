@@ -78,9 +78,9 @@ the bytes behind the row are not counted|poolcalls.clvr|reset|s/    this\.end = 
 COMMIT PREPARED is refused by the pool|rules.clvr|calls|s/  !finishesPrepared\(s\) &&\n/  true \&\&\n/
 transaction() leaves the connection that the block was given open|api.clvr|swap|s/  if \(!sameConn\(own\.who, this\.core\.who\)\) \{ poolCut\(net, own\) \}\n//
 use() does not ask what the block stored before its last statement|poolcalls.clvr|blocks|s{c\.kept != loan\.kept}{false}
-use() does not ask what the block left unread|poolcalls.clvr|blocks|s{c\.unread\(\)}{false}
+use() and close() do not ask what the block left unread|poolcalls.clvr pump.clvr|blocks|s{c\.unread\(\)}{false}; s{if \(this\.blocked\(\)\) \{ this\.alsoRan\(true\) \}\n}{}
 pgWith does not ask what the block stored before its last statement|api.clvr|blocks|s{c\.kept != own\.kept}{false}
-pgWith does not ask what the block left unread|api.clvr|blocks|s{c\.unread\(\)}{false}
+pgWith and close() do not ask what the block left unread|api.clvr pump.clvr|blocks|s{c\.unread\(\)}{false}; s{if \(this\.blocked\(\)\) \{ this\.alsoRan\(true\) \}\n}{}
 the random blocks do not hear of use(): what was stored before the last statement|poolcalls.clvr|fuzz|s{c\.kept != loan\.kept}{false}
 the random blocks do not hear of pgWith(): what was stored before the last statement|api.clvr|fuzz|s{c\.kept != own\.kept}{false}
 no connection gets too old|pool.clvr|age|s/limitNs\(o\.lives\)/NEVER/

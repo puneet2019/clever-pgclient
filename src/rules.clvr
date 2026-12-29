@@ -16,6 +16,11 @@ internal fun mayRun(sent: Bool, reported: Bool, early: Bool, before: Bool, block
   plain: Bool): Bool =
   sent && !(block && (reported || plain)) && !(reported && !before && (early || plain))
 
+// A COPY that can write a file or run a program on the server (copyOutside): may that have happened? No rollback and no loss undoes it, so neither an open transaction nor an error at its Execute is a no.
+// sent, reported and early as in mayRun; early also for an error of the BEGIN in front of it. Nothing ran when its Execute had not left, and when the server did not come to it.
+internal fun outsideMayRun(sent: Bool, reported: Bool, early: Bool): Bool =
+  sent && !(reported && early)
+
 // COPY FROM: may its rows be stored? Its end, CopyDone and Sync, is ten bytes that nothing else sends, and only behind them the server commits.
 // endLeft: a byte of the ten has left. reported: an error that is not FATAL was read (it undoes the COPY; a FATAL does not say so: the server can end
 // after the commit, and a pooler tells the loss of its server so). block: in a transaction, which only its own end keeps.
@@ -34,6 +39,28 @@ internal fun wordIn(s: &Bytes, w: &Bytes): Bool {
   }
   false
 }
+
+// Can a COPY .. TO write a file or run a program on the server? False only when that is certain: the word PROGRAM is nowhere, and STDOUT (or STDIN, which the server takes for it) is directly behind EVERY word TO,
+// with nothing but white space and comments between. How a string can be spelled does not matter here: whatever else stands behind a TO is a yes. The words are looked for at every place, also in names, strings
+// and comments, without knowing which it is: so the TO of the statement itself is always among them, read from its own end, and nothing in front of it can hide it. A wrong yes only means that a COPY that failed may have run.
+internal fun toOutside(s: &Bytes): Bool {
+  if (wordIn(s, b"PROGRAM")) { return true }
+  for (i in 0u64 until s.len) {
+    val e = wordAt(s, i, b"TO")
+    if (e != NO_WORD && !(i > 0u64 && inName(s[i - 1u64]))) {
+      val at = skipFrom(s, e)
+      if (wordAt(s, at, b"STDOUT") == NO_WORD && wordAt(s, at, b"STDIN") == NO_WORD) { return true }
+    }
+  }
+  false
+}
+// Is the statement a COPY that can write a file or run a program? A text that begins with another word costs one comparison.
+internal fun copyOutside(s: &Bytes): Bool = firstWord(s, b"COPY") && toOutside(s)
+// The same for a script, of which only the whole text is known: a yes when any of its statements could be one.
+internal fun scriptOutside(s: &Bytes): Bool = wordIn(s, b"COPY") && toOutside(s)
+// Can no word begin behind this byte, because it belongs to a name (photo, étO)? Not `$`: it can end a string, U&"t" UESCAPE $$!$$TO '/file'.
+internal fun inName(b: U8): Bool =
+  b >= 128u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (upper(b) >= 65u8 && upper(b) <= 90u8)
 
 // the letter in capitals
 internal fun upper(b: U8): U8 = if (b >= 97u8 && b <= 122u8) { b -% 32u8 } else { b }
@@ -176,9 +203,9 @@ internal fun seriesWell(ready: Bool, answered: Bool, wholeFailed: Bool): Bool =
 // else is true. The facts of a statement: its class, `inside` (an explicit transaction is open before it), and its outcome. The state: `work` (done in the transaction that is open, an implicit one of a
 // batch or script or an explicit one, and not committed) and `kept` (kept, or perhaps kept).
 // class of a statement by its text: 0 plain, 1 not plain (a CALL, DO, CREATE INDEX CONCURRENTLY ..: it may commit by itself), 2 ends a transaction by COMMIT (PREPARE TRANSACTION too), 3 ends it by
-// ROLLBACK, 4 begins one. outcome: 0 worked (its tag was read), 1 an error of the server, 2 left, no answer.
+// ROLLBACK, 4 begins one, 5 a COPY that can write a file or run a program (as 1, and no transaction undoes it). outcome: 0 worked (its tag was read), 1 an error of the server, 2 left, no answer.
 internal fun stmtClass(s: &Bytes): U64 =
-  if (beginWord(s)) { 4u64 } else if (commitWord(s)) { 2u64 } else if (rollbackEnds(s)) { 3u64 } else if (plainWord(s)) { 0u64 } else { 1u64 }
+  if (beginWord(s)) { 4u64 } else if (commitWord(s)) { 2u64 } else if (rollbackEnds(s)) { 3u64 } else if (plainWord(s)) { 0u64 } else if (copyOutside(s)) { 5u64 } else { 1u64 }
 
 // A block has ended when its end was seen in either way: the tag of an ending statement (tagEnds), or a ReadyForQuery that says outside while a block was open (not now); an ErrorResponse is no evidence (COMMIT foo leaves the block open). Counted
 // once by the callers: after the first sight `was` is false. The single flight and the series use this one function.
@@ -201,7 +228,7 @@ internal fun waitCounts(ns: U64): Bool = ns >= 1000000u64
 
 // `kept` after one statement. pipeline: each statement has its Sync, so outside a transaction it commits by itself.
 internal fun keptAfter(pipeline: Bool, inside: Bool, kept: Bool, cls: U64, outcome: U64): Bool =
-  kept || (if (outcome == 1u64) {
+  kept || cls == 5u64 || (if (outcome == 1u64) {
     cls == 1u64 && !inside
   } else if (cls == 2u64) {
     true

@@ -291,8 +291,13 @@ for c in "$@"; do
         all=$((all + 1))
         rm -rf "$D/plant"
         cp -r src "$D/plant"
-        perl -0pi -e "$change" "$D/plant/$file"
-        if cmp -s "src/$file" "$D/plant/$file"; then echo "   WRONG: pool plant $name: its text is not in $file"; continue; fi
+        # (two files with a blank between them: a rule that two places hold is broken in both)
+        same=0
+        for one in $file; do
+          perl -0pi -e "$change" "$D/plant/$one"
+          if cmp -s "src/$one" "$D/plant/$one"; then echo "   WRONG: pool plant $name: its text is not in $one"; same=1; fi
+        done
+        [[ $same == 0 ]] || continue
         # the builds of the plants have a compiler cache of their own, emptied when it is large: 1 GB (a container without a cache volume) does not hold them all
         [[ $(du -sm "$D/pc" 2> /dev/null | cut -f1) -lt 300 ]] || rm -rf "$D/pc"
         mkdir -p "$D/pc/build" "$D/pc/cleverc"

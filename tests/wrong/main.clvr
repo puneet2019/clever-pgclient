@@ -75,8 +75,9 @@ partial fun main(io: Io): U8 {
   val e1 = db.err()
   t.want(
     out,
+    // (the UPDATE was not sent; that mayHaveRun is true speaks of the SELECT, whose rest was dropped)
     "update in the loop",
-    !o1 && e1.kind == Fail.Busy && !e1.mayHaveRun && rounds == 1u64 &&
+    !o1 && e1.kind == Fail.Busy && e1.mayHaveRun && rounds == 1u64 &&
       num(db, net, clock, b"SELECT count(*) FROM jobs WHERE state = 'done'") == 0i64,
     "ok=$o1 after $rounds round, 0 updated, ${e1.describe()}"
   )

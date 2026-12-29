@@ -114,6 +114,60 @@ fun cases(
     )
     check(out, t, "transaction() with typed rows $k: the next user", works(net, clock, pool), "")
   }
+  // copyTo(): 0 read to its end, 1 left open, 2 given up, 3 an error in the middle; the INSERT in it is kept only by the first
+  for (k in 0u64 until 4u64) {
+    val id = 900030i64 + k.truncI64()
+    val et = pool.transaction(net, clock) { db, n, c ->
+        var got = 0u64
+      val far = if (k == 3u64) { "1 / (30000 - g)" } else { "g" }
+      val sql =
+        "COPY (WITH i AS (INSERT INTO loads (id) VALUES ($id) RETURNING id) SELECT id, $far, repeat('x', 100) FROM i, generate_series(1, 60000) g) TO STDOUT"
+      val began = db.copyTo(n, c, sql.utf8)
+      if (k == 1u64) {
+        db.next(n, c)
+        began
+      } else if (k == 2u64) {
+        db.next(n, c)
+        db.copyStop(n, c)
+      } else {
+        for (z in 0u64 until 100000u64) {
+          if (!db.next(n, c)) { break }
+          got = got + 1u64
+        }
+        began && db.ok() && got == 60000u64
+      }
+    }
+    val want =
+      if (k == 0u64) { Fail.None } else if (k == 1u64) { Fail.State } else if (k == 2u64) { Fail.Aborted } else { Fail.Server }
+    check(
+      out,
+      t,
+      "transaction() with copyTo() $k",
+      et.kind == want && !et.mayHaveRun &&
+        held(net, clock, w, id) == (if (k == 0u64) { 1i64 } else { 0i64 }),
+      "${et.describe()} ${et.mayHaveRun}"
+    )
+    check(out, t, "transaction() with copyTo() $k: the next user", works(net, clock, pool), "")
+  }
+  // given back in the middle: the connection is closed, for the rest may be of any length
+  val left0 = pool.figures(clock).left
+  var o: Pg = pool.take(net, clock)
+  if (block) { o.begin() }
+  o.copyTo(
+    net,
+    clock,
+    b"COPY (SELECT generate_series(1, 1000000000), repeat('x', 100)) TO STDOUT"
+  )
+  val first = o.next(net, clock)
+  val eo = pool.give(net, clock, o)
+  check(
+    out,
+    t,
+    "give() with a copyTo() open",
+    first && eo.kind == Fail.State && pool.figures(clock).left == left0 + 1u64,
+    "$first ${eo.describe()}"
+  )
+  check(out, t, "give() with a copyTo() open: the next user", works(net, clock, pool), "")
   // a row that one user has kept is of no use in the COPY of the next, on the same connection too
   var u: Pg = pool.take(net, clock)
   if (block) { u.begin() }

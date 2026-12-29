@@ -23,6 +23,28 @@ law batch_is_unknown(r: Bool, e: Bool, p: Bool): mayRun(true, r, e, true, false,
 law open_transaction_undoes(s: Bool, e: Bool, b: Bool, p: Bool): !mayRun(s, true, e, b, true, p)
   proof by bv
 
+// ---- a COPY that writes a file or runs a program: no argument says whether a transaction is open -------
+
+law outside_unsent_did_not_run(r: Bool, e: Bool): !outsideMayRun(false, r, e)
+  proof by bv
+
+law outside_not_reached_did_not_run(s: Bool): !outsideMayRun(s, true, true)
+  proof by bv
+
+law outside_lost_is_unknown(e: Bool): outsideMayRun(true, false, e)
+  proof by bv
+
+law outside_an_error_at_execute_is_no_proof(): outsideMayRun(true, true, false)
+  proof by bv
+
+// it never says no where the rule of the other statements says yes outside a transaction
+law outside_is_as_careful(s: Bool, r: Bool, e: Bool): !mayRun(s, r, e, false, false, false) ||
+  outsideMayRun(s, r, e)
+  proof by bv
+
+law outside_in_a_series_is_kept(p: Bool, i: Bool, k: Bool, o: U64): keptAfter(p, i, k, 5u64, o)
+  proof by bv
+
 // ---- the end of a result and of a series -----------------------------------------------------
 
 law a_result_needs_its_end(f: Bool): !resultWell(false, f)
@@ -73,7 +95,7 @@ law a_begin_keeps_nothing(p: Bool, i: Bool, o: U64): !keptAfter(p, i, false, 4u6
   proof by bv
 
 law a_statement_inside_a_transaction_keeps_nothing_by_itself(p: Bool, c: U64, o: U64): c == 2u64 ||
-  keptAfter(p, true, false, c, o) == false
+  c == 5u64 || keptAfter(p, true, false, c, o) == false
   proof by bv
 
 law an_open_transaction_is_not_committed_by_the_end(w: Bool, k: Bool): keptEnd(true, w, k) == k

@@ -29,12 +29,14 @@ if [[ $cmd == build ]]; then
     (cd "$out/$n" && clever build --no-lock -o "../bin-$n" > "../$n.build.log" 2>&1) \
       || { cat "$out/$n.build.log"; exit 1; }
   done
-  [[ $(ls "$out"/p*.want | wc -l) == 17 ]] || { echo "README.md: expected seventeen programs with their output"; exit 1; }
+  [[ $(ls "$out"/p*.want | wc -l) == 18 ]] || { echo "README.md: expected eighteen programs with their output"; exit 1; }
   exit 0
 fi
 export PGPASSWORD=${3:-correct horse}
 bad=0
-for n in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17; do
+# program 18 replaces this file when the COPY is whole, and only then
+echo old > visits.csv
+for n in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18; do
   "$out/bin-$n/$n" > "$out/$n.got" 2>&1 || true
   if diff -u "$out/$n.want" "$out/$n.got" > "$out/$n.diff"; then
     echo "program $n: its output is what the README says"
@@ -44,4 +46,16 @@ for n in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17; do
     bad=1
   fi
 done
+# after its output is right the file is the new one, else (a wrong password) the old one; never half a file under either name
+if cmp -s "$out/p18.want" "$out/p18.got"; then due=100001; else due=1; fi
+got=$(wc -l < visits.csv)
+if [[ $got == "$due" && ! -e visits.part ]]; then echo "program 18: its file is right ($due lines)"; else echo "program 18: WRONG FILE: $got lines, not $due, or visits.part is left"; bad=1; fi
+# a file that cannot be opened (a directory has its name): exit 1, and what was there stays
+if [[ $due == 100001 ]]; then
+  mkdir visits.part
+  s=0; "$out/bin-p18/p18" > "$out/p18.dir" 2>&1 || s=$?
+  if [[ $s == 1 && -d visits.part && $(wc -l < visits.csv) == 100001 ]]; then echo "program 18: no file, exit 1, and nothing is removed"; else echo "program 18: WRONG without a file: exit $s"; bad=1; fi
+  rmdir visits.part
+fi
+rm -rf visits.csv visits.part
 exit $bad

@@ -1,0 +1,174 @@
+package loopend
+
+// A loop `while (db.next(..))` that ended before the end of the data is never followed by ok() true (README "Rows", "Write a table or a query out with COPY"): for a COPY TO STDOUT and for a query, alone, in a
+// transaction and from the cache; for each way in which a result can end too early; behind 0, 1 and 700 rows. Then the loop is entered again, five times, with and without a look at err() in between.
+// The control reads everything, and there ok() must be true. Needs PGPORT.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+data Tally(val right: U64, val wrong: U64)
+
+const ROWS: U64 = 300000u64
+const KINDS: U64 = 5u64
+const WAYS: U64 = 17u64
+fun kindName(k: U64): String =
+  if (k == 0u64) { "copyTo()" } else if (k == 1u64) { "query()" } else if (k == 2u64) { "query() from the cache" } else if (k == 3u64) { "copyTo() in a transaction" } else { "query() in a transaction" }
+fun wayName(w: U64): String {
+  if (w == 0u64) { return "another copy reads on" }
+  if (w == 1u64) { return "another copy reads on and closes" }
+  if (w == 2u64) { return "close()" }
+  if (w == 3u64) { return "the server ends the session" }
+  if (w == 4u64) { return "the limit, with a cancel" }
+  if (w == 5u64) { return "the limit, without one" }
+  if (w == 6u64) { return "an error of the server" }
+  if (w == 7u64) { return "given back to a pool" }
+  if (w == 8u64) { return "a getter that does not fit" }
+  if (w == 9u64) { return "another call, which is Busy" }
+  if (w == 10u64) { return "another copy reads it to its end" }
+  if (w == 11u64) { return "another copy skips the rest" }
+  if (w == 12u64) { return "another copy leaves by rollback()" }
+  if (w == 13u64) { return "rollback()" }
+  if (w == 14u64) { return "a row over maxMessage" }
+  if (w == 16u64) { return "the connection ends without a word" }
+  "nothing"
+}
+
+partial fun one(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  ck: &mut Pg,
+  pool: &PgPool,
+  o: &PgOptions,
+  cut: U64,
+  kind: U64,
+  way: U64,
+  before: U64
+) {
+  val copy = kind == 0u64 || kind == 3u64
+  val block = kind == 3u64 || kind == 4u64
+  var po = o.share().timeout(60000u64)
+  if (way == 5u64) { po = po.cancelGrace(0u64) }
+  if (way == 14u64) { po = po.maxMessage(1000000u64) }
+  if (kind == 2u64) { po = po.statementCache(16u64) }
+  // a proxy cuts the connection behind a million bytes of the answer
+  if (way == 16u64) { po = po.port(cut).set(b"application_name", b"s1000000") }
+  var a: Pg = pool.take(net, clock)
+  if (way != 7u64) {
+    pool.give(net, clock, a.share())
+    a = pgConnect(net, rng, clock, po, b"")
+  }
+  val value =
+    if (way == 4u64 || way == 5u64) { "CASE WHEN g = 4000 THEN pg_sleep(30)::text ELSE repeat('x', 40) END" } else if (way == 6u64) { "1 / (200000 - g)" } else if (way == 14u64) { "repeat('x', CASE WHEN g = 4000 THEN 3000000 ELSE 40 END)" } else { "repeat('x', 40)" }
+  // (the number of rows is the parameter of the query, so that the cache can learn it on a short one)
+  if (kind == 2u64) {
+    val warm = "SELECT g, $value FROM generate_series(1, \$1::int8) g"
+    for (z in 0u64 until 3u64) {
+      a.query(net, clock, warm.utf8, params().int8(3i64))
+      while (a.next(net, clock)) { a.ok() }
+    }
+  }
+  if (block) { a.begin() }
+  val pid = if (way == 3u64 && a.one(
+    net,
+    clock,
+    b"SELECT pg_backend_pid()::int8",
+    params()
+  )) { a.int8(0u64) } else { 0i64 }
+  if (way == 4u64 || way == 5u64) { a.timeoutOnce(400u64) }
+  val began = if (copy) {
+    val sql = "COPY (SELECT g, $value FROM generate_series(1, $ROWS) g) TO STDOUT"
+    a.copyTo(net, clock, sql.utf8)
+  } else {
+    val sql = "SELECT g, $value FROM generate_series(1, \$1::int8) g"
+    a.query(net, clock, sql.utf8, params().int8(ROWS.truncI64()))
+  }
+  var n = 0u64
+  for (i in 0u64 until before) { if (a.next(net, clock)) { n = n + 1u64 } }
+  var b: Pg = a.share()
+  var fine = began && n == before
+  if (way <= 1u64) {
+    // more than both have parsed already: it must receive, and that is what takes over
+    for (i in 0u64 until 5000u64) { if (!b.next(net, clock)) { fine = false } }
+    if (way == 1u64) { b.close(net) }
+  }
+  if (way == 2u64) { a.close(net) }
+  if (way == 3u64) { ck.exec(
+    net,
+    clock,
+    b"SELECT pg_terminate_backend($1::int4, 5000)",
+    params().int8(pid)
+  ) }
+  if (way == 7u64) { pool.give(net, clock, a.share()) }
+  if (way == 8u64) { if (before == 0u64) { a.next(net, clock) } }
+  if (way == 8u64) { a.bool(0u64) }
+  if (way == 9u64) { a.exec(net, clock, b"SELECT 1", params()) }
+  if (way == 10u64) {
+    while (b.next(net, clock)) { b.ok() }
+    if (!b.ok()) { fine = false }
+  }
+  if (way == 11u64 && !b.skip(net, clock)) { fine = false }
+  if (way == 12u64) { b.rollback(net, clock) }
+  if (way == 13u64) { a.rollback(net, clock) }
+  // the loop of the program
+  while (a.next(net, clock)) { n = n + 1u64 }
+  var said = ""
+  if (way == 15u64) {
+    if (!a.ok() || n != ROWS) { said = "ok() is ${a.ok()} behind $n rows" }
+  } else {
+    if (n >= ROWS) { said = "it was read to its end" }
+    if (a.ok()) { said = "ok() is true behind $n rows" }
+    // and again: 0 to 2 with a look at the failure, 3 and 4 without, 5 with
+    for (r in 0u64 until 6u64) {
+      val e = if (r < 3u64 || r == 5u64) { a.err().describe() } else { "" }
+      while (a.next(net, clock)) { n = n + 1u64 }
+      if (a.ok() && said == "") { said = "ok() is true when the loop is entered again ($r), behind $n rows; the failure before: $e" }
+    }
+    if (n >= ROWS && said == "") { said = "$n rows were read" }
+  }
+  if (fine && said == "") { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    val k = kindName(kind)
+    val w = wayName(way)
+    if (t.wrong < 60u64) { out.println("WRONG $k, $w, behind $before rows: ready $fine, $said; ${a.err().describe()}") }
+  }
+  b.err()
+  b.close(net)
+  a.err()
+  a.close(net)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust()
+  val cut = num(args.env(b"CPG_CUTPORT") ?: b"6156")
+  var ck: Pg = pgConnect(net, rng, clock, o, b"")
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"")
+  var t = Tally(0u64, 0u64)
+  for (kind in 0u64 until KINDS) {
+    for (way in 0u64 until WAYS) {
+      // rollback() needs a transaction
+      if (way != 12u64 && way != 13u64 || kind >= 3u64) {
+        one(out, net, rng, clock, t, ck, pool, o, cut, kind, way, 0u64)
+        one(out, net, rng, clock, t, ck, pool, o, cut, kind, way, 1u64)
+        one(out, net, rng, clock, t, ck, pool, o, cut, kind, way, 700u64)
+      }
+    }
+  }
+  if (!ck.ok()) {
+    out.println("WRONG the checking connection: ${ck.err().describe()}")
+    return 1u8
+  }
+  out.println("loopend: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

@@ -49,7 +49,7 @@ fun Lot.roll(&mut this, n: U64): U64 {
   (this.x >> 8u32) % n
 }
 
-const OPS: U64 = 47u64
+const OPS: U64 = 50u64
 fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare: &Pg, k: U64) {
   // half of the blocks break no rule: no copy, no close, no give, and nothing else in the place of db
   if (l.polite && ((k >= 12u64 && k <= 18u64) || k == 25u64 || (k >= 28u64 && k <= 34u64))) { return }
@@ -182,6 +182,14 @@ fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare
     db.putRow(n, c, r)
   }
   if (k == 46u64) { db.copyEnd(n, c) }
+  // copyTo() of an INSERT, whole or in parts; 41 leaves it
+  if (k == 47u64 || k == 48u64) { db.copyTo(
+    n,
+    c,
+    "COPY (WITH i AS (INSERT INTO marks VALUES (${l.id}) RETURNING id) SELECT id, g FROM i, generate_series(1, 5000) g) TO STDOUT".utf8
+  ) }
+  if (k == 48u64 || k == 49u64) { db.next(n, c) }
+  if (k == 48u64) { db.skip(n, c) }
   if (k == 29u64) {
     // given back, and the next user has it already
     p.give(n, c, db.share())

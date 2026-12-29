@@ -193,6 +193,65 @@ partial fun typed(
   check(out, t, "$what: the server", has(said, b"copies 2 syncs 2 end") && endsClean(said), said)
 }
 
+// copyTo() against script U:n, twice on one connection when it stays: the bytes that were given out, how it ended, and what the server says of the client
+const TO: Bytes = b"COPY t TO STDOUT"
+partial fun read(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  n: U64,
+  want: &Bytes,
+  pieces: U64,
+  kind: Fail,
+  state: &String,
+  ran: Bool,
+  alive: Bool
+) {
+  if (t.wrong >= 10u64) { return }
+  val t0 = clock.now()
+  var db = dial(net, rng, clock, t, "U:$n", 20000u64)
+  for (round in 0u64 until 2u64) {
+    val began = db.copyTo(net, clock, TO)
+    var b = Buf<U8>()
+    var k = 0u64
+    while (db.next(net, clock)) {
+      k = k + 1u64
+      db.lend(0u64) { p -> b.append(p) }
+    }
+    val good = db.ok()
+    val rows = db.affected()
+    // a failure stays the end; behind a good one there is no result, as with query()
+    val again = !good && db.next(net, clock)
+    val e = db.err()
+    val lives = db.alive()
+    check(
+      out,
+      t,
+      "copyTo $n, round $round",
+      began &&
+        b == want && k == pieces && good == (kind == Fail.None) && !again && e.kind == kind &&
+        e.sqlstate == state && e.mayHaveRun == ran && lives == alive && (!good || rows == 3u64),
+      "began $began, $k pieces, ${b.len} bytes, ok $good, $rows rows, alive=$lives mayHaveRun=${e.mayHaveRun} ${e.describe()}"
+    )
+    if (!lives) { break }
+    check(
+      out,
+      t,
+      "copyTo $n: usable",
+      db.exec(net, clock, b"SELECT 1", params()),
+      db.err().describe()
+    )
+  }
+  db.close(net)
+  val took = (clock.now() - t0) / 1000000u64
+  check(out, t, "copyTo $n: no wait for the limit", took < 10000u64, "$took ms")
+  val said = ask(net, rng, clock, t, "last")
+  val line = if (alive) { "copies 2 syncs 2 end 0" } else { "copies 1 syncs 1 end 0" }
+  check(out, t, "copyTo $n: the server", has(said, line.utf8) && endsClean(said), said)
+}
+
 partial fun main(io: Io): U8 {
   val (out, _, _, _, clock, rng, net, args) = io
   var t = Tally(0u64, 0u64, 0u64, num(args.env(b"CPG_FAKE") ?: b"6133"))
@@ -232,6 +291,49 @@ partial fun main(io: Io): U8 {
     true
   ) }
   one(out, net, rng, clock, t, "S:0", 200000u64, 3000u64, Fail.None, "", false, true)
+  // ---- COPY TO: what is given out is what was sent, whatever the pieces are; and no end that is not one is taken for the end
+  val all = b"1\t2\n3\t4\n5\t6\n"
+  val two = b"1\t2\n3\t4\n"
+  read(out, net, rng, clock, t, 0u64, all, 3u64, Fail.None, "", false, true)
+  read(out, net, rng, clock, t, 1u64, all, 7u64, Fail.None, "", false, true)
+  read(out, net, rng, clock, t, 2u64, all, 3u64, Fail.None, "", false, true)
+  read(out, net, rng, clock, t, 3u64, all, 3u64, Fail.Protocol, "", true, false)
+  read(out, net, rng, clock, t, 4u64, two, 2u64, Fail.Protocol, "", true, false)
+  read(out, net, rng, clock, t, 5u64, two, 2u64, Fail.Server, "22012", false, true)
+  read(out, net, rng, clock, t, 6u64, two, 2u64, Fail.Closed, "57P01", true, false)
+  read(out, net, rng, clock, t, 7u64, all, 3u64, Fail.Server, "23505", true, true)
+  read(out, net, rng, clock, t, 8u64, all, 3u64, Fail.None, "", false, true)
+  read(out, net, rng, clock, t, 9u64, two, 2u64, Fail.Protocol, "", true, false)
+  read(out, net, rng, clock, t, 10u64, two, 2u64, Fail.Protocol, "", true, false)
+  read(out, net, rng, clock, t, 11u64, two, 2u64, Fail.Closed, "", true, false)
+  // a server that sends without end and takes no notice of the cancel: copyStop() ends with cancelGrace (0.2 s here), by closing
+  var u = dial(net, rng, clock, t, "U:12", 60000u64)
+  val u0 = clock.now()
+  val ub = u.copyTo(net, clock, TO) && u.next(net, clock)
+  val us = u.copyStop(net, clock)
+  val ue = u.err()
+  val um = (clock.now() - u0) / 1000000u64
+  check(
+    out,
+    t,
+    "copyStop() and a server without end",
+    ub && !us && !u.alive() && ue.kind == Fail.Closed && ue.mayHaveRun && um < 10000u64,
+    "$ub $us $um ms mayHaveRun=${ue.mayHaveRun} ${ue.describe()}"
+  )
+  // silence among the pieces: the limit, and the server takes no notice of the cancel
+  var v = dial(net, rng, clock, t, "U:13", 500u64)
+  var vn = 0u64
+  if (v.copyTo(net, clock, TO)) { while (v.next(net, clock)) { vn = vn + 1u64 } }
+  val vo = v.ok()
+  val ve = v.err()
+  check(
+    out,
+    t,
+    "silence among the pieces",
+    vn == 2u64 && !vo && ve.kind == Fail.Timeout && ve.mayHaveRun && !v.alive() &&
+      has(ve.message, b"timeoutOnce()"),
+    "$vn $vo mayHaveRun=${ve.mayHaveRun} ${ve.describe()}"
+  )
   // ---- an error at every place
   one(out, net, rng, clock, t, "A:0", 1000u64, 100u64, Fail.Server, "42P01", false, true)
   one(out, net, rng, clock, t, "A:120", 1000u64, 100u64, Fail.Server, "42P01", false, true)
@@ -414,6 +516,35 @@ partial fun main(io: Io): U8 {
   ) }
   typed(out, net, rng, clock, t, 4u64, 20u64, 60000u64, 60000u64, Fail.Server)
   typed(out, net, rng, clock, t, 4u64, 1u64, 0u64, 3000000u64, Fail.Server)
+  // ---- the BEGIN in front of a COPY to a program is refused: the server passes the COPY by, and nothing ran
+  for (way in 0u64 until 4u64) {
+    val text = b"COPY t TO PROGRAM 'x'"
+    var b = dial(net, rng, clock, t, "V:0", 20000u64)
+    b.begin()
+    if (way == 0u64) { b.copyFrom(
+      net,
+      clock,
+      text
+    ) } else if (way == 1u64) { b.copyTo(net, clock, text) } else if (way == 2u64) { b.exec(
+      net,
+      clock,
+      text,
+      params()
+    ) } else {
+      b.query(net, clock, text, params())
+      b.skip(net, clock)
+    }
+    val e = b.err()
+    check(
+      out,
+      t,
+      "the BEGIN is refused, way $way",
+      e.sqlstate == "53200" && !e.mayHaveRun,
+      "${e.mayHaveRun} ${e.describe()}"
+    )
+    b.rollback(net, clock)
+    b.close(net)
+  }
   // ---- a server that reads no more: the limit strikes wherever the client is, and mayHaveRun is true exactly when a byte of the end has left (the server reads on afterwards and says so)
   var inPut = 0u64
   var before = 0u64

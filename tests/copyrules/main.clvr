@@ -378,8 +378,11 @@ partial fun stale(
     val first = (z / 2u64) % 4u64
     val typed = z % 2u64 == 0u64
     clean(net, clock, ck)
-    var a: Pg =
-      if (way == 4u64) { pool.take(net, clock) } else { pgConnect(net, rng, clock, o, b"") }
+    var a: Pg = pool.take(net, clock)
+    if (way != 4u64) {
+      pool.give(net, clock, a.share())
+      a = pgConnect(net, rng, clock, o, b"")
+    }
     val open = startPairs(net, clock, a, typed)
     var r = a.newRow()
     val g1 = give(net, clock, a, r, typed, 1u64)

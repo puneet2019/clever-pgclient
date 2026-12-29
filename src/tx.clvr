@@ -96,6 +96,10 @@ fun Core.txRollback1(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.begin(clock)
     this.cpStop(net, clock)
   }
+  if (this.cpReading()) {
+    this.begin(clock)
+    this.cpCut(net, clock)
+  }
   this.cp.phase = CP_NONE
   this.beginFailed = false
   if (!this.aliveNow()) {
@@ -279,7 +283,7 @@ fun Core.txFinish0(
     ok = false
   }
   if (ok && this.inside) {
-    this.drain(net, clock)
+    this.leaveResult(net, clock)
     this.fail(failed(
       Fail.State,
       "the block returned with a result open: its outcome was not read",
@@ -385,6 +389,10 @@ suspend fun Core.txRollback1Async(&mut this, net: &mut Net, clock: &mut Clock): 
   if (this.cpOpen()) {
     this.begin(clock)
     this.cpStopAsync(net, clock)
+  }
+  if (this.cpReading()) {
+    this.begin(clock)
+    this.cpCutAsync(net, clock)
   }
   this.cp.phase = CP_NONE
   this.beginFailed = false

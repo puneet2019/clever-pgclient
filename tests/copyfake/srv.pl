@@ -14,9 +14,13 @@
 #   G:0   good
 #   T:N   typed rows (the question INSERT .. RETURNING "id", "x" is described as int8 and text): 0 good, the binary format is read and judged here; 1 a CopyInResponse of three columns; 2 one of the text format; 3 no
 #         description of the columns; 4 an error 22P02 after 100,000 bytes
+#   U:N   COPY TO: the client must wait for the CopyOutResponse with its Sync. The data are three rows of four bytes: 0 one piece for each; 1 pieces that are no rows, empty ones among them;
+#         2 the whole stream byte by byte; 3 CommandComplete without CopyDone; 4 ReadyForQuery without the end; 5 an error 22012 behind two rows; 6 a FATAL 57P01 there; 7 an error 23505 behind the end;
+#         8 a notice, a setting and a notification among the rows; 9 CopyInResponse among them; 10 a DataRow among them; 11 the stream ends inside a piece; 12 rows without end, whatever comes; 13 silence behind two rows
+#   V:0   the BEGIN is refused
 # Every connection leaves one line in DIR/KEY: `copies N syncs N end 0|1 wrong TEXT`. end: did a byte of the end (CopyDone) arrive? wrong: a Sync or a foreign message while the server
 # reads data, a letter that is none (a message was cut), COPY data to a server at rest. SELECT 'last KEY' answers with that line (it waits for it).
-use strict; use warnings; use IO::Socket::INET; use Socket; use Time::HiRes qw(sleep time);
+use strict; use warnings; use IO::Socket::INET; use IO::Select; use Socket; use Time::HiRes qw(sleep time);
 $SIG{CHLD} = 'IGNORE'; $SIG{PIPE} = 'IGNORE'; my ($port, $dir) = @ARGV;
 # small buffers, as a real network has them: the client's sends block (tests/kill/cut.pl, CUT_SMALL)
 my $L = IO::Socket::INET->new(Proto => 'tcp', ReuseAddr => 1) or die $!;
@@ -48,7 +52,25 @@ sub rows { my $h = "PGCOPY\n\xFF\r\n\0" . "\0" x 8; if (substr($body, 0, 19) ne 
 sub typed { my ($n) = @_; my $c = $n == 1 ? 3 : 2; my $f = $n == 2 ? 0 : 1; wr(m1('G', pack('C', $f) . pack('n*', $c, ($f) x $c)));
   if ($n == 4) { return if take(100000); wr(err('ERROR', '22P02', 'bad value')); return drop() }
   $body = ''; my $r = take(undef); if ($r != 2) { finish(); wr(m1('C', 'COPY ' . rows() . "\0"), $Z) } $body = undef }
+sub sends { my ($n) = @_; my ($R1, $R2, $R3) = map { m1('d', $_) } "1\t2\n", "3\t4\n", "5\t6\n"; my $H = m1('H', "\0" . pack('nnn', 2, 0, 0)); my $E = m1('c', '') . m1('C', "COPY 3\0");
+  # nothing may have come yet: no Sync before it is known which way the COPY goes
+  if (length $buf || IO::Select->new($s)->can_read(0.03)) { my ($t) = msg(); $wrong .= " $t before the CopyOutResponse"; done() }
+  my $good = sub { wr(@_); finish(); wr($Z) };
+  return $good->($H, $R1, $R2, $R3, $E) if $n == 0;
+  return $good->($H, m1('d', ''), m1('d', "1"), m1('d', "\t2\n3\t"), m1('d', ''), m1('d', "4\n5\t6"), m1('d', "\n"), m1('d', ''), $E) if $n == 1;
+  if ($n == 2) { my $k = 0; for (split //, $H . $R1 . $R2 . $R3 . $E) { wr($_); sleep 0.002 } finish(); for (split //, $Z) { wr($_); sleep 0.002 } return }
+  return $good->($H, $R1, $R2, $R3, m1('C', "COPY 3\0")) if $n == 3;
+  return $good->($H, $R1, $R2) if $n == 4;
+  return $good->($H, $R1, $R2, err('ERROR', '22012', 'division by zero')) if $n == 5;
+  if ($n == 6) { wr($H, $R1, $R2, err('FATAL', '57P01', 'terminating connection')); finish(); done() }
+  if ($n == 7) { wr($H, $R1, $R2, $R3, $E); finish(); wr(err('ERROR', '23505', 'duplicate key'), $Z); return }
+  return $good->($H, $R1, m1('N', "SNOTICE\0VNOTICE\0C00000\0Mhello\0\0"), $R2, m1('S', "application_name\0x\0"), m1('A', pack('N', 7) . "ch\0pay\0"), $R3, $E) if $n == 8;
+  if ($n == 9 || $n == 10) { wr($H, $R1, $R2, $n == 9 ? m1('G', "\0" . pack('nnn', 2, 0, 0)) : m1('D', pack('nNa', 1, 1, 'x')), $R3, $E); finish(); wr($Z); return }
+  if ($n == 11) { wr($H, $R1, $R2, substr($R3, 0, 7)); finish(); done() }
+  if ($n == 12) { wr($H); finish(); my $x = $R1 x 1000; wr($x) while 1 }
+  wr($H, $R1, $R2); finish(); while (1) { my $r = sysread($s, $buf, 65536); done() unless $r } }
 sub copy { my ($k, $n) = @_; $copies++; $end = 0; my $G = m1('G', "\0" . pack('nnn', 2, 0, 0));
+  return sends($n) if $k eq 'U';
   if ($k eq 'A') { sleep $n / 1000; wr(err('ERROR', '42P01', 'no such table')); return drop() }
   if ($k eq 'O') { wr(m1('H', "\0" . pack('nnn', 2, 0, 0)), m1('d', "1\t2\n") x 3); while (1) { my ($t) = msg(); $wrong .= " $t behind a COPY TO" if $t ne 'X' } }
   $slow = $k eq 'W' ? $n : 0; return typed($n) if $k eq 'T';
@@ -81,7 +103,8 @@ while (1) { $s = $L->accept or next; if (fork) { close $s; next } close $L; sets
     if ($t eq 'P') { my ($name, $q) = split /\0/, $b; $names{$name} = $sql = $q; wr(m1('1', '')) }
     elsif ($t eq 'B') { my (undef, $name) = split /\0/, $b, 3; $sql = $names{$name} if exists $names{$name}; wr(m1('2', '')) }
     elsif ($t eq 'D') { wr(m1('t', pack('n', 0)), $sql =~ /^SELECT '/ ? m1('T', pack('n', 1) . "c\0" . pack('NnNnNn', 0, 0, 25, 0xffff, 0xffffffff, 1)) : $sql =~ /^INSERT INTO \S+ DEFAULT VALUES RETURNING "/ && $n != 3 ? m1('T', pack('n', 2) . "id\0" . pack('NnNnNn', 0, 0, 20, 8, 0xffffffff, 0) . "x\0" . pack('NnNnNn', 0, 0, 25, 0xffff, 0xffffffff, 0)) : m1('n', '')) }
-    elsif ($t eq 'E') { if ($sql =~ /^COPY/) { my ($h) = msg(); if ($h ne 'H') { $wrong .= " $h behind the Execute of a COPY"; done() } copy($k, $n) }
+    elsif ($t eq 'E') { if ($k eq 'V' && $sql eq 'BEGIN') { wr(err('ERROR', '53200', 'out of memory')); drop() }
+      elsif ($sql =~ /^COPY/) { my ($h) = msg(); if ($h ne 'H') { $wrong .= " $h behind the Execute of a COPY"; done() } copy($k, $n) }
       elsif ($sql =~ /^SELECT '(go|last) (\S+)'/) { my ($w, $of) = ($1, $2); my $a = 'nothing'; if ($w eq 'go') { open my $h, '>', "$dir/go.$of"; close $h; $a = 'gone' }
         else { for (1 .. 1500) { if (open my $h, '<', "$dir/$of") { $a = <$h>; chomp $a; last } sleep 0.01 } } wr(m1('D', pack('nN', 1, length $a) . $a), m1('C', "SELECT 1\0")) }
       else { wr(m1('C', "SELECT 0\0")) } }

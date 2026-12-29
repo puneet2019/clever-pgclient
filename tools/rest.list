@@ -43,6 +43,7 @@ Core.watching rests the socket and its poller, and the interest it has
 Core.short new the flight of one statement
 Core.seenMisses new the rows and values of the last result
 Core.keeps new the flight of one statement
+Core.outside new the flight of one statement
 Core.cp new a COPY that is open forbids resting (open)
 Core.seenTotal new the rows and values of the last result
 Core.begun forbids a transaction is about to begin or its BEGIN failed (begin() alone, with nothing sent, is taken back by give)

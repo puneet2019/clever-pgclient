@@ -307,6 +307,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
   this.block = block
   this.endsText = false
   this.plain = false
+  this.outside = false
   this.keeps = true
   this.isCommit = false
   this.committed = false
@@ -841,6 +842,8 @@ fun Core.serDropRows(&mut this, net: &mut Net, clock: &mut Clock) {
       clock
     ) && this.ser.phase != PH_LOSS) { break }
   }
+  // the statement of this result has worked: an unseen failure must not deny it
+  if (this.ser.rend && this.pend.kind == Fail.None && this.blocked()) { this.alsoRan(true) }
   this.serEndOfResult(net, clock)
 }
 
@@ -854,7 +857,6 @@ fun Core.serNext(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.failure = noError()
   rowForget(this.row)
   this.seen = false
-  this.affected = 0u64
   if (this.serGone()) { return false }
   if (this.ser.kind == 0u64) {
     this.fail(failed(Fail.State, "no batch, pipeline or script was started", false))
@@ -864,6 +866,7 @@ fun Core.serNext(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.fail(failed(Fail.Busy, "a result is open: read it to its end, or call endResult()", false))
     return false
   }
+  this.affected = 0u64
   this.begin(clock)
   if (!this.serOpen() || (this.h == 0u64 && !this.open)) {
     this.serSetOver()
@@ -1224,6 +1227,8 @@ suspend fun Core.serDropRowsAsync(&mut this, net: &mut Net, clock: &mut Clock) {
       clock
     ) && this.ser.phase != PH_LOSS) { break }
   }
+  // the statement of this result has worked: an unseen failure must not deny it
+  if (this.ser.rend && this.pend.kind == Fail.None && this.blocked()) { this.alsoRan(true) }
   this.serEndOfResultAsync(net, clock)
 }
 

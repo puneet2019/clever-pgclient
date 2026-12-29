@@ -208,6 +208,7 @@ fun Core.lose(&mut this, net: &mut Net, kind: Fail, why: &String) {
       // said only when it is what the call gets: an unseen failure keeps the place and the loss stays owed
       if (!this.blocked()) { this.ser.said = true }
     }
+    if (this.blocked()) { this.alsoRan(ran) }
     this.fail(fe)
   }
   this.settle(net)
@@ -661,6 +662,8 @@ fun Core.drain(&mut this, net: &mut Net, clock: &mut Clock) {
     this.i = 0u64
     if (!this.tryRepeat(net, clock)) { break }
   }
+  // the statement of an open result has worked: an unseen failure must not deny it
+  if (this.inside && this.pend.kind == Fail.None && !this.srvErr && this.aliveNow()) { this.alsoRan(true) }
   this.land()
   this.inside = false
   rowNone(this.row)
@@ -826,6 +829,7 @@ fun Core.shut(&mut this, net: &mut Net): Bool {
       this.kept != this.ser.kept0 || this.ghost != 0u64
     ))
   } else if (this.inside) {
+    if (this.blocked()) { this.alsoRan(true) }
     this.fail(failed(Fail.State, "closed with a result open: its outcome was not read", true))
   } else if (wasCopy) {
     this.fail(failed(Fail.State, "closed with a COPY open: nothing of it was stored", false))
@@ -1126,6 +1130,8 @@ suspend fun Core.drainAsync(&mut this, net: &mut Net, clock: &mut Clock) {
     this.i = 0u64
     if (!this.tryRepeatAsync(net, clock)) { break }
   }
+  // the statement of an open result has worked: an unseen failure must not deny it
+  if (this.inside && this.pend.kind == Fail.None && !this.srvErr && this.aliveNow()) { this.alsoRan(true) }
   this.land()
   this.inside = false
   rowNone(this.row)

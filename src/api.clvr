@@ -326,8 +326,13 @@ fun Pg.putRow(&mut this, net: &mut Net, clock: &mut Clock, row: &mut PgCopyRow):
 // The end of the data: true when the server has taken it all without an error, outside a transaction also stored. affected() is the number of rows that the server stored (a trigger, WHERE and
 // ON_ERROR can leave some out without an error). After a COPY that failed, or never started, false with its failure.
 fun Pg.copyEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpEnd(net, clock)
-// Gives the COPY up: nothing of it is stored. True when the connection can go on (inside a transaction the block has failed, as after every error: rollback(), or back to a savepoint).
+// Gives the COPY up: nothing of it is stored; one of copyTo() is cancelled, and what its query did is undone unless the server had finished. True when the connection can go on (inside a transaction the block has failed, as after every error: rollback(), or back to a savepoint).
 fun Pg.copyStop(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpLeave(net, clock)
+// Starts a COPY .. TO STDOUT: true when the server sends. It is a result like that of query(), with one column of bytea: next() for each piece, then lend(0) or bytes(0), until next() is false; then ok(), which
+// alone says that this was all: a piece that was given out says nothing of the rest. The server sends a row as a piece, but the protocol does not promise it: put the pieces together as they come. The time limit
+// is one for the whole COPY. To leave early: copyStop() has the server stop; skip() reads the rest.
+fun Pg.copyTo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
+  this.core.cpTo(net, clock, sql)
 // how much was taken for the last COPY: the bytes of put(), or the rows of putRow()
 fun Pg.copySent(&this): U64 = this.core.cp.sent
 
@@ -653,6 +658,9 @@ suspend fun Pg.copyEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
 
 suspend fun Pg.copyStopAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
   this.core.cpLeaveAsync(net, clock)
+
+suspend fun Pg.copyToAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
+  this.core.cpToAsync(net, clock, sql)
 
 suspend fun Pg.commitAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val r = this.core.txCommitAsync(net, clock)

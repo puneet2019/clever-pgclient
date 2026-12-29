@@ -51,6 +51,11 @@ rules, in the order in which a call that starts something asks them (`Core.guard
 4. An open result: `Busy`, nothing sent.
 5. Then the call begins, and a failure that was seen is forgotten.
 
+A refused call changes nothing of an open result: `affected` is set back behind the refusals (`guard`, `serNext`). When its failure is not looked at, the rest of the result is dropped for it, and then it is all that the program learns of the statement: so it takes over whether that one may have taken effect (`alsoRan`: where the
+rest was read and no error came, where a loss or a FATAL lands behind it, and at `close()` with the result open). Inside a transaction a statement that worked counts, as for a getter that does not fit: its rows are there until a rollback.
+
+No row is current from the description of the columns to the first `next()` (`NO_ROW` in row.clvr, for `query()`, `copyTo()` and the results of a series), behind the last one, and in a copy that was refused: the spans still hold the rows of an earlier statement, and no getter may find them.
+
 `next()` asks the same in `Core.step`: a failure that is unseen keeps itself and drops the rest of the
 result (reads it to ReadyForQuery); no open result is `State` (`Closed` when the socket is gone).
 `skip()` reads and drops the rest of a result and acts in every state; `close()` says goodbye and
@@ -68,7 +73,7 @@ connection with no rows waiting fails at once. `pgwire` errors are `TooLarge` (a
 `mayHaveRun` is one function (`mayRun`, laws in laws.clvr): false only when the Execute never left,
 or the server reported the error inside a transaction block (or for a plain statement), or the
 server reported it, no other statement of the flight had completed, and the failed step was Parse,
-Bind or Describe or the first word is SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES or TABLE. A
+Bind or Describe or the first word is SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES or TABLE (a COPY to a file or a program has a rule of its own, see "COPY TO STDOUT"). A
 `Decode` failure of a getter has `mayHaveRun` true: the statement had finished. Error text of ours
 never has a parameter value or the password; the server's message may quote a value (class 22), and
 `describe()` leaves it out.
@@ -231,7 +236,7 @@ src/tx.clvr has the work on `Core`; src/api.clvr has `begin`, `commit`, `rollbac
   the one place that decides it, for `transaction`, `pool.use`, `pool.transaction` and `pgWith`. Proven is: the block's own connection stands there, the copy
   there was the last one used and was not given back, `kept` has not moved, and no transaction is open. So a 40001 in the block or at the COMMIT, also with the
   block's own `rollback()` behind it, stays retryable. The rule only raises the flag: a failure that says it by itself keeps it.
-  `use` and `pgWith` note `kept` before the block and compare it before the connection is given back or closed, for the reset is a statement too. A flight, result or series left unread (`unread`) may have stored something and counts: `close()` says so itself, but not when another failure is unseen already, such as the `Busy` of a call made while the result was open; a transaction left open does not: no COMMIT
+  `use` and `pgWith` note `kept` before the block and compare it before the connection is given back or closed, for the reset is a statement too. A flight, result or series left unread (`unread`) may have stored something and counts: `close()` says so itself, since 8d also when another failure is unseen already, such as the `Busy` of a call made while the result was open, so `unread` is a second net there; a transaction left open does not: no COMMIT
   was sent, the socket is closed without a ROLLBACK, and the server undoes it. So nothing hangs on an answer there.
   One block can lie in another: what the inner one found stays on the connection for the outer one, though the failure was looked at in between. `stale` says for good that this copy is not the last one used (the
   ghost is cleared where it is closed), and `txFinish` counts in `kept` when it raises the flag.
@@ -444,7 +449,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 
 ## What the library does not have
 
-No TLS or channel binding, no `COPY .. TO STDOUT`. `Row.text` refuses a type made in the database and proposes `::text`.
+No TLS or channel binding, no typed rows out of a COPY. `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
 (Net has none): the default time limit of 30 s is what notices a peer that vanished.
 
@@ -459,7 +464,7 @@ assumed while the evidence is missing, and to which side that errs. There is one
 | **inside a block** (`inTx`, `block`, `txLive`) | the status byte T or E of a ReadyForQuery; the tag BEGIN / START TRANSACTION of a statement that was answered | the status byte I; the tag COMMIT / ROLLBACK (ABORT, END, PREPARE TRANSACTION) answered. **An ErrorResponse of a COMMIT-like statement says nothing**: a deferred constraint at the COMMIT ends the block, but `COMMIT foo`, `ROLLBACK foo`, `COMMIT PREPARED` in a block and a name too long for PREPARE TRANSACTION fail and leave the block OPEN (status E); only the status of the ReadyForQuery that follows says which (`ser.unsure`: inside is unknown until then, and what is assumed meanwhile is outside: kept) | **outside**. A BEGIN that was not answered does not open a block (a pipeline that carries it as a statement is not protected by it). The BEGIN of begin() is sent alone in front of a pipeline and a script, and its answer is waited for; in front of a batch and a single flight it goes under the same Sync, so a failed BEGIN skips all of it | true (kept is counted for what ran outside) | `Core.txLive`, `serTxStep`, the READY branches of `parse` and `serParse`, `serFinal` |
 | **block ended** (`ended`, for transaction()) | the tag of an ending statement (COMMIT, ROLLBACK, ABORT, END, PREPARE TRANSACTION; with AND CHAIN too), or a ReadyForQuery that says I while a block was open: either, counted once (an ErrorResponse is no evidence) | a new transaction() | not ended | the block is committed only when nothing is wrong, so the error is "false with a failure" | `blockEnded(was, now, tagEnds)` (rules.clvr), used by the single flight and by the series |
 | **the tag ROLLBACK for a COMMIT-like word** | evidence of a rollback only when a block was open (`inTx`): a COMMIT of a failed block is answered ROLLBACK. Outside a block a batch answers PREPARE TRANSACTION with ROLLBACK and a warning and **commits the statements before it** (tests/tagtable: the table) | - | for a script, which sees only tags: ROLLBACK and ABORT outside a block undo the implicit transaction (17.x: yes); PREPARE TRANSACTION is its own tag | kept | `serTxStep` |
-| **kept** (`kept`, `ser.keptNow`) | what may have taken effect: a statement outside a block that worked or left (pipeline, CALL, DO ..), any COMMIT that worked or left, the end of an implicit transaction that did work | nothing clears it | a statement that left without an answer may have kept; only positive evidence says false (an answer of the server that is an error of a plain statement; a statement that never left whole; inside a block that is undone) | true | `keptAfter`, `keptEnd`, `serKeep`, `serLossKept` |
+| **kept** (`kept`, `ser.keptNow`) | what may have taken effect: a statement outside a block that worked or left (pipeline, CALL, DO ..), any COMMIT that worked or left, the end of an implicit transaction that did work | nothing clears it | a statement that left without an answer may have kept; only positive evidence says false (an answer of the server that is an error of a plain statement; a statement that never left whole; inside a block that is undone, but not a COPY to a file or a program) | true | `keptAfter`, `keptEnd`, `serKeep`, `serLossKept` |
 | **work not committed** (`ser.work`) | a statement that did something in the implicit transaction of a batch or script | a COMMIT, ROLLBACK, an error (the server undid it) | none done | kept | `workAfter` |
 | **BEGIN owed** (`begun`) | begin() | the BEGIN flight (alone, or under the Sync of a batch or single flight); commit()/rollback() before it | not owed | - | `txBegin` |
 | **BEGIN answered / failed** (`beginFailed`) | an ErrorResponse for the BEGIN: the BEGIN alone in front of a pipeline or script, or a flight that carried it and ends with the status I and a server error | rollback() (true, nothing to send), commit() (false) | the block is open | **the block stays failed on our side**: status() is Failed, every call that starts something is State with mayHaveRun false and sends nothing | `guard`, `txRollback`, `txCommit` |
@@ -545,7 +550,7 @@ other call that starts something runs: it is `Busy`; `close()` before that says 
   a batch or script that ended idle having done anything in its implicit transaction; any COMMIT, END or PREPARE TRANSACTION that worked or left; a statement that is not plain (CALL, DO ..) outside a
   transaction, also when it failed; a script that failed, or was lost after a byte of it had left. **Once the series is over (read to its end, finish(), rollback(), the end of transaction(), close(), a loss) the failure speaks for the whole series**: `mayHaveRun` is true when anything of it was kept,
   so `isRetryable()` is false and nobody runs a half-done pipeline again; per result (`nextResult`, `endResult`) a pipeline's statement speaks for itself, a batch's or script's for the whole.
-  What a function does outside the transaction (dblink, a sequence) the library cannot know.
+  What a function does outside the transaction (dblink, a sequence) the library cannot know. A COPY to a file or a program is kept, inside a transaction too (see "COPY TO STDOUT").
 - **Transactions**: a batch, pipeline or script inside `transaction()` or after `begin()` follows the state statement by statement (BEGIN, COMMIT, ROLLBACK, AND CHAIN, SAVEPOINT in
   its SQL); a COMMIT or ROLLBACK in it ends the block's transaction, so `transaction()` does not commit and says `mayHaveRun` true when something was kept. `rollback()` and
   `transaction()` first lead an open series out: nothing more is sent, a batch gets its Sync only when every statement has left or the state says "inside a transaction"; else the
@@ -744,7 +749,7 @@ wants to be rid of its notices first does not stand still with us. After an erro
 |---|---|---|---|
 | `copyFrom` with another first word | `Config`, nothing sent | false | stays |
 | the statement is refused (no table, no right, row security) | `copyFrom` false: `Server` | false (*) | stays |
-| `COPY .. TO STDOUT` | `Config` | false | closed: it cannot be stopped otherwise |
+| `COPY .. TO STDOUT` | `Config`, names `copyTo()` | false | closed: it cannot be stopped otherwise |
 | a COPY of a file or a program on the server | `Config` | true when the text has the word TO or PROGRAM | closed without a Sync, so nothing commits |
 | another call while the COPY is open | `Busy`, nothing sent | false | COPY open; unseen, the next `put` or `copyEnd` gives it up |
 | the server refuses a row | a later `put`, or `copyEnd`: `Server`, the row in `context` | false | stays |
@@ -760,7 +765,7 @@ wants to be rid of its notices first does not stand still with us. After an erro
 | the same behind the end | the same | **true** outside a block | closed |
 | a session ended while its commit waits for a standby | `Closed`: PostgreSQL 17 sends no reason; PgBouncer says 08P01 | true, and it is stored | closed |
 
-(*) With the word TO or PROGRAM in the text, also as a name, the rule of `exec()` holds until the CopyInResponse comes (`Cp.outside`): alone it says true, for a program may have run or a file may have been written, and no loss undoes that. The words are looked for, the statement is not parsed: a
+(*) With the word TO or PROGRAM in the text, also as a name, the rule of `exec()` holds until the CopyInResponse comes (`Cp.outside`): it says true, in a block too when the text can write a file or run a program, for a program may have run or a file may have been written, and no loss undoes that. The words are looked for, the statement is not parsed: a
 `COPY .. FROM STDIN` with a column `to` says true there as well. From the CopyInResponse on it is a COPY like every other. A FATAL behind an error that has undone the COPY adds nothing, also in what `pgWith` and a pool add up.
 
 `copyStop()` drops the 57014 that answers CopyFail. A failure of `put` stays until `err()`; `put` and `copyEnd` are false until the COPY is ended (FAILED), also when `err()` was called in between: a loop that looks at the failure and goes on must not end with true.
@@ -769,6 +774,62 @@ wants to be rid of its notices first does not stand still with us. After an erro
 that must be read first); `copymem` sends 400 MB on a heap of 4 MiB, half of it in typed rows, and one typed row of 200 MB on 500 MiB; `poolcopy` works with a pool, directly and behind PgBouncer, each COPY compared with the rows; `copytx` has twelve clients behind PgBouncer in transaction mode outside a transaction, on three
 connections to the server: every value says whose it is, of which COPY and which row, along its whole length; `copyout` compares what is said of a file or a program with `exec()` and with the file; the random suites of the pool have COPY among their calls. `copyplants1` to `3` break each rule once (`tests/copyplants.txt`).
 **Not tested:** that `copyEnd` gets a last look at the limit of its own (`cancel.looked`).
+
+## COPY TO STDOUT
+
+`copyTo` is a result of `query()` with one column of bytea (`cpTo` in copy.clvr, two branches in `parse`). A CopyData is a row for `next()`; from the CopyOutResponse on `inside` is set, and everything that a result has holds: Busy, an unseen failure, `skip()`, the end of a block,
+the time limit with its cancel, a message that is too long, the suspended form. So there is little of its own, and this is all of it:
+
+**The flight** is that of `copyFrom`: Flush, no Sync. The first word does not tell the direction, and with a Sync behind it a `COPY .. FROM STDIN` would wait for ever, and a COPY of a file would have committed before we can refuse it. The Sync leaves when the CopyOutResponse
+was read (`cpOwes`: `CP_OUT` and not `synced`), before anything behind it is parsed; that costs one round trip. The place that sends it is the one that sends it after an error, so the time limit that strikes in between sends it too. Exactly one for each COPY, as before.
+
+**What may have run** is `mayRun`, the rule of `query()`, and not that of the ten bytes: `COPY (DELETE .. RETURNING ..) TO STDOUT` is kept without a byte more from us than the Sync. The statement counts as a plain one (`plain`: it cannot commit by itself), unless its text can write a file or run
+a program (`toOutside` in rules.clvr). It says no only when that is certain: the word PROGRAM is nowhere, and STDOUT (or STDIN, which means the same there) is directly behind every word TO. So the ways to spell a string (`E'..'`, `U&'..'`, `$a$..$a$`) need not be known, and none can be forgotten; the TO of the statement is
+always among those looked at, whatever a comment, a string or a name in front of it says. Else it says true like `exec()` as soon as its Execute has left, also after an error; a query with the text 'to x' in it does so for nothing. With the CopyOutResponse the server itself has said that there is no file, and the text does not matter any more.
+**A file or a program beats the transaction.** `mayRun` says no to an error inside a block, because the rollback undoes the statement; it does not undo a file. So such a COPY has a rule of its own (`outsideMayRun`, with laws): true as soon as its Execute may have left, unless the server's error is of Parse, Bind or Describe, or of
+the BEGIN in the same flight. No argument of it says whether a block is open. It holds for every call: `Core.outside` is set where `plain` is (`copyOutside`: the first word is COPY, then `toOutside`; any other first word costs that one comparison, and a plain statement not even that). In a series it is a class of its own
+(5 in `stmtClass`): `keptAfter` says kept whatever came of it, and as the failure of a batch speaks for all its statements, one that ran is not forgotten there. Of a script only the text is known, and it says true when the word COPY and a target outside are anywhere in it.
+What is NOT remembered is a COPY that worked and a later statement of the same transaction that fails: that failure speaks of its own statement, 40001 is retryable, and README says that such a block must not be repeated. `copyout` sends each of eight calls alone, after `begin()`, in `transaction()` and in the pool's, with 40001, 40P01,
+22012 and 38000, runs the loop of README and counts what the program wrote.
+`copyout` has 46 spellings, each compared with the file on the server. A function with an effect outside (`COPY (SELECT f()) TO STDOUT`) is treated as `query()` treats it.
+
+**The cancel cannot strike the next statement.** `strike0` does not go on before the connection that carried the cancel was closed by the other side in order, which the server does behind the signal; if it does not see that, the first connection is closed. And it takes and parses all that is there before it sends one: with the end of the COPY
+among that, none goes out (256 receives at most, then it does). `copyto` has both by force: a proxy that brings the cancel 1.5 s late, when the COPY is over, and the next statement running; and one that counts them.
+
+**Leaving early.** `skip()` reads the rest, as for a query, and its true says that the statement has worked. The rest can be gigabytes, and the limit was said to be generous, so there is another way: `copyStop()` (`cpCut`) sends a cancel, by the code and under the conditions of the time limit (`strike0`, `mayCancel`), reads
+what is on its way for the grace time at the most, and drops the 57014. Skipping is not turned into a cancel behind the program's back: a cancel undoes what the statement did and fails the transaction around it. Where the transaction is rolled back in any case, in `rollback()` and at the end of a block, the cancel is
+used (`leaveResult`). `close()` closes: the server's next write fails and its session ends. A failure that nobody looked at makes the next `next()` read and drop the rest, as in a query: also there a cancel would fail a transaction that the program may want to go on with.
+
+| what happens | the call says | `mayHaveRun` | the connection |
+|---|---|---|---|
+| another first word | `copyTo` false: `Config`, nothing sent | false | stays |
+| refused (no table, no right, a wrong option) | `copyTo` false: `Server` | false | stays |
+| `COPY .. FROM STDIN` | `copyTo` false: `Config`, by a CopyFail at once | false, nothing stored | stays |
+| a COPY of a file or a program on the server | `copyTo` false: `Config` | true for `TO` a file and PROGRAM, false for `FROM` a file | closed without a Sync |
+| an error among the pieces | those before it are given out, then `next` false: `Server` | false | stays |
+| a deferred constraint fails | all pieces, then `next` false: `Server` | true, as `query()` says | stays |
+| a cancel of another task, `statement_timeout` | 57014 behind the pieces that were on their way | false | stays |
+| the limit strikes, in `copyTo` or later | `Timeout` after a cancel, 57014; names `timeoutOnce` | false after its 57014, else true | stays when the end was read |
+| FATAL or the end of the stream | behind the pieces that had come, `next` false: `Closed` | true outside a block | closed |
+| a piece longer than `maxMessage` | the same: `TooLarge` | true outside a block | closed |
+| `skip()` | true at the end of the statement | - | stays |
+| `copyStop()` | true: the reading has ended; whether the statement was undone is not known | - | stays |
+| `rollback()` in a transaction | true: undone | - | stays |
+| the cancel cannot be sent, or does not work within the grace time | `copyStop`, `rollback`, `transaction` false: `Closed` | true outside a block | closed |
+| `copyStop()` behind the end | true, whatever `ok()` says; a failure that nobody has seen stays | - | stays |
+| the end of `transaction` | `State` | false: rolled back | stays |
+| `close()`, the end of `pgWith` or `use` | `State` | true: it may have ended by itself | closed |
+| a call that sends something | `Busy`; seen, the COPY goes on; unseen, `next` is false and the rest is dropped | false; unseen, what the COPY did (`alsoRan`) | stays |
+| `put`, `putRow`, `copyEnd` | `State`, the same | false | stays |
+| `COPY .. TO STDOUT` in `query`, `exec`, `batch`, `pipeline`, `script` | `Protocol`, names `copyTo()` | true | closed |
+
+**What `ok()` says behind the loop.** `ok()` is "nothing has failed since the last call that began", so it is true in the middle of a result, and after a `skip()` or `copyStop()` that worked. What a program relies on is the other direction: a loop `while (next())` that ended before the end of the data is never followed by `ok()` true. It holds because every way out of an open result but its end sets a failure and closes the result (`inside`) in one step, and `next()` forgets a failure that was seen only while a result is open; so a loop that is entered again fails again. `loopend` tries it for `copyTo` and for `query`.
+
+**Tests.** `copyto` has a case for each line, and compares four formats of five sources with the file that the server writes by the same statement; `copycut` cuts the connection of a COPY TO that inserts after every byte and ends the session behind every message, against the table; `copyfake` has a scripted server that sends what PostgreSQL never does
+(pieces that are no rows, empty ones, one byte at a time, an end without CopyDone) and judges what the client sends; `copymem` reads 540 MB on a heap of 4 MiB, 40 of them slowly; `poolcopy` leaves it open in a pool, `copytx` reads each COPY back behind PgBouncer, and the random blocks (`fuzz`) have it among their calls.
+
+**Speed.** `tests/copytospeed.sh` (no suite; `SHAPE=wide` for the ten columns) compares the files byte for byte with those of `\copy`. One million rows, five rounds, ARM64, PostgreSQL 17, load 1.3, wall time against `\copy` in the same format, median and range: four columns binary 0.94 (0.82 to 1.08), text 0.95 (0.92 to 1.12); ten
+columns binary 0.96 (0.92 to 1.07), text 0.96 (0.92 to 0.97). The processor time of the client was 0.87 to 0.95 of that of `psql`. `skip()` behind the first piece took 158, 498, 433 and 1,317 ms with 43, 128, 143 and 429 MB to come, `copyStop()` 0.7 to 0.8 ms in all four.
 
 ## Typed rows
 
@@ -782,7 +843,7 @@ rename of two schemas (`.schema()` does not help), gets the rows, and a `timesta
 between two messages of one flight, for a name can be given to another table without touching the locked one; nothing in the protocol joins the two statements.
 **What the question may do.** Parse analyses and rewrites, and no more: rights, triggers, defaults, sequences, policies and read-only transactions belong to the execution, which never comes. So a role needs no SELECT right, and every refusal is that of the COPY itself, but for: a rule ON INSERT DO INSTEAD, with or
 without a condition, for which the rewriter forbids RETURNING (0A000; a DO ALSO rule passes, and so does one whose own RETURNING fits); and a view that takes no INSERT, which the COPY would refuse as well (55000 or 0A000 here, 42809 there). In 271 cases of tables, views, roles and settings nothing else was refused by the one and
-taken by the other; `copyask` keeps 41 tables and views as six roles, each against `copyFrom`, and compares what the triggers, defaults and sequences left. The reason of the rule names `copyFrom()`. A position in the texts of `copyRows` is not told (`position` 0): the program did not write them.
+taken by the other; `copyask` keeps 43 tables and views as six roles, each against `copyFrom`, and compares what the triggers, defaults and sequences left. The reason names `copyFrom()` for a table, and for a view the `INSTEAD OF INSERT` trigger without which COPY refuses it; it does not say that there is a rule, for a view with a computed column has the same SQLSTATE. A position in the texts of `copyRows` is not told (`position` 0): the program did not write them.
 
 **A value is checked against its column** (`colTakes`, with laws) before a byte of the row can leave. All goes in the binary form of the column. Whole numbers are checked for their size (`wholeFits`) and written into `numeric` exactly; a float goes only into its own type;
 the digits of `numeric()` are read here (`numWireText`), and what the server's own input takes besides digits, sign, point and exponent (white space, `0x1F`, `1_000`) is refused, not guessed. An infinite interval is refused: servers before 17 have none, and as far as we know
@@ -790,7 +851,7 @@ binary COPY would hand them the three numbers without a check; only 17 was teste
 **xml is refused with them**, though its binary form is only its text: the server's binary input reads the bytes in the encoding that the declaration of the document names, where its text input ignores that name. Our bytes are always UTF-8, so a document that names
 another encoding would be stored as another one, with `copyEnd()` true. The declaration is not parsed here. A domain over xml comes as xml in the description; `xml[]` and a list of such a domain have types of their own, which `listElemOf` does not know as lists of text. `copyrows` tries all of them, with and without `learnTypes()`, and goes both ways round.
 
-**A text type of a user** is taken when its input function is that of text, varchar, char or name, as learnTypes() finds it (class 1); with another one (class 5) INSERT and COPY as text go through a function that a COPY in binary does not call, so it is refused, through lists and domains (`rowOwnInput`). Reading and `params()` make no difference between the two.
+**A text type of a user** is taken when its input function is that of text, varchar, char or name, as learnTypes() finds it (class 1); with another one (class 5) INSERT and COPY as text go through a function that a COPY in binary does not call, so it is refused, through lists and domains (`rowOwnInput`: one step more than `learnedText` goes, for the list in front, and a walk without an end is a refusal). Reading and `params()` make no difference between the two.
 
 **A refused row** stays as it is, sends no byte and gives the COPY up; `put` and `copyEnd` then say that failure. The 57014 that answers our CopyFail is not mixed into it. `r.err()` says before `putRow` what `putRow` would say, the number of the values too.
 
@@ -822,7 +883,7 @@ So the two are about equal, and the server is the limit. The time of the client 
 rows and for fifty. `tests/copyspeed.sh` measures it (`SHAPE=wide` for the ten columns); it is no suite.
 
 **Tests.** `copyrows` compares random rows of 33 columns with INSERT by `params()` and by literals, and puts every function into every type of column; `copyrules` has the rules above; `copyask` has the question, with a second session that exchanges the table while the COPY waits; `copycut` cuts typed COPYs at every byte too; `copyfake` reads the binary format itself, with the end of the data at the last
-bytes of the buffer, and answers with a CopyInResponse that does not fit the description; in `poolcopy` half of the COPYs are typed, and `once` and `fuzz` of the pool have them. 51 of the lines in `tests/copyplants.txt` are theirs. **Not tested:** servers before 17.
+bytes of the buffer, and answers with a CopyInResponse that does not fit the description; in `poolcopy` half of the COPYs are typed, and `once` and `fuzz` of the pool have them. 53 of the lines in `tests/copyplants.txt` are theirs. **Not tested:** servers before 17.
 
 ## Suspended calls (the twins)
 
@@ -835,7 +896,7 @@ asks the runtime to wait: `clvWaitReadUntil(handle, deadline, look)` on the sock
 Every wait passes `pollAt(now, dl)` as its third argument: at most 5 ms from now, never past the deadline. The runtime of the C route cannot join a wait for a socket with a wait for a time and sleeps until that moment, so without the bound a call there takes its whole limit
 (measured: 30 s for each of five lookups, with right answers); the default runtime ignores the argument. `tests/susp` is built both ways. The look-up of a host name is not suspended: `connectStart` blocks the thread for it (README says so, and nothing works around it). `connectStart` also starts only the first address of a name; when it fails at once and time is left, `dialAsync` asks `connectTimeout` once with what is left, which tries every address and holds the thread for that time at the most (a first address that never answers has used up the limit by then: the blocking call gives each address its share). The loop of `dialAsync` is bounded as the others are (`NO_PROGRESS_MAX`).
 
-**Derived (`tools/twins.pl --write`, then `clever fmt`):** 87 functions in 13 files, about 2,200 lines. A twin has the body of its original, in which every call of a waiting function is a call of its twin (`NameAsync`), and stands in the file of its original after a marker line,
+**Derived (`tools/twins.pl --write`, then `clever fmt`):** 91 functions in 13 files, about 2,200 lines. A twin has the body of its original, in which every call of a waiting function is a call of its twin (`NameAsync`), and stands in the file of its original after a marker line,
 with the visibility of its original: nothing became public or internal for it (`Pg.core`, the fields of `PgCancel`, `Queries.a` and `Prepared.sql` stay private, which `tests/refused` shows: `h.key`, `h.pid`, `h.hostLen` and `q.a` do not compile). The tool derives what the entries reach and nothing else (the entries are in the tool: connect, one, maybe, exec, query,
 next, skip, commit, rollback, prepare, queryPrepared, listen, unlisten, notify, notification, learnTypes, `PgCancel.cancel`), so the series internals that `step` reaches have twins and no public series call has. It **stops** (exit 2 and `file:line: reason`) at anything it does not know: a call by the name of a waiting
 function whose receiver is not in its table; a waiting call inside a lambda; a twin that would reach a function that has no twin (`batch`, `pipeline`, `script`, `each`, `transaction`, `nextResult`, `endResult`, `finish`, `pgWith`: listed in the tool); a blocking primitive in a twin (`net.wait`, `net.connect`, `connectTimeout`, a sleep); a hand-written twin that is missing;

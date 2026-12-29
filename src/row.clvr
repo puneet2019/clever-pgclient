@@ -26,6 +26,8 @@ data Row(private val buf: Bytes, private val spans: Buf<U32>, private val types:
   private val lt: Buf<U64>, private val lc: Buf<U8>, private val lr: Buf<U64>, private val learnt: Bool)
 
 internal const NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+// `base` while no row is current though the columns are known: behind the end of every span, so that no getter finds one
+internal const NO_ROW: U64 = 0x1_0000_0000u64
 internal const OID_INT2: U32 = 21u32
 internal const OID_TEXT: U32 = 25u32
 internal const OID_OID: U32 = 26u32
@@ -213,7 +215,7 @@ private fun need(r: &mut Row, c: U64, k: U64): U64 {
   if (s == NONE) {
     val what = whatOf(k)
     val w = r.width
-    if (w == 0u64) {
+    if (w == 0u64 || r.base == NO_ROW) {
       miss(r, c, "$what: no row is current")
     } else {
       miss(r, c, "$what: column $c is not there (the row has $w)")
@@ -399,7 +401,13 @@ fun Row.text(&mut this, c: U64): String {
   // a type made in the database that learnTypes() found to be a text type, an enum or a domain over one is read as text; the others are refused with the way out
   val lk = if (t >= 16384u32 && !textLike(t)) { learnedText(this, t) } else { 0u8 }
   if (!textLike(t) && lk == 0u8) {
-    if (t >= 16384u32 && !this.learnt) {
+    if (t == OID_BYTEA) {
+      miss(
+        this,
+        c,
+        "text: column $c is a bytea, or a piece of a copyTo(): read it with bytes() or lend()"
+      )
+    } else if (t >= 16384u32 && !this.learnt) {
       miss(
         this,
         c,
@@ -629,7 +637,7 @@ internal fun rowTakeSpans(r: &mut Row): Buf<U32> {
 internal fun rowPutSpans(r: &mut Row, b: Buf<U32>) {
   r.spans = b
 }
-// a new RowDescription: the types and names of its columns
+// a new RowDescription: the types and names of its columns. No row is current before next(): the spans still hold the rows of an earlier statement
 internal fun rowShape(r: &mut Row, types: Buf<U32>, names: Buf<Bytes>) {
   r.width = types.len
   var kinds = Buf<U8>()
@@ -637,7 +645,7 @@ internal fun rowShape(r: &mut Row, types: Buf<U32>, names: Buf<Bytes>) {
   r.kinds = kinds
   r.types = types
   r.names = names
-  r.base = 0u64
+  r.base = NO_ROW
 }
 // the current row is the k-th of those read
 internal inline fun rowAt(r: &mut Row, k: U64) {
@@ -648,16 +656,17 @@ internal fun rowTypes(r: &Row): Buf<U32> = r.types.share()
 internal fun rowNames(r: &Row): Buf<Bytes> = r.names.share()
 // is t a text type or an enum of the database, as learnTypes() found it?
 internal fun rowTextOf(r: &Row, t: U32): Bool = t >= 16384u32 && learnedText(r, t) != 0u8
-// is t such a text type whose input function is its own, or a list of it, or a domain over one? In binary the server does not call that function: typed rows of COPY do not write it
-internal fun rowOwnInput(r: &Row, t: U32): Bool {
+// is t such a text type whose input function is its own, or a list of it, or a domain over one? 0 no, 1 yes, 2 the walk has not reached an end. In binary the server does not call that function: typed rows of COPY do not write it
+// (one step more than learnedText() takes, for the list in front of them: whatever is known as text has its answer here)
+internal fun rowOwnInput(r: &Row, t: U32): U64 {
   var o = t.toU64()
-  for (i in 0u64 until 16u64) {
+  for (i in 0u64 until 17u64) {
     val c = if (o < 16384u64) { 0u64 } else { rowClassOf(r, o) }
-    if (c == 5u64) { return true }
-    if (c != 3u64 && c != 4u64) { return false }
+    if (c == 5u64) { return 1u64 }
+    if (c != 3u64 && c != 4u64) { return 0u64 }
     o = learnedRef(r, o)
   }
-  false
+  2u64
 }
 // the oid of the elements of a list of text, 0 for a type that is none
 internal fun rowTextList(r: &Row, t: U32): U64 = listElemOf(r, t, 1u64)

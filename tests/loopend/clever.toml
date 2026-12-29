@@ -1,0 +1,9 @@
+[package]
+name = "loopend"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "loopend"
+entry = "main.clvr"

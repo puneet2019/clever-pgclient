@@ -1,4 +1,4 @@
-# One broken rule of COPY FROM per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh). The suite must turn red, by a WRONG line of its own. The first place is the blocking function, which the suites run.
+# One broken rule of COPY per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh). The suite must turn red, by a WRONG line of its own. The first place is the blocking function, which the suites run.
 what a lost COPY may have stored is never said|rules.clvr|copycut|s/endLeft && !reported && !block/false \&\& endLeft \&\& !reported \&\& !block/
 a COPY without a byte of its end may have run|rules.clvr|copycut|s/endLeft && !reported && !block/!reported \&\& !block/
 a COPY with a plain error may have run|rules.clvr|copycut|s/endLeft && !reported && !block/endLeft \&\& !block/
@@ -23,11 +23,11 @@ next() reads while a COPY is open|pump.clvr|copycalls|s/  if \(this\.cpOpen\(\)\
 skip() reads while a COPY is open|pump.clvr|copycalls|s/ else if \(this\.cpOpen\(\)\) \{\n      this\.cpBusy\(\)\n    \}//
 notification() waits while a COPY is open|notify.clvr|copycalls|s/  if \(this\.cpOpen\(\)\) \{\n    this\.cpBusy\(\)\n    return null\n  \}\n//
 copyFrom() takes any statement|copy.clvr|copycalls|s/if \(!firstWord\(sql, b"COPY"\)\)/if (false)/
-COPY TO STDOUT leaves the connection open|core.clvr|copycalls|s/kind == MSG_COPY_OUT \|\| \(/(/
+COPY TO STDOUT leaves the connection open|core.clvr|copycalls|s/ else if \(kind == MSG_COPY_DATA\) \{/ else if (kind == MSG_COPY_DATA \&\& this.cp.reads) {/; s/(        kind != MSG_COPY_OUT && this\.cp\.outside\n      \)\n)      this\.endForGood\(false, false\)\n/$1      if (kind != MSG_COPY_OUT) { this.endForGood(false, false) }\n/
 a COPY of a file is told as a success|core.clvr|copycalls|s/ \|\| \(kind == MSG_COMPLETE && this\.cp\.phase == CP_ASKED && ev\[EV_DONE\] == 1u64\)//
 what a COPY did outside the database is not said|copy.clvr|copycalls|s/wordIn\(sql, b"TO"\) \|\| wordIn\(sql, b"PROGRAM"\)/false/
 copyEnd() after a failure that was seen forgets it|copy.clvr|copycalls|s/  if \(this\.cp\.phase == CP_FAILED\) \{ return false \}\n//
-the claim of a failed COPY never ends|copy.clvr|copycalls|s/(  if \(!this\.cpGoesOn\(net, clock\)\) \{\n)    this\.cp\.phase = CP_NONE\n/$1/
+the claim of a failed COPY never ends|copy.clvr|copycalls|s/(  if \(!this\.cpGoesOn\(net, clock\)\) \{\n)    if \(this\.cp\.phase != CP_OUT\) \{ this\.cp\.phase = CP_NONE \}\n/$1/
 giving up is told as a cancel|copy.clvr|copycalls|s/    this\.pend = noError\(\)\n    this\.pendLoss = false\n//
 transaction() commits with a COPY open|tx.clvr|copycalls|s/  if \(ok && openCopy\) \{\n.*?\n    ok = false\n  \}\n//s
 rollback() does not end the COPY|tx.clvr|copycalls|s/  if \(this\.cpOpen\(\)\) \{\n    this\.begin\(clock\)\n    this\.cpStop\(net, clock\)\n  \}\n//
@@ -89,6 +89,28 @@ the limit speaks of bytes for typed rows|strike.clvr|copyrules|s/if \(this\.cp\.
 the server asks for other columns than it described|copy.clvr|copyfake|s/if \(this\.cp\.form != 1u64 \|\| this\.cp\.count != types\.len \|\| types\.len == 0u64\)/if (false)/
 the binary data has no head|copy.clvr|copyfake|s/  this\.cp\.fill = BINARY_HEAD\.len\n//
 the binary data has no end|copy.clvr|copyfake|s/    out\.storeBe16\(COPY_HEAD \+ this\.cp\.fill, 0xFFFFu16\)\n    this\.cp\.fill = this\.cp\.fill \+ 2u64\n//
+# COPY TO
+a file is only a plain string behind TO|rules.clvr|copyout|s/if \(wordAt\(s, at, b"STDOUT"\) == NO_WORD && wordAt\(s, at, b"STDIN"\) == NO_WORD\)/if (at < s.len \&\& s[at] == 39u8)/
+only the first TO is looked at|rules.clvr|copyout|s/(== NO_WORD\) \{ return true \})\n/$1\n      return false\n/
+a name can end in a dollar in front of TO|rules.clvr|copyout|s/b == 95u8 \|\| \(b >= 48u8/b == 95u8 || b == 36u8 || (b >= 48u8/
+a comment behind TO is not skipped|rules.clvr|copyout|s/val at = skipFrom\(s, e\)\n/val at = e + 1u64\n/
+a program is not looked for|rules.clvr|copyout|s/  if \(wordIn\(s, b"PROGRAM"\)\) \{ return true \}\n(  for \(i in 0u64 until s\.len\) \{\n    val e = wordAt)/$1/
+every name that ends in to can write a file|rules.clvr|copyout|s/ && !\(i > 0u64 && inName\(s\[i - 1u64\]\)\)//
+a COPY that writes a file is like a query|copy.clvr|copyout|s/this\.plain = !this\.cp\.outside/this.plain = true/; s/this\.outside = this\.cp\.outside\n/this.outside = false\n/
+a cancel is not waited for|strike.clvr|copyto|s/          if \(at >= n\) \{\n            sending = false\n/          if (at >= n) {\n            res = CR_CLEAN\n            break\n/
+a cancel goes out although the end is here|strike.clvr|copyto|s/    if \(this\.takeAll\(net\) == TA_LOST\) \{ return STRIKE_ENDED \}\n    if \(this\.dead \|\| !this\.open\) \{ break \}\n    var limitAt/    if (round == 0u64) { this.cancelRun(net, clock, gd) }\n    if (this.takeAll(net) == TA_LOST) { return STRIKE_ENDED }\n    if (this.dead || !this.open) { break }\n    var limitAt/
+copyStop() of a COPY TO reads the rest|copy.clvr|copyto|s/  if \(may\) \{\n    this\.strike0\(net, clock\)/  if (false) {\n    this.strike0(net, clock)/
+rollback() reads the rest of a COPY TO|tx.clvr|copyto|s/  if \(this\.cpReading\(\)\) \{\n    this\.begin\(clock\)\n    this\.cpCut\(net, clock\)\n  \}\n//
+the end of a block reads the rest of a COPY TO|copy.clvr|copyto|s/  if \(this\.cpReading\(\)\) \{ this\.cpCut\(net, clock\) \} else \{ this\.drain\(net, clock\) \}/  this.drain(net, clock)/
+a cancel that failed is told as the time limit|copy.clvr|copyto|s/if \(free && this\.failure\.kind == Fail\.Timeout\)/if (false)/
+the 57014 of copyStop() is a failure|copy.clvr|copyto|s/    if \(!this\.dead && this\.h != 0u64\) \{\n      this\.pend = noError\(\)\n/    if (!this.dead \&\& this.h != 0u64) {\n/; s/(  this\.drain\(net, clock\)\n)  if \(free && this\.aliveNow\(\)\) \{/$1  if (false) {/
+FROM STDIN given to copyTo() is not given up|copy.clvr|copyto|s/(it was given up, nothing was stored; start it with copyFrom\(\) or copyRows\(\)",\n      false\n    \)\)\n)    this\.cpStop\(net, clock\)\n/$1    this.lose(net, Fail.Protocol, "no")\n/
+a COPY TO never gets its Sync|copy.clvr|copyto|s/ \|\| \(this\.cp\.phase == CP_OUT && !this\.cp\.synced\)/ || false/
+an open COPY TO is not an open result|copy.clvr|copyto|s/  if \(this\.cp\.phase == CP_OUT && this\.cpAnswered\(\)\) \{\n    this\.inside = true\n/  if (this.cp.phase == CP_OUT \&\& this.cpAnswered()) {\n/
+# the end of a loop
+a copy that was taken over still has its result|core.clvr|loopend|s{(    this\.cpGone\(\)\n    this\.noFlight\(\)\n)    this\.inside = false\n}{$1}
+a result that has ended is still open|pump.clvr|loopend|s{  this\.land\(\)\n  this\.inside = false\n  rowNone}{  this.land()\n  rowNone}g
+the failure that ends a result is not told|pump.clvr|loopend|s{  this\.land\(\)\n  this\.inside = false\n  rowNone}{  this.inside = false\n  rowNone}g
 # the review of the typed rows
 an old copy of the connection has a COPY|core.clvr|copyrules|s/    this\.cpGone\(\)\n    this\.noFlight\(\)\n/    this.noFlight()\n/
 a connection without a socket takes rows|copy.clvr|copyrules|s/if \(this\.cp\.phase != CP_DATA \|\| this\.h == 0u64\)/if (this.cp.phase != CP_DATA)/g; s/(fun Core\.cpGone\(&mut this\) \{).*?\}\n/$1 }\n/
@@ -97,7 +119,34 @@ the question of copyRows() is a SELECT|rows.clvr|copyask|s/b"INSERT INTO "\)\n  
 the question of copyRows() is run|copy.clvr|copyask|s/(    n = pgwire_put_describe\(out, n, 83u64, b""\)\n)/    n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)\n    n = pgwire_put_execute(out, n, b"", 0u64)\n$1/
 a failure points into the question|core.clvr|copyask|s/        e\.position = 0u64\n//
 a rule that refuses the question names no way|core.clvr|copyask|s/&& e\.sqlstate == "0A000"\)/&& false)/
-a type with an input function of its own is written|copy.clvr|copyask|s/val own = rowOwnInput\(this\.row, t\)/val own = false/g
-only the type itself has its own input function|row.clvr|copyask|s/if \(c != 3u64 && c != 4u64\) \{ return false \}/return false/
+a type with an input function of its own is written|copy.clvr|copyask|s/val own = rowOwnInput\(this\.row, t\)/val own = 0u64/g
+only the type itself has its own input function|row.clvr|copyask|s/if \(c != 3u64 && c != 4u64\) \{ return 0u64 \}/return 0u64/
+the walk over the domains ends a step early|row.clvr|copyask|s/for \(i in 0u64 until 17u64\) \{/for (i in 0u64 until 16u64) {/; s/(    o = learnedRef\(r, o\)\n  \}\n)  2u64\n/$1  0u64\n/
+the reason of a rule says nothing of views|core.clvr|copyask|s/, a view only when it has an INSTEAD OF INSERT trigger//
 an exponent is cut|numeric.clvr|copyrows|s/      exp = exp \* 10i64 \+ \(c - 48u8\)\.toI64\(\)\n.*?\n.*?\n/      if (exp < 1000000i64) { exp = exp * 10i64 + (c - 48u8).toI64() }\n/
 a refused foreign row may have run|copy.clvr|copyrows|s/(take one with newRow\(\) after copyRows\(\)",\n      )false/$1true/
+# a file or a program, and a transaction around it
+an open transaction undoes the file that copyFrom() wrote|copy.clvr|copyout|s/this\.outside = this\.cp\.outside && toOutside\(sql\)/this.outside = false/
+an open transaction undoes the file that copyTo() wrote|copy.clvr|copyout|s/this\.outside = this\.cp\.outside\n/this.outside = false\n/
+an open transaction undoes the file that exec() wrote|core.clvr|copyout|s/this\.outside = !this\.plain && copyOutside\(sql\)/this.outside = false/
+an error at Execute says that no program ran|rules.clvr|copyout|s/sent && !\(reported && early\)/sent \&\& !reported/
+a COPY that was not parsed may have run a program|rules.clvr|copyout|s/sent && !\(reported && early\)/sent/
+a COPY behind a refused BEGIN may have run a program|core.clvr|copyfake|s/early \|\| this\.flightBegin\)/early)/
+the CopyOutResponse does not say that there is no file|core.clvr|copyout|s/(      this\.cp\.outside = false\n)      this\.outside = false\n/$1/
+an open transaction undoes the file of a batch|rules.clvr|copyout|s/ else if \(copyOutside\(s\)\) \{ 5u64 \}//
+a COPY in a pipeline that was not parsed may have run a program|core.clvr|copyout|s/if \(cls == 5u64 && early\) \{ 1u64 \} else \{ cls \}/cls/
+an open transaction undoes the file of a script|core.clvr|copyout|s/if \(scriptOutside\(this\.ser\.q\.sqlOf\(0u64\)\)\) \{ 5u64 \} else \{ 1u64 \}/1u64/
+# which row is current, and a refused call
+a getter before the first next() reads the statement before|row.clvr|copyto|s/  r\.base = NO_ROW\n/  r.base = 0u64\n/
+a stale copy still has its row|core.clvr|copyto|s/    rowNone\(this\.row\)\n(    this\.n = 0u64\n    this\.i = 0u64\n    \/\/ a stale copy)/$1/
+a refused call forgets the count of the open result|core.clvr|copyto|s/(  this\.seen = false\n)(  val a = meets\()/$1  this.affected = 0u64\n$2/
+a refused nextResult() forgets the count of the open result|series.clvr|copyto|s/(  this\.seen = false\n)(  if \(this\.serGone\(\)\) \{ return false \})/$1  this.affected = 0u64\n$2/
+a refused call denies the statement that worked|pump.clvr|copyto|s/ && this\.aliveNow\(\)\) \{ this\.alsoRan\(true\) \}/ \&\& this.aliveNow()) { this.alsoRan(false) }/
+a refused call denies the statement whose session ended|core.clvr|copyto|s/    if \(!free\) \{ this\.alsoRan\(e\.mayHaveRun\) \}\n//
+a refused call denies the statement that was lost|pump.clvr|copyto|s/    if \(this\.blocked\(\)\) \{ this\.alsoRan\(ran\) \}\n//
+close() with a result open denies its statement|pump.clvr|copyto|s/    if \(this\.blocked\(\)\) \{ this\.alsoRan\(true\) \}\n//
+a refused call denies the statement of a pipeline|series.clvr|copyto|s/  if \(this\.ser\.rend && this\.pend\.kind == Fail\.None && this\.blocked\(\)\) \{ this\.alsoRan\(true\) \}\n//
+a refused call says that a cancelled statement ran|pump.clvr|copyto|s/ && !this\.srvErr && this\.aliveNow\(\)/ \&\& this.aliveNow()/
+a refused call says that a lost transaction may be kept|pump.clvr|copyto|s/ && !this\.srvErr && this\.aliveNow\(\)/ \&\& !this.srvErr/
+copyStop() drops an unseen failure|copy.clvr|copyto|s/(fun Core\.cpCut\([^\n]*\n)  val free = !this\.blocked\(\)\n/$1  val free = true\n/
+the end of the connection is the end of the result|pump.clvr|loopend|s/    this\.fail\(fe\)\n  \}\n  this\.settle\(net\)\n/    if (kind != Fail.Closed || this.logging) { this.fail(fe) }\n  }\n  this.settle(net)\n/

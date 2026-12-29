@@ -37,7 +37,7 @@ my %BYHAND = map { $_ => 1 } ('PgPool.take');
 my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each', 'Pg.transaction', 'Pg.nextResult', 'Pg.endResult', 'Pg.finish', 'pgWith', 'PgPool.use', 'PgPool.transaction');
 # the interface the twins are made for: a twin is made of what these reach, nothing else
 my @ENTRIES = ('pgConnect', 'Pg.query', 'Pg.next', 'Pg.skip', 'Pg.one', 'Pg.maybe', 'Pg.exec', 'Pg.commit', 'Pg.rollback',
-  'Pg.copyFrom', 'Pg.put', 'Pg.copyRows', 'Pg.putRow', 'Pg.copyEnd', 'Pg.copyStop', 'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
+  'Pg.copyFrom', 'Pg.put', 'Pg.copyRows', 'Pg.putRow', 'Pg.copyEnd', 'Pg.copyStop', 'Pg.copyTo', 'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
   'poolTake', 'PgPool.shut', 'PgPool.tend', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
 # receivers: the type of what stands left of the dot (`this` is the owner of the function)
 my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core', 'z' => 'Core', 'pool' => 'PgPool');
@@ -46,8 +46,8 @@ $RECV{$_} = '-' for ('this.book', 'pool.book', 'pool.vault', 'pool.last', 'pool.
 # receivers that are not of the client: the capabilities and the library's own values (a call on them is no call of a waiting function of ours)
 for my $o (qw(net clock rng out err inp fs args io)) { $RECV{$o} = '-' }
 my @BLOCKING = ('net.wait(', 'net.connect', 'connectTimeout(', '.sleepMs(', '.sleep(', 'clock.sleep');
-# methods that bear the name of a waiting call and are told from it by the number of their arguments: `a.copyFrom(b)` of a slice and Pg.copyFrom(net, clock, sql), `vault.put(password)` and Pg.put(net, clock, bytes)
-my %OTHER = ('copyFrom' => 1, 'put' => 1);
+# methods that bear the name of a waiting call and are told from it by the number of their arguments: `a.copyFrom(b)` of a slice and Pg.copyFrom(net, clock, sql), `vault.put(password)` and Pg.put(net, clock, bytes), `vault.copyTo(password, length)` and Pg.copyTo(net, clock, sql)
+my %OTHER = ('copyFrom' => 1, 'put' => 1, 'copyTo' => 2);
 my %KEYWORD = map { $_ => 1 } qw(if while for fun when return else val var match in until);
 
 sub stop { my ($file, $line, $why) = @_; print STDERR "$file:$line: $why\n"; exit 2; }

@@ -64,6 +64,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   ghost, ghostPoll  the socket and poller this copy gave up when another copy was used: transaction() closes them
 //   ser             the batch, pipeline or script that is being read (series.clvr)
 //   cp              the COPY that is open (copy.clvr)
+//   outside         the statement is a COPY that can write a file or run a program on the server
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
 internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
@@ -76,7 +77,7 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
   val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots,
   val leasePool: U64, val leaseSlot: U64, val leaseTicket: U64, val resetAt: U64,
-  val who: Atomic<U64>, val stale: Bool, val cp: Cp)
+  val who: Atomic<U64>, val stale: Bool, val cp: Cp, val outside: Bool)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -164,7 +165,8 @@ internal fun coreOn(maxMsg: U64, queryMs: U64, buf: Bytes, snd: Bytes, q: Buf<U6
     0u64,
     Atomic<U64>(0u64),
     false,
-    cpNew()
+    cpNew(),
+    false
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -277,6 +279,12 @@ fun Core.mayHave(&mut this) {
     this.failure = e
   }
 }
+// A call that was refused while a result is open (Busy, State, Config) has a failure that says mayHaveRun false: it was not sent. When nobody looked at it and the rest of the result is dropped for it, it is also what the program
+// learns of the statement of that result. ran: that one may have taken effect, or did. (A getter that does not fit says true from the start.)
+fun Core.alsoRan(&mut this, ran: Bool) {
+  val k = this.failure.kind
+  if (ran && !this.seen && (k == Fail.Busy || k == Fail.State || k == Fail.Config)) { this.mayHave() }
+}
 // next()'s question, once a row: no failure, and no misfit of this copy's getters that err() has
 // not reported. It reads nothing shared, so a row costs no atomic load.
 inline fun Core.clean(&this): Bool =
@@ -356,6 +364,7 @@ fun Core.land(&mut this) {
     val loss = this.pendLoss
     this.pendLoss = false
     val free = !this.blocked()
+    if (!free) { this.alsoRan(e.mayHaveRun) }
     val kd = e.kind
     val late = e.share()
     this.fail(e)
@@ -370,8 +379,9 @@ fun Core.land(&mut this) {
 fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
   if (!this.open) { return false }
   if (this.serOpen()) { return this.serLossKept() }
-  // a COPY whose text has TO or PROGRAM can have done something outside the database that no loss undoes: until the server asks for data the rule is that of every other statement
-  if (this.cp.phase != CP_NONE && this.cp.phase != CP_FAILED && !this.cp.outside) {
+  // a COPY whose text has TO or PROGRAM can have done something outside the database that no loss undoes: until the server asks for data the rule is that of every other statement;
+  // and for copyTo() always: a DELETE .. RETURNING in it is kept without a byte more from us
+  if (this.cp.phase != CP_NONE && this.cp.phase != CP_FAILED && !this.cp.reads && !this.cp.outside) {
     return copyMayRun(
       this.cp.phase == CP_ENDING && this.pushed > this.cp.endAt,
       reported,
@@ -379,6 +389,8 @@ fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
     )
   }
   val sent = executeSent(this.isCommit, this.flight, this.pushed)
+  // (the BEGIN of begin() in the same flight failed: the server passed the COPY by)
+  if (this.outside) { return outsideMayRun(sent, reported, early || this.flightBegin) }
   mayRun(sent, reported, early, this.done > 0u64, this.block, this.plain)
 }
 
@@ -425,6 +437,7 @@ fun Core.current(&mut this): Bool {
     this.cpGone()
     this.noFlight()
     this.inside = false
+    rowNone(this.row)
     this.n = 0u64
     this.i = 0u64
     // a stale copy gives out nothing any more: what it kept was given out by the copy that took over (or can be), and a second giving out is a duplicate
@@ -473,7 +486,6 @@ fun Core.guard(&mut this): Bool {
   this.failure = noError()
   rowForget(this.row)
   this.seen = false
-  this.affected = 0u64
   val a = meets(false, this.aliveNow(), this.inside || this.cpOpen())
   if (a == 2u64) {
     this.fail(failed(Fail.Closed, "the connection is closed", false))
@@ -484,7 +496,12 @@ fun Core.guard(&mut this): Bool {
     return false
   }
   if (a == 3u64) {
-    this.fail(failed(Fail.Busy, "a result is open: read it to its end or skip() it", false))
+    val how = if (this.cp.phase == CP_OUT) {
+      "a copyTo() is open: read it to its end, skip() the rest or give it up with copyStop()"
+    } else {
+      "a result is open: read it to its end or skip() it"
+    }
+    this.fail(failed(Fail.Busy, how, false))
     return false
   }
   if (this.serOpen()) {
@@ -504,6 +521,8 @@ fun Core.guard(&mut this): Bool {
     ))
     return false
   }
+  // only a call that starts forgets the count of the one before: behind a Busy the open result goes on
+  this.affected = 0u64
   rowNone(this.row)
   this.n = 0u64
   this.i = 0u64
@@ -721,6 +740,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
   this.endsText = endsTx(sql)
   this.committed = false
   this.plain = plainWord(sql)
+  this.outside = !this.plain && copyOutside(sql)
   this.keeps = !rollbackWord(sql)
   this.floats = parChecks(p)
   this.flight = n
@@ -752,7 +772,7 @@ fun Core.badMessage(&mut this, m: U64, buf: &Bytes, at: U64, end: U64) {
   } else if (m == E_UNSUPPORTED && at < buf.len && buf[at] == 71u8) {
     why = "a COPY .. FROM STDIN outside copyFrom(): start it with copyFrom()"
   } else if (m == E_UNSUPPORTED && at < buf.len && buf[at] == 72u8) {
-    why = "a COPY .. TO STDOUT, which this client does not read"
+    why = "a COPY .. TO STDOUT outside copyTo(): start it with copyTo()"
   }
   if (this.logging && kind == Fail.Protocol) { kind = Fail.Connect }
   val ran = this.mayRunNow(false, false)
@@ -1012,12 +1032,34 @@ fun Core.parse0(&mut this, most: U64) {
       this.cp.count = ev[EV_B]
       // it is a COPY .. FROM STDIN, whatever words its text has
       this.cp.outside = false
+    } else if (kind == MSG_COPY_OUT && this.cp.reads) {
+      // a result of one column of bytea begins. Nothing is read on before the Sync has left (cpSync)
+      this.cp.phase = CP_OUT
+      this.cp.outside = false
+      this.outside = false
+      this.plain = true
+      w = 1u64
+      spans.resize(rowsHeld(w) * 2u64 * w, 0u32)
+      var types = Buf<U32>()
+      types.push(OID_BYTEA)
+      var names = Buf<Bytes>()
+      names.push(b"copy")
+      rowShape(this.row, types, names)
+      break
+    } else if (kind == MSG_COPY_DATA) {
+      // a piece of it: a row for next()
+      if (n == 0u64) { origin = before }
+      spans[n * 2u64] = (ev[EV_AT] - origin).truncU32()
+      spans[n * 2u64 + 1u64] = ev[EV_LEN].truncU32()
+      n = n + 1u64
     } else if (kind == MSG_COPY_OUT || (kind == MSG_COMPLETE && this.cp.phase == CP_ASKED && ev[EV_DONE] == 1u64)) {
       // no stream to the server: the statement runs, or has run, without a Sync, so closing the connection undoes it; what it did outside the database stays
       this.pend = failed(
         Fail.Config,
         if (kind == MSG_COPY_OUT) {
-        "copyFrom() was given a COPY .. TO STDOUT: the connection was closed, nothing was stored"
+        "copyFrom() was given a COPY .. TO STDOUT: the connection was closed, nothing was stored; start it with copyTo()"
+      } else if (this.cp.reads) {
+        "copyTo() was given a COPY of a file or program on the server, which sends no data: the connection was closed, nothing was stored in the database; what was written or run on the server stays"
       } else {
         "copyFrom() was given a COPY of a file or program on the server, which takes no data: the connection was closed, nothing was stored in the database"
       },
@@ -1075,7 +1117,7 @@ fun Core.parse0(&mut this, most: U64) {
         e.position = 0u64
         if (this.cp.phase == CP_ASKED && ev[EV_STEP] == 80u64 && e.sqlstate == "0A000") {
           val more =
-            "${e.message}: copyRows() asks for the types of the columns with an INSERT that is never run, and a rule ON INSERT DO INSTEAD of this table forbids it; load the table with copyFrom(), which passes rules by"
+            "${e.message}: copyRows() asks for the types of the columns with an INSERT .. RETURNING that is never run, and this one refuses it, as every table or view with a rule ON INSERT DO INSTEAD does; a table can be loaded with copyFrom(), which passes rules by, a view only when it has an INSTEAD OF INSERT trigger"
           e.message = more
         }
       }
@@ -1214,6 +1256,14 @@ fun Core.serTxStep(
   } else if (cls == 4u64) {
     this.ser.inTx = true
   }
+}
+
+// The class of statement si that the server answered with an error. A script's is not known, and it is taken for one that may commit by itself. A COPY of a file that failed at its Parse, Bind or Describe did nothing.
+fun Core.serErrClass(&this, si: U64, early: Bool): U64 {
+  if (this.ser.kind == 3u64) { return if (scriptOutside(this.ser.q.sqlOf(0u64))) { 5u64 } else { 1u64 } }
+  if (si >= this.ser.total) { return 0u64 }
+  val cls = stmtClass(this.ser.q.sqlOf(si))
+  if (cls == 5u64 && early) { 1u64 } else { cls }
 }
 
 // One fact: a statement of class cls with this outcome (0 worked, 1 an error of the server, 2 left, no answer), `inside` an explicit transaction before it. `Ser.work` and `Ser.keptNow` follow
@@ -1484,7 +1534,7 @@ fun Core.serParse(&mut this, most: U64) {
         // the statements that left without an answer are folded where the series is over (serSetOver): a FATAL is one of the events that place a loss, like a read or a send that finds the connection gone
       } else if (this.ser.pre == 0u64) {
         val ecls =
-          if (this.ser.kind == 3u64) { 1u64 } else if (si < this.ser.total) { stmtClass(this.ser.q.sqlOf(si)) } else { 0u64 }
+          this.serErrClass(si, earlyS)
         val ins = this.ser.inTx
         this.serKeep(ecls, 1u64, ins)
         // an error of a COMMIT-like statement does not say that the block ended (COMMIT foo, ROLLBACK foo, COMMIT PREPARED leave it open, status E)
