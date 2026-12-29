@@ -38,6 +38,7 @@ run() { # NAME ARGS..
 # the letters of the server's messages under a name of the proxy, in one word; how often is TEXT in it?
 seen() { awk -v n="$1" '$2 == n { printf "%s", $3 }' "$D/tags" | grep -o "$2" | wc -l | tr -d ' '; }
 run whole whole
+# of the case whole, whose sessions are all named -0
 n=$(seen -0 GCEZ)
 [[ $n == 2 ]] || { echo "   WRONG: copycut: the error of the deferred constraint came $n times behind COPY 3, wanted 2"; bad=1; }
 run c2s cut c 0 ${CC_C2S:-330}
@@ -45,6 +46,14 @@ run s2c cut s 0 ${CC_S2C:-420}
 run message cut m 1 ${CC_MSG:-16}
 run moment cut n 0 ${CC_MOM:-40}
 run big big c
+# typed rows: at most 40 of BEGIN + 130 + 92 of data + 10 + 70 of COMMIT to the server
+if [[ ${CC_TYPED:-1} == 1 ]]; then
+  run rows-c2s cut c 0 350 typed
+  run rows-s2c cut s 0 ${CC_S2C:-420} typed
+  run rows-message cut m 1 ${CC_MSG:-16} typed
+  run rows-moment cut n 0 ${CC_MOM:-40} typed
+  run rows-big bigrows c
+fi
 run held held c
 "$here/gone.sh" "$cutter" || { echo "   WRONG: the proxy is still there"; bad=1; }
 
@@ -58,7 +67,7 @@ printf '"postgres" ""\n' > "$D/users"
   echo "auth_type = trust"; echo "auth_file = $D/users"; echo "pool_mode = session"; echo "default_pool_size = 4"; echo "server_login_retry = 0.1"
   echo "logfile = $D/pb.log"
 } > "$D/pb.ini"
-pgbouncer -q "$D/pb.ini" > /dev/null 2>&1 &
+"${PGBOUNCER:-pgbouncer}" -q "$D/pb.ini" > /dev/null 2>&1 &
 PB=$!
 "$here/waitport.sh" $((cut + 1)) $PB || exit 1
 # ends every session whose commit waits; each one ended is a line

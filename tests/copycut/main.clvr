@@ -2,8 +2,9 @@ package copycut
 
 // COPY FROM against the truth. A proxy (tests/kill/cut.pl) cuts the connection after K bytes to the server or to the client, or ends the server's session behind the K-th message;
 // afterwards the table says what is stored: none of the rows or all of them, never some; none when mayHaveRun is false; all when copyEnd() (in a transaction: commit()) was true.
-//   copycut cut MODE FROM TO   MODE c, s, m or n of the proxy; every kind for each K
+//   copycut cut MODE FROM TO [typed]   MODE c, s, m or n of the proxy; every kind for each K; typed: those of copyRows()
 //   copycut big MODE           one COPY of 210,000 bytes in several messages, cut every 4,999 bytes and at each of the last 40
+//   copycut bigrows MODE       the same with three typed rows of 70,000 bytes
 //   copycut held MODE          the same COPY, and after its first full message the program waits until the cut has ended the server's session: every such loss is certain, mayHaveRun is false
 //   copycut whole              nothing is cut: each kind ends as it must
 //   copycut silent PORT N      N times: the commit waits for a standby that does not exist, and the session is ended meanwhile (tests/copycut.sh): the rows are stored. PostgreSQL has turned its
@@ -25,9 +26,11 @@ fun nap(net: &mut Net, ms: U64) {
 }
 
 // kinds: 0 alone, 1 a deferred constraint that breaks at the commit, 2 in a transaction with begin() and commit(), 3 the second row is refused, 4 given up by copyStop(),
-// 5 in a transaction that a statement before it has opened, 6 no row at all is broken but each row runs a trigger
+// 5 in a transaction that a statement before it has opened, 6 no row at all is broken but each row runs a trigger; typed rows:
+// 7 alone, 8 in a transaction, 9 the second row does not fit and is put
 const KINDS: U64 = 7u64
-fun inBlock(kind: U64): Bool = kind == 2u64 || kind == 5u64
+const ALL: U64 = 10u64
+fun inBlock(kind: U64): Bool = kind == 2u64 || kind == 5u64 || kind == 8u64
 fun tableOf(kind: U64): String =
   if (kind == 1u64) { "cd" } else if (kind == 6u64) { "ct" } else { "cc" }
 
@@ -106,6 +109,21 @@ partial fun work(net: &mut Net, clock: &mut Clock, db: &mut Pg, kind: U64, id: I
   val sql = "COPY $table (id, x) FROM STDIN"
   if (inBlock(kind) && !db.begin()) { return 0u64 }
   if (kind == 5u64 && !db.exec(net, clock, b"SELECT 1", params())) { return 0u64 }
+  if (kind >= KINDS) {
+    if (!db.copyRows(net, clock, pgTable(b"cc").column(b"id").column(b"x"))) { return 0u64 }
+    var w = db.newRow()
+    for (i in 1u64 until 4u64) {
+      w.int8(id)
+      if (kind == 9u64 && i == 2u64) { w.text("no") } else { w.int8(i.truncI64()) }
+      if (!db.putRow(net, clock, w)) {
+        db.copyEnd(net, clock)
+        return 0u64
+      }
+    }
+    if (!db.copyEnd(net, clock)) { return 1u64 }
+    if (inBlock(kind) && !db.commit(net, clock)) { return 2u64 }
+    return 3u64
+  }
   if (!db.copyFrom(net, clock, sql.utf8)) { return 0u64 }
   val a = "$id\t1\n$id"
   val b = if (kind == 3u64) { "\tno number\n$id\t3\n" } else { "\t2\n$id\t3\n" }
@@ -138,8 +156,8 @@ partial fun main(io: Io): U8 {
     // nothing is cut: each kind ends as it must, twice on one connection, which stays usable
     var db =
       pgConnect(net, rng, clock, base.share().port(cutPort).set(b"application_name", b"-0"), b"")
-    for (n in 0u64 until 2u64 * KINDS) {
-      val kind = n % KINDS
+    for (n in 0u64 until 2u64 * ALL) {
+      val kind = n % ALL
       id = id + 1i64
       val step = work(net, clock, db, kind, id)
       val e = db.err()
@@ -150,6 +168,8 @@ partial fun main(io: Io): U8 {
         step == 1u64 && e.sqlstate == "23503" && !e.mayHaveRun && there == 0u64
       } else if (kind == 3u64) {
         step == 1u64 && e.sqlstate == "22P02" && !e.mayHaveRun && there == 0u64
+      } else if (kind == 9u64) {
+        step == 0u64 && e.kind == Fail.Untyped && !e.mayHaveRun && there == 0u64
       } else if (kind == 4u64) {
         step == 4u64 && !e.failed() && there == 0u64
       } else {
@@ -164,7 +184,8 @@ partial fun main(io: Io): U8 {
     }
   } else if (what == b"cut") {
     val mode = args.bytes(1u64)
-    for (kind in 0u64 until KINDS) {
+    val typed = args.bytes(4u64) == b"typed"
+    for (kind in (if (typed) { KINDS } else { 0u64 }) until (if (typed) { ALL } else { KINDS })) {
       for (k in num(args.bytes(2u64)) until num(args.bytes(3u64))) {
         id = id + 1i64
         var app = Bytes()
@@ -201,13 +222,14 @@ partial fun main(io: Io): U8 {
             r,
             e,
             there,
-            kind == 1u64 || kind == 3u64 || kind == 4u64,
+            kind == 1u64 || kind == 3u64 || kind == 4u64 || kind == 9u64,
             step == 0u64 || (step == 1u64 && inBlock(kind))
           )
         }
       }
     }
-  } else if (what == b"big" || what == b"held") {
+  } else if (what == b"big" || what == b"held" || what == b"bigrows") {
+    val rows = what == b"bigrows"
     val mode = args.bytes(1u64)
     var text = Buf<U8>()
     for (i in 0u64 until 69990u64) { text.push(97u8) }
@@ -216,7 +238,11 @@ partial fun main(io: Io): U8 {
     var ks = Buf<U64>()
     val total = 45u64 - 7u64 + sql.len + 3u64 * 70000u64 + 4u64 * 5u64 + 10u64
     for (i in 0u64 until 43u64) { ks.push(i * 4999u64) }
-    for (i in 0u64 until 60u64) { ks.push(total - 50u64 + i) }
+    // typed: 111 of the flight that starts it, 23 for each row beside its 69,990 letters less the 5 of the text form, 21 of the head and the end
+    val last =
+      if (rows) { 111u64 + 21u64 + 3u64 * (69990u64 + 18u64) + 4u64 * 5u64 + 10u64 } else { total }
+    for (i in 0u64 until (if (rows) { 120u64 } else { 60u64 })) { ks.push(last - (if (rows) { 90u64 } else { 50u64 }) + i) }
+    val letters = String.fromUtf8(text.share()) ?: "?"
     for (k in ks) {
       id = id + 1i64
       var app = Bytes()
@@ -229,12 +255,26 @@ partial fun main(io: Io): U8 {
         out.println("WRONG no connection: ${db.err().describe()}")
         return 1u8
       }
-      var r = db.copyFrom(net, clock, sql)
+      var r =
+        if (rows) { db.copyRows(
+          net,
+          clock,
+          pgTable(b"cl").column(b"id").column(b"t")
+        ) } else { db.copyFrom(net, clock, sql) }
       val started = r
       // held: the cut is inside the first full message, and the program goes on only when the server's session has gone: what comes then can store nothing, and the client must know it
       val waits = what == b"held"
       if (waits && k >= 65000u64) { break }
-      if (r) {
+      if (r && rows) {
+        var w = db.newRow()
+        for (i in 0u64 until 3u64) {
+          w.int8(id)
+          w.text(letters)
+          r = r && db.putRow(net, clock, w)
+        }
+        val z = db.copyEnd(net, clock)
+        r = r && z
+      } else if (r) {
         val head = "$id\t"
         for (i in 0u64 until 3u64) {
           r = r && db.put(net, clock, head.utf8) && db.put(net, clock, text) &&

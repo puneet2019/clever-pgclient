@@ -47,4 +47,57 @@ what a program did is denied when the answer is lost|core.clvr|copyout|s/ && !th
 a COPY FROM STDIN with the word TO is taken for one of a program for good|core.clvr|copyout|s/      this\.cp\.outside = false\n//
 a FATAL behind the error that undid the COPY counts|core.clvr|copyfake|s/\(!undone && this\.mayRunNow/(this.mayRunNow/
 the limit begins anew with each put|copy.clvr|copyfake|s/(fun Core\.cpGoesOn\(&mut this[^\n]*\n  if \(!this\.current\(\)\) \{ return false \}\n)/$1  this.spent = 0u64\n/
-a full buffer is not sent before the end|copy.clvr|copyfake|s/COPY_HEAD \+ this\.cp\.fill \+ 10u64 > COPY_ROOM && /false \&\& /
+a full buffer is not sent before the end|copy.clvr|copyfake|s/COPY_HEAD \+ this\.cp\.fill \+ 12u64 > COPY_ROOM && /false \&\& /
+# Typed rows (copyRows): a value must fit, a row is whole or not there, and it belongs to one COPY
+a timestamp goes into a timestamptz|rules.clvr|copyrows|s/else if \(g == GV_TIMESTAMP\) \{ k == KC_TIMESTAMP \}/else if (g == GV_TIMESTAMP) { k == KC_TIMESTAMP || k == KC_TIMESTAMPTZ }/
+a real goes into a double precision|rules.clvr|copyrows|s/\{ k == KC_FLOAT4 \}/{ k == KC_FLOAT4 || k == KC_FLOAT8 }/
+xml is written as text|rows.clvr|copyrows|s/t == OID_JSON\) \{ return KC_TEXT \}/t == OID_JSON || t == OID_XML) { return KC_TEXT }/
+a number that does not fit is cut|rules.clvr|copyrows|s/(internal fun wholeFits\(k: U8, v: I64\): Bool =)/$1 true ||/
+a number of a list that does not fit is cut|rows.clvr|copyrules|s/if \(!wholeFits\(ek, x\)\)/if (false)/
+sqlNull() fits no column|rules.clvr|copyrows|s/else \{ g == GV_NULL \}/else { false }/
+a value too many is dropped|rows.clvr|copyrules|s/    val all = r\.kinds\.len\n    rowRefuse\(r, Fail\.Config, "the row has more[^\n]*\n//
+a row with a value too many is taken|rows.clvr|copyrules|s/Bool = !r\.broken && r\.col == r\.kinds\.len/Bool = r.col == r.kinds.len/
+a row with a value too few is taken|rows.clvr|copyrules|s/Bool = !r\.broken && r\.col == r\.kinds\.len && r\.col != 0u64/Bool = !r.broken \&\& r.col != 0u64/
+err() says nothing of missing values|rows.clvr|copyrules|s/  if \(this\.col != this\.kinds\.len\) \{\n.*?\n  \}\n//s
+a row of another COPY is taken|copy.clvr|copyrows|s/ \|\| !copyRowOf\(r, this\.cp\.mine\)\)/)/
+a row of another COPY is taken when it is long|copy.clvr|copyrows|s/  if \(!copyRowOf\(r, this\.cp\.mine\)\) \{/  if (false) {/
+a COPY has the mark of the one before|copy.clvr|copyrows|s/(whatever comes of it: copyEnd\(\) after a start that failed is false with this failure\n)  this\.cp = cpNew\(\)\n/$1  val was = this.cp.mine.share()\n  this.cp = cpNew()\n  this.cp.mine = was\n/
+two copies of a connection both take rows|copy.clvr|copyrules|s/  this\.turn = this\.turn \+ 1u64\n  this\.turns\.store\(this\.turn\)\n//
+a row is not empty after putRow()|copy.clvr|copyrules|s/  r\.clear\(\)\n(  true\n\}\n\/\/ Does the row)/$1/
+a long row is not empty after putRow()|copy.clvr|copyrules|s/(  if \(!ok\) \{ return false \}\n  this\.cp\.sent = this\.cp\.sent \+ 1u64\n)  r\.clear\(\)\n/$1/
+clear() leaves the bytes of half a row|rows.clvr|copyrules|s/(fun PgCopyRow\.clear\(&mut this\) \{\n)  this\.at = 2u64\n/$1/
+clear() leaves the refusal|rows.clvr|copyrules|s/    this\.broken = false\n//
+a refused row does not give the COPY up|copy.clvr|copyrules|s/(  if \(!this\.cpRowFits\(r\)\) \{\n)    this\.cpStop\(net, clock\)\n/$1/
+a refused row is mixed with the answer to the CopyFail|core.clvr|copyrows|s/ && this\.cp\.phase != CP_STOPPING\)/)/
+an unseen Busy does not stop typed rows|copy.clvr|copyrows|s/ \|\| this\.failure\.kind != Fail\.None \|\| this\.blocked\(\) \|\| this\.turns/ || this.turns/
+a value of 1 GiB is sent|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VALUE_MAX\)/if (false)/
+the version of a jsonb is not counted|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VALUE_MAX\)/if (v.len >= VALUE_MAX)/
+a list of 1 GiB is sent|rows.clvr|copyrules|s/  if \(n >= VALUE_MAX\) \{/  if (false) {/
+a jsonb has no version|rows.clvr|copyrows|s/  if \(head == 5u64\) \{ r\.buf\[r\.at \+ 4u64\] = 1u8 \}\n//
+a list of an enum has the type of the list|copy.clvr|copyrows|s/with\.push\(if \(el != 0u64\) \{ el\.truncU32\(\) \} else \{ t \}\)/with.push(t)/
+a text that is no number is sent|rows.clvr|copyrows|s/  if \(n == 0u64\) \{\n    val at = placeText\(this\)/  if (false) {\n    val at = placeText(this)/
+an infinite interval is sent|rows.clvr|copyrules|s/if \(w\.isInfinite\(\)\)/if (false)/
+a name with a double quote is not quoted|rows.clvr|copyrows|s/    if \(c == 34u8\) \{ b\.push\(34u8\) \}\n//
+copyRows() without a column is sent|copy.clvr|copyrows|s/  if \(tabCount\(t\) == 0u64\) \{/  if (false) {/
+a column of a type that is not written is taken|copy.clvr|copyrows|s/    if \(k == KC_NONE\) \{/    if (false) {/
+learnTypes() is not named for an enum|copy.clvr|copyrows|s/t >= 16384u32 && !rowLearnt\(this\.row\)/false/
+put() goes on in a COPY of typed rows|copy.clvr|copyrules|s/(  if \(!this\.cpGoesOn\(net, clock\)\) \{ return false \}\n)  if \(this\.cp\.typed\) \{/$1  if (false) {/
+putRow() in a COPY of bytes names no way|copy.clvr|copyrules|s/  if \(!this\.cp\.typed\) \{\n/  if (false) {\n/
+a table whose name is TO counts as a program|copy.clvr|copyrules|s/this\.cp\.outside = !this\.cp\.typed && /this.cp.outside = /
+the rows are not counted|copy.clvr|copyrows|s/  this\.cp\.sent = this\.cp\.sent \+ 1u64\n//
+the limit speaks of bytes for typed rows|strike.clvr|copyrules|s/if \(this\.cp\.typed\) \{ "putRow/if (false) { "putRow/
+the server asks for other columns than it described|copy.clvr|copyfake|s/if \(this\.cp\.form != 1u64 \|\| this\.cp\.count != types\.len \|\| types\.len == 0u64\)/if (false)/
+the binary data has no head|copy.clvr|copyfake|s/  this\.cp\.fill = BINARY_HEAD\.len\n//
+the binary data has no end|copy.clvr|copyfake|s/    out\.storeBe16\(COPY_HEAD \+ this\.cp\.fill, 0xFFFFu16\)\n    this\.cp\.fill = this\.cp\.fill \+ 2u64\n//
+# the review of the typed rows
+an old copy of the connection has a COPY|core.clvr|copyrules|s/    this\.cpGone\(\)\n    this\.noFlight\(\)\n/    this.noFlight()\n/
+a connection without a socket takes rows|copy.clvr|copyrules|s/if \(this\.cp\.phase != CP_DATA \|\| this\.h == 0u64\)/if (this.cp.phase != CP_DATA)/g; s/(fun Core\.cpGone\(&mut this\) \{).*?\}\n/$1 }\n/
+copyStop() without a socket has no reason|copy.clvr|copyrules|s/if \(!this\.blocked\(\) && this\.h != 0u64\)/if (!this.blocked())/g
+the question of copyRows() is a SELECT|rows.clvr|copyask|s/b"INSERT INTO "\)\n  putPlace\(b, t\)\n  b\.append\(b" DEFAULT VALUES RETURNING "\)\n  putCols\(b, t\)/b"SELECT ")\n  putCols(b, t)\n  b.append(b" FROM ")\n  putPlace(b, t)/
+the question of copyRows() is run|copy.clvr|copyask|s/(    n = pgwire_put_describe\(out, n, 83u64, b""\)\n)/    n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)\n    n = pgwire_put_execute(out, n, b"", 0u64)\n$1/
+a failure points into the question|core.clvr|copyask|s/        e\.position = 0u64\n//
+a rule that refuses the question names no way|core.clvr|copyask|s/&& e\.sqlstate == "0A000"\)/&& false)/
+a type with an input function of its own is written|copy.clvr|copyask|s/val own = rowOwnInput\(this\.row, t\)/val own = false/g
+only the type itself has its own input function|row.clvr|copyask|s/if \(c != 3u64 && c != 4u64\) \{ return false \}/return false/
+an exponent is cut|numeric.clvr|copyrows|s/      exp = exp \* 10i64 \+ \(c - 48u8\)\.toI64\(\)\n.*?\n.*?\n/      if (exp < 1000000i64) { exp = exp * 10i64 + (c - 48u8).toI64() }\n/
+a refused foreign row may have run|copy.clvr|copyrows|s/(take one with newRow\(\) after copyRows\(\)",\n      )false/$1true/

@@ -35,7 +35,8 @@ data Lot(
   val extra: Bool,
   val id: I64,
   val how: U64,
-  val polite: Bool
+  val polite: Bool,
+  val rows: Buf<PgCopyRow>
 )
 // closes the socket through any copy, whichever was used last
 fun closeAny(db: &Pg, net: &mut Net) {
@@ -48,7 +49,7 @@ fun Lot.roll(&mut this, n: U64): U64 {
   (this.x >> 8u32) % n
 }
 
-const OPS: U64 = 43u64
+const OPS: U64 = 47u64
 fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare: &Pg, k: U64) {
   // half of the blocks break no rule: no copy, no close, no give, and nothing else in the place of db
   if (l.polite && ((k >= 12u64 && k <= 18u64) || k == 25u64 || (k >= 28u64 && k <= 34u64))) { return }
@@ -161,6 +162,26 @@ fun step(l: &mut Lot, db: &mut Pg, n: &mut Net, c: &mut Clock, p: &PgPool, spare
   if (k == 39u64 || k == 42u64) { db.put(n, c, id.utf8) }
   if (k == 40u64 || k == 42u64) { db.copyEnd(n, c) }
   if (k == 41u64) { db.copyStop(n, c) }
+  // the same with typed rows; 44 puts a row that was made for an earlier COPY, of whatever connection, or for this one
+  val marks = pgTable(b"marks").column(b"id")
+  if (k == 43u64 || k == 46u64) {
+    db.copyRows(n, c, marks)
+    if (l.rows.len > 20u64) { l.rows = Buf<PgCopyRow>() }
+    l.rows.push(db.newRow())
+  }
+  if ((k == 44u64 || k == 46u64) && l.rows.len > 0u64) {
+    val have = l.rows.len
+    val at = if (k == 46u64) { have - 1u64 } else { l.roll(have) }
+    var r = l.rows[at].share()
+    r.int8(l.id)
+    db.putRow(n, c, r)
+  }
+  if (k == 45u64) {
+    var r = db.newRow()
+    r.text("no number")
+    db.putRow(n, c, r)
+  }
+  if (k == 46u64) { db.copyEnd(n, c) }
   if (k == 29u64) {
     // given back, and the next user has it already
     p.give(n, c, db.share())
@@ -247,7 +268,7 @@ fun main(io: Io): U8 {
   var commits = 0u64
   var swapped = 0u64
   var again = 0u64
-  var kinds: Array<U64, 48> = [0; 48]
+  var kinds: Array<U64, 56> = [0; 56]
   var l = Lot(
     num64(args.bytes(1u64)) * 7919u64 + 1u64,
     0u64,
@@ -258,7 +279,8 @@ fun main(io: Io): U8 {
     false,
     0i64,
     0u64,
-    false
+    false,
+    Buf<PgCopyRow>()
   )
   for (r in 1u64 until rounds + 1u64) {
     if (bad >= 12u64) { break }

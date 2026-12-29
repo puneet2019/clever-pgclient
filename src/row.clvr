@@ -111,7 +111,7 @@ private fun learnedAt(r: &Row, oid: U64): U64 {
   }
   NONE
 }
-// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array
+// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array, 5 a text type with an input function of its own
 internal fun rowClassOf(r: &Row, oid: U64): U64 {
   val i = learnedAt(r, oid)
   if (i == NONE) { return 0u64 }
@@ -130,7 +130,7 @@ private fun learnedText(r: &Row, t: U32): U8 {
   for (i in 0u64 until 16u64) {
     if (o < 16384u64) { return if (builtinText(o)) { 1u8 } else { 0u8 } }
     val c = rowClassOf(r, o)
-    if (c == 1u64) { return 1u8 }
+    if (c == 1u64 || c == 5u64) { return 1u8 }
     if (c == 2u64) { return 2u8 }
     if (c != 3u64) { return 0u8 }
     o = learnedRef(r, o)
@@ -144,7 +144,7 @@ internal fun rowBaseOf(r: &Row, oid: U64): U64 {
   for (i in 0u64 until 16u64) {
     if (o < 16384u64) { return o }
     val c = rowClassOf(r, o)
-    if (c == 1u64 || c == 2u64) { return 25u64 }
+    if (c == 1u64 || c == 2u64 || c == 5u64) { return 25u64 }
     if (c == 4u64) { return o }
     if (c != 3u64) { return 0u64 }
     o = learnedRef(r, o)
@@ -643,6 +643,24 @@ internal fun rowShape(r: &mut Row, types: Buf<U32>, names: Buf<Bytes>) {
 internal inline fun rowAt(r: &mut Row, k: U64) {
   r.base = k * 2u64 * r.width
 }
+// the types and names of the last RowDescription, for a COPY of typed rows (copy.clvr)
+internal fun rowTypes(r: &Row): Buf<U32> = r.types.share()
+internal fun rowNames(r: &Row): Buf<Bytes> = r.names.share()
+// is t a text type or an enum of the database, as learnTypes() found it?
+internal fun rowTextOf(r: &Row, t: U32): Bool = t >= 16384u32 && learnedText(r, t) != 0u8
+// is t such a text type whose input function is its own, or a list of it, or a domain over one? In binary the server does not call that function: typed rows of COPY do not write it
+internal fun rowOwnInput(r: &Row, t: U32): Bool {
+  var o = t.toU64()
+  for (i in 0u64 until 16u64) {
+    val c = if (o < 16384u64) { 0u64 } else { rowClassOf(r, o) }
+    if (c == 5u64) { return true }
+    if (c != 3u64 && c != 4u64) { return false }
+    o = learnedRef(r, o)
+  }
+  false
+}
+// the oid of the elements of a list of text, 0 for a type that is none
+internal fun rowTextList(r: &Row, t: U32): U64 = listElemOf(r, t, 1u64)
 // no result: no columns, no current row
 internal fun rowNone(r: &mut Row) {
   r.width = 0u64

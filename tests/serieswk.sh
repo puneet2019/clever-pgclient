@@ -25,7 +25,7 @@ if [[ -n ${WK_POOL:-} ]]; then
     echo "[pgbouncer]"; echo "listen_addr = 127.0.0.1"; echo "listen_port = $((PGPORT + 302))"; echo "unix_socket_dir ="
     echo "auth_type = trust"; echo "auth_file = $pbd/users"; echo "pool_mode = session"; echo "default_pool_size = 20"; echo "max_client_conn = 100"
     echo "server_idle_timeout = 1"; echo "logfile = $pbd/pb.log"; echo "pidfile = $pbd/pb.pid"; } > "$pbd/pb.ini"
-  pgbouncer -q -d "$pbd/pb.ini" > /dev/null 2>&1
+  "${PGBOUNCER:-pgbouncer}" -q -d "$pbd/pb.ini" > /dev/null 2>&1
   "$dir/waitport.sh" $((PGPORT + 302))   # (PgBouncer is a daemon, not our child: no PID, the pid file is read after it)
   pb=$(cat "$pbd/pb.pid")
   modes="b"

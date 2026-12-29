@@ -1,0 +1,357 @@
+package copyask
+
+// What copyRows() asks the server before the COPY (docs/DESIGN.md "Typed rows"): copyask WHAT.
+//   same    tables, views and roles: copyRows() stores and refuses what copyFrom() does, the question is never executed (triggers, defaults, sequences), and no failure points into a text that the
+//           program did not write. Only a rule ON INSERT DO INSTEAD is refused by copyRows() alone, with a reason that names copyFrom()
+//   swap K  while the COPY waits for its table another session puts a table of the same name with a timestamptz in its place: 0 made earlier on the search path, 1 by a rename of two schemas,
+//           2 the column's type is changed. Refused, or stored right; never another time
+//   own     a text type whose input function is its own
+// Needs PGPORT; the tables come from tests/copyask.sh.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+
+partial fun count(net: &mut Net, clock: &mut Clock, db: &mut Pg, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+
+// what one COPY of the row (7, 'seven') did, inside a transaction that is rolled back
+data Did(
+  val done: Bool,
+  val state: String,
+  val place: U64,
+  val ran: Bool,
+  val text: String,
+  val effects: String
+)
+
+partial fun copyOne(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  role: &Bytes,
+  table: &Bytes,
+  before: &Bytes,
+  typed: Bool
+): Did {
+  db.exec(net, clock, b"ALTER SEQUENCE sq RESTART", params())
+  db.begin()
+  if (before.len > 0u64) { db.exec(net, clock, before, params()) }
+  var sr = Bytes()
+  sr.append(b"SET LOCAL ROLE ")
+  sr.append(role)
+  db.exec(net, clock, sr, params())
+  db.exec(net, clock, b"SAVEPOINT s", params())
+  if (db.err().failed()) { return Did(false, "?", 0u64, false, "the set-up failed", "") }
+  if (typed) {
+    val pt = pgTable(table).column(b"x").column(b"y")
+    if (db.copyRows(net, clock, pt)) {
+      var r = db.newRow()
+      r.int4(7i32)
+      r.text("seven")
+      db.putRow(net, clock, r)
+    }
+  } else {
+    var sql = Bytes()
+    sql.append(b"COPY ")
+    sql.append(table)
+    sql.append(b" (x, y) FROM STDIN")
+    if (db.copyFrom(net, clock, sql)) { db.put(net, clock, b"7\tseven\n") }
+  }
+  val done = db.copyEnd(net, clock)
+  val e = db.err()
+  if (!done) { db.exec(net, clock, b"ROLLBACK TO s", params()) }
+  db.exec(net, clock, b"RESET ROLE", params())
+  // everything that a statement could have left: what the triggers and defaults wrote, the rows, the sequence
+  val ok = db.one(
+    net,
+    clock,
+    b"SELECT coalesce((SELECT string_agg(w, ',' ORDER BY w) FROM fired), '') || ' rows ' || (SELECT count(*) FROM plain) || ' ' || (SELECT count(*) FROM trg) || ' ' || (SELECT count(*) FROM part) || ' sq ' || (SELECT last_value || ' ' || is_called FROM sq)",
+    params()
+  )
+  val eff = if (ok) { db.text(0u64) } else { "?" }
+  db.rollback(net, clock)
+  db.err()
+  Did(done, e.sqlstate.share(), e.position, e.mayHaveRun, e.describe(), eff)
+}
+
+partial fun same(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  var names = Buf<Bytes>()
+  if (db.query(
+    net,
+    clock,
+    b"SELECT relname::text FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'v', 'm', 'p', 'f') AND relname NOT IN ('fired', 'own', 'held', 'notxy') ORDER BY 1",
+    params()
+  )) { while (db.next(net, clock)) { names.push(db.bytes(0u64)) } }
+  val roles: Array<Bytes, 6> = [b"postgres", b"ins", b"cols", b"sel", b"nob", b"pol"]
+  var ruled = 0u64
+  var stored = 0u64
+  var refused = 0u64
+  for (i in 0u64 until names.len) {
+    val name = names[i].share()
+    for (k in 0u64 until 6u64) {
+      val role = roles[k].share()
+      val a = copyOne(net, clock, db, role, name, b"", false)
+      val b = copyOne(net, clock, db, role, name, b"", true)
+      val n1 = String.fromUtf8(name.share()) ?: "?"
+      val n2 = String.fromUtf8(role.share()) ?: "?"
+      val what = "$n1 as $n2"
+      val plain = !b.ran && b.place == 0u64 && db.alive()
+      if (a.done && !b.done) {
+        ruled = ruled + 1u64
+        check(
+          out,
+          t,
+          "$what, only copyFrom() takes it",
+          plain && name[0u64] == 100u8 && name[1u64] == 95u8 && b.state == "0A000" &&
+            has(b.text, b"load the table with copyFrom()"),
+          "${b.text}"
+        )
+      } else if (a.done) {
+        stored = stored + 1u64
+        check(
+          out,
+          t,
+          "$what: what it left",
+          b.done && a.effects == b.effects,
+          "${b.effects}, copyFrom() ${a.effects}"
+        )
+      } else {
+        refused = refused + 1u64
+        // a view that takes no INSERT is refused by the question already, in its own words
+        // (and the rule of a table comes before the right to it)
+        val told =
+          a.state == b.state || (name[0u64] == 100u8 && name[1u64] == 95u8 && b.state == "0A000") ||
+          (name[0u64] == 118u8 && name[1u64] == 95u8 && (b.state == "55000" || b.state == "0A000"))
+        check(
+          out,
+          t,
+          "$what is refused",
+          !b.done && plain && told && a.effects == b.effects,
+          "${b.done} ${b.text}, copyFrom() ${a.text}"
+        )
+      }
+    }
+  }
+  check(
+    out,
+    t,
+    "the tables",
+    ruled == 12u64 && stored >= 60u64 && refused >= 100u64,
+    "$ruled $stored $refused"
+  )
+  // names, a schema without the right, a transaction that only reads, a limit for a lock
+  for (k in 0u64 until 7u64) {
+    val table: Bytes =
+      if (k == 0u64) { b"nix" } else if (k == 1u64) { b"nix.t" } else if (k == 2u64) { b"hid.t" } else if (k == 3u64) { b"notxy" } else { b"plain" }
+    val before: Bytes =
+      if (k == 4u64) { b"SET LOCAL lock_timeout = '100ms'" } else if (k == 5u64) { b"SET LOCAL statement_timeout = '150ms'" } else { b"" }
+    val want =
+      if (k <= 1u64) { "42P01" } else if (k == 2u64) { "42501" } else if (k == 3u64) { "42703" } else if (k == 4u64) { "55P03" } else if (k == 5u64) { "57014" } else { "25006" }
+    val role: Bytes = if (k == 2u64) { b"ins" } else { b"postgres" }
+    var lk = Bytes()
+    if (k == 4u64 || k == 5u64) { lk.append(b"held") } else { lk.append(table) }
+    if (k == 6u64) {
+      db.exec(net, clock, b"SET default_transaction_read_only = on", params())
+      val b = db.copyRows(net, clock, pgTable(b"plain").column(b"x"))
+      val end = db.copyEnd(net, clock)
+      val e = db.err()
+      db.exec(net, clock, b"SET default_transaction_read_only = off", params())
+      check(
+        out,
+        t,
+        "a transaction that only reads",
+        !end && e.sqlstate == want && e.position == 0u64 && !e.mayHaveRun,
+        "$b ${e.describe()}"
+      )
+    } else {
+      val d = if (k == 1u64) { inSchema(
+        net,
+        clock,
+        db,
+        b"nix",
+        b"t"
+      ) } else if (k == 2u64) { inSchema(net, clock, db, b"hid", b"t") } else { copyOne(
+        net,
+        clock,
+        db,
+        role,
+        lk,
+        before,
+        true
+      ) }
+      check(
+        out,
+        t,
+        "refusal $k",
+        !d.done && d.state == want && d.place == 0u64 && !d.ran && !has(d.text, b"position"),
+        "${d.done} ${d.place} ${d.text}"
+      )
+    }
+  }
+}
+partial fun inSchema(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  schema: &Bytes,
+  table: &Bytes
+): Did {
+  db.begin()
+  db.exec(net, clock, b"SET LOCAL ROLE ins", params())
+  db.copyRows(net, clock, pgTable(table).schema(schema).column(b"x"))
+  val done = db.copyEnd(net, clock)
+  val e = db.err()
+  db.rollback(net, clock)
+  db.err()
+  Did(done, e.sqlstate.share(), e.position, e.mayHaveRun, e.describe(), "")
+}
+
+partial fun swap(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  k: U64
+) {
+  db.exec(net, clock, b"SET TimeZone = 'Asia/Tokyo'", params())
+  db.exec(net, clock, b"SET search_path = early, app", params())
+  // the other session holds the table
+  var held = false
+  for (i in 0u64 until 3000u64) {
+    if (count(
+      net,
+      clock,
+      db,
+      b"SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND mode = 'ShareLock' AND granted AND relation = 'app.t'::regclass"
+    ) > 0i64) {
+      held = true
+      break
+    }
+    db.exec(net, clock, b"SELECT pg_sleep(0.01)", params())
+  }
+  val base = pgTable(b"t")
+  val pt = if (k == 1u64) { base.schema(b"app").column(b"at") } else { base.column(b"at") }
+  val began = db.copyRows(net, clock, pt)
+  var r = db.newRow()
+  r.timestamp(PgTimestamp(0i64))
+  val put = db.putRow(net, clock, r)
+  val end = db.copyEnd(net, clock)
+  val e = db.err()
+  // every table that has the name now or had it: how many rows, and how many of them show another time than the one that was given
+  val rows = count(net, clock, db, b"SELECT count(*) FROM seen")
+  val off =
+    count(net, clock, db, b"SELECT count(*) FROM seen WHERE v NOT LIKE '2000-01-01 00:00:00%'")
+  check(
+    out,
+    t,
+    "swap $k",
+    held && off == 0i64 && (if (end) { rows == 1i64 } else { rows == 0i64 && !e.mayHaveRun }) &&
+      (end || (e.kind == Fail.Untyped && has(e.message, b"timestamptz"))),
+    "$held $began $put $end, $rows rows, $off of them another time; ${e.describe()}"
+  )
+  val how = if (end) { "stored right" } else { "refused" }
+  out.println("copyask: swap $k: $how")
+}
+
+partial fun own(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  // c: citext's way, the plain input function; s: takes only JSON as text; its list, a domain over it, a list of the domain, a domain over the list
+  val cols: Array<Bytes, 6> = [b"c", b"s", b"sa", b"d", b"da", b"ds"]
+  for (learnt in 0u64 until 2u64) {
+    if (learnt == 1u64) { db.learnTypes(net, clock) }
+    for (k in 0u64 until 6u64) {
+      val col = cols[k].share()
+      val began = db.copyRows(net, clock, pgTable(b"own").column(col))
+      val e = db.err()
+      if (began) {
+        var r = db.newRow()
+        r.text("no json")
+        db.putRow(net, clock, r)
+      }
+      val end = db.copyEnd(net, clock)
+      db.err()
+      val n = count(net, clock, db, b"SELECT count(*) FROM own")
+      db.exec(net, clock, b"TRUNCATE own", params())
+      if (learnt == 1u64 && k == 0u64) {
+        check(
+          out,
+          t,
+          "a text type with the plain input function",
+          end && n == 1i64,
+          "$end $n ${e.describe()}"
+        )
+      } else {
+        check(
+          out,
+          t,
+          "own input $k, learnTypes() $learnt",
+          !began && !end && n == 0i64 && e.kind == Fail.Untyped && !e.mayHaveRun &&
+            has(e.message, b"copyFrom()") &&
+            (learnt == 0u64 || has(e.message, b"the input function of this type is its own")),
+          "$began $end $n ${e.describe()}"
+        )
+      }
+    }
+  }
+  // INSERT and COPY as text go through the input function; reading is as before
+  val bad = db.exec(net, clock, b"INSERT INTO own (s) VALUES ($1)", params().text("no json"))
+  val eb = db.err()
+  val good = db.exec(net, clock, b"INSERT INTO own (s) VALUES ($1)", params().text("[1]"))
+  db.copyFrom(net, clock, b"COPY own (s) FROM STDIN")
+  db.put(net, clock, b"no json\n")
+  val text = db.copyEnd(net, clock)
+  val et = db.err()
+  val read = db.one(net, clock, b"SELECT s FROM own", params()) && db.text(0u64) == "[1]"
+  check(
+    out,
+    t,
+    "own input: the other ways",
+    !bad && eb.sqlstate == "22P02" && good && !text && et.sqlstate == "22P02" && read,
+    "$bad ${eb.sqlstate} $good $text ${et.sqlstate} $read ${db.err().describe()}"
+  )
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val what = args.bytes(0u64)
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(60000u64)
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  var t = Tally(0u64, 0u64)
+  if (what == b"same") { same(out, net, clock, t, db) }
+  if (what == b"swap") { swap(out, net, clock, t, db, num(args.bytes(1u64))) }
+  if (what == b"own") { own(out, net, clock, t, db) }
+  db.err()
+  db.close(net)
+  val name = String.fromUtf8(what.toBuf()) ?: "?"
+  out.println("copyask: $name: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

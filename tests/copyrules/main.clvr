@@ -1,0 +1,831 @@
+package copyrules
+
+// The rules of typed rows (docs/DESIGN.md "Typed rows") that a program can break: copyrules COPIES SEED.
+//   half    COPYs of random rows into columns of every length, with a value that is refused at any place of a row: the program leaves the row out, begins a new one, or puts it all the same. What the
+//           table holds afterwards is compared row by row with what was put: nothing of a refused row, and nothing of a COPY in which one was put
+//   twice   a row used after putRow(), a copy of a row, two rows at once, a copy of the connection, the limits of a value and of a row, the time limit, names, an infinite interval
+// Needs PGPORT; the tables come from tests/copyrules.sh.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+
+data Dice(val x: U64)
+fun Dice.roll(&mut this, n: U64): U64 {
+  this.x = (this.x *% 6364136223846793005u64) +% 1442695040888963407u64
+  (this.x >> 33u32) % n
+}
+
+partial fun count(net: &mut Net, clock: &mut Clock, db: &mut Pg, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+
+// ---- half a row ----
+
+const MIX: U64 = 8u64
+fun mix(): PgTable =
+  pgTable(b"mix").column(b"c").column(b"k").column(b"t").column(b"n").column(b"a").column(b"w").column(b"j").column(b"u")
+
+// letters without an end, from any place
+fun letters(base: &Bytes, from: U64, n: U64): String {
+  var b = Buf<U8>()
+  b.append(base.sub(from, n))
+  String.fromUtf8(b) ?: "?"
+}
+
+// Fills the row k of the COPY c. bad: the column whose value is refused; 8 a value too many, 9 one too few, 99 none. Returns the line that the table must show.
+fun fill(r: &mut PgCopyRow, d: &mut Dice, base: &Bytes, c: U64, k: U64, bad: U64): String {
+  if (bad == 0u64) { r.text("no") } else { r.int4(c.truncU32().truncI32()) }
+  if (bad == 1u64) { r.int8(5000000000i64) } else { r.int8(k.truncI64()) }
+  val z = d.roll(40u64)
+  val n = if (z == 0u64) { 70000u64 } else if (z < 8u64) { d.roll(4000u64) } else { d.roll(60u64) }
+  val s = letters(base, d.roll(1000u64), n)
+  if (bad == 2u64) { r.bytea(b"no") } else { r.text(s) }
+  val whole = d.roll(1000000u64)
+  val cents = 10u64 + d.roll(90u64)
+  val digits = "$whole.$cents"
+  if (bad == 3u64) { r.numeric("12x") } else { r.numeric(digits) }
+  var a = Buf<I64>()
+  var as = Buf<U8>()
+  val an = d.roll(40u64)
+  for (i in 0u64 until an) {
+    val v = d.roll(32768u64)
+    if (i > 0u64) { as.push(44u8) }
+    val vs = "$v"
+    as.append(vs.utf8)
+    a.push(v.truncI64())
+  }
+  // the last number of the list is the one that does not fit: all before it were written
+  if (bad == 4u64) { a.push(32768i64) }
+  r.int8Array(a)
+  var w = Buf<String>()
+  var ws = Buf<U8>()
+  val wn = d.roll(6u64)
+  for (i in 0u64 until wn) {
+    val v = letters(base, d.roll(1000u64), 1u64 + d.roll(300u64))
+    if (i > 0u64) { ws.push(44u8) }
+    ws.append(v.utf8)
+    w.push(v)
+  }
+  if (bad == 5u64) { r.int8Array(a) } else { r.textArray(w) }
+  val js = "{\"k\": $k}"
+  if (bad == 6u64) { r.uuid(PgUuid(1u64, 2u64)) } else { r.text(js) }
+  val u = d.roll(1000000000u64)
+  if (bad == 7u64) { r.float8(0.5f64) } else if (bad != 9u64) { r.int8(u.truncI64()) }
+  if (bad == 8u64) { r.int4(1i32) }
+  val at = String.fromUtf8(as) ?: "?"
+  val wt = String.fromUtf8(ws) ?: "?"
+  "$k|$s|$digits|{$at}|{$wt}|$js|$u"
+}
+
+partial fun half(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  copies: U64,
+  seed: U64
+) {
+  var d = Dice(seed *% 7919u64 +% 13u64)
+  var bb = Buf<U8>()
+  for (i in 0u64 until 72000u64) { bb.push((97u64 + (i * 7u64 + i / 26u64) % 26u64).truncU8()) }
+  val base: Bytes = bb
+  val m = mix()
+  var refused = 0u64
+  var given = 0u64
+  var stored = 0u64
+  for (c in 0u64 until copies) {
+    var ok = db.copyRows(net, clock, m)
+    var r = db.newRow()
+    var want = Buf<String>()
+    var over = false
+    var why = ""
+    val rows = 1u64 + d.roll(30u64)
+    for (k in 0u64 until rows) {
+      if (over) { break }
+      val bad = if (d.roll(4u64) == 0u64) { d.roll(10u64) } else { 99u64 }
+      // sometimes a row that nothing is wrong with is begun and dropped
+      if (d.roll(8u64) == 0u64) {
+        r.int4(1i32)
+        r.int4(2i32)
+        r.text("dropped")
+        r.clear()
+      }
+      val line = fill(r, d, base, c, k, bad)
+      val e = r.err()
+      if (e.failed() != (bad != 99u64)) {
+        ok = false
+        why = "row $k with $bad: err() says ${e.message}"
+      }
+      if (bad == 99u64) {
+        if (!db.putRow(net, clock, r)) {
+          ok = false
+          why = "row $k: putRow() is false"
+        }
+        want.push(line)
+      } else {
+        refused = refused + 1u64
+        val way = d.roll(20u64)
+        if (way == 0u64) {
+          // put all the same: the COPY has failed
+          over = true
+          given = given + 1u64
+          if (db.putRow(net, clock, r)) {
+            ok = false
+            why = "row $k with $bad was taken"
+          }
+        } else if (way < 10u64) { r.clear() } else { r = db.newRow() }
+      }
+    }
+    val sent = db.copySent()
+    val ended = db.copyEnd(net, clock)
+    val e = db.err()
+    if (ended == over) {
+      ok = false
+      why = "copyEnd() is $ended ${e.message}"
+    }
+    if (!over && sent != want.len) {
+      ok = false
+      why = "copySent() is $sent"
+    }
+    // what is there, in the order of the rows
+    var n = 0u64
+    val all = if (over) { 0u64 } else { want.len }
+    db.query(
+      net,
+      clock,
+      b"SELECT concat_ws('|', k, t, n, a::text, w::text, j::text, u) FROM mix WHERE c = $1 ORDER BY k",
+      params().int8(c.truncI64())
+    )
+    for (z in 0u64 until 1000u64) {
+      if (!db.next(net, clock)) { break }
+      if (n < all && db.text(0u64) != want[n]) {
+        ok = false
+        why = "row $n is another one"
+      }
+      n = n + 1u64
+    }
+    val f = db.err()
+    if (f.failed() || n != all) {
+      ok = false
+      why = "$n rows for $all ${f.message}"
+    }
+    stored = stored + n
+    check(out, t, "half $c", ok, why)
+  }
+  out.println("half: $copies COPYs, $stored rows stored, $refused rows refused, $given of them put all the same")
+  check(
+    out,
+    t,
+    "half: enough of each",
+    refused > copies && given > copies / 20u64 && stored > copies * 3u64,
+    "$refused $given $stored"
+  )
+}
+
+// ---- one by one ----
+
+fun pair(r: &mut PgCopyRow, x: I32) {
+  r.int4(x)
+  r.int4(x)
+}
+fun pairs(): PgTable = pgTable(b"pairs").column(b"x").column(b"y")
+partial fun clean(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg
+) { db.exec(net, clock, b"TRUNCATE pairs", params()) }
+const PAIRS: Bytes = b"SELECT coalesce(sum(x * 10 + y), 0) FROM pairs"
+
+partial fun rowsAgain(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  // putRow() leaves the row empty: put again without new values it is refused
+  clean(net, clock, db)
+  db.copyRows(net, clock, pairs())
+  var r = db.newRow()
+  pair(r, 1i32)
+  val p1 = db.putRow(net, clock, r)
+  val empty = r.err()
+  val p2 = db.putRow(net, clock, r)
+  val e = db.err()
+  val end = db.copyEnd(net, clock)
+  db.err()
+  val h = count(net, clock, db, PAIRS)
+  check(
+    out,
+    t,
+    "a row put twice",
+    p1 && !p2 && !end && e.kind == Fail.Config && empty.message == e.message &&
+      has(e.message, b"0 of 2") && h == 0i64,
+    "$p1 $p2 $end $h ${e.message}"
+  )
+  // .. behind a row that was larger than what the buffer had left, which goes another way
+  var long = Buf<U8>()
+  for (i in 0u64 until 100000u64) { long.push(120u8) }
+  val ls = String.fromUtf8(long) ?: "?"
+  db.copyRows(net, clock, pgTable(b"notes").column(b"n").column(b"t"))
+  r = db.newRow()
+  r.int4(1i32)
+  r.text(ls)
+  val l1 = db.putRow(net, clock, r)
+  val after = r.err()
+  r.int4(2i32)
+  r.text("small")
+  val l2 = db.putRow(net, clock, r)
+  val lend = db.copyEnd(net, clock)
+  val lh = count(net, clock, db, b"SELECT sum(n * 1000000 + length(t)) FROM notes")
+  check(
+    out,
+    t,
+    "a row behind a large one",
+    l1 && l2 && lend && has(after.message, b"0 of 2") && lh == 3100005i64,
+    "$l1 $l2 $lend $lh ${after.message}"
+  )
+  // a copy of a row is a row of its own; two rows can be filled at once
+  db.copyRows(net, clock, pairs())
+  r = db.newRow()
+  pair(r, 1i32)
+  var x: PgCopyRow = r.share()
+  val c1 = db.putRow(net, clock, r)
+  pair(r, 2i32)
+  val c2 = db.putRow(net, clock, x)
+  val c3 = db.putRow(net, clock, r)
+  var a = db.newRow()
+  var b = db.newRow()
+  a.int4(3i32)
+  b.int4(4i32)
+  a.int4(3i32)
+  b.int4(4i32)
+  val c4 = db.putRow(net, clock, b)
+  val c5 = db.putRow(net, clock, a)
+  val cend = db.copyEnd(net, clock)
+  val ch = count(net, clock, db, PAIRS)
+  check(
+    out,
+    t,
+    "copies of a row",
+    c1 && c2 && c3 && c4 && c5 && cend && ch == 121i64,
+    "$c1 $c2 $c3 $c4 $c5 $cend $ch ${db.err().message.share()}"
+  )
+}
+
+// Two copies of one connection. A row that one of them has taken must be stored when a copyEnd() is true, whoever's it is: so the other one is of no use from then on, as with put().
+partial fun copies2(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  ck: &mut Pg,
+  o: &PgOptions
+) {
+  for (k in 0u64 until 4u64) {
+    clean(net, clock, ck)
+    var db: Pg = pgConnect(net, rng, clock, o, b"")
+    db.copyRows(net, clock, pairs())
+    var r = db.newRow()
+    pair(r, 1i32)
+    val p1 = db.putRow(net, clock, r)
+    var other: Pg = db.share()
+    pair(r, 2i32)
+    val p2 = other.putRow(net, clock, r)
+    // 0 the first copy ends the COPY, 1 it puts a row, 2 and 3 the same and the second one goes on
+    var ended = false
+    if (k % 2u64 == 0u64) { ended = db.copyEnd(net, clock) } else {
+      pair(r, 3i32)
+      ended = db.putRow(net, clock, r)
+    }
+    val e = db.err()
+    val fin = if (k >= 2u64) { other.copyEnd(net, clock) } else { other.copyStop(net, clock) }
+    val h = count(net, clock, ck, PAIRS)
+    check(
+      out,
+      t,
+      "a copy of the connection $k",
+      p1 && p2 && !ended && e.kind == Fail.Closed && fin &&
+        h == (if (k >= 2u64) { 33i64 } else { 0i64 }),
+      "$p1 $p2 $ended $fin $h ${e.message}"
+    )
+    other.close(net)
+  }
+}
+
+// one row (id, id), typed or as bytes
+partial fun give(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  r: &mut PgCopyRow,
+  typed: Bool,
+  id: U64
+): Bool {
+  if (!typed) {
+    val l = "$id\t$id\n"
+    return db.put(net, clock, l.utf8)
+  }
+  r.clear()
+  pair(r, id.truncU32().truncI32())
+  db.putRow(net, clock, r)
+}
+partial fun startPairs(net: &mut Net, clock: &mut Clock, db: &mut Pg, typed: Bool): Bool =
+  if (typed) { db.copyRows(
+    net,
+    clock,
+    pairs()
+  ) } else { db.copyFrom(net, clock, b"COPY pairs FROM STDIN") }
+
+// A connection value that has lost its socket has no COPY: every call says false, also when its failure was looked at, as often as it is called, and nothing is counted as taken.
+//   way 0  a copy of the connection took over        1  close() with the COPY open
+//       2  a copy took over and closed               3  the session was ended by the server
+//       4  a copy was given back to its pool
+//   first  the first call on it: 0 put or putRow, 1 copyEnd, 2 copyStop, 3 more than the buffer holds
+partial fun stale(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  ck: &mut Pg,
+  o: &PgOptions
+) {
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(2u64), b"")
+  for (z in 0u64 until 40u64) {
+    val way = z / 8u64
+    val first = (z / 2u64) % 4u64
+    val typed = z % 2u64 == 0u64
+    clean(net, clock, ck)
+    var a: Pg =
+      if (way == 4u64) { pool.take(net, clock) } else { pgConnect(net, rng, clock, o, b"") }
+    val open = startPairs(net, clock, a, typed)
+    var r = a.newRow()
+    val g1 = give(net, clock, a, r, typed, 1u64)
+    var b: Pg = a.share()
+    val g2 = if (way == 1u64 || way == 3u64) { true } else { give(net, clock, b, r, typed, 2u64) }
+    if (way == 1u64) { a.close(net) }
+    if (way == 2u64) { b.close(net) }
+    if (way == 4u64) { pool.give(net, clock, b.share()) }
+    if (way == 3u64) { ck.exec(
+      net,
+      clock,
+      b"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'",
+      params()
+    ) }
+    val had = a.copySent()
+    var bad = ""
+    // (a session that has ended is noticed when the buffer goes out: a small put() before that is taken, and only copyEnd() says what is stored)
+    var known = way != 3u64
+    var why = ""
+    for (k in 0u64 until 12u64) {
+      // (behind a put comes another one: it has the same reason, as long as nobody has called copyEnd() or copyStop(); close() has ended the COPY itself)
+      val what =
+        if (k == 0u64) { first } else if (k == 1u64 && (first == 0u64 || first == 3u64)) { 0u64 } else { (k + z) % 4u64 }
+      var yes = false
+      if (what == 0u64) { yes = give(net, clock, a, r, typed, 900u64 + k) }
+      if (what == 1u64) { yes = a.copyEnd(net, clock) }
+      if (what == 2u64) { yes = a.copyStop(net, clock) }
+      if (what == 3u64) {
+        // 70 KB and more: the server's word, or the loss, is met here at the latest
+        var all = true
+        for (i in 0u64 until 9000u64) { if (!give(
+          net,
+          clock,
+          a,
+          r,
+          typed,
+          900u64
+        )) { all = false } }
+        yes = all
+      }
+      val e = a.err()
+      if (k == 0u64) { why = e.message.share() }
+      if (k == 1u64 && what == 0u64 && (first == 0u64 || first == 3u64) && way != 1u64 && way != 3u64 && e.message != why) { bad = "the second call has another reason: ${e.message}" }
+      // (the server's word about the end of its session is a failure of the server, and later ones are Closed)
+      val told = e.kind == Fail.Closed || (way == 1u64 && e.kind == Fail.State) ||
+        (way == 3u64 && (e.kind == Fail.Server || e.kind == Fail.State))
+      if (!yes) { known = true }
+      if (known && (yes || !told || a.alive() && way != 3u64)) { bad = "call $k ($what) said $yes, ${e.describe()}" }
+    }
+    // the reason is that of the way, not only "closed"; and the rows of the other copy are whole
+    val reason =
+      if (way == 0u64) { has(
+        why,
+        b"used through a copy"
+      ) } else if (way == 1u64) { has(
+        why,
+        b"closed with a COPY open"
+      ) } else if (way == 2u64) { has(why, b"used and closed") } else { true }
+    var fine = open && g1 && g2 && bad == "" && reason && (way == 3u64 || a.copySent() == had)
+    if (way == 0u64) {
+      val end = b.copyEnd(net, clock)
+      val h = count(net, clock, ck, PAIRS)
+      if (!end || h != 33i64) { fine = false }
+    } else if (count(net, clock, ck, PAIRS) != 0i64) { fine = false }
+    b.err()
+    b.close(net)
+    check(
+      out,
+      t,
+      "a connection without a socket: way $way, first call $first, typed $typed",
+      fine,
+      "$open $g1 $g2, $bad, first: $why, taken $had and ${a.copySent()}, ${ck.err().message.share()}"
+    )
+  }
+}
+// Random calls on three copies of a connection: when a copyEnd() is true, the table has every row for which a put() or putRow() was true, whichever copy said it.
+partial fun three(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  ck: &mut Pg,
+  o: &PgOptions,
+  copies: U64,
+  seed: U64
+) {
+  var d = Dice(seed * 7919u64 + 3u64)
+  var ends = 0u64
+  var lost = 0u64
+  var took = 0u64
+  for (c in 0u64 until copies) {
+    clean(net, clock, ck)
+    val typed = d.roll(2u64) == 0u64
+    var x: Pg = pgConnect(net, rng, clock, o, b"")
+    startPairs(net, clock, x, typed)
+    var r = x.newRow()
+    var y: Pg = x.share()
+    var z: Pg = x.share()
+    var n = 0i64
+    var ended = false
+    val steps = 4u64 + d.roll(14u64)
+    for (i in 0u64 until steps) {
+      val who = d.roll(3u64)
+      val what = if (i + 1u64 == steps) { 9u64 } else { d.roll(10u64) }
+      var yes = false
+      if (who == 0u64) { yes = oneCall(
+        net,
+        clock,
+        x,
+        r,
+        typed,
+        what,
+        i
+      ) } else if (who == 1u64) { yes = oneCall(
+        net,
+        clock,
+        y,
+        r,
+        typed,
+        what,
+        i
+      ) } else { yes = oneCall(net, clock, z, r, typed, what, i) }
+      if (yes && what < 5u64) { n = n + 1i64 }
+      if (yes && what == 9u64) {
+        ended = true
+        break
+      }
+      if (yes && what == 8u64) { break }
+    }
+    // the copy that took the last row ends it, when no other did
+    if (!ended && x.copyEnd(net, clock)) { ended = true }
+    if (!ended && y.copyEnd(net, clock)) { ended = true }
+    if (!ended && z.copyEnd(net, clock)) { ended = true }
+    if (ended) {
+      ends = ends + 1u64
+      took = took + n.truncU64()
+      val h = count(net, clock, ck, b"SELECT count(*) FROM pairs")
+      if (h != n) {
+        lost = lost + 1u64
+        if (lost < 4u64) { out.println("WRONG three copies, COPY $c: $n rows were taken, copyEnd() was true, the table has $h") }
+      }
+    }
+    x.err()
+    y.err()
+    z.err()
+    x.close(net)
+    y.close(net)
+    z.close(net)
+  }
+  check(
+    out,
+    t,
+    "three copies of a connection",
+    lost == 0u64 && ends * 4u64 > copies && took > copies,
+    "$copies COPYs, $ends ended true with $took rows, $lost of them with rows missing"
+  )
+}
+// 0 to 4 a row, 5 to 7 err(), 8 copyStop(), 9 copyEnd()
+partial fun oneCall(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  r: &mut PgCopyRow,
+  typed: Bool,
+  what: U64,
+  id: U64
+): Bool {
+  if (what < 5u64) { return give(net, clock, db, r, typed, id) }
+  if (what == 9u64) { return db.copyEnd(net, clock) }
+  if (what == 8u64) { return db.copyStop(net, clock) }
+  db.err()
+  false
+}
+
+partial fun limits(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  // the server takes a value of less than 1 GiB - 1 bytes: a bytea, a jsonb (whose version is a byte too), a list
+  val most = 0x3FFF_FFFFu64
+  val big = pgTable(b"big").column(b"y").column(b"j").column(b"w")
+  for (k in 0u64 until 3u64) {
+    db.copyRows(net, clock, big)
+    var r = db.newRow()
+    if (k == 0u64) {
+      val z = Bytes.zeros(most)
+      r.bytea(z)
+    } else { r.sqlNull() }
+    if (k == 1u64) {
+      val s = String.fromUtf8(Bytes.zeros(most - 1u64)) ?: "?"
+      r.text(s)
+    } else { r.sqlNull() }
+    if (k == 2u64) {
+      // eleven times one string of 100 MB
+      val s = String.fromUtf8(Bytes.zeros(100000000u64)) ?: "?"
+      var w = Buf<String>()
+      for (i in 0u64 until 11u64) { w.push(s.share()) }
+      r.textArray(w)
+    } else { r.sqlNull() }
+    val e = r.err()
+    val put = db.putRow(net, clock, r)
+    val end = db.copyEnd(net, clock)
+    val e2 = db.err()
+    val h = count(net, clock, db, b"SELECT count(*) FROM big")
+    check(
+      out,
+      t,
+      "a value that is too long $k",
+      e.kind == Fail.TooLarge && !put && !end && e2.message == e.message &&
+        has(e.message, b"column") && h == 0i64,
+      "$put $end $h ${e.message}"
+    )
+  }
+  // as many columns as a table can have
+  var many = pgTable(b"many")
+  for (i in 1u64 until 1601u64) {
+    val c = "c$i"
+    many = many.column(c.utf8)
+  }
+  db.copyRows(net, clock, many)
+  var r = db.newRow()
+  for (k in 0u64 until 20u64) {
+    for (i in 0u64 until 1600u64) { r.int4((i + k).truncU32().truncI32()) }
+    db.putRow(net, clock, r)
+  }
+  val mend = db.copyEnd(net, clock)
+  val mh = count(net, clock, db, b"SELECT sum(c1 + c800 * 2 + c1600 * 3) FROM many")
+  // over k: (0 + k) + 2 (799 + k) + 3 (1599 + k)
+  check(
+    out,
+    t,
+    "1600 columns",
+    mend && mh == 20i64 * (1598i64 + 4797i64) + 6i64 * 190i64,
+    "$mend $mh ${db.err().message.share()}"
+  )
+  // the server refuses a value: the reason and the line, nothing stored
+  db.copyRows(net, clock, pgTable(b"money").column(b"m"))
+  r = db.newRow()
+  r.numeric("99.99")
+  db.putRow(net, clock, r)
+  r.numeric("100.00")
+  db.putRow(net, clock, r)
+  val nend = db.copyEnd(net, clock)
+  val ne = db.err()
+  check(out, t, "numeric(4,2) overflows", !nend && ne.sqlstate == "22003" && !ne.mayHaveRun && has(
+    ne.context,
+    b"line 2"
+  ) && count(
+    net,
+    clock,
+    db,
+    b"SELECT count(*) FROM money"
+  ) == 0i64,
+    "$nend ${ne.describe()}")
+}
+
+partial fun waits(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  o: &PgOptions
+) {
+  // a trigger makes the server slow, and the limit strikes in putRow(): the rows it had taken are counted, none is stored
+  var long = Buf<U8>()
+  for (i in 0u64 until 5000u64) { long.push(120u8) }
+  val ls = String.fromUtf8(long) ?: "?"
+  db.timeoutOnce(500u64)
+  val began = db.copyRows(net, clock, pgTable(b"slow").column(b"n").column(b"t"))
+  var r = db.newRow()
+  var took = 0u64
+  for (i in 0u64 until 100000u64) {
+    r.int4(1i32)
+    r.text(ls)
+    if (!db.putRow(net, clock, r)) { break }
+    took = took + 1u64
+  }
+  val end = db.copyEnd(net, clock)
+  val e = db.err()
+  val said = "putRow() had taken $took rows"
+  var ck: Pg = pgConnect(net, rng, clock, o, b"")
+  val h = count(net, clock, ck, b"SELECT count(*) FROM slow")
+  check(
+    out,
+    t,
+    "the limit in putRow()",
+    began && !end && e.kind == Fail.Timeout && !e.mayHaveRun && has(e.message, said.utf8) &&
+      h == 0i64,
+    "$began $end $h $took ${e.describe()}"
+  )
+  // a table whose name is TO, with a column PROGRAM: such a COPY has no effect outside the database, so a limit before its answer is a certain "nothing stored", also
+  // without a cancel (1), when the connection is closed and no word of the server says so
+  var w: Pg = pgConnect(net, rng, clock, o, b"")
+  w.begin()
+  w.exec(net, clock, b"LOCK TABLE \"to\" IN ACCESS EXCLUSIVE MODE", params())
+  for (k in 0u64 until 2u64) {
+    var c2: Pg = pgConnect(
+      net,
+      rng,
+      clock,
+      if (k == 0u64) { o.share() } else { o.share().cancelGrace(0u64) },
+      b""
+    )
+    c2.timeoutOnce(300u64)
+    val got = c2.copyRows(net, clock, pgTable(b"to").column(b"program"))
+    val ex = c2.err()
+    c2.close(net)
+    check(
+      out,
+      t,
+      "a table named TO $k",
+      !got && ex.kind == Fail.Timeout &&
+        !ex.mayHaveRun,
+      "$got ${ex.mayHaveRun} ${ex.describe()}"
+    )
+  }
+  w.rollback(net, clock)
+  w.close(net)
+  ck.close(net)
+}
+
+partial fun wrongs(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  // the call of the other kind of COPY is named
+  db.copyRows(net, clock, pairs())
+  val p1 = db.put(net, clock, b"1\t1\n")
+  val e1 = db.err()
+  db.copyEnd(net, clock)
+  db.err()
+  check(
+    out,
+    t,
+    "put() in copyRows()",
+    !p1 && e1.kind == Fail.State && has(e1.message, b"putRow()"),
+    "$p1 ${e1.message}"
+  )
+  db.copyFrom(net, clock, b"COPY pairs FROM STDIN")
+  var r = db.newRow()
+  val e0 = r.err()
+  val p2 = db.putRow(net, clock, r)
+  val e2 = db.err()
+  db.copyEnd(net, clock)
+  db.err()
+  check(
+    out,
+    t,
+    "putRow() in copyFrom()",
+    !p2 && e0.kind == Fail.State && e2.kind == Fail.State && has(e2.message, b" put()"),
+    "$p2 ${e2.message}"
+  )
+  // NULL into a column that may not have one: the server says it
+  db.copyRows(net, clock, pgTable(b"must").column(b"x"))
+  r = db.newRow()
+  r.int4(null)
+  db.putRow(net, clock, r)
+  val end = db.copyEnd(net, clock)
+  val e3 = db.err()
+  check(out, t, "NOT NULL", !end && e3.sqlstate == "23502" && !e3.mayHaveRun, e3.describe())
+  // sqlNull() counts as one column
+  clean(net, clock, db)
+  db.copyRows(net, clock, pairs())
+  r = db.newRow()
+  r.sqlNull()
+  val one = r.err()
+  r.sqlNull()
+  val two = r.err()
+  db.putRow(net, clock, r)
+  r.sqlNull()
+  r.sqlNull()
+  r.sqlNull()
+  val three = r.err()
+  r.clear()
+  val nend = db.copyEnd(net, clock)
+  val nh = count(net, clock, db, b"SELECT count(*) FROM pairs WHERE x IS NULL AND y IS NULL")
+  check(
+    out,
+    t,
+    "sqlNull() is one column",
+    has(one.message, b"1 of 2") && !two.failed() && three.kind == Fail.Config && nend && nh == 1i64,
+    "$nend $nh ${one.message} ${two.message} ${three.message}"
+  )
+  // an infinite interval: refused, and the two ways that the message names (this server is 17 or later)
+  val spans = pgTable(b"spans").column(b"i")
+  db.copyRows(net, clock, spans)
+  r = db.newRow()
+  r.interval(pgIntervalInfinity())
+  val ie = r.err()
+  val iput = db.putRow(net, clock, r)
+  db.copyEnd(net, clock)
+  db.err()
+  check(
+    out,
+    t,
+    "an infinite interval",
+    ie.kind == Fail.Config && !iput && has(ie.message, b"copyFrom()") && has(ie.message, b"text()"),
+    "$iput ${ie.message}"
+  )
+  db.copyFrom(net, clock, b"COPY spans (i) FROM STDIN")
+  db.put(net, clock, b"infinity\n-infinity\n")
+  val t1 = db.copyEnd(net, clock)
+  db.exec(net, clock, b"CREATE TEMP TABLE spans_in (i text)", params())
+  db.copyRows(net, clock, pgTable(b"spans_in").column(b"i"))
+  r = db.newRow()
+  r.text("infinity")
+  db.putRow(net, clock, r)
+  r.text("-infinity")
+  db.putRow(net, clock, r)
+  val t2 = db.copyEnd(net, clock)
+  val t3 = db.exec(net, clock, b"INSERT INTO spans (i) SELECT i::interval FROM spans_in", params())
+  val sh = count(
+    net,
+    clock,
+    db,
+    b"SELECT count(*) FILTER (WHERE i = 'infinity') * 10 + count(*) FILTER (WHERE i = '-infinity') FROM spans"
+  )
+  check(
+    out,
+    t,
+    "an infinite interval as text",
+    t1 && t2 && t3 && sh == 22i64,
+    "$t1 $t2 $t3 $sh ${db.err().message.share()}"
+  )
+}
+
+// the heap: a value of 1 GiB, and a row that would take twice as much for it if it were not refused
+@limits(heap = 3200 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val copies = num(args.bytes(0u64))
+  val seed = num(args.bytes(1u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(60000u64)
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  var t = Tally(0u64, 0u64)
+  half(out, net, clock, t, db, copies, seed)
+  rowsAgain(out, net, clock, t, db)
+  copies2(out, net, rng, clock, t, db, o)
+  stale(out, net, rng, clock, t, db, o)
+  three(out, net, rng, clock, t, db, o, copies, seed)
+  limits(out, net, clock, t, db)
+  wrongs(out, net, clock, t, db)
+  waits(out, net, rng, clock, t, db, o)
+  db.close(net)
+  // the limit in putRow() can cost the connection
+  db.err()
+  out.println("copyrules: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

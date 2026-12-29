@@ -422,6 +422,7 @@ fun Core.current(&mut this): Bool {
       this.ghostPoll = this.poll
     }
     this.h = 0u64
+    this.cpGone()
     this.noFlight()
     this.inside = false
     this.n = 0u64
@@ -1007,6 +1008,8 @@ fun Core.parse0(&mut this, most: U64) {
       this.cache.closedN = this.cache.closedN + 1u64
     } else if (kind == MSG_COPY_IN) {
       this.cp.phase = CP_DATA
+      this.cp.form = ev[EV_A]
+      this.cp.count = ev[EV_B]
       // it is a COPY .. FROM STDIN, whatever words its text has
       this.cp.outside = false
     } else if (kind == MSG_COPY_OUT || (kind == MSG_COMPLETE && this.cp.phase == CP_ASKED && ev[EV_DONE] == 1u64)) {
@@ -1067,10 +1070,20 @@ fun Core.parse0(&mut this, most: U64) {
       if (this.cache.discards == 1u64) { this.cache.discards = 2u64 }
       // a Parse with the comment behind the text: "syntax error at end of input" would point behind the caller's own SQL
       if (this.cache.ftext > 0u64 && ev[EV_STEP] == 80u64 && e.position > this.cache.fchars + 1u64) { e.position = this.cache.fchars + 1u64 }
+      if (this.cp.phase != CP_NONE && this.cp.typed) {
+        // the texts of copyRows() are the client's: a position in them says nothing to the program
+        e.position = 0u64
+        if (this.cp.phase == CP_ASKED && ev[EV_STEP] == 80u64 && e.sqlstate == "0A000") {
+          val more =
+            "${e.message}: copyRows() asks for the types of the columns with an INSERT that is never run, and a rule ON INSERT DO INSTEAD of this table forbids it; load the table with copyFrom(), which passes rules by"
+          e.message = more
+        }
+      }
       val ranErr = e.mayHaveRun
       this.srvErr = true
       // the client's Untyped is already the failure of the call (set when the ParameterDescription came) and nobody has seen it: the server's error is not dropped behind it, it is reported with the hint of the client's
-      if (this.pend.kind == Fail.None && this.failure.kind == Fail.Untyped && !this.seen) {
+      // (not the answer to a CopyFail: it says only that the client gave the COPY up, and the refused value is the reason)
+      if (this.pend.kind == Fail.None && this.failure.kind == Fail.Untyped && !this.seen && this.cp.phase != CP_STOPPING) {
         val hinted = "${e.message} (the client had noted before: ${this.failure.message})"
         e.message = hinted
         this.failure = e.share()

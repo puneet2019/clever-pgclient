@@ -284,6 +284,10 @@ for c in "$@"; do
         [[ -n ${PLANTS:-} && ! $name =~ $PLANTS ]] && continue
         seen=$((${seen:-0} + 1))
         [[ -n ${PART:-} && $((seen % ${PART#* } + 1)) != "${PART% *}" ]] && continue
+        if [[ $kase == bouncer && $(printf '%s\n' 1.26 "$("${PGBOUNCER:-pgbouncer}" --version | sed -n '1s/^PgBouncer //p')" | sort -V | head -1) != 1.26 ]]; then
+          echo "   pool plant $name: NOT TESTED: it needs a pooler that announces what it keeps (PgBouncer 1.26)"
+          continue
+        fi
         all=$((all + 1))
         rm -rf "$D/plant"
         cp -r src "$D/plant"

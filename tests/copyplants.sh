@@ -12,7 +12,7 @@ mkdir "$D/pkg"
 ln -s "$deps" "$D/deps"
 cp -r clever-pkg.toml clever.toml src tests tools "$D/pkg/"
 [[ ! -e lean-toolchain ]] || cp lean-toolchain "$D/pkg/"
-export CC_C2S=${CC_C2S:-230} CC_S2C=${CC_S2C:-260} CC_MSG=1 CC_MOM=0
+export CC_C2S=${CC_C2S:-230} CC_S2C=${CC_S2C:-260} CC_MSG=1 CC_MOM=0 CC_TYPED=0
 red=0 all=0 seen=0
 while IFS='|' read -r name file suite change; do
   [[ -z $name || $name == \#* ]] && continue

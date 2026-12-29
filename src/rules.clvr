@@ -674,3 +674,78 @@ internal fun lossless(b: &Bytes, at: U64, n: U64): String {
   }
   String.fromUtf8(t) ?: ""
 }
+
+// ---- typed rows of a COPY (rows.clvr) ------------------------------------------------------------
+
+// what a column is, one byte for each; 0: a type whose binary form is not written here
+internal const KC_NONE: U8 = 0u8
+internal const KC_INT2: U8 = 1u8
+internal const KC_INT4: U8 = 2u8
+internal const KC_INT8: U8 = 3u8
+internal const KC_OID: U8 = 4u8
+internal const KC_NUMERIC: U8 = 5u8
+internal const KC_FLOAT4: U8 = 6u8
+internal const KC_FLOAT8: U8 = 7u8
+internal const KC_BOOL: U8 = 8u8
+internal const KC_TEXT: U8 = 9u8
+internal const KC_JSONB: U8 = 10u8
+internal const KC_BYTEA: U8 = 11u8
+internal const KC_UUID: U8 = 12u8
+internal const KC_DATE: U8 = 13u8
+internal const KC_TIME: U8 = 14u8
+internal const KC_TIMESTAMP: U8 = 15u8
+internal const KC_TIMESTAMPTZ: U8 = 16u8
+internal const KC_INTERVAL: U8 = 17u8
+internal const KC_INT2A: U8 = 18u8
+internal const KC_INT4A: U8 = 19u8
+internal const KC_INT8A: U8 = 20u8
+internal const KC_TEXTA: U8 = 21u8
+internal const KC_UUIDA: U8 = 22u8
+
+// what the program gives, one for each function of the row
+internal const GV_WHOLE: U8 = 1u8
+internal const GV_FLOAT4: U8 = 2u8
+internal const GV_FLOAT8: U8 = 3u8
+internal const GV_BOOL: U8 = 4u8
+internal const GV_TEXT: U8 = 5u8
+internal const GV_BYTEA: U8 = 6u8
+internal const GV_NUMERIC: U8 = 7u8
+internal const GV_UUID: U8 = 8u8
+internal const GV_DATE: U8 = 9u8
+internal const GV_TIME: U8 = 10u8
+internal const GV_TIMESTAMP: U8 = 11u8
+internal const GV_TIMESTAMPTZ: U8 = 12u8
+internal const GV_INTERVAL: U8 = 13u8
+internal const GV_WHOLES: U8 = 14u8
+internal const GV_TEXTS: U8 = 15u8
+internal const GV_UUIDS: U8 = 16u8
+internal const GV_NULL: U8 = 17u8
+
+// May a value of the program of this sort stand in a column of this kind? No sort fits two kinds in which it would mean something else.
+internal fun colTakes(k: U8, g: U8): Bool =
+  if (k == KC_NONE) { false }
+else if (g == GV_WHOLE) { k >= KC_INT2 && k <= KC_NUMERIC }
+else if (g == GV_FLOAT4) { k == KC_FLOAT4 }
+else if (g == GV_FLOAT8) { k == KC_FLOAT8 }
+else if (g == GV_BOOL) { k == KC_BOOL }
+else if (g == GV_TEXT) { k == KC_TEXT || k == KC_JSONB }
+else if (g == GV_BYTEA) { k == KC_BYTEA }
+else if (g == GV_NUMERIC) { k == KC_NUMERIC }
+else if (g == GV_UUID) { k == KC_UUID }
+else if (g == GV_DATE) { k == KC_DATE }
+else if (g == GV_TIME) { k == KC_TIME }
+else if (g == GV_TIMESTAMP) { k == KC_TIMESTAMP }
+else if (g == GV_TIMESTAMPTZ) { k == KC_TIMESTAMPTZ }
+else if (g == GV_INTERVAL) { k == KC_INTERVAL }
+else if (g == GV_WHOLES) { k >= KC_INT2A && k <= KC_INT8A }
+else if (g == GV_TEXTS) { k == KC_TEXTA }
+else if (g == GV_UUIDS) { k == KC_UUIDA }
+else { g == GV_NULL }
+
+// Does the number fit a column of this kind (a whole one, or numeric)? x: its 64 bits, two's complement; the laws are about words.
+internal fun wordFits(k: U8, x: U64): Bool =
+  if (k == KC_INT2) { x +% 32768u64 <= 65535u64 }
+else if (k == KC_INT4) { x +% 2147483648u64 <= 4294967295u64 }
+else if (k == KC_OID) { x <= 4294967295u64 }
+else { k == KC_INT8 || k == KC_NUMERIC }
+internal fun wholeFits(k: U8, v: I64): Bool = wordFits(k, v.truncU64())

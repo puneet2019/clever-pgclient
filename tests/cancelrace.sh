@@ -41,7 +41,7 @@ startpb() { # NAME PORT MODE
   { echo "[databases]"; echo "postgres = host=127.0.0.1 port=$PGPORT"; echo "[pgbouncer]"; echo "listen_addr = 127.0.0.1"; echo "listen_port = $2"; echo "unix_socket_dir ="
     echo "auth_type = trust"; echo "auth_file = $pb/users"; echo "pool_mode = $3"; echo "default_pool_size = 8"; echo "reserve_pool_size = 0"; echo "max_client_conn = 100"
     echo "logfile = $pb/$1.log"; echo "pidfile = $pb/$1.pid"; } > "$pb/$1.ini"
-  pgbouncer -q -d "$pb/$1.ini" > /dev/null 2>&1
+  "${PGBOUNCER:-pgbouncer}" -q -d "$pb/$1.ini" > /dev/null 2>&1
   for _ in $(seq 100); do pg_isready -q -h 127.0.0.1 -p "$2" && break; sleep 0.1; done
 }
 run() { # NAME INTX RACEPORT(0 direct) CLIENTS ROUNDS: the clients side by side; adds to $bad

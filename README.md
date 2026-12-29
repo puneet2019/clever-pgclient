@@ -12,7 +12,7 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
 - **No encryption.** `pgConnect` refuses without `plaintext()`, and `db.encrypted()` is always false. SCRAM does not send the
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
-- **COPY only into a table**, with rows that the program writes as text, CSV or binary itself ("Load many rows with COPY"). `COPY .. TO STDOUT` is not read yet: it ends the connection.
+- **COPY only into a table**, with rows of typed values or with the program's own text, CSV or binary ("Load many rows with COPY"). `COPY .. TO STDOUT` is not read yet: it ends the connection.
 - **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and lists of
   one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
 
@@ -801,7 +801,84 @@ The rule for each statement, the server's tag table and the state table are in [
 
 ## Load many rows with COPY
 
-`copyFrom` starts a `COPY .. FROM STDIN`, `put` gives it bytes, and **`copyEnd` is the only call that says that the rows are stored.** The bytes are what the statement asks for: without options, one line for a row and a tab between the columns.
+`copyRows` starts a COPY into the columns of a table, `newRow` gives a row to fill, `putRow` sends it, and **`copyEnd` is the only call that says that the rows are stored.**
+
+<!-- program: 17 -->
+```clever
+package p17
+
+import pgclient.*
+
+fun load(db: &mut Pg, net: &mut Net, clock: &mut Clock): Bool {
+  // one time limit for the whole COPY: here ten minutes
+  db.timeoutOnce(600000u64)
+  if (!db.copyRows(net, clock, pgTable(b"visits").column(b"id").column(b"page").column(b"seconds"))) { return false }
+  var row = db.newRow()
+  for (i in 0u64 until 100000u64) {
+    row.int8(i.truncI64())
+    row.text("/page/${i % 7u64}")
+    row.float8(0.5f64)
+    if (!db.putRow(net, clock, row)) { break }
+  }
+  db.copyEnd(net, clock)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"CREATE TEMP TABLE visits (id int8, page text, seconds float8)", params())
+    if (load(db, n, c)) { out.println("${db.affected()} rows are stored") }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+100000 rows are stored
+```
+
+- **One call for each column, in the order of `column()`.** `putRow` empties the row, so one is enough for all. The names are those of the catalog, `visits` and not `Visits`, and are quoted for you; `.schema(b"app")` says where the table is, and without it the search path decides.
+- **A value must fit its column, and the client converts nothing.** The types are asked when the COPY starts. A value of another type is `Fail.Untyped`, a number too large for its column `Fail.Config`, and `err()` names the column.
+- **What the server does to a value it does here too, as with `INSERT`:** it rounds to the digits of a `numeric(p,s)` or `timestamp(p)` and pads a `char(n)` with blanks. One thing is stricter: a value of more than 63 bytes for a `name` is refused (`42622`), where `INSERT` cuts it.
+
+| in the row | columns that take it |
+|---|---|
+| `int4`, `int8` | `int2`, `int4`, `int8`, `oid`, `numeric` |
+| `float4`; `float8` | only `real`; only `double precision` |
+| `numeric("12.30")` | `numeric` |
+| `text` | `text`, `varchar`, `char(n)`, `name`, `json`, `jsonb`; enums and text types of your own after `learnTypes()` |
+| `bool`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` | only the type of that name |
+| `int8Array`, `textArray`, `uuidArray` | lists of the types above |
+| `sqlNull()` | every column; most functions also take `null`, and `textOrNull`, `byteaOrNull`, `numericOrNull` a value that may be null. It counts as one column, like every other call |
+
+- **A row that does not fit fails the whole COPY**, so that no row is lost unseen. To leave such rows out, ask before you send: `if (row.err().failed()) { row.clear() } else { db.putRow(net, clock, row) }`.
+- **A column of another type** (`inet`, a range, a composite) refuses `copyRows` and is named. Load it as text, with `copyFrom` below, or into a temporary table with a text column and then with `INSERT INTO .. SELECT x::inet ..`.
+- **`xml` is such a type**, and so are a domain over it and a list of it. In binary, which typed rows use, the server reads a document in the encoding that the document names: with `encoding="ISO-8859-1"` in front, an `é` sent as UTF-8 would be stored as `Ã©`, without an error. As text it is stored as you gave it, whatever it names.
+- **A text type with an input function of its own is refused too**, and so are a list of it and a domain over it, when `learnTypes()` finds that function to be another than that of `text`, `varchar`, `char` or `name`. A COPY in binary passes such a function by, and with it whatever it checks. `citext` has the one of `text`. Load it as text, with `copyFrom`; reading it and `params()` are as for the other text types.
+- **An infinite `interval` is refused in typed rows.** Send it as text: with `copyFrom` and `infinity` in the text format, or with `text("infinity")` into a temporary table with a text column and then `INSERT INTO .. SELECT x::interval ..`. The reason, as far as we know it: servers before 17 have no such value, and a COPY in binary would hand them its bytes without a check. That was not tested here, only 17 was.
+- **A row belongs to its COPY.** Take a new one with `newRow()` after each `copyRows`; a row of an earlier COPY or of another connection is `Fail.State`, and the COPY is given up.
+- **A row is held in memory until `putRow`**, its largest one as long as you keep it, and while it grows for a moment about two and a half times its size (a row of 200 MB needed a heap of 480 MiB). A single value must be shorter than 1 GiB, or it is `Fail.TooLarge`. Whether a very long row fits a table is for the server to say.
+- **It is about as fast as `\copy` of `psql` in binary from a file.** Measured with this version on ARM64, one million rows into a new unlogged table, `fsync` off, five rounds (median; the client on one core, the server on two):
+
+| the row | `copyRows` | `\copy`, binary | `\copy`, text |
+|---|---|---|---|
+| `int8`, `int4`, `float8`, a text of 20 letters: 58 bytes | 0.16 s | 0.17 s | 0.22 s |
+| ten columns, 177 bytes: `int8`, three texts (12, 9 and 60 letters), two `numeric`, `int4`, `timestamptz`, `bool`, `float8` | 0.39 and 0.43 s | 0.40 and 0.39 s | 0.64 and 0.63 s |
+
+  The server is the limit there, so the ratio depends on your rows and your table; indexes, triggers and a table that is logged make the client's part smaller. The second row was measured twice.
+- **A table with a rule `ON INSERT DO INSTEAD` refuses `copyRows`** (`0A000`), also when the rule has a condition; `copyFrom` loads it, for COPY passes rules by. The types are asked with an `INSERT` that is described and never run, so no trigger, default or sequence sees it. It has the lock of the COPY, and so a table cannot be exchanged for another of the same name while the COPY waits for somebody else's lock.
+- **What remains:** another session that puts a table of the same name in this one's place, earlier on the search path or by renaming a schema, in the moment between two messages that the server reads one after the other. If its column has another type of the same length, such as `timestamptz` for `timestamp`, the value is stored as another one, without an error. Do not exchange tables in that way while they are loaded.
+- `copySent()` is the number of rows that `putRow` took.
+
+### Text, CSV or binary of your own
+
+`copyFrom` starts a `COPY .. FROM STDIN` that you write yourself, and `put` gives it bytes. They are what the statement asks for: without options, one line for a row and a tab between the columns.
 
 <!-- program: 16 -->
 ```clever
@@ -842,7 +919,9 @@ fun main(io: Io): U8 {
 100000 rows are stored
 ```
 
-- **One time limit counts for the whole COPY**, up to the end of `copyEnd`: 30 s unless told otherwise. It counts the time in which the client waits for the server or the network, not the program's own. Say `timeoutOnce()` with a generous number before `copyFrom`, as above. When the limit strikes before `copyEnd` has sent the end, nothing is stored; behind it `mayHaveRun` says whether that is certain. `NO_LIMIT` is a bad choice: when the network is lost without a word the program hangs for ever.
+### What holds for both
+
+- **One time limit counts for the whole COPY**, up to the end of `copyEnd`: 30 s unless told otherwise. It counts the time in which the client waits for the server or the network, not the program's own. Say `timeoutOnce()` with a generous number before the COPY, as above. When the limit strikes before `copyEnd` has sent the end, nothing is stored; behind it `mayHaveRun` says whether that is certain. `NO_LIMIT` is a bad choice: when the network is lost without a word the program hangs for ever.
 - **`pgCopyField` writes one field of the text format**: a tab, a newline or a backslash in a value would otherwise break the row or change it. Use it for every text that you did not write yourself, and only for the format without options. NULL is `\N`, written without it. A line that is only `\.` ends the data, and the rows behind it are left out without an error.
 - **`put` takes pieces of any size** and copies them; it sends when 64 KiB are together. So a refused row shows some calls later, at the latest in `copyEnd`. Once a COPY has failed, `put` and `copyEnd` stay false.
 - **`copyStop()` gives up**: nothing is stored, and the connection can go on. In a transaction the block has failed then, as after every error.
@@ -850,9 +929,9 @@ fun main(io: Io): U8 {
 
 | the call | returned | then you know |
 |---|---|---|
-| `copyFrom()` | true | the server waits for the rows |
+| `copyRows()`, `copyFrom()` | true | the server waits for the rows |
 | | false | `err()` says why, and `copyEnd()` will be false too |
-| `put()` | true | the bytes were taken, nothing more |
+| `putRow()`, `put()` | true | the row, or the bytes, were taken, nothing more |
 | `copyEnd()` | true | every row was taken without an error; outside a transaction they are stored, in one with `commit()` |
 | | false | nothing is stored when `mayHaveRun` is false; when it is true (the connection was lost, or the limit struck, behind the end of the data) it is not known: look into the table. A getter that did not fit, called during the COPY and not looked at, also says true (`Fail.Decode`), and nothing is stored |
 | `copyStop()` | true | nothing is stored, and the connection works |
@@ -860,11 +939,12 @@ fun main(io: Io): U8 {
 - **It is all rows or none**, whatever goes wrong. What a trigger did outside the database (a file, `dblink`) and the numbers a sequence has given stay, as with INSERT.
 - **`copyEnd()` true does not say that each line became a row.** A `WHERE`, `ON_ERROR ignore` or a trigger can leave some out without an error: `affected()` is the number of rows stored. `copySent()` is the number of bytes given.
 - **Do not pause between two `put`.** The transaction is open and holds the table's lock, and while the server waits for data neither a cancel nor `statement_timeout` ends it: both strike only with the next bytes. Have the rows ready before `copyFrom`.
-- **What COPY does not do as INSERT does.** It refuses a table with row security for a role that is subject to it (`0A000`). It takes the given value for an identity column that is `GENERATED ALWAYS`, and the sequence does not follow, so that a later INSERT can meet a unique violation. Rules are not run, triggers are. It knows no `ON CONFLICT` and no `RETURNING`: copy into a temporary table and then `INSERT INTO .. SELECT .. ON CONFLICT ..`, both in one `transaction()`.
+- **What COPY does not do as INSERT does.** It refuses a table with row security for a role that is subject to it (`0A000`). It takes the given value for an identity column that is `GENERATED ALWAYS`, and the sequence does not follow, so that a later INSERT can meet a unique violation. Rules are not run, triggers are (`copyRows` refuses a table with a rule `DO INSTEAD`, see above). It knows no `ON CONFLICT` and no `RETURNING`: copy into a temporary table and then `INSERT INTO .. SELECT .. ON CONFLICT ..`, both in one `transaction()`.
 - **Only `COPY .. FROM STDIN`.** `copyFrom` refuses a statement whose first word is not COPY before it sends anything. A `COPY .. TO STDOUT` or a COPY of a file on the server is `Fail.Config` and costs the connection, and nothing is stored in the database; `mayHaveRun` is true when a file or a program may have been written or run, also when the connection is lost, the limit strikes or the program fails. The client goes by the words TO and PROGRAM in the text: a `COPY .. FROM STDIN` with a column called `to` says true as well when it fails before the server has asked for the rows, and nothing is stored then.
 - **A commit that waits for a synchronous standby.** When the server ends the session during that wait, PostgreSQL 17 has already committed and gives the client no reason, only the end of the connection: `Fail.Closed` without an SQLSTATE, `mayHaveRun` true, and the rows are stored.
-- **Behind PgBouncer** COPY was tested with 1.24.1 in transaction mode, inside transactions, and in session mode how a loss behind the end is told. Its change log says that COPY outside one works in that mode since 1.26.0, and that before 1.26.2 a server connection could go back to its pool in the middle of a large message, so that the rest reached another session. So 1.26.2 or later is the one to use in transaction mode; it was not tested here.
-- In tasks: `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync`. In a pool: with `take`, `use` or `transaction`; a connection that is given back with a COPY open is closed.
+- **Behind PgBouncer** in transaction mode, 1.26.2 or later is the one to use for COPY. It was tested, for bytes and typed rows: outside a transaction with twelve clients at once on three connections to the server, with values of up to 900,000 letters, refused rows, and clients that leave or are killed in the middle; and inside transactions. Its change log says that COPY outside a transaction works in that mode since 1.26.0, and that before 1.26.2 a server connection could go back to its pool in the middle of a large message, so that the rest reached another session. With 1.24.1 COPY was tested inside transactions.
+- **A copy of the connection** (`share()`) that calls `put` or `putRow` takes the COPY over. The other copy is of no use from then on: each of its calls is false, also after `err()`, and only the copy that took over can say with `copyEnd` that the rows are stored.
+- In tasks: `copyRowsAsync`, `putRowAsync`, `copyFromAsync`, `putAsync`, `copyEndAsync`, `copyStopAsync`. In a pool: with `take`, `use` or `transaction`; a connection that is given back with a COPY open is closed.
 
 ## A pool
 
@@ -1132,13 +1212,13 @@ is parsed under a name of the connection and then run without a Parse. The key i
   right type, until the entry is gone: `DISCARD ALL`, or a new connection. `uncached()` lets one call through and leaves the entry, so the next call is refused again.
 - **The same hazard when the session changes, also without an error.** The server reads a cached text once, at its second use, and keeps what it read: a **literal** in the `DateStyle`, `TimeZone` and `IntervalStyle` of that moment (`'01/02/2026'` stays a day in January when you go over to `DMY`), and the **type of a parameter** that the SQL leaves open, taken from the table that was found then. After `SET DateStyle`, a `SET LOCAL` in a transaction, another `search_path`, or a temporary table that hides another one or is dropped, the text goes on with the old reading, and the answer can be one that is right in neither setting. Names of tables, and the values of parameters, are read anew each time. What cures it: `uncached()` before the call, for this one call; `DISCARD ALL` and then your settings again (it ends everything the session has: settings, temporary tables, `LISTEN`); or the cache left off. Values as parameters with their type in the SQL (`$1::date`) do not have the hazard. A pool with `PgReset.Always` forgets all statements at `give`.
 - **When the server says the entry is wrong** (0A000 after DDL, 26000 after a `DEALLOCATE` or another pooler session) the call is repeated once if nothing has run and the call still has time: the error came at Bind, the query was alone in its flight, and no transaction is open. The entry is forgotten all the same, and so are all entries when a `DISCARD` or `DEALLOCATE` has failed. A 57014 at Bind (a cancel) says nothing of the entry, and nothing is sent again after the time limit has struck.
-- **Behind PgBouncer in transaction mode leave the cache off**, unless all clients of the pooler work in the same settings. PgBouncer keeps a statement of the server by its text and gives it to every client: when one of them has used the text after `SET LOCAL DateStyle` or `SET LOCAL search_path`, another one gets an answer read in the first one's settings, without an error, and the reset of a pool does not prevent it. With the cache off the answers were right. While nobody changes a setting they are the same with the cache on and off (transaction mode with the default `max_prepared_statements`, and session mode). With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. A pooler of version 1.26 announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements`, and the client then turns the cache off by itself where it must.
+- **Behind PgBouncer in transaction mode leave the cache off**, unless all clients of the pooler work in the same settings. PgBouncer keeps a statement of the server by its text and gives it to every client: when one of them has used the text after `SET LOCAL DateStyle` or `SET LOCAL search_path`, another one gets an answer read in the first one's settings, without an error, and the reset of a pool does not prevent it. With the cache off the answers were right. While nobody changes a setting they are the same with the cache on and off (transaction mode with the default `max_prepared_statements`, and session mode). With `max_prepared_statements = 0` in transaction mode the cache does harm: leave it off there and behind any pooler that does not track prepared statements. PgBouncer announces `pgbouncer.pool_mode` and `pgbouncer.max_prepared_statements` since 1.26, and the client then turns the cache off by itself in that case (tested with 1.26.2); 1.24.1 announces nothing, and with a positive number the cache stays on, with the danger named above.
 - **What was run for the two points on settings** (`tests/settings.sh`, PostgreSQL 17, PgBouncer 1.24.1 with one server connection and its default of 200 statements). On one connection nine cases, each with the cache off and on: `DateStyle` (also by `SET LOCAL`), `TimeZone` and `IntervalStyle` with a literal; `search_path` and a dropped temporary table with an open parameter; `search_path` with a table name; `DateStyle` and `TimeZone` with the value as a parameter. The first six went wrong with the cache on, the last three did not; with the cache off, after `uncached()` and after `DISCARD ALL` all were right. Behind PgBouncer two clients and two cases (`SET LOCAL DateStyle` with a literal, `SET LOCAL search_path` with an open parameter): with the cache on the second client's answer was wrong in both, with the cache off right in both.
 - After a DDL that changes a cached statement's result type the statement is parsed again under a new text, so that a pooler that keeps its statements by the text cannot find the stale one (see [docs/DESIGN.md](docs/DESIGN.md)).
 
 ## Build and test
 
-The dependencies are in `../deps/` as described above. Set `CLEVER_BIN` to the compiler or put `clever` on PATH; the tests also need PostgreSQL 17 (`initdb`, `postgres` and `psql` on PATH), PgBouncer 1.24.1 for the pooler suite,
+The dependencies are in `../deps/` as described above. Set `CLEVER_BIN` to the compiler or put `clever` on PATH; the tests also need PostgreSQL 17 (`initdb`, `postgres` and `psql` on PATH), PgBouncer for the suites behind a pooler (`PGBOUNCER` names the program, `pgbouncer` unless set; `copytx` needs 1.26.2 or later and says so with an older one),
 `perl`, and for some suites a C compiler.
 
 ```sh
@@ -1167,10 +1247,13 @@ tests/run.sh --suite NAME
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
-| `copycut`, `copycalls`, `copyfake`, `copyout`, `copymem`, `poolcopy`, `copyplants1` and `2` | COPY FROM: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 200 MB on a heap of 4 MiB; with a pool, directly and behind PgBouncer; a plant for each rule |
+| `copyrows` | typed rows: random rows of 33 columns against `INSERT` with `params()` and with literals, compared by the server; every function of the row against every type of column; the rules one by one |
+| `copyrules` | typed rows: a value that is refused at any place among random rows, and what the table holds then; rows, and copies of rows and of the connection, used twice, and random calls on three copies of a connection, for bytes too; the limits of a value, a row and the time |
+| `copyask` | what `copyRows` asks the server first: 41 tables and views as six roles, with triggers, rules, policies, partitions, defaults and sequences, each against `copyFrom`; a table that is exchanged while the COPY waits for it; text types with an input function of their own |
+| `copycut`, `copycalls`, `copyfake`, `copyout`, `copymem`, `poolcopy`, `copytx`, `copyplants1` to `3` | COPY FROM, of bytes and of typed rows: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 400 MB on a heap of 4 MiB, and one row of 200 MB; with a pool, directly and behind PgBouncer; twelve clients behind PgBouncer outside transactions; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 (and PgBouncer 1.24.1 for `pooler`, `settings`, `pool`, `poolcopy` and `copycut`) on Linux was tested. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 on Linux was tested, and PgBouncer 1.24.1 and 1.26.2: the suites `pooler`, `settings`, `pool`, `poolcopy`, `copycut`, `cancel`, `cancelrace` and `serieswk` with both, `copytx` with 1.26.2. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

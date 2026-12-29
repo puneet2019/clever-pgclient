@@ -24,17 +24,42 @@ internal const CP_FAILED: U64 = 5u64
 // the send buffer of a COPY: one CopyData with its head
 internal const COPY_ROOM: U64 = 65536u64
 internal const COPY_HEAD: U64 = 5u64
+// the binary format begins with this: its mark, no flags, no more head; two bytes of -1 end it
+internal const BINARY_HEAD: Bytes = b"PGCOPY\n\xFF\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 
 //   phase    see above
-//   sent     the bytes of the program that were taken
+//   sent     the bytes of the program that were taken; for typed rows the rows
 //   fill     the bytes of data in `out` behind the room for the head, not sent yet
 //   endAt    where CopyDone begins in the flight of CP_ENDING
 //   outside  the text has the word TO or PROGRAM, and the server has not asked for data: the statement can have an effect outside the database, which no error undoes
-internal data Cp(val phase: U64, val sent: U64, val fill: U64, val endAt: U64, val outside: Bool)
-internal fun cpNew(): Cp = Cp(CP_NONE, 0u64, 0u64, 0u64, false)
+//   typed    it was started by copyRows(): putRow() is its call, not put()
+//   form, count  the format and the number of the columns that the CopyInResponse gave
+//   kinds, types, names  its columns (rows.clvr, copyRowNew)
+//   mine     what the rows of this COPY share with it: a new one for each COPY, so that a row of another one is known (sameConn)
+internal data Cp(val phase: U64, val sent: U64, val fill: U64, val endAt: U64, val outside: Bool, val typed: Bool, val form: U64, val count: U64,
+  val kinds: Buf<U8>, val types: Buf<U32>, val names: Buf<Bytes>, val mine: Atomic<U64>)
+internal fun cpNew(): Cp =
+  Cp(
+    CP_NONE,
+    0u64,
+    0u64,
+    0u64,
+    false,
+    false,
+    0u64,
+    0u64,
+    Buf<U8>(),
+    Buf<U32>(),
+    Buf<Bytes>(),
+    Atomic<U64>(0u64)
+  )
 
 // does the server wait for data of the program?
 fun Core.cpOpen(&this): Bool = this.cp.phase == CP_DATA
+
+// This connection value has no socket any more: it was closed or lost, given back, or a copy of it took over. Whoever sets h = 0 calls it, so that no COPY stays open here: its put() would
+// take bytes that nobody sends.
+fun Core.cpGone(&mut this) { if (this.cp.phase == CP_DATA) { this.cp.phase = CP_FAILED } }
 
 internal const COPY_BUSY: String =
   "a COPY is open: end it with copyEnd() or give it up with copyStop()"
@@ -44,11 +69,13 @@ fun Core.cpBusy(&mut this) { this.fail(failed(Fail.Busy, COPY_BUSY, false)) }
 
 // ---- starting --------------------------------------------------------------------------------
 
-// BEGIN when it is due, then Parse, Bind and Execute of the COPY, then Flush; announced to pgwire. Its length, or 0 with the failure set.
-fun Core.cpBuild(&mut this, sql: &Bytes): U64 {
+// BEGIN when it is due, then Parse and Describe of `ask` when there is one (typed rows: the types of the columns, and the lock of the COPY; it is never run), then Parse, Bind and Execute of the COPY,
+// then Flush; announced to pgwire. Its length, or 0 with the failure set. All of it is one transaction: the lock that the first Parse takes holds the types to the end.
+fun Core.cpBuild(&mut this, sql: &Bytes, ask: &Bytes): U64 {
   var out = this.out.share()
   this.out = Bytes()
-  val need = if (sql.len + 700u64 > COPY_ROOM) { sql.len + 700u64 } else { COPY_ROOM }
+  val text = sql.len + ask.len + 700u64
+  val need = if (text > COPY_ROOM) { text } else { COPY_ROOM }
   if (out.len < need) { out.resize(need, 0u8) }
   val none = params()
   val types = parTypes(none)
@@ -60,6 +87,10 @@ fun Core.cpBuild(&mut this, sql: &Bytes): U64 {
     n = pgwire_put_parse(out, n, b"", b"BEGIN", types)
     n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)
     n = pgwire_put_execute(out, n, b"", 0u64)
+  }
+  if (ask.len > 0u64) {
+    n = pgwire_put_parse(out, n, b"", ask, types)
+    n = pgwire_put_describe(out, n, 83u64, b"")
   }
   n = pgwire_put_parse(out, n, b"", sql, types)
   n = pgwire_put_bind(out, n, b"", b"", formats, values, 0u64, bin)
@@ -193,8 +224,8 @@ fun Core.cpRead(&mut this, net: &mut Net, clock: &mut Clock) {
   this.trim()
 }
 
-// Starts a COPY and waits for the server to ask for the data.
-fun Core.cpStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
+// Starts a COPY and waits for the server to ask for the data. ask: the statement whose columns are those of typed rows, empty for a COPY of bytes.
+fun Core.cpStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, ask: &Bytes): Bool {
   if (!this.guard()) { return false }
   // whatever comes of it: copyEnd() after a start that failed is false with this failure
   this.cp = cpNew()
@@ -207,18 +238,86 @@ fun Core.cpStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool
     this.cp.phase = CP_FAILED
     return false
   }
-  val n = this.cpBuild(sql)
+  val n = this.cpBuild(sql, ask)
   if (n == 0u64) {
     this.cp.phase = CP_FAILED
     return false
   }
-  this.cp.outside = wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM")
+  // the COPY that copyRows() writes itself is one FROM STDIN, whatever its names are
+  this.cp.typed = ask.len > 0u64
+  this.cp.outside = !this.cp.typed && (wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM"))
   this.cp.phase = CP_ASKED
   this.cancel.running.store(this.cancel.callNo)
   if (this.cpSend(net, clock, n)) { this.cpRead(net, clock) }
-  if (this.cp.phase == CP_DATA) { return true }
+  if (this.cp.phase == CP_DATA) {
+    if (!this.cp.typed || this.cpColumns()) { return true }
+    this.cpStop(net, clock)
+  }
   this.cp.phase = CP_FAILED
   false
+}
+
+// copyRows(): the COPY of a table in binary
+fun Core.cpRows(&mut this, net: &mut Net, clock: &mut Clock, t: &PgTable): Bool {
+  if (tabCount(t) == 0u64) {
+    if (!this.guard()) { return false }
+    this.cp = cpNew()
+    this.cp.phase = CP_FAILED
+    this.failWith(
+      Fail.Config,
+      "copyRows() needs the columns of the table: name each with column()",
+      false
+    )
+    return false
+  }
+  this.cpStart(net, clock, tabCopy(t), tabAsk(t))
+}
+
+// The columns were described and the server waits for data: sorts them into kinds and puts the head of the binary format into the buffer. False with the failure set when
+// there is a type whose binary form rows.clvr does not write; no byte of data has left then.
+fun Core.cpColumns(&mut this): Bool {
+  val types = rowTypes(this.row)
+  val names = rowNames(this.row)
+  // the description was the question's: there is no result
+  rowNone(this.row)
+  if (this.cp.form != 1u64 || this.cp.count != types.len || types.len == 0u64) {
+    this.fail(failed(Fail.Protocol, "the server asks for other rows than the COPY names", false))
+    return false
+  }
+  var kinds = Buf<U8>()
+  var with = Buf<U32>()
+  for (i in 0u64 until types.len) {
+    val t = types[i]
+    val el = rowTextList(this.row, t)
+    val own = rowOwnInput(this.row, t)
+    val k =
+      if (own) { KC_NONE } else if (el != 0u64) { KC_TEXTA } else if (rowTextOf(
+        this.row,
+        t
+      )) { KC_TEXT } else { colKind(t) }
+    if (k == KC_NONE) {
+      val name = String.fromUtf8(copyOf(names[i])) ?: "?"
+      val more =
+        if (own) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (t >= 16384u32 && !rowLearnt(this.row)) { "call learnTypes() first when it is an enum or a text type, or " } else { "" }
+      this.fail(failed(
+        Fail.Untyped,
+        "column ${i + 1u64} ($name) is ${typeNameOf(t.toU64())}, which typed rows cannot write: ${more}load it as text with copyFrom()",
+        false
+      ))
+      return false
+    }
+    kinds.push(k)
+    with.push(if (el != 0u64) { el.truncU32() } else { t })
+  }
+  this.cp.kinds = kinds
+  this.cp.types = with
+  this.cp.names = names
+  var out = this.out.share()
+  this.out = Bytes()
+  out.sub(COPY_HEAD, BINARY_HEAD.len).copyFrom(BINARY_HEAD)
+  this.out = out
+  this.cp.fill = BINARY_HEAD.len
+  true
 }
 
 // ---- data ------------------------------------------------------------------------------------
@@ -269,7 +368,7 @@ fun Core.cpNone(&mut this) {
   if (this.h == 0u64) {
     this.fail(failed(Fail.Closed, "the connection is closed", false))
   } else {
-    this.fail(failed(Fail.State, "no COPY is open: start one with copyFrom()", false))
+    this.fail(failed(Fail.State, "no COPY is open: start one with copyFrom() or copyRows()", false))
   }
 }
 
@@ -278,7 +377,7 @@ fun Core.cpGoesOn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.current()) { return false }
   this.begin(clock)
   if (this.cp.phase == CP_FAILED) { return false }
-  if (this.cp.phase != CP_DATA) {
+  if (this.cp.phase != CP_DATA || this.h == 0u64) {
     this.cpNone()
     return false
   }
@@ -296,15 +395,92 @@ fun Core.cpGoesOn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 
 fun Core.cpPut(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool {
   if (!this.cpGoesOn(net, clock)) { return false }
+  if (this.cp.typed) {
+    this.fail(failed(
+      Fail.State,
+      "this COPY was started with copyRows(): give it rows with putRow()",
+      false
+    ))
+    this.cpStop(net, clock)
+    return false
+  }
+  if (!this.cpTake(net, clock, b, b.len)) { return false }
+  this.cp.sent = this.cp.sent + b.len
+  true
+}
+
+// A row without a failure, with room in the buffer, on a connection that nothing has happened to: the common case, which looks at no clock and no socket. False: cpRow() decides.
+// It takes the turn, as current() does: two copies of the connection (share) have a buffer each, and only one of them may go on.
+fun Core.cpRowNow(&mut this, r: &mut PgCopyRow): Bool {
+  if (this.cp.phase != CP_DATA || !this.cp.typed || this.failure.kind != Fail.None || this.blocked() || this.turns.load() != this.turn) { return false }
+  if (!copyRowWhole(r) || !copyRowOf(r, this.cp.mine)) { return false }
+  val n = copyRowSize(r)
+  if (n > COPY_ROOM - COPY_HEAD - this.cp.fill) { return false }
+  this.turn = this.turn + 1u64
+  this.turns.store(this.turn)
+  var out = this.out.share()
+  this.out = Bytes()
+  copyRowInto(r, out, COPY_HEAD + this.cp.fill)
+  this.out = out
+  this.cp.fill = this.cp.fill + n
+  this.cp.sent = this.cp.sent + 1u64
+  r.clear()
+  true
+}
+// Does the row belong to the open COPY, and does all of it fit? If not, the failure is set.
+fun Core.cpRowFits(&mut this, r: &PgCopyRow): Bool {
+  if (!this.cp.typed) {
+    this.fail(failed(
+      Fail.State,
+      "this COPY was started with copyFrom(): give it bytes with put()",
+      false
+    ))
+    return false
+  }
+  if (!copyRowOf(r, this.cp.mine)) {
+    this.fail(failed(
+      Fail.State,
+      "the row is not of this COPY: take one with newRow() after copyRows()",
+      false
+    ))
+    return false
+  }
+  val e = r.err()
+  if (e.failed()) {
+    this.fail(e)
+    return false
+  }
+  true
+}
+// putRow(): takes the row and empties it. A row that is refused stays as it is, no byte of it is sent, and the COPY is given up: a program cannot lose a row by going on.
+fun Core.cpRow(&mut this, net: &mut Net, clock: &mut Clock, r: &mut PgCopyRow): Bool {
+  if (this.cpRowNow(r)) { return true }
+  if (!this.cpGoesOn(net, clock)) { return false }
+  if (!this.cpRowFits(r)) {
+    this.cpStop(net, clock)
+    return false
+  }
+  val n = copyRowSize(r)
+  val b = copyRowTake(r)
+  val ok = this.cpTake(net, clock, b, n)
+  copyRowBack(r, b)
+  if (!ok) { return false }
+  this.cp.sent = this.cp.sent + 1u64
+  r.clear()
+  true
+}
+
+// Takes b[0, len) into the buffer and sends whole messages; false: the COPY has failed.
+fun Core.cpTake(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes, len: U64): Bool {
   var at = 0u64
   for (k in 0u64 until FOREVER) {
-    if (at >= b.len) { break }
+    if (at >= len) { break }
     if (COPY_HEAD + this.cp.fill >= COPY_ROOM && !this.cpFlush(net, clock)) {
       this.cpFailed(net, clock)
       return false
     }
     val room = COPY_ROOM - COPY_HEAD - this.cp.fill
-    val m = if (b.len - at < room) { b.len - at } else { room }
+    val m = if (len - at < room) { len - at } else { room }
     var out = this.out.share()
     this.out = Bytes()
     out.sub(COPY_HEAD + this.cp.fill, m).copyFrom(b.sub(at, m))
@@ -312,7 +488,6 @@ fun Core.cpPut(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool {
     this.cp.fill = this.cp.fill + m
     at = at + m
   }
-  this.cp.sent = this.cp.sent + b.len
   true
 }
 
@@ -324,7 +499,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cp.phase = CP_NONE
     return false
   }
-  if (COPY_HEAD + this.cp.fill + 10u64 > COPY_ROOM && !this.cpFlush(net, clock)) {
+  if (COPY_HEAD + this.cp.fill + 12u64 > COPY_ROOM && !this.cpFlush(net, clock)) {
     this.cpFailed(net, clock)
     this.cp.phase = CP_NONE
     return false
@@ -332,6 +507,10 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var out = this.out.share()
   this.out = Bytes()
   var n = 0u64
+  if (this.cp.typed) {
+    out.storeBe16(COPY_HEAD + this.cp.fill, 0xFFFFu16)
+    this.cp.fill = this.cp.fill + 2u64
+  }
   if (this.cp.fill > 0u64) {
     n = pgwire_put_copy_head(out, 0u64, this.cp.fill) + this.cp.fill
     this.cp.fill = 0u64
@@ -384,7 +563,8 @@ fun Core.cpLeave(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cpNone()
     return false
   }
-  if (!this.blocked()) {
+  // without a socket the failure that was seen stays: it is the reason for this false
+  if (!this.blocked() && this.h != 0u64) {
     this.failure = noError()
     rowForget(this.row)
     this.seen = false
@@ -450,7 +630,13 @@ suspend fun Core.cpReadAsync(&mut this, net: &mut Net, clock: &mut Clock) {
   this.trim()
 }
 
-suspend fun Core.cpStartAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
+suspend fun Core.cpStartAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  ask: &Bytes
+): Bool {
   if (!this.guard()) { return false }
   // whatever comes of it: copyEnd() after a start that failed is false with this failure
   this.cp = cpNew()
@@ -463,18 +649,38 @@ suspend fun Core.cpStartAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: 
     this.cp.phase = CP_FAILED
     return false
   }
-  val n = this.cpBuild(sql)
+  val n = this.cpBuild(sql, ask)
   if (n == 0u64) {
     this.cp.phase = CP_FAILED
     return false
   }
-  this.cp.outside = wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM")
+  // the COPY that copyRows() writes itself is one FROM STDIN, whatever its names are
+  this.cp.typed = ask.len > 0u64
+  this.cp.outside = !this.cp.typed && (wordIn(sql, b"TO") || wordIn(sql, b"PROGRAM"))
   this.cp.phase = CP_ASKED
   this.cancel.running.store(this.cancel.callNo)
   if (this.cpSendAsync(net, clock, n)) { this.cpReadAsync(net, clock) }
-  if (this.cp.phase == CP_DATA) { return true }
+  if (this.cp.phase == CP_DATA) {
+    if (!this.cp.typed || this.cpColumns()) { return true }
+    this.cpStopAsync(net, clock)
+  }
   this.cp.phase = CP_FAILED
   false
+}
+
+suspend fun Core.cpRowsAsync(&mut this, net: &mut Net, clock: &mut Clock, t: &PgTable): Bool {
+  if (tabCount(t) == 0u64) {
+    if (!this.guard()) { return false }
+    this.cp = cpNew()
+    this.cp.phase = CP_FAILED
+    this.failWith(
+      Fail.Config,
+      "copyRows() needs the columns of the table: name each with column()",
+      false
+    )
+    return false
+  }
+  this.cpStartAsync(net, clock, tabCopy(t), tabAsk(t))
 }
 
 suspend fun Core.cpFlushAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
@@ -519,7 +725,7 @@ suspend fun Core.cpGoesOnAsync(&mut this, net: &mut Net, clock: &mut Clock): Boo
   if (!this.current()) { return false }
   this.begin(clock)
   if (this.cp.phase == CP_FAILED) { return false }
-  if (this.cp.phase != CP_DATA) {
+  if (this.cp.phase != CP_DATA || this.h == 0u64) {
     this.cpNone()
     return false
   }
@@ -537,15 +743,53 @@ suspend fun Core.cpGoesOnAsync(&mut this, net: &mut Net, clock: &mut Clock): Boo
 
 suspend fun Core.cpPutAsync(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool {
   if (!this.cpGoesOnAsync(net, clock)) { return false }
+  if (this.cp.typed) {
+    this.fail(failed(
+      Fail.State,
+      "this COPY was started with copyRows(): give it rows with putRow()",
+      false
+    ))
+    this.cpStopAsync(net, clock)
+    return false
+  }
+  if (!this.cpTakeAsync(net, clock, b, b.len)) { return false }
+  this.cp.sent = this.cp.sent + b.len
+  true
+}
+
+suspend fun Core.cpRowAsync(&mut this, net: &mut Net, clock: &mut Clock, r: &mut PgCopyRow): Bool {
+  if (this.cpRowNow(r)) { return true }
+  if (!this.cpGoesOnAsync(net, clock)) { return false }
+  if (!this.cpRowFits(r)) {
+    this.cpStopAsync(net, clock)
+    return false
+  }
+  val n = copyRowSize(r)
+  val b = copyRowTake(r)
+  val ok = this.cpTakeAsync(net, clock, b, n)
+  copyRowBack(r, b)
+  if (!ok) { return false }
+  this.cp.sent = this.cp.sent + 1u64
+  r.clear()
+  true
+}
+
+suspend fun Core.cpTakeAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  b: &Bytes,
+  len: U64
+): Bool {
   var at = 0u64
   for (k in 0u64 until FOREVER) {
-    if (at >= b.len) { break }
+    if (at >= len) { break }
     if (COPY_HEAD + this.cp.fill >= COPY_ROOM && !this.cpFlushAsync(net, clock)) {
       this.cpFailedAsync(net, clock)
       return false
     }
     val room = COPY_ROOM - COPY_HEAD - this.cp.fill
-    val m = if (b.len - at < room) { b.len - at } else { room }
+    val m = if (len - at < room) { len - at } else { room }
     var out = this.out.share()
     this.out = Bytes()
     out.sub(COPY_HEAD + this.cp.fill, m).copyFrom(b.sub(at, m))
@@ -553,7 +797,6 @@ suspend fun Core.cpPutAsync(&mut this, net: &mut Net, clock: &mut Clock, b: &Byt
     this.cp.fill = this.cp.fill + m
     at = at + m
   }
-  this.cp.sent = this.cp.sent + b.len
   true
 }
 
@@ -562,7 +805,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cp.phase = CP_NONE
     return false
   }
-  if (COPY_HEAD + this.cp.fill + 10u64 > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
+  if (COPY_HEAD + this.cp.fill + 12u64 > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
     this.cpFailedAsync(net, clock)
     this.cp.phase = CP_NONE
     return false
@@ -570,6 +813,10 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var out = this.out.share()
   this.out = Bytes()
   var n = 0u64
+  if (this.cp.typed) {
+    out.storeBe16(COPY_HEAD + this.cp.fill, 0xFFFFu16)
+    this.cp.fill = this.cp.fill + 2u64
+  }
   if (this.cp.fill > 0u64) {
     n = pgwire_put_copy_head(out, 0u64, this.cp.fill) + this.cp.fill
     this.cp.fill = 0u64
@@ -620,7 +867,8 @@ suspend fun Core.cpLeaveAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool
     this.cpNone()
     return false
   }
-  if (!this.blocked()) {
+  // without a socket the failure that was seen stays: it is the reason for this false
+  if (!this.blocked() && this.h != 0u64) {
     this.failure = noError()
     rowForget(this.row)
     this.seen = false

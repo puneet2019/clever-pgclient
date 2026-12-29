@@ -1,0 +1,231 @@
+package copytx
+
+// One of several clients whose COPYs share few connections of the server, behind a pooler in transaction mode and outside a transaction (tests/copytx.sh).
+//   copytx work ID ROUNDS SEED   random COPYs, of bytes and of typed rows, small and with values of up to 900,000 letters: good, refused by the server, given up, left by closing the connection,
+//                                in a transaction. Every value says whose it is, of which COPY and which row, all along its length. After each COPY the table is read: all of its rows and nothing
+//                                else, or none; and the answer must be the one to this client's question
+//   copytx leave ID SEED         a COPY that never ends, for a client that is killed in it
+// PGPORT is the server, CPG_POOLPORT the pooler.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+data Dice(val s: U64)
+fun Dice.to(&mut this, n: U64): U64 {
+  this.s = this.s *% 6364136223846793005u64 +% 1442695040888963407u64
+  (this.s >> 33u64) % n
+}
+
+// len letters that say c<client>r<copy>s<row>, over and over
+fun letters(cl: U64, rn: U64, sq: U64, len: U64): Buf<U8> {
+  val w = "c${cl}r${rn}s$sq,"
+  val one = w.utf8
+  var b = Buf<U8>()
+  for (k in 0u64 until len / one.len) { b.append(one) }
+  b.append(one.sub(0u64, len % one.len))
+  b
+}
+
+data Job(
+  val kind: U64,
+  val typed: Bool,
+  val table: String,
+  val rn: U64,
+  val rows: U64,
+  val large: Bool,
+  val bad: U64
+)
+data Tally(
+  val copies: U64,
+  val good: U64,
+  val rows: U64,
+  val refused: U64,
+  val left: U64,
+  val wrong: U64
+)
+
+fun line(b: &mut Buf<U8>, cl: U64, rn: U64, sq: &String, x: &Buf<U8>) {
+  val head = "$cl\t$rn\t$sq\t"
+  b.append(head.utf8)
+  b.append(x)
+  b.push(10u8)
+}
+
+// gives the first `upto` rows of the job; the row j.bad is one that the server refuses. How many letters the good ones have; false in `ok` when a call was false
+data Gave(val letters: U64, val ok: Bool)
+partial fun give(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  d: &mut Dice,
+  cl: U64,
+  j: &Job,
+  upto: U64
+): Gave {
+  var g = Gave(0u64, true)
+  var r = db.newRow()
+  for (sq in 0u64 until upto) {
+    val len = if (j.large) { 30000u64 + d.to(870000u64) } else { d.to(60u64) }
+    val x = letters(cl, j.rn, sq, len)
+    g.letters = g.letters + len
+    if (j.typed) {
+      r.int8(cl.truncI64())
+      r.int8(j.rn.truncI64())
+      if (sq == j.bad) { r.int8(-1i64) } else { r.int8(sq.truncI64()) }
+      r.text(String.fromUtf8(x) ?: "?")
+      if (!db.putRow(net, clock, r)) {
+        g.ok = false
+        return g
+      }
+    } else {
+      var b = Buf<U8>()
+      val no = if (sq == j.bad) { "no number" } else { "$sq" }
+      line(b, cl, j.rn, no, x)
+      // in pieces that have nothing to do with the rows
+      var at = 0u64
+      while (at < b.len) {
+        val most = if (j.large) { 200000u64 } else { 50u64 }
+        val m = 1u64 + d.to(most)
+        val n = if (b.len - at < m) { b.len - at } else { m }
+        if (!db.put(net, clock, b.sub(at, n))) {
+          g.ok = false
+          return g
+        }
+        at = at + n
+      }
+    }
+  }
+  g
+}
+
+fun options(port: U64): PgOptions =
+  pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(120000u64)
+
+fun start(net: &mut Net, clock: &mut Clock, db: &mut Pg, j: &Job): Bool {
+  if (j.typed) {
+    return db.copyRows(
+      net,
+      clock,
+      pgTable(j.table.utf8).column(b"cl").column(b"rn").column(b"sq").column(b"x")
+    )
+  }
+  db.copyFrom(net, clock, "COPY ${j.table} (cl, rn, sq, x) FROM STDIN".utf8)
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val pool = num(args.env(b"CPG_POOLPORT") ?: b"6160")
+  val cl = num(args.bytes(1u64))
+  var db = pgConnect(net, rng, clock, options(pool), b"")
+  if (args.bytes(0u64) == b"leave") {
+    var d = Dice(num(args.bytes(2u64)))
+    val j = Job(
+      0u64,
+      d.to(2u64) == 0u64,
+      if (d.to(2u64) == 0u64) { "everyone" } else { "t1" },
+      1u64,
+      0u64,
+      d.to(2u64) == 0u64,
+      1000000000u64
+    )
+    if (start(net, clock, db, j)) { give(net, clock, db, d, cl, j, 1000000000u64) }
+    return 0u8
+  }
+  val rounds = num(args.bytes(2u64))
+  var d = Dice(num(args.bytes(3u64)) *% 1000003u64 +% cl)
+  var t = Tally(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  for (rn in 1u64 until rounds + 1u64) {
+    // red enough
+    if (t.wrong >= 10u64) { break }
+    if (!db.alive()) { db = pgConnect(net, rng, clock, options(pool), b"") }
+    // 0 to 3 good, 4 a refused row, 5 copyStop(), 6 close() in the middle, 7 in a transaction, 8 in one that is rolled back
+    val kind = d.to(9u64)
+    val large = d.to(3u64) == 0u64
+    val rows = if (large) { 1u64 + d.to(5u64) } else { d.to(400u64) + 1u64 }
+    val j = Job(
+      kind,
+      d.to(2u64) == 0u64,
+      if (d.to(2u64) == 0u64) { "everyone" } else { "t$cl" },
+      rn,
+      rows,
+      large,
+      if (kind == 4u64) { d.to(rows) } else { 1000000000u64 }
+    )
+    t.copies = t.copies + 1u64
+    if (kind >= 7u64) { db.begin() }
+    val began = start(net, clock, db, j)
+    val upto = if (kind == 5u64 || kind == 6u64) { d.to(rows + 1u64) } else { rows }
+    val g = if (began) { give(net, clock, db, d, cl, j, upto) } else { Gave(0u64, false) }
+    var stored = false
+    var fine = began && (g.ok || kind == 4u64)
+    if (kind == 5u64) {
+      fine = db.copyStop(net, clock) && fine
+      t.left = t.left + 1u64
+    } else if (kind == 6u64) {
+      db.close(net)
+      fine = fine && db.err().kind == Fail.State
+      t.left = t.left + 1u64
+      db = pgConnect(net, rng, clock, options(pool), b"")
+    } else {
+      stored = db.copyEnd(net, clock)
+      if (kind == 4u64) {
+        val e = db.err()
+        fine = fine && !stored && !e.mayHaveRun && (e.sqlstate == "22P02" || e.sqlstate == "23514")
+        t.refused = t.refused + 1u64
+      } else {
+        fine = fine && stored && db.affected() == rows
+        if (kind == 7u64) { fine = db.commit(net, clock) && fine }
+        if (kind == 8u64) {
+          fine = db.rollback(net, clock) && fine
+          stored = false
+        }
+      }
+    }
+    val said = db.err()
+    val want = if (stored) { rows } else { 0u64 }
+    val mark = d.to(1000000000u64).truncI64()
+    val sql =
+      "SELECT count(*), count(*) FILTER (WHERE x IS DISTINCT FROM left(repeat('c' || cl || 'r' || rn || 's' || sq || ',', length(x) / 6 + 1), length(x))), coalesce(sum(length(x)), 0)::int8, count(DISTINCT sq), \$1::int8 FROM ${j.table} WHERE cl = \$2 AND rn = \$3"
+    val asked = db.one(
+      net,
+      clock,
+      sql.utf8,
+      params().int8(mark).int8(cl.truncI64()).int8(rn.truncI64())
+    )
+    val ok = asked && db.int8(0u64) == want.truncI64() && db.int8(1u64) == 0i64 &&
+      (!stored || db.int8(2u64) == g.letters.truncI64()) && db.int8(3u64) == want.truncI64() &&
+      db.int8(4u64) == mark
+    if (!fine || !ok) {
+      t.wrong = t.wrong + 1u64
+      if (t.wrong < 6u64) {
+        val held =
+          if (asked) { "${db.int8(0u64)} rows, ${db.int8(1u64)} of them not as given, ${db.int8(2u64)} letters, mark ${db.int8(4u64) == mark}" } else { "no answer: ${db.err().describe()}" }
+        out.println("WRONG client $cl COPY $rn kind $kind typed ${j.typed} large $large: began $began gave ${g.ok} stored $stored, wanted $want rows and ${g.letters} letters, the table has $held; ${said.describe()}")
+      }
+      db.err()
+    }
+    if (stored) {
+      t.good = t.good + 1u64
+      t.rows = t.rows + rows
+    }
+  }
+  db.close(net)
+  // the whole, past the pooler: no row of another client in this one's table, and of this client's rows as many as were stored
+  var ck = pgConnect(net, rng, clock, options(num(args.env(b"PGPORT") ?: b"5432")), b"")
+  val sql =
+    "SELECT (SELECT count(*) FROM t$cl WHERE cl <> \$1), (SELECT count(*) FROM t$cl WHERE cl = \$1) + (SELECT count(*) FROM everyone WHERE cl = \$1)"
+  val asked = ck.one(net, clock, sql.utf8, params().int8(cl.truncI64()))
+  if (!asked || ck.int8(0u64) != 0i64 || ck.int8(1u64) != t.rows.truncI64()) {
+    t.wrong = t.wrong + 1u64
+    val held =
+      if (asked) { "${ck.int8(0u64)} rows of others in its table, ${ck.int8(1u64)} of its own" } else { ck.err().describe() }
+    out.println("WRONG client $cl at the end: $held, wanted 0 and ${t.rows}")
+  }
+  ck.close(net)
+  out.println("copytx client $cl: ${t.copies} COPYs, ${t.good} stored with ${t.rows} rows, ${t.refused} refused, ${t.left} left, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

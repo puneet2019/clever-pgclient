@@ -200,6 +200,7 @@ fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
   this.q = Buf<U64>()
   x = Held(this.packed(), rowTakeBuf(this.row), snd, q)
   this.h = 0u64
+  this.cpGone()
   this.poll = 0u64
   this.at = 0u64
   this.end = 0u64

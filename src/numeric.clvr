@@ -237,3 +237,137 @@ fun pgNumeric(units: I64, scale: I64): PgNumeric? {
   for (i in from until to) { raw.pushBe16(groups[i]) }
   PgNumeric(0u8, neg, weight.truncI32(), s.truncU32(), raw)
 }
+
+// ---- the writer of the wire, for typed rows (rows.clvr) -------------------------------------------------------------------------------------------------
+
+private fun numHead(out: &mut Bytes, at: U64, nd: U64, weight: I64, sign: U16, scale: U64) {
+  out.storeBe16(at, nd.truncU16())
+  out.storeBe16(at + 2u64, weight.truncU64().truncU16())
+  out.storeBe16(at + 4u64, sign)
+  out.storeBe16(at + 6u64, scale.truncU16())
+}
+// Writes a whole number at out[at ..), which has room for 18 bytes; how many it took.
+internal fun numWireInt(out: &mut Bytes, at: U64, v: I64): U64 {
+  var mag = if (v < 0i64) { 0u64 -% v.truncU64() } else { v.truncU64() }
+  var nd = 0u64
+  var x = mag
+  for (k in 0u64 until 5u64) {
+    if (x == 0u64) { break }
+    nd = nd + 1u64
+    x = x / 10000u64
+  }
+  val weight = if (nd == 0u64) { 0i64 } else { nd.truncI64() - 1i64 }
+  numHead(out, at, nd, weight, if (v < 0i64) { 0x4000u16 } else { 0u16 }, 0u64)
+  var i = nd
+  for (k in 0u64 until nd) {
+    i = i - 1u64
+    out.storeBe16(at + 8u64 + 2u64 * i, (mag % 10000u64).truncU16())
+    mag = mag / 10000u64
+  }
+  8u64 + 2u64 * nd
+}
+
+// the room that numWireText may need for a text of n bytes
+internal fun numWireRoom(n: U64): U64 = 16u64 + n
+private fun lower(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+private fun isWord(b: &Bytes, from: U64, w: &Bytes): Bool {
+  if (from > b.len || b.len - from != w.len) { return false }
+  for (i in 0u64 until w.len) {
+    if (lower(b[from + i]) != w[i]) { return false }
+  }
+  true
+}
+// Writes the number that the text says at out[at ..), which has room for numWireRoom(b.len) bytes; how many it took, 0 for a text that is no number or one that
+// numeric cannot hold (over 16383 digits behind the point, or 131072 before it). A sign, digits with at most one point, an exponent; NaN, Infinity, inf.
+// Everything else that the server's own input takes (white space, 0x1F, 1_000) is refused, not guessed.
+internal fun numWireText(b: &Bytes, out: &mut Bytes, at: U64): U64 {
+  val n = b.len
+  if (n == 0u64) { return 0u64 }
+  val minus = b[0u64] == 45u8
+  val s = if (minus || b[0u64] == 43u8) { 1u64 } else { 0u64 }
+  if (s == 0u64 && isWord(b, 0u64, b"nan")) {
+    numHead(out, at, 0u64, 0i64, 0xC000u16, 0u64)
+    return 8u64
+  }
+  if (isWord(b, s, b"infinity") || isWord(b, s, b"inf")) {
+    numHead(out, at, 0u64, 0i64, if (minus) { 0xF000u16 } else { 0xD000u16 }, 0u64)
+    return 8u64
+  }
+  // the digits: how many before the point and behind it, the first and the last that is not 0 (by their number, the point left out)
+  var before = 0u64
+  var behind = 0u64
+  var point = false
+  var first = NONE
+  var last = 0u64
+  var end = n
+  for (i in s until n) {
+    val c = b[i]
+    if (c >= 48u8 && c <= 57u8) {
+      if (c != 48u8) {
+        last = before + behind
+        if (first == NONE) { first = last }
+      }
+      if (point) { behind = behind + 1u64 } else { before = before + 1u64 }
+    } else if (c == 46u8 && !point) {
+      point = true
+    } else {
+      end = i
+      break
+    }
+  }
+  if (before + behind == 0u64) { return 0u64 }
+  var exp = 0i64
+  if (end < n) {
+    if (lower(b[end]) != 101u8) { return 0u64 }
+    var p = end + 1u64
+    var down = false
+    if (p < n && (b[p] == 45u8 || b[p] == 43u8)) {
+      down = b[p] == 45u8
+      p = p + 1u64
+    }
+    if (p >= n) { return 0u64 }
+    for (i in p until n) {
+      val c = b[i]
+      if (c < 48u8 || c > 57u8) { return 0u64 }
+      exp = exp * 10i64 + (c - 48u8).toI64()
+      // the server's own bound: a larger one is an overflow there, whatever the digits are
+      if (exp > 1073741823i64) { return 0u64 }
+    }
+    if (down) { exp = 0i64 - exp }
+  }
+  if (before + behind > 0x3FFF_FFFFu64) { return 0u64 }
+  val scale0 = behind.truncI64() - exp
+  val scale = if (scale0 < 0i64) { 0i64 } else { scale0 }
+  if (scale > 16383i64) { return 0u64 }
+  if (first == NONE) {
+    numHead(out, at, 0u64, 0i64, 0u16, scale.truncU64())
+    return 8u64
+  }
+  // the power of ten of digit j is top - j; four powers are one digit of the wire
+  val top = before.truncI64() + exp - 1i64
+  val wf = floor4(top - first.truncI64())
+  val wl = floor4(top - last.truncI64())
+  if (wf > 32767i64) { return 0u64 }
+  val nd = (wf - wl).truncU64() + 1u64
+  numHead(out, at, nd, wf, if (minus) { 0x4000u16 } else { 0u16 }, scale.truncU64())
+  for (k in 0u64 until nd) { out.storeBe16(at + 8u64 + 2u64 * k, 0u16) }
+  var j = 0u64
+  for (i in s until end) {
+    val c = b[i]
+    if (c != 46u8) {
+      if (j >= first && j <= last) {
+        val e = top - j.truncI64()
+        val w = floor4(e)
+        val r = (e - w * 4i64).truncU64()
+        val m =
+          if (r == 0u64) { 1u16 } else if (r == 1u64) { 10u16 } else if (r == 2u64) { 100u16 } else { 1000u16 }
+        val q = at + 8u64 + 2u64 * (wf - w).truncU64()
+        out.storeBe16(q, out.loadBe16(q) + (c - 48u8).toU16() * m)
+      }
+      j = j + 1u64
+    }
+  }
+  8u64 + 2u64 * nd
+}
+// x / 4 towards the smaller number
+private fun floor4(x: I64): I64 = if (x >= 0i64) { x / 4i64 } else { 0i64 - (3i64 - x) / 4i64 }

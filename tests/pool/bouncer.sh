@@ -14,7 +14,7 @@ bouncer() {
   printf '%s\n' '[databases]' "shop = host=127.0.0.1 port=$PGPORT" '[pgbouncer]' 'listen_addr = 127.0.0.1' "listen_port = $port" 'unix_socket_dir =' \
     'auth_type = trust' "auth_file = $D/users" 'pool_mode = transaction' "default_pool_size = $size" "logfile = $D/$port.log" "pidfile = $D/$port.pid" \
     "max_prepared_statements = $keep" > "$D/$port.ini"
-  pgbouncer -q -d "$D/$port.ini"
+  "${PGBOUNCER:-pgbouncer}" -q -d "$D/$port.ini"
   for _ in $(seq 100); do pg_isready -q -h 127.0.0.1 -p "$port" && break; sleep 0.1; done
   echo "PgBouncer, max_prepared_statements = $keep, default_pool_size = $size"
 }
@@ -22,7 +22,9 @@ st=0
 for keep in 200 0; do
   port=$((base + (keep > 0)))
   bouncer "$keep" 2 "$port"
-  "$1" "$port" $((keep > 0)) || st=1
+  told=$(perl tests/pooler/params.pl "$port" shop | grep -c "^pgbouncer.max_prepared_statements=$keep$" || true)
+  echo "it announces that: $told"
+  "$1" "$port" $((keep > 0)) "$told" || st=1
   port=$((port + 2))
   bouncer "$keep" 3 "$port"
   for never in 0 1; do "$2" "$port" "$3" "$never" 0 0 60 || st=1; done

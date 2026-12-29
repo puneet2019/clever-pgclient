@@ -4,7 +4,9 @@ package pgclient
 // user runs a text in a transaction with SET LOCAL, the next one outside. With the statement cache off all
 // answers are right, with each reset. With the cache on and a PgBouncer that keeps statements by their text
 // (max_prepared_statements) they are not, and the pool cannot help it: the README says so, and this
-// program says when that is no longer true. PORT KEEPS (1: PgBouncer keeps statements)
+// program says when that is no longer true. Without them it depends on what the pooler announces: 1.26 says
+// that it keeps none, and the client turns its cache off, so that all is right; 1.24 says nothing.
+// PORT KEEPS (1: PgBouncer keeps statements) ANNOUNCES (1: it says so in the login, seen by tests/pooler/params.pl)
 
 fun num64(b: &Bytes): U64 {
   var x = 0u64
@@ -85,7 +87,31 @@ fun main(io: Io): U8 {
     b"postgres"
   ).port(num64(args.bytes(0u64))).database(b"shop").plaintext().trust()
   val keeps = num64(args.bytes(1u64)) == 1u64
+  val announces = num64(args.bytes(2u64)) == 1u64
   var t = T(0u64, 0u64)
+  // what the client has made of the announcement, from the state of a connection that asked for 16 statements
+  val off = announces && !keeps
+  val size = if (off) { 0u64 } else { 16u64 }
+  var y: Pg = pgConnect(net, rng, clock, o.share().statementCache(16u64), b"")
+  var known = false
+  var inTx = false
+  var most = 0u64
+  var has = 0u64
+  insideOf(y) { c ->
+      known = c.poolKnown
+    inTx = c.poolTx
+    most = c.poolMax
+    has = c.cache.n
+  }
+  t.want(
+    out,
+    "the client knows what the pooler announces",
+    y.ok() && known == announces && (!announces || (inTx && (most > 0u64) == keeps)),
+    "announced $announces, known $known, transaction mode $inTx, statements $most"
+  )
+  t.want(out, "the size of the cache", has == size, "$has, due $size")
+  y.close(net)
+  var sizes = 0u64
   for (cache in 0u64 until 2u64) {
     var crossed = 0u64
     for (m in 0u64 until 2u64) {
@@ -111,6 +137,8 @@ fun main(io: Io): U8 {
           val one = ask(x, net, clock, k)
           val due = "$one $one $one"
           var a: Pg = p.take(net, clock)
+          insideOf(a) { c -> has = c.cache.n }
+          if (cache == 1u64 && has != size) { sizes = sizes + 1u64 }
           his(a, net, clock, k)
           // far: a third client holds the server connection that he used, so the reset meets another one
           if (far == 1u64) {
@@ -141,10 +169,21 @@ fun main(io: Io): U8 {
     if (cache == 1u64) {
       t.want(
         out,
+        "cache on: its size on the connections of the pool",
+        sizes == 0u64,
+        "$sizes of 8 are not $size"
+      )
+      if (off) { t.want(
+        out,
+        "cache on: the client has turned it off, and all answers are right",
+        crossed == 0u64,
+        "$crossed of 8 wrong"
+      ) } else { t.want(
+        out,
         "cache on: the hazard of the README is there",
         crossed > 0u64,
         "no wrong answer: change the README"
-      )
+      ) }
       if (keeps) { t.want(
         out,
         "cache on: PgBouncer keeps statements, and Always does not help",

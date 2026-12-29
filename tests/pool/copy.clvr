@@ -1,7 +1,7 @@
 package pgclient
 
 // COPY FROM in a pool (tests/pool.sh copy), directly and behind PgBouncer in transaction mode, there inside a transaction only. First what a block or a user can leave behind: a COPY that
-// is open, one that failed. Then 16 tasks over 4 connections, each COPY with a number of its own and three rows: at the end each is compared with the rows. One that went well has
+// is open, one that failed. Then 16 tasks over 4 connections, each COPY, half of them of typed rows, with a number of its own and three rows: at the end each is compared with the rows. One that went well has
 // stored its three, one that cannot have run none, never some.
 // Arguments: PORT BLOCK(1: only inside transactions) HOLD(0 suspended, 1 blocking) MS SERVER(the port of PostgreSQL)
 
@@ -22,6 +22,8 @@ fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) 
 
 // the rows of -1 only make the way long: they are sent and not stored
 const SQL: Bytes = b"COPY loads (id) FROM STDIN WHERE id >= 0"
+// typed rows have no WHERE: what makes their way long is a second column of the same three rows
+fun loads(): PgTable = pgTable(b"loads").column(b"id").column(b"pad")
 const TASKS: U64 = 16u64
 const EACH: U64 = 8192u64
 
@@ -90,6 +92,56 @@ fun cases(
     "${e3.describe()} ${e3.mayHaveRun}"
   )
   check(out, t, "transaction() with a refused row: the next user", works(net, clock, pool), "")
+  // typed rows: a block that does all, one that leaves the COPY open, one that puts a row that does not fit
+  for (k in 0u64 until 3u64) {
+    val id = 900010i64 + k.truncI64()
+    val et = pool.transaction(net, clock) { db, n, c ->
+        db.copyRows(n, c, loads())
+      var r = db.newRow()
+      r.int8(id)
+      if (k == 2u64) { r.bool(true) } else { r.text("") }
+      val took = db.putRow(n, c, r)
+      if (k == 1u64) { took } else { db.copyEnd(n, c) }
+    }
+    val want = if (k == 0u64) { Fail.None } else if (k == 1u64) { Fail.State } else { Fail.Untyped }
+    check(
+      out,
+      t,
+      "transaction() with typed rows $k",
+      et.kind == want && !et.mayHaveRun &&
+        held(net, clock, w, id) == (if (k == 0u64) { 1i64 } else { 0i64 }),
+      "${et.describe()} ${et.mayHaveRun}"
+    )
+    check(out, t, "transaction() with typed rows $k: the next user", works(net, clock, pool), "")
+  }
+  // a row that one user has kept is of no use in the COPY of the next, on the same connection too
+  var u: Pg = pool.take(net, clock)
+  if (block) { u.begin() }
+  u.copyRows(net, clock, loads())
+  var kept = u.newRow()
+  u.copyEnd(net, clock)
+  if (block) { u.commit(net, clock) }
+  val eu = pool.give(net, clock, u)
+  var v: Pg = pool.take(net, clock)
+  if (block) { v.begin() }
+  v.copyRows(net, clock, loads())
+  kept.int8(900020i64)
+  kept.text("")
+  val vput = v.putRow(net, clock, kept)
+  val ev = v.err()
+  val vend = v.copyEnd(net, clock)
+  v.err()
+  if (block) { v.rollback(net, clock) }
+  pool.give(net, clock, v)
+  check(
+    out,
+    t,
+    "a row of an earlier user",
+    !eu.failed() && !vput && !vend && ev.kind == Fail.State &&
+      held(net, clock, w, 900020i64) == 0i64,
+    "$vput $vend ${ev.describe()}"
+  )
+  check(out, t, "a row of an earlier user: the next user", works(net, clock, pool), "")
   // taken by hand
   val before = pool.figures(clock)
   var a: Pg = pool.take(net, clock)
@@ -167,6 +219,11 @@ suspend fun worker(
   var net = net0
   var clock = clock0
   var x = me * 104729u64 + 13u64
+  var long = Buf<U8>()
+  for (z in 0u64 until 70000u64) { long.push(120u8) }
+  val far = String.fromUtf8(long) ?: "?"
+  // a row of the COPY before, of this task or not of this connection any more
+  var old: PgCopyRow? = null
   for (i in 0u64 until EACH) {
     if (clock.now() >= end) { break }
     x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
@@ -175,12 +232,33 @@ suspend fun worker(
     val row = "$n\n"
     // sometimes the three rows are far apart, so that several messages leave
     var pad = Buf<U8>()
-    if ((x >> 12u32) % 4u64 == 0u64) { for (z in 0u64 until 25000u64) { pad.append(b"-1\n") } }
+    val ty = (x >> 20u32) % 2u64 == 0u64
+    val wide = (x >> 12u32) % 4u64 == 0u64
+    if (wide && !ty) { for (z in 0u64 until 25000u64) { pad.append(b"-1\n") } }
     var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
     val tx = block || (x >> 16u32) % 2u64 == 0u64
     if (tx) { a.begin() }
-    var ok = if (hold) { a.copyFrom(net, clock, SQL) } else { a.copyFromAsync(net, clock, SQL) }
-    for (z in 0u64 until 3u64) {
+    var ok = false
+    if (ty) {
+      ok =
+        if (hold) { a.copyRows(net, clock, loads()) } else { a.copyRowsAsync(net, clock, loads()) }
+      var r = a.newRow()
+      val was = old
+      if (k == 0u64 && was != null && (x >> 24u32) % 2u64 == 0u64) { r = was }
+      for (z in 0u64 until 3u64) {
+        r.int8(n.truncI64())
+        // 0: a row that does not fit, among the good ones
+        if (z == 1u64 && k == 0u64) { r.bool(true) } else if (wide) { r.text(far) } else { r.text("") }
+        ok = ok && (if (hold) { a.putRow(net, clock, r) } else { a.putRowAsync(net, clock, r) })
+      }
+      r.clear()
+      old = r
+    } else { ok = if (hold) { a.copyFrom(
+      net,
+      clock,
+      SQL
+    ) } else { a.copyFromAsync(net, clock, SQL) } }
+    for (z in 0u64 until (if (ty) { 0u64 } else { 3u64 })) {
       ok = ok && (if (hold) { a.put(
         net,
         clock,
@@ -232,7 +310,7 @@ suspend fun main(io: Io): U8 {
   val plain =
     pgOptions(b"127.0.0.1", b"postgres").database(b"shop").plaintext().trust().timeout(20000u64)
   var w: Pg = pgConnect(net, rng, clock, plain.share().port(server), b"")
-  w.exec(net, clock, b"CREATE TABLE IF NOT EXISTS loads (id int8)", params())
+  w.exec(net, clock, b"CREATE TABLE IF NOT EXISTS loads (id int8, pad text)", params())
   w.exec(net, clock, b"TRUNCATE loads", params())
   val o = plain.share().port(port).statementCache(0u64)
   val po = poolOptions(o).max(4u64).wait(20000u64)

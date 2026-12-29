@@ -10,7 +10,7 @@ port=$((${PB_PORT:-6600} + 8))
 printf '"postgres" ""\n' > "$D/users"
 printf '%s\n' '[databases]' "shop = host=127.0.0.1 port=$PGPORT" '[pgbouncer]' 'listen_addr = 127.0.0.1' "listen_port = $port" 'unix_socket_dir =' \
   'auth_type = trust' "auth_file = $D/users" 'pool_mode = transaction' 'default_pool_size = 3' "logfile = $D/log" > "$D/ini"
-pgbouncer -q "$D/ini" > /dev/null 2>&1 &
+"${PGBOUNCER:-pgbouncer}" -q "$D/ini" > /dev/null 2>&1 &
 P=$!
 tests/waitport.sh $port $P
 st=0

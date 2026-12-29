@@ -206,6 +206,7 @@ internal fun poolEnd(
         "the block gave the connection back itself"
       }
       c.h = 0u64
+      c.cpGone()
       c.fail(failed(Fail.State, why, false))
       e = c.unseen()
     } else {

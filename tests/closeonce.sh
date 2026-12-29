@@ -37,7 +37,7 @@ if [[ $mode == nofix ]]; then
     ln -s "$deps" "$D/$half/deps"
     # the text must be there, once: else this run would show nothing
     if [[ $half == settle ]]; then
-      perl -0pi -e '$n = s/    this\.h = 0u64\n    this\.turns\.store\(ENDED\)\n/    this.h = 0u64\n/; END { exit($n == 1 ? 0 : 1) }' "$D/$half/pkg/src/pump.clvr" || { echo "   WRONG: closeonce nofix: the text of settle() is not there"; exit 1; }
+      perl -0pi -e '$n = s/(    this\.h = 0u64\n    this\.cpGone\(\)\n)    this\.turns\.store\(ENDED\)\n/$1/; END { exit($n == 1 ? 0 : 1) }' "$D/$half/pkg/src/pump.clvr" || { echo "   WRONG: closeonce nofix: the text of settle() is not there"; exit 1; }
     else
       perl -0pi -e '$n = s/      this\.turns\.store\(ENDED\)\n//; END { exit($n == 1 ? 0 : 1) }' "$D/$half/pkg/src/tx.clvr" || { echo "   WRONG: closeonce nofix: the text of txFinish() is not there"; exit 1; }
     fi

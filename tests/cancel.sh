@@ -130,7 +130,7 @@ printf '"postgres" ""\n' > "$pb/users"
   echo "auth_type = trust"; echo "auth_file = $pb/users"; echo "pool_mode = transaction"; echo "default_pool_size = 1"; echo "reserve_pool_size = 0"; echo "max_client_conn = 100"
   echo "logfile = $pb/pb.log"; echo "pidfile = $pb/pb.pid"; } > "$pb/pb.ini"
 psql -X -q -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -c "CREATE TABLE cancel_q (x int8)" > /dev/null 2>&1
-pgbouncer -q -d "$pb/pb.ini" > /dev/null 2>&1
+"${PGBOUNCER:-pgbouncer}" -q -d "$pb/pb.ini" > /dev/null 2>&1
 for _ in $(seq 100); do pg_isready -q -h 127.0.0.1 -p 6731 && break; sleep 0.1; done
 for what in queued late; do
   hold=30; [[ $what == late ]] && hold=1

@@ -1,0 +1,132 @@
+package copyspeed
+
+// The speed of copyRows(): copyspeed MODE ROWS [wide], for tests/copyspeed.sh. The table is sp (a int8, b int4, c float8, d text), the text has 20 letters. wide: ten columns, sp (id int8,
+// name text, city text, amount numeric, price numeric, qty int4, made timestamptz, active bool, score float8, note text), the note has 60 letters; amount is given as digits, price as a whole number.
+//   rows   every row is filled and put: a = i, b = i % 1000003, c = i / 2
+//   twice  the same, but each row is filled, emptied, and filled again before it is put: the difference to rows is what filling costs
+//   loop   the same rows are filled and thrown away: what making them costs, without a COPY (one row is taken from a COPY that is given up)
+//   bytes  the same bytes of the binary format, one row made once, by copyFrom() and put(), row by row
+//   insert a pipeline of INSERTs, 1,000 with one Sync, for a tenth of the rows
+//   idle   connect and close: what is subtracted
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+fun fillRow(r: &mut PgCopyRow, i: U64, t: &String) {
+  r.int8(i.truncI64())
+  r.int4((i % 1000003u64).truncU32().truncI32())
+  r.float8(i.toF64() * 0.5f64)
+  r.text(t)
+}
+
+data Wide(val names: Buf<String>, val amounts: Buf<String>, val city: String, val note: String)
+fun wideOf(): Wide {
+  var n = Buf<String>()
+  var a = Buf<String>()
+  for (i in 0u64 until 1000u64) {
+    n.push("customer $i")
+    a.push("$i.${i % 90u64 + 10u64}")
+  }
+  Wide(n, a, "Rotterdam", "abcdefghijklmnopqrstabcdefghijklmnopqrstabcdefghijklmnopqrst")
+}
+fun fillWide(r: &mut PgCopyRow, i: U64, w: &Wide) {
+  r.int8(i.truncI64())
+  r.text(w.names[i % 1000u64])
+  r.text(w.city)
+  r.numeric(w.amounts[i % 1000u64])
+  r.int8(i.truncI64() * 1000i64)
+  r.int4((i % 50u64).truncU32().truncI32())
+  r.timestamptz(PgTimestamptz(800000000000000i64 + i.truncI64() * 1000000i64))
+  r.bool(i % 2u64 == 0u64)
+  r.float8(i.toF64() * 0.5f64)
+  r.text(w.note)
+}
+fun fillAny(
+  r: &mut PgCopyRow,
+  i: U64,
+  t: &String,
+  w: &Wide,
+  wide: Bool
+) { if (wide) { fillWide(r, i, w) } else { fillRow(r, i, t) } }
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val mode = args.bytes(0u64)
+  val rows = num(args.bytes(1u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(300000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  val t = "abcdefghijklmnopqrst"
+  val wide = args.bytes(2u64) == b"wide"
+  val w = wideOf()
+  val narrow =
+    pgTable(b"sp").schema(b"public").column(b"a").column(b"b").column(b"c").column(b"d")
+  val ten =
+    pgTable(b"sp").schema(b"public").column(b"id").column(b"name").column(b"city").column(b"amount").column(b"price").column(b"qty").column(b"made").column(b"active").column(b"score").column(b"note")
+  val sp = if (wide) { ten } else { narrow }
+  if (mode == b"rows" || mode == b"twice") {
+    val twice = mode == b"twice"
+    if (db.copyRows(net, clock, sp)) {
+      var r = db.newRow()
+      for (i in 0u64 until rows) {
+        if (twice) {
+          fillAny(r, i, t, w, wide)
+          r.clear()
+        }
+        fillAny(r, i, t, w, wide)
+        if (!db.putRow(net, clock, r)) { break }
+      }
+    }
+    if (!db.copyEnd(net, clock) || db.affected() != rows || db.copySent() != rows) {
+      out.println("WRONG: ${db.affected()} rows: ${db.err().describe()}")
+      return 1u8
+    }
+  } else if (mode == b"insert") {
+    for (k in 0u64 until rows / 1000u64) {
+      var q = queries()
+      for (j in 0u64 until 1000u64) {
+        val i = k * 1000u64 + j
+        q.add(
+          b"INSERT INTO sp VALUES ($1, $2, $3, $4)",
+          params().int8(i.truncI64()).int4((i % 1000003u64).truncU32().truncI32()).float8(i.toF64() * 0.5f64).text(t)
+        )
+      }
+      if (!db.batch(net, clock, q) || !db.finish(net, clock)) {
+        out.println("WRONG: ${db.err().describe()}")
+        return 1u8
+      }
+    }
+  } else if (mode == b"loop") {
+    if (!db.copyRows(net, clock, sp)) {
+      out.println("WRONG: ${db.err().describe()}")
+      return 1u8
+    }
+    var r = db.newRow()
+    db.copyStop(net, clock)
+    for (i in 0u64 until rows) {
+      fillAny(r, i, t, w, wide)
+      if (r.err().failed()) { return 1u8 }
+      r.clear()
+    }
+  } else if (mode == b"bytes") {
+    db.copyFrom(net, clock, b"COPY sp (a, b, c, d) FROM STDIN (FORMAT binary)")
+    db.put(net, clock, b"PGCOPY\n\xFF\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    val one: Bytes =
+      b"\x00\x04\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x04\x00\x00\x00\x07\x00\x00\x00\x08\x40\x0C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14abcdefghijklmnopqrst"
+    for (i in 0u64 until rows) { if (!db.put(net, clock, one)) { break } }
+    db.put(net, clock, b"\xFF\xFF")
+    if (!db.copyEnd(net, clock) || db.affected() != rows) {
+      out.println("WRONG: ${db.affected()} rows: ${db.err().describe()}")
+      return 1u8
+    }
+  }
+  db.close(net)
+  if (db.err().failed()) { return 1u8 }
+  0u8
+}

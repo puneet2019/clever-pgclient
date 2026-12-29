@@ -141,6 +141,58 @@ fun endsClean(s: &String): Bool {
   b.len > 6u64 && b[b.len - 1u64] == 32u8 && b[b.len - 2u64] == 103u8
 }
 
+// Typed rows, twice on one connection: `rows` rows with a text of `each` letters, the last one of `last`. good: the server read them all
+partial fun typed(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  n: U64,
+  rows: U64,
+  each: U64,
+  last: U64,
+  kind: Fail
+) {
+  if (t.wrong >= 10u64) { return }
+  var b = Buf<U8>()
+  for (i in 0u64 until (if (each > last) { each } else { last })) { b.push(49u8) }
+  var a = Buf<U8>()
+  a.append(b.sub(0u64, each))
+  var z = Buf<U8>()
+  z.append(b.sub(0u64, last))
+  val es = String.fromUtf8(a) ?: "?"
+  val ls = String.fromUtf8(z) ?: "?"
+  val script = "T:$n"
+  val what = "typed $n, $rows rows of $each, the last $last"
+  var db = dial(net, rng, clock, t, script, 20000u64)
+  for (round in 0u64 until 2u64) {
+    val began = db.copyRows(net, clock, pgTable(b"t").column(b"id").column(b"x"))
+    var r = db.newRow()
+    for (i in 0u64 until rows) {
+      r.int8(i.truncI64())
+      if (i + 1u64 == rows) { r.text(ls) } else { r.text(es) }
+      if (!db.putRow(net, clock, r)) { break }
+    }
+    val done = db.copyEnd(net, clock)
+    val e = db.err()
+    val good = kind == Fail.None
+    // what does not fit is refused by copyRows() itself
+    check(
+      out,
+      t,
+      "$what, round $round",
+      done == good && e.kind == kind && !e.mayHaveRun && db.alive() && (began || n != 0u64) &&
+        !(began && kind == Fail.Protocol) && (!good || db.affected() == rows),
+      "$began $done ${db.affected()} ${e.describe()}"
+    )
+    check(out, t, "$what: usable", db.exec(net, clock, b"SELECT 1", params()), db.err().describe())
+  }
+  db.close(net)
+  val said = ask(net, rng, clock, t, "last")
+  check(out, t, "$what: the server", has(said, b"copies 2 syncs 2 end") && endsClean(said), said)
+}
+
 partial fun main(io: Io): U8 {
   val (out, _, _, _, clock, rng, net, args) = io
   var t = Tally(0u64, 0u64, 0u64, num(args.env(b"CPG_FAKE") ?: b"6133"))
@@ -331,6 +383,37 @@ partial fun main(io: Io): U8 {
     s4 == 1u64 && e4.kind == Fail.Timeout && e4.mayHaveRun && !d.alive(),
     "$s4 mayHaveRun=${e4.mayHaveRun} ${e4.describe()}"
   )
+  // ---- typed rows: the server reads the format; the end finds the buffer full to the last byte, or nearly (19 of head, 18 for each row with its text)
+  typed(out, net, rng, clock, t, 0u64, 0u64, 0u64, 0u64, Fail.None)
+  typed(out, net, rng, clock, t, 0u64, 20000u64, 30u64, 5u64, Fail.None)
+  typed(out, net, rng, clock, t, 0u64, 7u64, 100000u64, 300000u64, Fail.None)
+  for (k in 0u64 until 24u64) { typed(
+    out,
+    net,
+    rng,
+    clock,
+    t,
+    0u64,
+    2u64,
+    1000u64,
+    65531u64 - 19u64 - 36u64 - 1000u64 - 20u64 + k,
+    Fail.None
+  ) }
+  // the server describes other columns than it asks for
+  for (n in 1u64 until 4u64) { typed(
+    out,
+    net,
+    rng,
+    clock,
+    t,
+    n,
+    3u64,
+    10u64,
+    10u64,
+    Fail.Protocol
+  ) }
+  typed(out, net, rng, clock, t, 4u64, 20u64, 60000u64, 60000u64, Fail.Server)
+  typed(out, net, rng, clock, t, 4u64, 1u64, 0u64, 3000000u64, Fail.Server)
   // ---- a server that reads no more: the limit strikes wherever the client is, and mayHaveRun is true exactly when a byte of the end has left (the server reads on afterwards and says so)
   var inPut = 0u64
   var before = 0u64

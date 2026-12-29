@@ -100,6 +100,41 @@ law a_copy_whose_end_left_is_unknown_without_a_plain_error(): copyMayRun(true, f
 law a_copy_in_a_transaction_is_not_stored_by_itself(e: Bool, r: Bool): !copyMayRun(e, r, true)
   proof by bv
 
+// ---- typed rows of a COPY (rows.clvr) ----
+
+// eight bytes are eight bytes to the server: only the program's word says which of these a value is, so each has one kind of column
+law a_timestamp_goes_only_into_its_own_column(k: U8): !colTakes(k, GV_TIMESTAMP) ||
+  k == KC_TIMESTAMP
+  proof by bv
+
+law a_timestamptz_goes_only_into_its_own_column(k: U8): !colTakes(k, GV_TIMESTAMPTZ) ||
+  k == KC_TIMESTAMPTZ
+  proof by bv
+
+law a_float_goes_only_into_its_own_column(k: U8): (!colTakes(k, GV_FLOAT4) || k == KC_FLOAT4) &&
+  (!colTakes(k, GV_FLOAT8) || k == KC_FLOAT8)
+  proof by bv
+
+law a_whole_number_never_goes_into_a_float_or_a_time(k: U8): !colTakes(k, GV_WHOLE) ||
+  (k >= KC_INT2 && k <= KC_NUMERIC)
+  proof by bv
+
+law a_column_of_an_unknown_type_takes_nothing(g: U8): !colTakes(KC_NONE, g)
+  proof by bv
+
+// what is written into two or four bytes reads back as the number itself: the bytes, with the sign put in front again, are its 64 bits
+law a_number_in_two_bytes_is_the_same_number(x: U64): !wordFits(KC_INT2, x) ||
+  (x.truncU16() ^ 32768u16).toU64() -% 32768u64 == x
+  proof by bv
+
+law a_number_in_four_bytes_is_the_same_number(x: U64): !wordFits(KC_INT4, x) ||
+  (x.truncU32() ^ 2147483648u32).toU64() -% 2147483648u64 == x
+  proof by bv
+
+law an_oid_in_four_bytes_is_the_same_number(x: U64): !wordFits(KC_OID, x) ||
+  x.truncU32().toU64() == x
+  proof by bv
+
 // a byte that needs no escape is not touched, and an escape is never one of the bytes that need one, but for the backslash
 law an_escape_is_a_letter_or_the_backslash(c: U8): copyEscape(c) == 0u8 || copyEscape(c) >= 92u8
   proof by bv

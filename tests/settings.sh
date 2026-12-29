@@ -15,7 +15,7 @@ port=$((PGPORT + 200))
 printf '"postgres" ""\n' > "$D/users"
 printf '%s\n' '[databases]' "shop = host=127.0.0.1 port=$PGPORT" '[pgbouncer]' 'listen_addr = 127.0.0.1' "listen_port = $port" 'unix_socket_dir =' 'auth_type = trust' \
   "auth_file = $D/users" 'pool_mode = transaction' 'default_pool_size = 1' "logfile = $D/pb.log" "pidfile = $D/pid" > "$D/pb.ini"
-pgbouncer -q -d "$D/pb.ini" || exit 1
+"${PGBOUNCER:-pgbouncer}" -q -d "$D/pb.ini" || exit 1
 "$(dirname "$0")/waitport.sh" "$port" "$(cat "$D/pid")" || exit 1
 tmo 60 "$bin" 2 "$port" > "$D/two.log" 2>&1 || bad=1
 sed 's/^/   /' "$D/two.log"

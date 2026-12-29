@@ -51,7 +51,7 @@ suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool,
   for (i in 0u64 until EACH) {
     if (clock.now() >= end) { break }
     x = (x * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
-    val k = (x >> 8u32) % 7u64
+    val k = (x >> 8u32) % 9u64
     val n = me * EACH + i
     val p = params().int8(n.truncI64())
     val ins = b"INSERT INTO once VALUES ($1)"
@@ -72,19 +72,28 @@ suspend fun worker(pool: &PgPool, net0: Net, clock0: Clock, me: U64, hold: Bool,
     } else if (k == 3u64 && hold) {
       e = pool.transaction(net, clock) { db, n2, c2 -> db.exec(n2, c2, ins, p) }
     } else if (k >= 5u64) {
-      // by COPY, outside a transaction and in one
+      // by COPY, outside a transaction and in one; 7 and 8 the same by a typed row
+      val tx = k == 6u64 || k == 8u64
       val row = "$n\n"
       var a: Pg = if (hold) { pool.take(net, clock) } else { pool.takeAsync(net, clock) }
-      if (k == 6u64) { a.begin() }
+      if (tx) { a.begin() }
       val cp = b"COPY once FROM STDIN"
-      if (hold) {
+      if (k >= 7u64) {
+        val one = pgTable(b"once").column(b"id")
+        if (hold) { a.copyRows(net, clock, one) } else { a.copyRowsAsync(net, clock, one) }
+        var r = a.newRow()
+        r.int8(n.truncI64())
+        if (hold) { a.putRow(net, clock, r) } else { a.putRowAsync(net, clock, r) }
+        val z = if (hold) { a.copyEnd(net, clock) } else { a.copyEndAsync(net, clock) }
+        if (z && tx) { if (hold) { a.commit(net, clock) } else { a.commitAsync(net, clock) } }
+      } else if (hold) {
         a.copyFrom(net, clock, cp)
         a.put(net, clock, row.utf8)
-        if (a.copyEnd(net, clock) && k == 6u64) { a.commit(net, clock) }
+        if (a.copyEnd(net, clock) && tx) { a.commit(net, clock) }
       } else {
         a.copyFromAsync(net, clock, cp)
         a.putAsync(net, clock, row.utf8)
-        if (a.copyEndAsync(net, clock) && k == 6u64) { a.commitAsync(net, clock) }
+        if (a.copyEndAsync(net, clock) && tx) { a.commitAsync(net, clock) }
       }
       e = a.err()
       pool.give(net, clock, a)

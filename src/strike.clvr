@@ -254,7 +254,9 @@ internal suspend fun cancelOnAsync(
 // login, with no flight open or a flight that is still being sent: no look, the connection is closed as it always was. A result that never ends is still cut: the look is one.
 fun Core.limitText(&this): String {
   if (this.cp.phase != CP_DATA) { return "the server did not answer in time" }
-  "the time limit struck while a COPY was being sent (put() had taken ${this.cp.sent} bytes): it counts the waits of the whole COPY; say timeoutOnce() with a generous number before copyFrom()"
+  val taken =
+    if (this.cp.typed) { "putRow() had taken ${this.cp.sent} rows" } else { "put() had taken ${this.cp.sent} bytes" }
+  "the time limit struck while a COPY was being sent ($taken): it counts the waits of the whole COPY; say timeoutOnce() with a generous number before it starts"
 }
 fun Core.atLimit(&mut this, net: &mut Net, clock: &mut Clock): U64 {
   this.cancel.got = false

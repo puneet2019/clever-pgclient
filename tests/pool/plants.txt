@@ -129,3 +129,4 @@ a login without time says that the server is away|pool.clvr|look|s/how\[0u64\] =
 too little time for a login is a server that is away|login.clvr|tend|s/Fail\.Timeout,\n(\s+"the time is too short)/Fail.Connect,\n$1/g
 a count that is not taken is a matter of time|rules.clvr|tend|s/if \(n < least \|\| n > most\) \{ ITER_REFUSED \} else //
 a login that gives up in good time says that the server is away|pool.clvr|tend|s/e\.kind == Fail\.Timeout \|\| clock/clock/g
+what the pooler announces is ignored|core.clvr|bouncer|s/(fun Core\.notePooler\(&mut this, name: &Bytes, value: &Bytes\) \{\n)/$1  if (name.len < 1000u64) { return }\n/

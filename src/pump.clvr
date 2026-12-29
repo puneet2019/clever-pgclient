@@ -155,6 +155,7 @@ fun Core.settle(&mut this, net: &mut Net) {
     net.close(this.poll)
     net.close(this.h)
     this.h = 0u64
+    this.cpGone()
     this.turns.store(ENDED)
     // the key is of no use once the session is gone
     this.cancel.known = false

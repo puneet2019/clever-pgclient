@@ -89,7 +89,7 @@ else if (oid == 23u64) { "integer" } else if (oid == 25u64) { "text" } else if (
 else if (oid == 701u64) { "double precision" } else if (oid == 705u64) { "unknown" } else if (oid == 1042u64) { "character" }
 else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "date" } else if (oid == 1083u64) { "time" } else if (oid == 1266u64) { "timetz" }
 else if (oid == 1114u64) { "timestamp" } else if (oid == 1184u64) { "timestamptz" } else if (oid == 1186u64) { "interval" }
-else if (oid == 1700u64) { "numeric" } else if (oid == 2950u64) { "uuid" } else if (oid == 3802u64) { "jsonb" }
+else if (oid == 142u64) { "xml" } else if (oid == 143u64) { "xml[]" } else if (oid == 1700u64) { "numeric" } else if (oid == 2950u64) { "uuid" } else if (oid == 3802u64) { "jsonb" }
 else if (oid == 1007u64) { "integer[]" } else if (oid == 1009u64) { "text[]" } else if (oid == 1016u64) { "bigint[]" }
 else { "the type with oid $oid" }
 

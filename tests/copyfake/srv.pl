@@ -12,6 +12,8 @@
 #   R:N   after N bytes of data a pause of 0.1 s (the client has looked and waits for its program), a FATAL 57P01 and a reset: the client's next send fails
 #   K:N   a FATAL 57P01 after N bytes of data; O:0 CopyOutResponse instead of CopyInResponse; S:0 a setting, a notice and a notification among the data, then good
 #   G:0   good
+#   T:N   typed rows (the question INSERT .. RETURNING "id", "x" is described as int8 and text): 0 good, the binary format is read and judged here; 1 a CopyInResponse of three columns; 2 one of the text format; 3 no
+#         description of the columns; 4 an error 22P02 after 100,000 bytes
 # Every connection leaves one line in DIR/KEY: `copies N syncs N end 0|1 wrong TEXT`. end: did a byte of the end (CopyDone) arrive? wrong: a Sync or a foreign message while the server
 # reads data, a letter that is none (a message was cut), COPY data to a server at rest. SELECT 'last KEY' answers with that line (it waits for it).
 use strict; use warnings; use IO::Socket::INET; use Socket; use Time::HiRes qw(sleep time);
@@ -22,7 +24,7 @@ setsockopt($L, 6, 2, 536) or die $!; setsockopt($L, SOL_SOCKET, SO_RCVBUF, 4096)
 bind($L, sockaddr_in($port, inet_aton('127.0.0.1'))) or die "bind $!"; listen($L, 64) or die $!;
 sub m1 { my ($t, $b) = @_; $t . pack('N', length($b) + 4) . $b }
 sub err { my ($sev, $code, $text) = @_; m1('E', "S$sev\0V$sev\0C$code\0M$text\0\0") }
-my ($s, $key, $buf, $wrong, $syncs, $copies, $end) = (undef, '', '', '', 0, 0, 0); my $slow = 0;
+my ($s, $key, $buf, $wrong, $syncs, $copies, $end) = (undef, '', '', '', 0, 0, 0); my $slow = 0; my $body;
 sub note { open my $h, '>', "$dir/$key.t" or die; print $h "copies $copies syncs $syncs end $end wrong $wrong\n"; close $h; rename "$dir/$key.t", "$dir/$key" }
 sub done { note(); exit }
 sub wr { my $d = join '', @_; my $o = 0; while ($o < length $d) { my $w = syswrite($s, $d, length($d) - $o, $o); done() unless defined $w; $o += $w } }
@@ -34,14 +36,22 @@ my $Z = m1('Z', 'I');
 sub drop { while (1) { my ($t) = msg(); $end = 1 if $t eq 'c'; if ($t eq 'S') { $syncs++; wr($Z); return } } }
 # reads the COPY: n bytes of CopyData messages, or to its end (undef); true when the end was read
 sub take { my ($n) = @_; my $got = 0; while (!defined $n || $got < $n) { sleep $slow / 1000 if $slow; my ($t, $b) = msg();
-    if ($t eq 'd') { $got += 5 + length $b } elsif ($t eq 'c') { $end = 1; return 1 } elsif ($t eq 'f') { wr(err('ERROR', '57014', 'COPY from stdin failed')); drop(); return 2 }
+    if ($t eq 'd') { $got += 5 + length $b; $body .= $b if defined $body } elsif ($t eq 'c') { $end = 1; return 1 } elsif ($t eq 'f') { wr(err('ERROR', '57014', 'COPY from stdin failed')); drop(); return 2 }
     elsif ($t eq 'S') { $wrong .= ' a Sync while the server reads'; done() } elsif ($t ne 'H') { $wrong .= " $t while the server reads"; done() } } return 0 }
 sub finish { my ($t) = msg(); if ($t ne 'S') { $wrong .= " $t behind the end"; done() } $syncs++ }
 sub good { my $r = take(undef); return if $r == 2; finish(); wr(m1('C', "COPY 3\0"), $Z) }
+# reads what came as typed rows of an int8 and a text: how many; the head, each row and the two bytes of -1 must be there and nothing behind them
+sub rows { my $h = "PGCOPY\n\xFF\r\n\0" . "\0" x 8; if (substr($body, 0, 19) ne $h) { $wrong .= ' no head of the binary format'; return 0 } my ($at, $n) = (19, 0);
+  while (1) { if (length($body) < $at + 2) { $wrong .= ' the data has no end'; return $n } my $c = unpack('n', substr($body, $at, 2)); $at += 2;
+    if ($c == 65535) { $wrong .= ' bytes behind the end of the data' if $at != length $body; return $n } if ($c != 2) { $wrong .= " a row of $c values"; return $n }
+    my $l = unpack('N', substr($body, $at, 4)); if ($l != 8) { $wrong .= " an int8 of $l bytes"; return $n } my $l2 = unpack('N', substr($body, $at + 12, 4)); $at += 16 + $l2; $n++ } }
+sub typed { my ($n) = @_; my $c = $n == 1 ? 3 : 2; my $f = $n == 2 ? 0 : 1; wr(m1('G', pack('C', $f) . pack('n*', $c, ($f) x $c)));
+  if ($n == 4) { return if take(100000); wr(err('ERROR', '22P02', 'bad value')); return drop() }
+  $body = ''; my $r = take(undef); if ($r != 2) { finish(); wr(m1('C', 'COPY ' . rows() . "\0"), $Z) } $body = undef }
 sub copy { my ($k, $n) = @_; $copies++; $end = 0; my $G = m1('G', "\0" . pack('nnn', 2, 0, 0));
   if ($k eq 'A') { sleep $n / 1000; wr(err('ERROR', '42P01', 'no such table')); return drop() }
   if ($k eq 'O') { wr(m1('H', "\0" . pack('nnn', 2, 0, 0)), m1('d', "1\t2\n") x 3); while (1) { my ($t) = msg(); $wrong .= " $t behind a COPY TO" if $t ne 'X' } }
-  $slow = $k eq 'W' ? $n : 0;
+  $slow = $k eq 'W' ? $n : 0; return typed($n) if $k eq 'T';
   if ($k eq 'B') { wr($G . err('ERROR', '22P02', 'bad value')); return drop() }
   wr($G);
   if ($k eq 'E') { return if $n && take($n); wr(err('ERROR', '22P02', 'bad value')); return drop() }
@@ -70,7 +80,7 @@ while (1) { $s = $L->accept or next; if (fork) { close $s; next } close $L; sets
   while (1) { my ($t, $b) = msg();
     if ($t eq 'P') { my ($name, $q) = split /\0/, $b; $names{$name} = $sql = $q; wr(m1('1', '')) }
     elsif ($t eq 'B') { my (undef, $name) = split /\0/, $b, 3; $sql = $names{$name} if exists $names{$name}; wr(m1('2', '')) }
-    elsif ($t eq 'D') { wr(m1('t', pack('n', 0)), $sql =~ /^SELECT '/ ? m1('T', pack('n', 1) . "c\0" . pack('NnNnNn', 0, 0, 25, 0xffff, 0xffffffff, 1)) : m1('n', '')) }
+    elsif ($t eq 'D') { wr(m1('t', pack('n', 0)), $sql =~ /^SELECT '/ ? m1('T', pack('n', 1) . "c\0" . pack('NnNnNn', 0, 0, 25, 0xffff, 0xffffffff, 1)) : $sql =~ /^INSERT INTO \S+ DEFAULT VALUES RETURNING "/ && $n != 3 ? m1('T', pack('n', 2) . "id\0" . pack('NnNnNn', 0, 0, 20, 8, 0xffffffff, 0) . "x\0" . pack('NnNnNn', 0, 0, 25, 0xffff, 0xffffffff, 0)) : m1('n', '')) }
     elsif ($t eq 'E') { if ($sql =~ /^COPY/) { my ($h) = msg(); if ($h ne 'H') { $wrong .= " $h behind the Execute of a COPY"; done() } copy($k, $n) }
       elsif ($sql =~ /^SELECT '(go|last) (\S+)'/) { my ($w, $of) = ($1, $2); my $a = 'nothing'; if ($w eq 'go') { open my $h, '>', "$dir/go.$of"; close $h; $a = 'gone' }
         else { for (1 .. 1500) { if (open my $h, '<', "$dir/$of") { $a = <$h>; chomp $a; last } sleep 0.01 } } wr(m1('D', pack('nN', 1, length $a) . $a), m1('C', "SELECT 1\0")) }

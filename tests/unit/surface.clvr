@@ -91,6 +91,37 @@ fun copied(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   if (!db.put(net, clock, pgCopyField(b"a\tb"))) { db.copyStop(net, clock) }
   if (db.copyEnd(net, clock)) { db.copySent() } else { 0u64 }
 }
+fun rowed(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  if (!db.copyRows(
+    net,
+    clock,
+    pgTable(b"t").schema(b"s").column(b"a")
+  )) { return failure(db.err()) }
+  var r = db.newRow()
+  r.int4(1i32)
+  r.int8(1i64)
+  r.float4(1.0f32)
+  r.float8(1.0f64)
+  r.bool(true)
+  r.text("a")
+  r.textOrNull(null)
+  r.bytea(b"a")
+  r.byteaOrNull(null)
+  r.numeric("1")
+  r.numericOrNull(null)
+  r.uuid(null)
+  r.date(null)
+  r.time(null)
+  r.timestamp(null)
+  r.timestamptz(null)
+  r.interval(null)
+  r.int8Array(Buf<I64>())
+  r.textArray(Buf<String>())
+  r.uuidArray(Buf<PgUuid>())
+  r.sqlNull()
+  if (r.err().failed()) { r.clear() }
+  if (db.putRow(net, clock, r) && db.copyEnd(net, clock)) { 1u64 } else { 0u64 }
+}
 suspend fun copiedAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock): U64 {
   var db = pgConnect(net, rng, clock, options(), b"pw")
   db.copyFromAsync(net, clock, b"COPY t FROM STDIN")

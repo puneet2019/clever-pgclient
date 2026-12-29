@@ -96,6 +96,22 @@ partial fun main(io: Io): U8 {
     db.close(net)
     return if (ok && again) { 0u8 } else { 1u8 }
   }
+  if (mode == b"named") {
+    var db = pgConnect(net, rng, clock, opts(pport, cache), b"")
+    db.begin()
+    for (i in 0u64 until 4u64) { db.one(net, clock, b"SELECT 40 + 2 AS kept", params()) }
+    val sql =
+      b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 40 + 2 AS kept%'"
+    db.uncached()
+    if (db.one(net, clock, sql, params())) {
+      out.println("named statements at the server: ${db.int8(0u64)}")
+    } else {
+      out.println("no answer: ${say(db.err())}")
+    }
+    db.commit(net, clock)
+    db.close(net)
+    return 0u8
+  }
   if (mode == b"mix") {
     val id = num(args.bytes(3u64))
     val rounds = num(args.bytes(4u64))

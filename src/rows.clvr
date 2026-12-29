@@ -1,0 +1,527 @@
+package pgclient
+
+import pgwire.*
+
+// Typed rows for COPY FROM (docs/DESIGN.md "Typed rows"): the table and its columns, and the row that the program fills. Nothing here
+// waits or knows the connection; copy.clvr starts the COPY, asks the types and sends the rows.
+//
+// A value goes as the binary form of its COLUMN, so its type is checked here, value by value, before a byte of the row can leave:
+// the server would take eight bytes of a timestamp for a timestamptz without a word. A row that does not fit is refused whole.
+
+// ---- the table -------------------------------------------------------------------------------
+
+// The names are what the catalog has: Points and points are two tables. They are quoted here.
+data PgTable(
+  private val inside: Bool,
+  private val space: Bytes,
+  private val name: Bytes,
+  private val cols: Buf<Bytes>
+)
+
+fun pgTable(name: &Bytes): PgTable = PgTable(false, Bytes(), copyOf(name), Buf<Bytes>())
+// the schema, for a table that must not be looked for on the search path
+fun PgTable.schema(this, name: &Bytes): PgTable {
+  var t = this
+  t.inside = true
+  t.space = copyOf(name)
+  t
+}
+// the next column; the values of a row come in this order
+fun PgTable.column(this, name: &Bytes): PgTable {
+  var t = this
+  t.cols.push(copyOf(name))
+  t
+}
+internal fun tabCount(t: &PgTable): U64 = t.cols.len
+
+// a name in double quotes, a double quote inside doubled
+internal fun putName(b: &mut Buf<U8>, name: &Bytes) {
+  b.push(34u8)
+  for (c in name) {
+    if (c == 34u8) { b.push(34u8) }
+    b.push(c)
+  }
+  b.push(34u8)
+}
+private fun putPlace(b: &mut Buf<U8>, t: &PgTable) {
+  if (t.inside) {
+    putName(b, t.space)
+    b.push(46u8)
+  }
+  putName(b, t.name)
+}
+private fun putCols(b: &mut Buf<U8>, t: &PgTable) {
+  for (i in 0u64 until t.cols.len) {
+    if (i > 0u64) { b.append(b", ") }
+    putName(b, t.cols[i])
+  }
+}
+// The statement that is only described, never bound and never run: its columns have the types that the rows must have. It is an INSERT for the sake of its lock: its Parse takes the one
+// that the COPY takes, so the COPY behind it waits for nobody. A SELECT takes a weaker one: the COPY could wait behind it, and look its table up again when it wakes.
+internal fun tabAsk(t: &PgTable): Bytes {
+  var b = Bytes()
+  b.append(b"INSERT INTO ")
+  putPlace(b, t)
+  b.append(b" DEFAULT VALUES RETURNING ")
+  putCols(b, t)
+  b
+}
+internal fun tabCopy(t: &PgTable): Bytes {
+  var b = Bytes()
+  b.append(b"COPY ")
+  putPlace(b, t)
+  b.append(b" (")
+  putCols(b, t)
+  b.append(b") FROM STDIN (FORMAT binary)")
+  b
+}
+
+// ---- kinds -----------------------------------------------------------------------------------
+
+// (xml has none: its binary input reads the bytes in the encoding that the value itself names, and its text input does not: README "A column of another type")
+// the kind of a built-in type; the lists of text and the types of the database are sorted by copy.clvr with what learnTypes() found
+internal fun colKind(t: U32): U8 {
+  if (t == OID_INT2) { return KC_INT2 }
+  if (t == OID_INT4) { return KC_INT4 }
+  if (t == OID_INT8) { return KC_INT8 }
+  if (t == OID_OID) { return KC_OID }
+  if (t == OID_NUMERIC) { return KC_NUMERIC }
+  if (t == OID_FLOAT4) { return KC_FLOAT4 }
+  if (t == OID_FLOAT8) { return KC_FLOAT8 }
+  if (t == OID_BOOL) { return KC_BOOL }
+  if (t == OID_TEXT || t == OID_VARCHAR || t == OID_BPCHAR || t == OID_NAME || t == OID_JSON) { return KC_TEXT }
+  if (t == OID_JSONB) { return KC_JSONB }
+  if (t == OID_BYTEA) { return KC_BYTEA }
+  if (t == OID_UUID) { return KC_UUID }
+  if (t == OID_DATE) { return KC_DATE }
+  if (t == OID_TIME) { return KC_TIME }
+  if (t == OID_TIMESTAMP) { return KC_TIMESTAMP }
+  if (t == OID_TIMESTAMPTZ) { return KC_TIMESTAMPTZ }
+  if (t == OID_INTERVAL) { return KC_INTERVAL }
+  if (t == OID_INT2A) { return KC_INT2A }
+  if (t == OID_INT4A) { return KC_INT4A }
+  if (t == OID_INT8A) { return KC_INT8A }
+  if (t == OID_UUIDA) { return KC_UUIDA }
+  KC_NONE
+}
+
+private fun givenName(g: U8): String {
+  if (g == GV_WHOLE) { return "a whole number" }
+  if (g == GV_FLOAT4) { return "float4()" }
+  if (g == GV_FLOAT8) { return "float8()" }
+  if (g == GV_BOOL) { return "bool()" }
+  if (g == GV_TEXT) { return "text()" }
+  if (g == GV_BYTEA) { return "bytea()" }
+  if (g == GV_NUMERIC) { return "numeric()" }
+  if (g == GV_UUID) { return "uuid()" }
+  if (g == GV_DATE) { return "date()" }
+  if (g == GV_TIME) { return "time()" }
+  if (g == GV_TIMESTAMP) { return "timestamp()" }
+  if (g == GV_TIMESTAMPTZ) { return "timestamptz()" }
+  if (g == GV_INTERVAL) { return "interval()" }
+  if (g == GV_WHOLES) { return "int8Array()" }
+  if (g == GV_TEXTS) { return "textArray()" }
+  if (g == GV_UUIDS) { return "uuidArray()" }
+  "sqlNull()"
+}
+
+// ---- the row ---------------------------------------------------------------------------------
+
+// A row of an open copyRows(), from newRow(): one call for each column, in the order of the table's columns, then putRow(), which sends it and empties
+// it. What does not fit is noticed and kept: err() shows it, and putRow() refuses the row. It knows its COPY by an atomic that both hold (sameConn).
+//   buf    the row as the server reads it: the number of the columns, then for each its length and its bytes
+//   at     its bytes so far; at least 32 more have room
+//   col    the values so far
+data PgCopyRow(private val buf: Bytes, private val at: U64, private val col: U64, private val kinds: Buf<U8>, private val types: Buf<U32>,
+  private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>)
+
+private const ROW_START: U64 = 256u64
+private const ROW_SPARE: U64 = 32u64
+// the longest value the server takes is under 1 GiB
+private const VALUE_MAX: U64 = 0x3FFF_FFFFu64
+
+// for each column its kind, the oid that goes with it (a list of text: that of its elements; else that of the column) and its name
+internal fun copyRowNew(
+  kinds: Buf<U8>,
+  types: Buf<U32>,
+  names: Buf<Bytes>,
+  mine: Atomic<U64>
+): PgCopyRow {
+  var b = Bytes.zeros(ROW_START)
+  b.storeBe16(0u64, kinds.len.truncU16())
+  PgCopyRow(b, 2u64, 0u64, kinds, types, names, false, noError(), mine)
+}
+
+// empty again, its memory kept; what did not fit is forgotten
+fun PgCopyRow.clear(&mut this) {
+  this.at = 2u64
+  this.col = 0u64
+  if (this.broken) {
+    this.broken = false
+    this.why = noError()
+  }
+}
+// What putRow() would say to the row as it is now: nothing has failed, or a value did not fit, or there are not as many values as columns.
+fun PgCopyRow.err(&this): PgError {
+  if (this.kinds.len == 0u64) { return failed(
+    Fail.State,
+    "the row is of no COPY: newRow() was called without an open copyRows()",
+    false
+  ) }
+  if (this.broken) { return this.why.share() }
+  if (this.col != this.kinds.len) {
+    val have = this.col
+    val all = this.kinds.len
+    return failed(Fail.Config, "the row has $have of $all values", false)
+  }
+  noError()
+}
+
+internal fun copyRowWhole(r: &PgCopyRow): Bool = !r.broken && r.col == r.kinds.len && r.col != 0u64
+internal fun copyRowSize(r: &PgCopyRow): U64 = r.at
+internal fun copyRowOf(r: &PgCopyRow, mine: &Atomic<U64>): Bool = sameConn(mine, r.mine)
+// writes the row to out[to ..), which has the room
+internal fun copyRowInto(r: &PgCopyRow, out: &mut Bytes, to: U64) {
+  out.sub(to, r.at).copyFrom(r.buf.sub(0u64, r.at))
+}
+internal fun copyRowTake(r: &mut PgCopyRow): Bytes {
+  val b = r.buf.share()
+  r.buf = Bytes()
+  b
+}
+internal fun copyRowBack(r: &mut PgCopyRow, b: Bytes) {
+  r.buf = b
+}
+
+private fun rowRefuse(r: &mut PgCopyRow, k: Fail, why: &String) {
+  if (r.broken) { return }
+  r.broken = true
+  r.why = failed(k, why, false)
+}
+private fun placeText(r: &PgCopyRow): String {
+  val n = String.fromUtf8(copyOf(r.names[r.col])) ?: "?"
+  val c = r.col + 1u64
+  "column $c ($n)"
+}
+// the value of the sort g does not go here: a column too many, or another type
+private fun misfit(r: &mut PgCopyRow, g: U8) {
+  if (r.broken) { return }
+  val what = givenName(g)
+  if (r.col >= r.kinds.len) {
+    val all = r.kinds.len
+    rowRefuse(r, Fail.Config, "the row has more values than the $all columns of the COPY")
+    return
+  }
+  val ty = kindName2(r.kinds[r.col], r.types[r.col])
+  val at = placeText(r)
+  rowRefuse(r, Fail.Untyped, "$at is $ty: $what does not go there")
+}
+private fun kindName2(k: U8, t: U32): String {
+  if (k == KC_TEXTA) { return "a list of text" }
+  if (k == KC_TEXT && t >= 16384u32) { return "a text type or an enum of the database" }
+  typeNameOf(t.toU64())
+}
+
+// may a value of the sort g come next? If not, the row is marked.
+private inline fun comes(r: &mut PgCopyRow, g: U8): Bool {
+  if (!r.broken && r.col < r.kinds.len && colTakes(r.kinds[r.col], g)) { return true }
+  misfit(r, g)
+  false
+}
+// the value of n bytes (with its length word) was written
+private inline fun wrote(r: &mut PgCopyRow, n: U64) {
+  r.at = r.at + n
+  r.col = r.col + 1u64
+  if (r.buf.len - r.at < ROW_SPARE) { widen(r, ROW_SPARE) }
+}
+// Room for n more bytes. Only what is needed: a Buf that grows doubles its memory by itself, so many small values cost few copies
+private fun widen(r: &mut PgCopyRow, n: U64) {
+  if (r.buf.len - r.at < n) { r.buf.resize(r.at + n, 0u8) }
+}
+private fun putNone(r: &mut PgCopyRow, g: U8) {
+  if (!comes(r, g)) { return }
+  r.buf.storeBe32(r.at, 0xFFFF_FFFFu32)
+  wrote(r, 4u64)
+}
+private inline fun put4(r: &mut PgCopyRow, v: U32) {
+  r.buf.storeBe32(r.at, 4u32)
+  r.buf.storeBe32(r.at + 4u64, v)
+  wrote(r, 8u64)
+}
+private inline fun put8(r: &mut PgCopyRow, v: U64) {
+  r.buf.storeBe32(r.at, 8u32)
+  r.buf.storeBe64(r.at + 4u64, v)
+  wrote(r, 12u64)
+}
+private fun putWhole(r: &mut PgCopyRow, v: I64) {
+  if (!comes(r, GV_WHOLE)) { return }
+  val k = r.kinds[r.col]
+  if (!wholeFits(k, v)) {
+    val at = placeText(r)
+    val ty = typeNameOf(r.types[r.col].toU64())
+    rowRefuse(r, Fail.Config, "$at is $ty: the number does not fit it")
+    return
+  }
+  if (k == KC_INT8) {
+    put8(r, v.truncU64())
+  } else if (k == KC_INT4 || k == KC_OID) {
+    put4(r, v.truncU64().truncU32())
+  } else if (k == KC_INT2) {
+    r.buf.storeBe32(r.at, 2u32)
+    r.buf.storeBe16(r.at + 4u64, v.truncU64().truncU16())
+    wrote(r, 6u64)
+  } else {
+    val n = numWireInt(r.buf, r.at + 4u64, v)
+    r.buf.storeBe32(r.at, n.truncU32())
+    wrote(r, 4u64 + n)
+  }
+}
+// bytes as they are, behind `mark` (the version of a jsonb) when it is not 0
+private fun putBytes(r: &mut PgCopyRow, g: U8, v: &Bytes) {
+  if (!comes(r, g)) { return }
+  val head = if (r.kinds[r.col] == KC_JSONB) { 5u64 } else { 4u64 }
+  if (head - 4u64 + v.len >= VALUE_MAX) {
+    val at = placeText(r)
+    rowRefuse(r, Fail.TooLarge, "$at: a value of ${v.len} bytes is longer than the server takes")
+    return
+  }
+  widen(r, head + v.len + ROW_SPARE)
+  r.buf.storeBe32(r.at, (head - 4u64 + v.len).truncU32())
+  if (head == 5u64) { r.buf[r.at + 4u64] = 1u8 }
+  r.buf.sub(r.at + head, v.len).copyFrom(v)
+  wrote(r, head + v.len)
+}
+
+// a whole number, for int2, int4, int8, oid (when it fits) and numeric; a number that does not fit is refused, never cut
+fun PgCopyRow.int4(&mut this, v: I32?) {
+  if (v == null) {
+    putNone(this, GV_WHOLE)
+    return
+  }
+  putWhole(this, v.toI64())
+}
+fun PgCopyRow.int8(&mut this, v: I64?) {
+  if (v == null) {
+    putNone(this, GV_WHOLE)
+    return
+  }
+  putWhole(this, v)
+}
+// a float goes into a column of its own type only: 0.1 as a real is another number than 0.1 as a double precision
+fun PgCopyRow.float4(&mut this, v: F32?) {
+  if (v == null) {
+    putNone(this, GV_FLOAT4)
+    return
+  }
+  if (comes(this, GV_FLOAT4)) { put4(this, v.toBits()) }
+}
+fun PgCopyRow.float8(&mut this, v: F64?) {
+  if (v == null) {
+    putNone(this, GV_FLOAT8)
+    return
+  }
+  if (comes(this, GV_FLOAT8)) { put8(this, v.toBits()) }
+}
+fun PgCopyRow.bool(&mut this, v: Bool?) {
+  if (v == null) {
+    putNone(this, GV_BOOL)
+    return
+  }
+  if (!comes(this, GV_BOOL)) { return }
+  this.buf.storeBe32(this.at, 1u32)
+  this.buf[this.at + 4u64] = if (v) { 1u8 } else { 0u8 }
+  wrote(this, 5u64)
+}
+// text, varchar, char(n), name, json, jsonb; after learnTypes() enums and the text types of the database
+fun PgCopyRow.text(&mut this, v: &String) { putBytes(this, GV_TEXT, v.utf8) }
+fun PgCopyRow.textOrNull(&mut this, v: &String?) {
+  val o = v.share()
+  if (o == null) {
+    putNone(this, GV_TEXT)
+    return
+  }
+  putBytes(this, GV_TEXT, o.utf8)
+}
+fun PgCopyRow.bytea(&mut this, v: &Bytes) { putBytes(this, GV_BYTEA, v) }
+fun PgCopyRow.byteaOrNull(&mut this, v: &Bytes?) {
+  val o = v.share()
+  if (o == null) {
+    putNone(this, GV_BYTEA)
+    return
+  }
+  putBytes(this, GV_BYTEA, o)
+}
+// digits, exact: `12.30`, `-0.5`, `1e-3`, `NaN`, `Infinity`; what is no number is refused
+fun PgCopyRow.numeric(&mut this, v: &String) {
+  if (!comes(this, GV_NUMERIC)) { return }
+  val b = v.utf8
+  widen(this, numWireRoom(b.len) + 4u64 + ROW_SPARE)
+  val n = numWireText(b, this.buf, this.at + 4u64)
+  if (n == 0u64) {
+    val at = placeText(this)
+    rowRefuse(this, Fail.Config, "$at is numeric: the text is no number that it can hold")
+    return
+  }
+  this.buf.storeBe32(this.at, n.truncU32())
+  wrote(this, 4u64 + n)
+}
+fun PgCopyRow.numericOrNull(&mut this, v: &String?) {
+  val o = v.share()
+  if (o == null) {
+    putNone(this, GV_NUMERIC)
+    return
+  }
+  this.numeric(o)
+}
+fun PgCopyRow.uuid(&mut this, v: PgUuid?) {
+  if (v == null) {
+    putNone(this, GV_UUID)
+    return
+  }
+  if (!comes(this, GV_UUID)) { return }
+  this.buf.storeBe32(this.at, 16u32)
+  this.buf.storeBe64(this.at + 4u64, v.hi)
+  this.buf.storeBe64(this.at + 12u64, v.lo)
+  wrote(this, 20u64)
+}
+fun PgCopyRow.date(&mut this, v: PgDate?) {
+  if (v == null) {
+    putNone(this, GV_DATE)
+    return
+  }
+  if (comes(this, GV_DATE)) { put4(this, v.days.truncU32()) }
+}
+fun PgCopyRow.time(&mut this, v: PgTime?) {
+  if (v == null) {
+    putNone(this, GV_TIME)
+    return
+  }
+  if (comes(this, GV_TIME)) { put8(this, v.micros.truncU64()) }
+}
+fun PgCopyRow.timestamp(&mut this, v: PgTimestamp?) {
+  if (v == null) {
+    putNone(this, GV_TIMESTAMP)
+    return
+  }
+  if (comes(this, GV_TIMESTAMP)) { put8(this, v.micros.truncU64()) }
+}
+fun PgCopyRow.timestamptz(&mut this, v: PgTimestamptz?) {
+  if (v == null) {
+    putNone(this, GV_TIMESTAMPTZ)
+    return
+  }
+  if (comes(this, GV_TIMESTAMPTZ)) { put8(this, v.micros.truncU64()) }
+}
+// An infinite interval is refused: servers before 17 have none, and binary COPY would hand them its bytes without a check (docs/DESIGN.md "Typed rows"). As text the server decides.
+fun PgCopyRow.interval(&mut this, v: PgInterval?) {
+  if (v == null) {
+    putNone(this, GV_INTERVAL)
+    return
+  }
+  if (!comes(this, GV_INTERVAL)) { return }
+  val w = v
+  if (w.isInfinite()) {
+    val at = placeText(this)
+    rowRefuse(
+      this,
+      Fail.Config,
+      "$at is interval: typed rows send no infinite one; use copyFrom() with the text format, or text() into a temporary table and a cast"
+    )
+    return
+  }
+  this.buf.storeBe32(this.at, 16u32)
+  this.buf.storeBe64(this.at + 4u64, v.micros.truncU64())
+  this.buf.storeBe32(this.at + 12u64, v.days.truncU32())
+  this.buf.storeBe32(this.at + 16u64, v.months.truncU32())
+  wrote(this, 20u64)
+}
+
+// the NULL of any column, a list too
+fun PgCopyRow.sqlNull(&mut this) { putNone(this, GV_NULL) }
+
+// ---- lists -----------------------------------------------------------------------------------
+
+// the head of a list of `count` elements of the type `elem` at `at`: 12 bytes for an empty one, else 20
+private fun putHead(b: &mut Bytes, at: U64, count: U64, elem: U32): U64 {
+  b.storeBe32(at, if (count == 0u64) { 0u32 } else { 1u32 })
+  b.storeBe32(at + 4u64, 0u32)
+  b.storeBe32(at + 8u64, elem)
+  if (count == 0u64) { return 12u64 }
+  b.storeBe32(at + 12u64, count.truncU32())
+  b.storeBe32(at + 16u64, 1u32)
+  20u64
+}
+// has a list of n bytes in all room in a value? The row is widened, or marked.
+private fun listRoom(r: &mut PgCopyRow, n: U64): Bool {
+  if (n >= VALUE_MAX) {
+    val at = placeText(r)
+    rowRefuse(r, Fail.TooLarge, "$at: a list of $n bytes is longer than the server takes")
+    return false
+  }
+  widen(r, 4u64 + n + ROW_SPARE)
+  true
+}
+// for int2[], int4[] and int8[]; a number that does not fit is refused
+fun PgCopyRow.int8Array(&mut this, v: &Buf<I64>) {
+  if (!comes(this, GV_WHOLES)) { return }
+  val k = this.kinds[this.col]
+  val w = if (k == KC_INT2A) { 2u64 } else if (k == KC_INT4A) { 4u64 } else { 8u64 }
+  val ek = if (k == KC_INT2A) { KC_INT2 } else if (k == KC_INT4A) { KC_INT4 } else { KC_INT8 }
+  if (!listRoom(this, 20u64 + v.len * (4u64 + w))) { return }
+  val from = this.at + 4u64
+  var n = putHead(
+    this.buf,
+    from,
+    v.len,
+    if (w == 2u64) { OID_INT2 } else if (w == 4u64) { OID_INT4 } else { OID_INT8 }
+  )
+  for (x in v) {
+    if (!wholeFits(ek, x)) {
+      val at = placeText(this)
+      rowRefuse(this, Fail.Config, "$at: a number of the list does not fit its elements")
+      return
+    }
+    this.buf.storeBe32(from + n, w.truncU32())
+    if (w == 8u64) {
+      this.buf.storeBe64(from + n + 4u64, x.truncU64())
+    } else if (w == 4u64) {
+      this.buf.storeBe32(from + n + 4u64, x.truncU64().truncU32())
+    } else {
+      this.buf.storeBe16(from + n + 4u64, x.truncU64().truncU16())
+    }
+    n = n + 4u64 + w
+  }
+  this.buf.storeBe32(this.at, n.truncU32())
+  wrote(this, 4u64 + n)
+}
+fun PgCopyRow.uuidArray(&mut this, v: &Buf<PgUuid>) {
+  if (!comes(this, GV_UUIDS)) { return }
+  if (!listRoom(this, 20u64 + v.len * 20u64)) { return }
+  val from = this.at + 4u64
+  var n = putHead(this.buf, from, v.len, OID_UUID)
+  for (x in v) {
+    this.buf.storeBe32(from + n, 16u32)
+    this.buf.storeBe64(from + n + 4u64, x.hi)
+    this.buf.storeBe64(from + n + 12u64, x.lo)
+    n = n + 20u64
+  }
+  this.buf.storeBe32(this.at, n.truncU32())
+  wrote(this, 4u64 + n)
+}
+// for text[], varchar[], char(n)[] and name[]; after learnTypes() lists of enums and of the text types of the database
+fun PgCopyRow.textArray(&mut this, v: &Buf<String>) {
+  if (!comes(this, GV_TEXTS)) { return }
+  var all = 20u64
+  for (s in v) { all = all + 4u64 + s.utf8.len }
+  if (!listRoom(this, all)) { return }
+  val from = this.at + 4u64
+  var n = putHead(this.buf, from, v.len, this.types[this.col])
+  for (s in v) {
+    val b = s.utf8
+    this.buf.storeBe32(from + n, b.len.truncU32())
+    this.buf.sub(from + n + 4u64, b.len).copyFrom(b)
+    n = n + 4u64 + b.len
+  }
+  this.buf.storeBe32(this.at, n.truncU32())
+  wrote(this, 4u64 + n)
+}

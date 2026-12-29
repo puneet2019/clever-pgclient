@@ -37,7 +37,7 @@ my %BYHAND = map { $_ => 1 } ('PgPool.take');
 my %NOTWIN = map { $_ => 1 } ('Pg.batch', 'Pg.pipeline', 'Pg.script', 'Pg.each', 'Pg.transaction', 'Pg.nextResult', 'Pg.endResult', 'Pg.finish', 'pgWith', 'PgPool.use', 'PgPool.transaction');
 # the interface the twins are made for: a twin is made of what these reach, nothing else
 my @ENTRIES = ('pgConnect', 'Pg.query', 'Pg.next', 'Pg.skip', 'Pg.one', 'Pg.maybe', 'Pg.exec', 'Pg.commit', 'Pg.rollback',
-  'Pg.copyFrom', 'Pg.put', 'Pg.copyEnd', 'Pg.copyStop', 'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
+  'Pg.copyFrom', 'Pg.put', 'Pg.copyRows', 'Pg.putRow', 'Pg.copyEnd', 'Pg.copyStop', 'Pg.prepare', 'Pg.queryPrepared', 'Pg.learnTypes', 'Pg.listen', 'Pg.unlisten', 'Pg.notify', 'Pg.notification', 'PgCancel.cancel',
   'poolTake', 'PgPool.shut', 'PgPool.tend', 'PgPool.one', 'PgPool.maybe', 'PgPool.exec');
 # receivers: the type of what stands left of the dot (`this` is the owner of the function)
 my %RECV = ('this.core' => 'Core', 'core' => 'Core', 'db' => 'Pg', 'h' => 'PgCancel', 'c' => 'Core', 'z' => 'Core', 'pool' => 'PgPool');

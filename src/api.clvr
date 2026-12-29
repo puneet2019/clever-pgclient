@@ -300,16 +300,35 @@ fun Pg.column(&mut this, name: &Bytes): U64 = this.core.row.column(name)
 // Every other call is Busy meanwhile. The bytes are what the statement says: text (the default), CSV or binary. The time limit is one for the whole COPY,
 // up to the end of copyEnd(): it counts the waits, not the program's own time; a long load says timeoutOnce() with a generous number before copyFrom().
 fun Pg.copyFrom(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
-  this.core.cpStart(net, clock, sql)
+  this.core.cpStart(net, clock, sql, b"")
 // Gives bytes to the open COPY, in pieces of any size: a row can be cut anywhere. They are copied, and sent when 64 KiB are together. False: the COPY has failed, err() says why; copyEnd() is then false too.
 fun Pg.put(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool =
   this.core.cpPut(net, clock, b)
+// Starts a COPY of typed rows into the columns of the table: true when the server waits for them. Then newRow() once, and for each row its values and putRow(); then copyEnd(). The types of
+// the columns are asked in the same flight and hold until the end; a column whose type typed rows cannot write is Fail.Untyped, and nothing is stored.
+fun Pg.copyRows(&mut this, net: &mut Net, clock: &mut Clock, table: &PgTable): Bool =
+  this.core.cpRows(net, clock, table)
+// An empty row for the open copyRows(): it knows the types of the columns. One is enough for all rows.
+fun Pg.newRow(&this): PgCopyRow =
+  if (this.core.cp.phase == CP_DATA && this.core.cp.typed) {
+    copyRowNew(
+      this.core.cp.kinds.share(),
+      this.core.cp.types.share(),
+      this.core.cp.names.share(),
+      this.core.cp.mine.share()
+    )
+  } else {
+    copyRowNew(Buf<U8>(), Buf<U32>(), Buf<Bytes>(), Atomic<U64>(0u64))
+  }
+// Gives the row to the COPY and empties it; it is sent when 64 KiB are together. False: the COPY has failed, or the row does not fit (err() says which column; look at r.err() before to leave a row out).
+fun Pg.putRow(&mut this, net: &mut Net, clock: &mut Clock, row: &mut PgCopyRow): Bool =
+  this.core.cpRow(net, clock, row)
 // The end of the data: true when the server has taken it all without an error, outside a transaction also stored. affected() is the number of rows that the server stored (a trigger, WHERE and
 // ON_ERROR can leave some out without an error). After a COPY that failed, or never started, false with its failure.
 fun Pg.copyEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpEnd(net, clock)
 // Gives the COPY up: nothing of it is stored. True when the connection can go on (inside a transaction the block has failed, as after every error: rollback(), or back to a savepoint).
 fun Pg.copyStop(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.cpLeave(net, clock)
-// how many bytes put() has taken for the last COPY
+// how much was taken for the last COPY: the bytes of put(), or the rows of putRow()
 fun Pg.copySent(&this): U64 = this.core.cp.sent
 
 // ---- transactions ----------------------------------------------------------------------------
@@ -518,9 +537,10 @@ fun Pg.notify(
 fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNotification? =
   this.core.waitNotification(net, clock, ms)
 
-// the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those
+// the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those.
+// 1 a text type, 5 one whose input function is another than those of the built-in text types (it may refuse a text that the receive function takes), 2 an enum, 3 a domain, 4 an array
 private const LEARN_SQL: Bytes =
-  b"WITH sc AS (SELECT t.oid, t.typtype, t.typbasetype FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE 1 END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc) ORDER BY 1"
+  b"WITH sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc) ORDER BY 1"
 
 // ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
 
@@ -617,10 +637,16 @@ suspend fun Pg.execAsync(
   this.core.runExecAsync(net, clock, sql, p)
 
 suspend fun Pg.copyFromAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool =
-  this.core.cpStartAsync(net, clock, sql)
+  this.core.cpStartAsync(net, clock, sql, b"")
 
 suspend fun Pg.putAsync(&mut this, net: &mut Net, clock: &mut Clock, b: &Bytes): Bool =
   this.core.cpPutAsync(net, clock, b)
+
+suspend fun Pg.copyRowsAsync(&mut this, net: &mut Net, clock: &mut Clock, table: &PgTable): Bool =
+  this.core.cpRowsAsync(net, clock, table)
+
+suspend fun Pg.putRowAsync(&mut this, net: &mut Net, clock: &mut Clock, row: &mut PgCopyRow): Bool =
+  this.core.cpRowAsync(net, clock, row)
 
 suspend fun Pg.copyEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool =
   this.core.cpEndAsync(net, clock)

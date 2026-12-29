@@ -1,0 +1,9 @@
+[package]
+name = "copywide"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "copywide"
+entry = "main.clvr"

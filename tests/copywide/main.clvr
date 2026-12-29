@@ -1,0 +1,53 @@
+package copywide
+
+// One typed row of 200 MB: ten columns of 20 MB, from one string. The row is in memory as a whole until putRow() has sent it, and while it grows its old and its new form are both there; the
+// heap allows 500 MiB for the string and the row. Then a small row on the same connection, through a row object of its own.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+@limits(heap = 500 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(120000u64)
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  db.exec(
+    net,
+    clock,
+    b"CREATE TEMP TABLE w (a text, b text, c text, d text, e text, f text, g text, h text, i text, j text)",
+    params()
+  )
+  val t =
+    pgTable(b"w").column(b"a").column(b"b").column(b"c").column(b"d").column(b"e").column(b"f").column(b"g").column(b"h").column(b"i").column(b"j")
+  var bytes = Bytes.zeros(20000000u64)
+  for (i in 0u64 until 20000000u64) { bytes[i] = (97u64 + i % 26u64).truncU8() }
+  val s = String.fromUtf8(bytes) ?: "?"
+  db.copyRows(net, clock, t)
+  var r = db.newRow()
+  for (j in 0u64 until 10u64) { r.text(s) }
+  val put = db.putRow(net, clock, r)
+  r = db.newRow()
+  for (j in 0u64 until 10u64) { r.text("small") }
+  val small = db.putRow(net, clock, r)
+  val end = db.copyEnd(net, clock)
+  // the server makes the same letters and compares
+  val same = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FILTER (WHERE a = x AND b = x AND c = x AND d = x AND e = x AND f = x AND g = x AND h = x AND i = x AND j = x) * 10 + count(*) FILTER (WHERE a = 'small' AND j = 'small') FROM w, (SELECT left(repeat('abcdefghijklmnopqrstuvwxyz', 769231), 20000000) x) y",
+    params()
+  )
+  val ok = put && small && end && same && db.int8(0u64) == 11i64
+  if (!ok) { out.println("WRONG a row of 200 MB: $put $small $end $same ${db.err().describe()}") }
+  db.close(net)
+  val bad = if (ok && !db.err().failed()) { 0u64 } else { 1u64 }
+  out.println("copywide: a row of 200 MB on a heap of 500 MiB, $bad wrong")
+  if (bad == 0u64) { 0u8 } else { 1u8 }
+}

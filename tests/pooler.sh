@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The statement cache and transactions behind a real PgBouncer: tests/pooler.sh BINARY, inside tests/pg.sh (PostgreSQL on $PGPORT with
-# the role `app`, password `correct horse`). PgBouncer 1.24.1 (Debian) in front, a server pool of 2 and 4 clients at a time, so that sessions change hands
-# between transactions. Pool modes: transaction with max_prepared_statements at its default and at 0, and session; the cache on (1, 2, 256) and off.
+# the role `app`, password `correct horse`). PgBouncer (1.24.1 or 1.26.2) in front, a server pool of 2 and 4 clients at a time, so that sessions change hands
+# between transactions. (1.26 announces how it keeps statements, 1.24 does not: the client then turns its cache off, or meets a 26000, and the suite expects the one that belongs to what was announced.) Pool modes: transaction with max_prepared_statements at its default and at 0, and session; the cache on (1, 2, 256) and off.
 # Checks: the answers; no INSERT is doubled or lost (the table against what each client counted); the failures that the clients saw (26000 is what the
 # cache can meet when the pooler does not track the statements); the logins by SCRAM and by trust; DDL, DISCARD ALL and DEALLOCATE ALL; the sessions
 # behind the pooler killed, and the pooler killed and started again. Prints what the pooler announces. Exits 1 if anything is wrong.
@@ -64,7 +64,7 @@ startpb() {
     echo "server_login_retry = 0.1"
     [[ -n $maxp ]] && echo "max_prepared_statements = $maxp"
   } > "$D/$name.ini"
-  pgbouncer -q -d "$D/$name.ini" > /dev/null 2>&1
+  "${PGBOUNCER:-pgbouncer}" -q -d "$D/$name.ini" > /dev/null 2>&1
   for _ in $(seq 100); do pg_isready -q -h 127.0.0.1 -p "$port" && break; sleep 0.1; done
   [[ -f $D/$name.pid ]] && pbs+=("$(cat "$D/$name.pid")")
 }
@@ -72,10 +72,23 @@ startpb tx200 6501 transaction trust
 startpb tx0 6502 transaction trust 0
 startpb sess 6503 session trust
 startpb scram 6504 transaction scram-sha-256
-echo "   pooler: $(pgbouncer --version 2>&1 | head -1)"
+echo "   pooler: $("${PGBOUNCER:-pgbouncer}" --version 2>&1 | head -1)"
 for n in 6501 6502 6503; do
   echo "   what PgBouncer announces on $n: $(perl "$dir/params.pl" $n | grep -i 'pgbouncer\.\|^server_version' | tr '\n' ' ')[the pgbouncer.* lines: none if empty]"
 done
+# does it say on 6502 that it keeps no statements? Then the client's cache is off there whatever was asked: no 26000 may come, and no call may fail
+none=$(perl "$dir/params.pl" 6502 | grep -c '^pgbouncer.max_prepared_statements=0$')
+# the cache itself: how many named statements the server holds after a text was used four times in a transaction. PORT CACHE WANTED (0: none, 1: some)
+named() {
+  local l
+  l=$(timeout 30 "$bin" named "$1" "$2" 2>&1 | tail -1)
+  echo "   port $1, cache $2: $l"
+  if [[ $3 == 0 ]]; then [[ $l == "named statements at the server: 0" ]]; else [[ $l =~ ^named\ statements\ at\ the\ server:\ [1-9] ]]; fi || { echo "   WRONG: port $1, cache $2: $([[ $3 == 0 ]] && echo 'the cache is not off' || echo 'the cache is not on')"; bad=1; }
+}
+named 6501 0 0
+named 6501 256 1
+named 6502 256 $((none == 0))
+named 6503 256 1
 # the logins
 for want in "6504 app correct\ horse" "6501 postgres" "6504 postgres"; do :; done
 timeout 30 "$bin" login 6504 0 app "correct horse" > "$out/pooler.login1.log" 2>&1 && echo "   login through PgBouncer by SCRAM: ok" || { echo "   login SCRAM: WRONG"; tail -2 "$out/pooler.login1.log"; bad=1; }
@@ -136,8 +149,9 @@ done
 for c in 0 256; do
   mix 6502 $c 40 "transaction-max0-cache$c"
   [[ $c != 0 || $FAILED_LAST == 0 ]] || { echo "   WRONG: calls failed without a cache"; bad=1; }
-  # with max_prepared_statements = 0 and the cache on a 26000 must really come, or the run proves nothing about that setting
-  [[ $c == 0 || $F26_LAST -gt 0 ]] || { echo "   WRONG: no 26000 was met with max_prepared_statements = 0 and the cache on: the setting was not tested"; bad=1; }
+  # with max_prepared_statements = 0 and the cache on a 26000 must really come, or the run proves nothing about that setting; unless the pooler has said so: then none may come
+  [[ $c == 0 || $none == 0 || $F26_LAST == 0 && $FAILED_LAST == 0 ]] || { echo "   WRONG: calls failed ($F26_LAST of them with 26000) although the pooler had said that it keeps no statements"; bad=1; }
+  [[ $c == 0 || $none == 1 || $F26_LAST -gt 0 ]] || { echo "   WRONG: no 26000 was met with max_prepared_statements = 0 and the cache on: the setting was not tested"; bad=1; }
 done
 mix 6503 2 40 "session-cache2"
 [[ $FAILED_LAST == 0 ]] || { echo "   WRONG: calls failed in session mode"; bad=1; }
@@ -145,14 +159,14 @@ mix 6503 2 40 "session-cache2"
 for spec in "6501 0" "6501 4" "6501 256" "6502 0" "6502 256" "6503 2"; do
   set -- $spec
   mix "$1" "$2" 30 "series-$1-cache$2" series
-  [[ $FAILED_LAST == 0 || $1 == 6502 && $2 != 0 ]] || { echo "   WRONG: series failed where the pooler tracks statements or there is no cache"; bad=1; }
+  [[ $FAILED_LAST == 0 || $1 == 6502 && $2 != 0 && $none == 0 ]] || { echo "   WRONG: series failed where the pooler tracks statements or there is no cache"; bad=1; }
 done
 # hundreds of short transactions (COMMIT and ROLLBACK are never entries): nothing but a cached statement inside a transaction may fail, no connection is lost
 for spec in "6501 256" "6502 0" "6502 256" "6503 2"; do
   set -- $spec
   mix "$1" "$2" 150 "txheavy-$1-cache$2" txheavy
-  [[ $1 != 6502 || $2 == 0 || $F26_LAST -gt 0 ]] || { echo "   WRONG: no 26000 was met in the transaction-heavy run with max_prepared_statements = 0"; bad=1; }
-  [[ $FAILED_LAST == 0 || $1 == 6502 && $2 != 0 ]] || { echo "   WRONG: transactions failed where the pooler tracks statements or there is no cache"; bad=1; }
+  [[ $1 != 6502 || $2 == 0 || $none == 1 || $F26_LAST -gt 0 ]] || { echo "   WRONG: no 26000 was met in the transaction-heavy run with max_prepared_statements = 0"; bad=1; }
+  [[ $FAILED_LAST == 0 || $1 == 6502 && $2 != 0 && $none == 0 ]] || { echo "   WRONG: transactions failed where the pooler tracks statements or there is no cache"; bad=1; }
 done
 # DDL, DISCARD ALL, DEALLOCATE ALL
 for spec in "6501 4" "6502 4" "6503 4" "6502 0"; do
@@ -249,7 +263,7 @@ for spec in "6501 256" "6502 0" "6503 2"; do
 done
 # the pooler itself killed and started again, twice
 empty kt
-( for _ in 1 2; do sleep 1.5; kill -9 "$(cat "$D/tx200.pid")" 2> /dev/null; sleep 0.3; pgbouncer -q -d "$D/tx200.ini" > /dev/null 2>&1; done ) &
+( for _ in 1 2; do sleep 1.5; kill -9 "$(cat "$D/tx200.pid")" 2> /dev/null; sleep 0.3; "${PGBOUNCER:-pgbouncer}" -q -d "$D/tx200.ini" > /dev/null 2>&1; done ) &
 k=$!
 tmo 100 "$bin" killed 6501 256 300 > "$out/pooler.killed.pb.log" 2>&1
 s=$?
