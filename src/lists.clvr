@@ -34,6 +34,12 @@ internal fun draftNew(first: I64, count: U64): Draft {
   }
   d
 }
+internal fun draftWhy(d: &Draft): String = d.why.share()
+internal fun draftLarge(d: &Draft): Bool = d.b.len >= LIST_MAX
+// for a list whose place is known (rows.clvr): the type of its elements
+internal fun draftSort(d: &mut Draft, elem: U32) {
+  d.elem = elem
+}
 private fun draftBad(d: &mut Draft, why: &String) {
   d.bad = true
   d.why = why.share()
@@ -80,7 +86,7 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
   val from = at + 4u64
   // a NULL list of a held sort does not say what its elements are, and its form has no place for it
   if (l == -1i32 && line && !asked) {
-    draftBad(d, "a line of a list cannot be NULL, only an element")
+    draftBad(d, NULL_LINE)
     return
   }
   val elem =
@@ -104,6 +110,26 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
     return
   }
   if (asked) { return }
+  draftValue(d, v, at, v.len, line, sort == OID_NUMERIC)
+}
+private const NULL_LINE: String = "a line of a list cannot be NULL, only an element"
+// The next element or line of the list: v[at, end) is its length word and its bytes, of the type that was looked at. digits: a number as its text, which goes in the binary form.
+// The parameters and the rows of COPY both come here, so the rules of dimensions, lines, NULL and size are one.
+internal inline fun draftValue(
+  d: &mut Draft,
+  v: &Bytes,
+  at: U64,
+  end: U64,
+  line: Bool,
+  digits: Bool
+) {
+  if (d.bad) { return }
+  val l = v.loadBe32(at).truncI32()
+  val from = at + 4u64
+  if (l == -1i32 && line) {
+    draftBad(d, NULL_LINE)
+    return
+  }
   val nd = if (line) { v.loadBe32(from).toU64() } else { 0u64 }
   // the elements of a whole of one dimension that is not one of empty lines are no lines
   val plain = d.nd == 1u64 && !d.none
@@ -123,10 +149,10 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
   } else if (l == -1i32) {
     d.nulls = true
     d.b.pushBe32(0xFFFF_FFFFu32)
-  } else if (sort == OID_NUMERIC) {
-    numberInto(d, v.sub(from, v.len - from))
+  } else if (digits) {
+    numberInto(d, v.sub(from, end - from))
   } else {
-    d.b.append(v.sub(at, v.len - at))
+    d.b.append(v.sub(at, end - at))
   }
   if (d.b.len >= LIST_MAX) {
     draftBad(d, "a list of 1 GiB or more is longer than the server takes")
@@ -173,9 +199,8 @@ private fun sameLine(d: &mut Draft, v: &Bytes, from: U64, nd: U64) {
   }
 }
 
-// the list as the next parameter
-internal fun draftEnd(p: Params, d: &mut Draft): Params {
-  if (d.bad) { return addBad(p, d.why) }
+// the head with what is known now, and the whole
+internal fun draftSeal(d: &mut Draft): Bytes {
   if (d.n == 0u64 || d.none) { d.b.resize(12u64, 0u8) } else {
     d.b.storeBe32(0u64, d.nd.truncU32())
     d.b.storeBe32(4u64, if (d.nulls) { 1u32 } else { 0u32 })
@@ -183,8 +208,14 @@ internal fun draftEnd(p: Params, d: &mut Draft): Params {
     d.b.storeBe32(16u64, (d.first.truncU64() & 0xFFFF_FFFFu64).truncU32())
   }
   d.b.storeBe32(8u64, d.elem)
-  if (d.late) { return addPart(p, PART_LIST, d.b) }
-  addValue(p, listOf(d.elem), 1u16, CK_NONE, d.b)
+  d.b.share()
+}
+// the list as the next parameter
+internal fun draftEnd(p: Params, d: &mut Draft): Params {
+  if (d.bad) { return addBad(p, d.why) }
+  val b = draftSeal(d)
+  if (d.late) { return addPart(p, PART_LIST, b) }
+  addValue(p, listOf(d.elem), 1u16, CK_NONE, b)
 }
 internal fun draftNull(p: Params, d: &mut Draft): Params {
   if (d.bad) { return addBad(p, d.why) }

@@ -149,6 +149,10 @@ fun rowed(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   r.int8Array(Buf<I64>())
   r.textArray(Buf<String>())
   r.uuidArray(Buf<PgUuid>())
+  r.list(Buf<I64>()) { w, x -> w.int8(x) }
+  val none: Buf<I64>? = null
+  r.listOrNull(none) { w, x -> w.int8(x) }
+  r.listFrom(0i64, Buf<I64>()) { w, x -> w.int8(x) }
   r.sqlNull()
   if (r.err().failed()) { r.clear() }
   if (db.putRow(net, clock, r) && db.copyEnd(net, clock)) { 1u64 } else { 0u64 }

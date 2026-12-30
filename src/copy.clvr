@@ -325,26 +325,29 @@ fun Core.cpColumns(&mut this): Bool {
   var with = Buf<U32>()
   for (i in 0u64 until types.len) {
     val t = types[i]
-    val el = rowTextList(this.row, t)
+    // of a list the elements count; their oid stands in the head of the list, the oid of a domain too
+    val el = rowPartOf(this.row, t.toU64()).truncU32()
     val own = rowOwnInput(this.row, t)
+    val one = if (el != 0u32) { el } else { t }
+    val single =
+      if (rowTextOf(this.row, one)) { KC_TEXT } else { colKind(rowScalarOf(this.row, one)) }
     val k =
-      if (own != 0u64) { KC_NONE } else if (el != 0u64) { KC_TEXTA } else if (rowTextOf(
-        this.row,
-        t
-      )) { KC_TEXT } else { colKind(t) }
+      if (own != 0u64 || single == KC_NONE) { KC_NONE } else if (el != 0u32) { KC_LIST | single } else { single }
     if (k == KC_NONE) {
       val name = String.fromUtf8(copyOf(names[i])) ?: "?"
+      val what =
+        if (el != 0u32 && t != 143u32) { "a list of ${typeNameOf(el.toU64())}" } else { typeNameOf(t.toU64()) }
       val more =
-        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (t >= 16384u32 && !rowLearnt(this.row)) { "call learnTypes() first when it is an enum or a text type, or " } else { "" }
+        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (t < 16384u32) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else { "call learnTypes() first when it is an enum, a text type, or a list of one or of a domain, or " }
       this.fail(failed(
         Fail.Untyped,
-        "column ${i + 1u64} ($name) is ${typeNameOf(t.toU64())}, which typed rows cannot write: ${more}load it as text with copyFrom()",
+        "column ${i + 1u64} ($name) is $what, which typed rows cannot write: ${more}load it as text with copyFrom()",
         false
       ))
       return false
     }
     kinds.push(k)
-    with.push(if (el != 0u64) { el.truncU32() } else { t })
+    with.push(one)
   }
   this.cp.kinds = kinds
   this.cp.types = with

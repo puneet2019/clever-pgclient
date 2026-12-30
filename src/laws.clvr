@@ -144,6 +144,11 @@ law a_whole_number_never_goes_into_a_float_or_a_time(k: U8): !colTakes(k, GV_WHO
 law a_column_of_an_unknown_type_takes_nothing(g: U8): !colTakes(KC_NONE, g)
   proof by bv
 
+// a list goes only where a list is, and a list takes no single value: only lists and NULL
+law a_list_and_a_single_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
+  (k >= KC_LIST) == (g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)
+  proof by bv
+
 // what is written into two or four bytes reads back as the number itself: the bytes, with the sign put in front again, are its 64 bits
 law a_number_in_two_bytes_is_the_same_number(x: U64): !wordFits(KC_INT2, x) ||
   (x.truncU16() ^ 32768u16).toU64() -% 32768u64 == x

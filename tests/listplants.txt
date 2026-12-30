@@ -69,7 +69,7 @@ the answer of a pool forgets the learned types|row.clvr|lists|s/    r\.lt\.share
 columns() without a row is that of the last one|row.clvr|lists|s/if \(this\.base == NO_ROW\) \{ 0u64 \} else \{ this\.width \}/this.width/
 a literal without a type is refused|row.clvr|lists|s/ && t != OID_UNKNOWN//
 # lists as parameters (lists.clvr)
-an empty list goes open|lists.clvr|listsend|s/  addValue\(p, listOf\(d\.elem\), 1u16, CK_NONE, d\.b\)/  if (d.n == 0u64) { return addValue(p, 0u32, 0u16, CK_NONE, b"{}") }\n  addValue(p, listOf(d.elem), 1u16, CK_NONE, d.b)/
+an empty list goes open|lists.clvr|listsend|s{  addValue\(p, listOf\(d\.elem\), 1u16, CK_NONE, b\)}{  if (d.n == 0u64) { return addValue(p, 0u32, 0u16, CK_NONE, b"{}") }\n  addValue(p, listOf(d.elem), 1u16, CK_NONE, b)}
 a NULL list goes open|lists.clvr|listsend|s/  addNull\(p, listOf\(d\.elem\), CK_NONE\)/  addNull(p, 0u32, CK_NONE)/
 what is given for null is an element beside others|lists.clvr|listsend|s/  e = f\(e, null\)\n  draftAdd\(d, e, true\)\n/  e = f(e, null)\n  draftAdd(d, e, v.len == 0u64)\n/
 an element has another type than null|lists.clvr|listsend|s/  if \(d\.elem == 0u32 \|\| /  if (d.n == 0u64 || /

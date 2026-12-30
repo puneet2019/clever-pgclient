@@ -736,11 +736,13 @@ internal const KC_TIME: U8 = 14u8
 internal const KC_TIMESTAMP: U8 = 15u8
 internal const KC_TIMESTAMPTZ: U8 = 16u8
 internal const KC_INTERVAL: U8 = 17u8
-internal const KC_INT2A: U8 = 18u8
-internal const KC_INT4A: U8 = 19u8
-internal const KC_INT8A: U8 = 20u8
-internal const KC_TEXTA: U8 = 21u8
-internal const KC_UUIDA: U8 = 22u8
+// a list: this and the kind of its elements
+internal const KC_LIST: U8 = 64u8
+internal const KC_INT2A: U8 = 65u8
+internal const KC_INT4A: U8 = 66u8
+internal const KC_INT8A: U8 = 67u8
+internal const KC_TEXTA: U8 = 73u8
+internal const KC_UUIDA: U8 = 76u8
 
 // what the program gives, one for each function of the row
 internal const GV_WHOLE: U8 = 1u8
@@ -760,6 +762,7 @@ internal const GV_WHOLES: U8 = 14u8
 internal const GV_TEXTS: U8 = 15u8
 internal const GV_UUIDS: U8 = 16u8
 internal const GV_NULL: U8 = 17u8
+internal const GV_LIST: U8 = 18u8
 
 // May a value of the program of this sort stand in a column of this kind? No sort fits two kinds in which it would mean something else.
 internal fun colTakes(k: U8, g: U8): Bool =
@@ -780,6 +783,7 @@ else if (g == GV_INTERVAL) { k == KC_INTERVAL }
 else if (g == GV_WHOLES) { k >= KC_INT2A && k <= KC_INT8A }
 else if (g == GV_TEXTS) { k == KC_TEXTA }
 else if (g == GV_UUIDS) { k == KC_UUIDA }
+else if (g == GV_LIST) { k >= KC_LIST }
 else { g == GV_NULL }
 
 // Does the number fit a column of this kind (a whole one, or numeric)? x: its 64 bits, two's complement; the laws are about words.

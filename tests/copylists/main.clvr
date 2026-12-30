@@ -1,0 +1,1686 @@
+package copylists
+
+// Lists in typed rows (list, listOrNull, listFrom of PgCopyRow) against PostgreSQL: copylists ROWS SEED. The parts:
+//   match  random lists of 31 types of elements, with 0 to 12 elements or 1 to 6 dimensions, NULL elements, other first indexes, three ways: by list() in a typed row, by COPY in the text format, by INSERT with
+//          a literal; the server compares the text and the binary form of the three
+//   fits   every function of the row in the block of a list, for every type of element: stored as it was given, or refused with a text that names the right call, and nothing stored
+//   cases  the rules of docs/DESIGN.md "A list in a typed row", one by one, and random rows of which some do not fit
+// VIA_POOLER in the environment: match alone, for a connection through PgBouncer. Needs PGPORT; the types come from tests/copylists.sh.
+import pgclient.*
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &Bytes): Bool {
+  val b = s.utf8
+  if (w.len > b.len) { return false }
+  for (i in 0u64 until b.len - w.len + 1u64) {
+    var all = true
+    for (j in 0u64 until w.len) { if (b[i + j] != w[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) {
+    t.right = t.right + 1u64
+  } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+
+// ---- random values: the same for the same row, column and seed ----
+
+data Dice(val seed: U64, val row: U64)
+fun Dice.of(&this, c: U64): U64 {
+  var z = this.seed *% 0x9E37_79B9_7F4A_7C15u64 +% this.row *% 0xD1B5_4A32_D192_ED03u64 +%
+    c *% 0x2545_F491_4F6C_DD1Du64
+  z = (z ^ (z >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+  z = (z ^ (z >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+  z ^ (z >> 31u64)
+}
+fun Dice.isNull(&this, c: U64): Bool = this.of(c + 1000u64) % 9u64 == 0u64
+
+// a whole number between lo and hi, the two ends and 0 more often than chance
+fun Dice.whole(&this, c: U64, lo: I64, hi: I64): I64 {
+  val x = this.of(c)
+  val k = this.of(c + 2000u64) % 12u64
+  if (k == 0u64) { return lo }
+  if (k == 1u64) { return hi }
+  if (k == 2u64 && lo <= 0i64) { return 0i64 }
+  if (k == 3u64 && lo <= 9999i64 && hi >= 10000i64) { return 9999i64 + (x % 2u64).truncI64() }
+  if (k < 7u64) {
+    val small = (x % 2000u64).truncI64() - 1000i64
+    if (small >= lo && small <= hi) { return small }
+  }
+  val span = hi.truncU64() -% lo.truncU64()
+  val off = if (span == 0xFFFF_FFFF_FFFF_FFFFu64) { x } else { x % (span + 1u64) }
+  (lo.truncU64() +% off).truncI64()
+}
+fun Dice.wholeOrNull(&this, c: U64, lo: I64, hi: I64): I64? =
+  if (this.isNull(c)) { null } else { this.whole(c, lo, hi) }
+
+const PIECES: Bytes = b"a\"'\\\t\n,{} Z9;$%_"
+// texts that say something about themselves: an encoding, a byte order mark, an escape, a NULL. They are data, and no way of storing them may read them
+fun teller(k: U64, most: U64): String {
+  if (most >= 30u64) {
+    if (k == 0u64) { return "<?xml encoding='LATIN1'?>é" }
+    if (k == 1u64) { return "\\u00e9 \\351 &#233; %C3%A9 =?é?=" }
+    if (k == 2u64) { return "# -*- coding: latin-1 -*- é" }
+  }
+  if (most >= 10u64) {
+    if (k == 3u64) { return "\\u00e9" }
+    if (k == 4u64) { return "NULL" }
+    if (k == 5u64) { return "E'\\t'\\N" }
+    if (k == 6u64) { return "{a,NULL}" }
+  }
+  if (k % 5u64 == 0u64) { return String.fromUtf8(b"\xEF\xBB\xBFa") ?: "bad" }
+  if (k % 5u64 == 1u64) { return "\\N" }
+  if (k % 5u64 == 2u64) { return "\\." }
+  if (k % 5u64 == 3u64) { return "\\x41" }
+  "&lt;"
+}
+fun Dice.word(&this, c: U64, most: U64): String {
+  if (this.of(c + 4000u64) % 6u64 == 0u64) { return teller(this.of(c + 4001u64) % 12u64, most) }
+  val n = this.of(c) % (most + 1u64)
+  var b = Buf<U8>()
+  for (i in 0u64 until n) {
+    val x = this.of(c * 100u64 + i + 5000u64)
+    val k = x % 19u64
+    if (k == 16u64) {
+      b.append("é".utf8)
+    } else if (k == 17u64) {
+      b.append("漢".utf8)
+    } else if (k == 18u64) {
+      b.append(b"\xF0\x9D\x84\x9E")
+    } else {
+      b.push(PIECES[k])
+    }
+  }
+  String.fromUtf8(b) ?: "bad"
+}
+fun Dice.wordOrNull(&this, c: U64, most: U64): String? =
+  if (this.isNull(c)) { null } else { this.word(c, most) }
+
+fun Dice.digits(&this, c: U64): String? {
+  if (this.isNull(c)) { return null }
+  val k = this.of(c + 3000u64) % 16u64
+  if (k == 0u64) { return "NaN" }
+  if (k == 1u64) { return "Infinity" }
+  if (k == 2u64) { return "-Infinity" }
+  if (k == 3u64) { return "0.0000" }
+  if (k == 4u64) { return "-00012300.4500" }
+  if (k == 5u64) { return "1e-20" }
+  if (k == 6u64) { return "-9.99E+30" }
+  if (k == 7u64) { return "+.5" }
+  if (k == 8u64) { return "100000000000000000000000000000000000000000000" }
+  var b = Buf<U8>()
+  if (this.of(c + 3001u64) % 2u64 == 0u64) { b.push(45u8) }
+  val before = this.of(c + 3002u64) % 30u64
+  val behind = this.of(c + 3003u64) % 30u64
+  for (i in 0u64 until before + 1u64) { b.push((48u64 + this.of(c * 100u64 + i + 7000u64) % 10u64).truncU8()) }
+  if (behind > 0u64) { b.push(46u8) }
+  for (i in 0u64 until behind) { b.push((48u64 + this.of(c * 100u64 + i + 8000u64) % 10u64).truncU8()) }
+  if (k == 9u64) { b.append(b"e-7") }
+  if (k == 10u64) { b.append(b"e9") }
+  String.fromUtf8(b) ?: "0"
+}
+fun Dice.f8(&this, c: U64): F64? {
+  if (this.isNull(c)) { return null }
+  val k = this.of(c + 3000u64) % 10u64
+  if (k == 0u64) { return F64.fromBits(0x7FF0_0000_0000_0000u64) }
+  if (k == 1u64) { return F64.fromBits(0xFFF0_0000_0000_0000u64) }
+  if (k == 2u64) { return F64.fromBits(0x7FF8_0000_0000_0000u64) }
+  if (k == 3u64) { return F64.fromBits(0x8000_0000_0000_0000u64) }
+  if (k == 4u64) { return 0.1f64 }
+  val x = this.of(c)
+  if (((x >> 52u64) & 0x7FFu64) == 0x7FFu64) { return 1.5f64 }
+  F64.fromBits(x)
+}
+fun Dice.f4(&this, c: U64): F32? {
+  if (this.isNull(c)) { return null }
+  val k = this.of(c + 3000u64) % 10u64
+  if (k == 0u64) { return F32.fromBits(0x7F80_0000u32) }
+  if (k == 1u64) { return F32.fromBits(0xFF80_0000u32) }
+  if (k == 2u64) { return F32.fromBits(0x7FC0_0000u32) }
+  if (k == 3u64) { return 0.1f32 }
+  val x = this.of(c).truncU32()
+  if (((x >> 23u32) & 0xFFu32) == 0xFFu32) { return 1.5f32 }
+  F32.fromBits(x)
+}
+fun Dice.bytes(&this, c: U64): Bytes? {
+  if (this.isNull(c)) { return null }
+  var b = Buf<U8>()
+  for (i in 0u64 until this.of(c) % 12u64) { b.push(this.of(c * 100u64 + i + 9000u64).truncU8()) }
+  b
+}
+fun Dice.moment(&this, c: U64): I64? {
+  if (this.isNull(c)) { return null }
+  val k = this.of(c + 3000u64) % 10u64
+  if (k == 0u64) { return 9223372036854775807i64 }
+  if (k == 1u64) { return -9223372036854775807i64 - 1i64 }
+  if (k < 7u64) { return this.whole(c, -3000000000000000i64, 3000000000000000i64) }
+  this.whole(c, -211813488000000000i64, 9223371331199999999i64)
+}
+fun Dice.day(&this, c: U64): PgDate? {
+  if (this.isNull(c)) { return null }
+  val k = this.of(c + 3000u64) % 10u64
+  if (k == 0u64) { return pgDateInfinity() }
+  if (k == 1u64) { return pgDateMinusInfinity() }
+  if (k < 7u64) { return PgDate(this.whole(c, -100000i64, 100000i64).truncI32()) }
+  PgDate(this.whole(c, -2451545i64, 2145031948i64).truncI32())
+}
+fun Dice.span(&this, c: U64): PgInterval? {
+  if (this.isNull(c)) { return null }
+  PgInterval(this.whole(c, -1000000i64, 1000000i64).truncI32(), this.whole(
+    c + 100u64,
+    -1000000i64,
+    1000000i64
+  ).truncI32(),
+    this.whole(c + 200u64, -900000000000000i64, 900000000000000i64))
+}
+fun Dice.numbers(&this, c: U64, lo: I64, hi: I64): Buf<I64> {
+  var b = Buf<I64>()
+  for (i in 0u64 until this.of(c) % 5u64) { b.push(this.whole(c * 100u64 + i, lo, hi)) }
+  b
+}
+fun Dice.words(&this, c: U64): Buf<String> {
+  var b = Buf<String>()
+  for (i in 0u64 until this.of(c) % 4u64) { b.push(this.word(c * 100u64 + i, 6u64)) }
+  b
+}
+fun Dice.ids(&this, c: U64): Buf<PgUuid> {
+  var b = Buf<PgUuid>()
+  for (i in 0u64 until this.of(c) % 4u64) { b.push(PgUuid(
+    this.of(c * 100u64 + i),
+    this.of(c * 100u64 + i + 50u64)
+  )) }
+  b
+}
+fun mood(x: U64): String =
+  if (x % 3u64 == 0u64) { "sad" } else if (x % 3u64 == 1u64) { "ok" } else { "so \"so\"" }
+fun Dice.moods(&this, c: U64): Buf<String> {
+  var b = Buf<String>()
+  for (i in 0u64 until this.of(c) % 4u64) { b.push(mood(this.of(c * 100u64 + i))) }
+  b
+}
+fun Dice.moodOrNull(&this, c: U64): String? = if (this.isNull(c)) { null } else { mood(this.of(c)) }
+fun Dice.json(&this, c: U64): String? {
+  if (this.isNull(c)) { return null }
+  if (this.of(c + 4000u64) % 4u64 == 0u64) { return "{\"<?xml encoding='LATIN1'?>\": \"\\u00e9 é \\ud834\\udd1e \\\\N \\\\u00e9\", \"encoding\": \"latin1\"}" }
+  "{\"a\": ${this.whole(c, -5i64, 100000i64)}, \"b\": [true, null, \"é\"]}"
+}
+fun Dice.id(&this, c: U64): PgUuid? =
+  if (this.isNull(c)) { null } else { PgUuid(this.of(c), this.of(c + 1u64)) }
+fun Dice.clockTime(&this, c: U64): PgTime? =
+  if (this.isNull(c)) { null } else { PgTime(this.whole(c, 0i64, 86400000000i64)) }
+fun Dice.flag(&this, c: U64): Bool? =
+  if (this.isNull(c)) { null } else { this.of(c) % 2u64 == 1u64 }
+
+const I2L: I64 = -32768i64
+const I2H: I64 = 32767i64
+const I4L: I64 = -2147483648i64
+const I4H: I64 = 2147483647i64
+const I8L: I64 = -9223372036854775807i64 - 1i64
+const I8H: I64 = 9223372036854775807i64
+fun small(v: I64?): I32? = if (v == null) { null } else { v.truncI32() }
+fun stamp(v: I64?): PgTimestamp? = if (v == null) { null } else { PgTimestamp(v) }
+fun stampz(v: I64?): PgTimestamptz? = if (v == null) { null } else { PgTimestamptz(v) }
+
+partial fun count(net: &mut Net, clock: &mut Clock, db: &mut Pg, sql: &Bytes): I64 {
+  if (!db.one(net, clock, sql, params())) { return -1i64 }
+  db.int8(0u64)
+}
+
+// ---- one element: how it is written, and how the server's text input has it ----
+
+const KINDS: U64 = 31u64
+fun kindSql(k: U64): String {
+  if (k == 0u64) { return "int2" }
+  if (k == 1u64) { return "int4" }
+  if (k == 2u64) { return "int8" }
+  if (k == 3u64) { return "oid" }
+  if (k == 4u64) { return "numeric" }
+  if (k == 5u64) { return "numeric" }
+  if (k == 6u64) { return "float4" }
+  if (k == 7u64) { return "float8" }
+  if (k == 8u64) { return "bool" }
+  if (k == 9u64) { return "text" }
+  if (k == 10u64) { return "varchar" }
+  if (k == 11u64) { return "char(5)" }
+  if (k == 12u64) { return "name" }
+  if (k == 13u64) { return "json" }
+  if (k == 14u64) { return "jsonb" }
+  if (k == 15u64) { return "bytea" }
+  if (k == 16u64) { return "uuid" }
+  if (k == 17u64) { return "date" }
+  if (k == 18u64) { return "time" }
+  if (k == 19u64) { return "timestamp" }
+  if (k == 20u64) { return "timestamptz" }
+  if (k == 21u64) { return "interval" }
+  if (k == 22u64) { return "mood" }
+  if (k == 23u64) { return "posint" }
+  if (k == 24u64) { return "word" }
+  if (k == 25u64) { return "numeric(12,2)" }
+  if (k == 26u64) { return "timestamp(3)" }
+  if (k == 27u64) { return "mood2" }
+  if (k == 28u64) { return "day" }
+  if (k == 29u64) { return "ct" }
+  "varchar(20)"
+}
+fun wordMost(k: U64): U64 =
+  if (k == 9u64 || k == 24u64 || k == 29u64) { 30u64 } else if (k == 11u64) { 5u64 } else { 10u64 }
+fun lowOf(k: U64): I64 =
+  if (k == 0u64) { I2L } else if (k == 1u64) { I4L } else if (k == 3u64) { 0i64 } else if (k == 23u64) { 1i64 } else { I8L }
+fun highOf(k: U64): I64 =
+  if (k == 0u64) { I2H } else if (k == 1u64 || k == 23u64) { I4H } else if (k == 3u64) { 4294967295i64 } else { I8H }
+fun isWhole(k: U64): Bool = k <= 3u64 || k == 5u64 || k == 23u64
+fun isWord(k: U64): Bool = (k >= 9u64 && k <= 12u64) || k == 24u64 || k == 29u64 || k == 30u64
+fun Dice.cents(&this, c: U64): String? {
+  if (this.isNull(c)) { return null }
+  "${this.whole(c, -9999999i64, 9999999i64)}.125"
+}
+// the element c, or for the call with null the NULL of the same function
+fun piece(w: &mut PgCopyRow, k: U64, d: &Dice, x: U64?) {
+  val asked = x == null
+  val c = x ?: 0u64
+  if (isWhole(k)) { w.int8(if (asked) { null } else { d.wholeOrNull(c, lowOf(k), highOf(k)) }) }
+  else if (k == 4u64) { w.numericOrNull(if (asked) { null } else { d.digits(c) }) }
+  else if (k == 6u64) { w.float4(if (asked) { null } else { d.f4(c) }) }
+  else if (k == 7u64) { w.float8(if (asked) { null } else { d.f8(c) }) }
+  else if (k == 8u64) { w.bool(if (asked) { null } else { d.flag(c) }) }
+  else if (isWord(k)) { w.textOrNull(if (asked) { null } else { d.wordOrNull(c, wordMost(k)) }) }
+  else if (k == 13u64 || k == 14u64) { w.textOrNull(if (asked) { null } else { d.json(c) }) }
+  else if (k == 15u64) { w.byteaOrNull(if (asked) { null } else { d.bytes(c) }) }
+  else if (k == 16u64) { w.uuid(if (asked) { null } else { d.id(c) }) }
+  else if (k == 17u64 || k == 28u64) { w.date(if (asked) { null } else { d.day(c) }) }
+  else if (k == 18u64) { w.time(if (asked) { null } else { d.clockTime(c) }) }
+  else if (k == 19u64 || k == 26u64) { w.timestamp(if (asked) { null } else { stamp(d.moment(c)) }) }
+  else if (k == 20u64) { w.timestamptz(if (asked) { null } else { stampz(d.moment(c)) }) }
+  else if (k == 21u64) { w.interval(if (asked) { null } else { d.span(c) }) }
+  else if (k == 22u64 || k == 27u64) { w.textOrNull(if (asked) { null } else { d.moodOrNull(c) }) }
+  else { w.numericOrNull(if (asked) { null } else { d.cents(c) }) }
+}
+fun wholeText(v: I64?): String? {
+  if (v == null) { return null }
+  val w = v
+  "$w"
+}
+fun f8Text(v: F64?): String? {
+  if (v == null) { return null }
+  val x = v.toBits()
+  if (x == 0x7FF0_0000_0000_0000u64) { return "Infinity" }
+  if (x == 0xFFF0_0000_0000_0000u64) { return "-Infinity" }
+  if (x == 0x7FF8_0000_0000_0000u64) { return "NaN" }
+  v.toStr()
+}
+fun f4Text(v: F32?): String? {
+  if (v == null) { return null }
+  val x = v.toBits()
+  if (x == 0x7F80_0000u32) { return "Infinity" }
+  if (x == 0xFF80_0000u32) { return "-Infinity" }
+  if (x == 0x7FC0_0000u32) { return "NaN" }
+  v.toStr()
+}
+fun flagText(v: Bool?): String? {
+  if (v == null) { return null }
+  if (v) { "t" } else { "f" }
+}
+fun hexText(v: &Bytes?): String? {
+  val o = v.share()
+  if (o == null) { return null }
+  var h = Buf<U8>()
+  h.append(b"\\x")
+  val u: Bytes = o
+  for (c in u) {
+    val a = (c >> 4u8)
+    val z = c & 15u8
+    h.push(if (a < 10u8) { 48u8 + a } else { 87u8 + a })
+    h.push(if (z < 10u8) { 48u8 + z } else { 87u8 + z })
+  }
+  String.fromUtf8(h)
+}
+fun idText(v: PgUuid?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun dayText(v: PgDate?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun timeText(v: PgTime?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun stampText(v: PgTimestamp?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun stampzText(v: PgTimestamptz?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun spanText(v: PgInterval?): String? {
+  if (v == null) { return null }
+  val w = v
+  w.text()
+}
+fun pieceText(k: U64, d: &Dice, c: U64): String? {
+  if (isWhole(k)) { return wholeText(d.wholeOrNull(c, lowOf(k), highOf(k))) }
+  if (k == 4u64) { return d.digits(c) }
+  if (k == 6u64) { return f4Text(d.f4(c)) }
+  if (k == 7u64) { return f8Text(d.f8(c)) }
+  if (k == 8u64) { return flagText(d.flag(c)) }
+  if (isWord(k)) { return d.wordOrNull(c, wordMost(k)) }
+  if (k == 13u64 || k == 14u64) { return d.json(c) }
+  if (k == 15u64) { return hexText(d.bytes(c)) }
+  if (k == 16u64) { return idText(d.id(c)) }
+  if (k == 17u64 || k == 28u64) { return dayText(d.day(c)) }
+  if (k == 18u64) { return timeText(d.clockTime(c)) }
+  if (k == 19u64 || k == 26u64) { return stampText(stamp(d.moment(c))) }
+  if (k == 20u64) { return stampzText(stampz(d.moment(c))) }
+  if (k == 21u64) { return spanText(d.span(c)) }
+  if (k == 22u64 || k == 27u64) { return d.moodOrNull(c) }
+  d.cents(c)
+}
+
+// ---- the shape of a list: how many along each dimension, and the first index of each ----
+
+data Shape(val none: Bool, val dims: Buf<U64>, val first: Buf<I64>, val ids: Buf<U64>)
+fun shapeOf(d: &Dice): Shape {
+  val nd = d.of(60u64) % 6u64 + 1u64
+  var dims = Buf<U64>()
+  var first = Buf<I64>()
+  var all = 1u64
+  for (i in 0u64 until nd) {
+    val x = d.of(61u64 + i)
+    val n =
+      if (nd == 1u64) { x % 13u64 } else if (nd < 4u64) { x % 4u64 + 1u64 } else { x % 2u64 + 1u64 }
+    dims.push(n)
+    all = all * n
+    first.push(if (d.of(70u64) % 3u64 == 0u64) { (d.of(71u64 + i) % 8u64).truncI64() - 3i64 } else { 1i64 })
+  }
+  var ids = Buf<U64>()
+  for (i in 0u64 until all) { ids.push(100u64 + 3u64 * i) }
+  Shape(d.of(80u64) % 12u64 == 0u64, dims, first, ids)
+}
+fun split(ids: &Buf<U64>, n: U64): Buf<Buf<U64>> {
+  var o = Buf<Buf<U64>>()
+  // the call with null has no elements: no lines then
+  if (n == 0u64 || ids.len == 0u64) { return o }
+  val each = ids.len / n
+  for (i in 0u64 until n) {
+    var l = Buf<U64>()
+    for (j in 0u64 until each) { l.push(ids[i * each + j]) }
+    o.push(l)
+  }
+  o
+}
+// the innermost lines; those of whole numbers, texts and uuids by the short calls too
+fun put1(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  val lv = s.dims.len - 1u64
+  var full = s.first[lv] == 1i64 && d.of(81u64) % 2u64 == 0u64
+  for (i in ids) { if (pieceText(k, d, i) == null) { full = false } }
+  if (full && k <= 2u64) {
+    var v = Buf<I64>()
+    for (i in ids) { v.push(d.whole(i, lowOf(k), highOf(k))) }
+    w.int8Array(v)
+  } else if (full && isWord(k)) {
+    var v = Buf<String>()
+    for (i in ids) { v.push(d.word(i, wordMost(k))) }
+    w.textArray(v)
+  } else if (full && k == 16u64) {
+    var v = Buf<PgUuid>()
+    for (i in ids) { v.push(PgUuid(d.of(i), d.of(i + 1u64))) }
+    w.uuidArray(v)
+  } else {
+    w.listFrom(s.first[lv], ids) { z, x -> piece(z, k, d, x) }
+  }
+}
+fun put2(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  val lv = s.dims.len - 2u64
+  w.listFrom(s.first[lv], split(ids, s.dims[lv])) { z, l -> put1(z, k, d, s, l ?: Buf<U64>()) }
+}
+fun put3(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  val lv = s.dims.len - 3u64
+  w.listFrom(s.first[lv], split(ids, s.dims[lv])) { z, l -> put2(z, k, d, s, l ?: Buf<U64>()) }
+}
+fun put4(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  val lv = s.dims.len - 4u64
+  w.listFrom(s.first[lv], split(ids, s.dims[lv])) { z, l -> put3(z, k, d, s, l ?: Buf<U64>()) }
+}
+fun put5(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  val lv = s.dims.len - 5u64
+  w.listFrom(s.first[lv], split(ids, s.dims[lv])) { z, l -> put4(z, k, d, s, l ?: Buf<U64>()) }
+}
+fun put6(w: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape, ids: &Buf<U64>) {
+  w.listFrom(s.first[0u64], split(ids, s.dims[0u64])) { z, l -> put5(z, k, d, s, l ?: Buf<U64>()) }
+}
+fun putList(r: &mut PgCopyRow, k: U64, d: &Dice, s: &Shape) {
+  if (s.none) {
+    val no: Buf<U64>? = null
+    r.listOrNull(no) { z, x -> piece(z, k, d, x) }
+    return
+  }
+  val nd = s.dims.len
+  if (nd == 1u64) { put1(
+    r,
+    k,
+    d,
+    s,
+    s.ids
+  ) } else if (nd == 2u64) { put2(
+    r,
+    k,
+    d,
+    s,
+    s.ids
+  ) } else if (nd == 3u64) { put3(
+    r,
+    k,
+    d,
+    s,
+    s.ids
+  ) } else if (nd == 4u64) { put4(
+    r,
+    k,
+    d,
+    s,
+    s.ids
+  ) } else if (nd == 5u64) { put5(r, k, d, s, s.ids) } else { put6(r, k, d, s, s.ids) }
+}
+// the same as the server's text input has it: [0:1][1:2]={{..},{..}}
+fun literal(k: U64, d: &Dice, s: &Shape): Bytes {
+  var b = Buf<U8>()
+  val nd = s.dims.len
+  if (s.ids.len == 0u64) {
+    b.append(b"{}")
+    return b
+  }
+  for (i in 0u64 until nd) {
+    val lo = s.first[i]
+    val hi = lo + s.dims[i].truncI64() - 1i64
+    b.append("[$lo:$hi]".utf8)
+  }
+  b.push(61u8)
+  for (i in 0u64 until s.ids.len) {
+    var size = s.ids.len
+    for (lv in 0u64 until nd) {
+      if (i % size == 0u64) { b.push(123u8) }
+      size = size / s.dims[lv]
+    }
+    val v = pieceText(k, d, s.ids[i])
+    if (v == null) { b.append(b"NULL") } else {
+      b.push(34u8)
+      val u = v.utf8
+      for (c in u) {
+        if (c == 34u8 || c == 92u8) { b.push(92u8) }
+        b.push(c)
+      }
+      b.push(34u8)
+    }
+    size = s.ids.len
+    for (lv in 0u64 until nd) {
+      if ((i + 1u64) % size == 0u64) { b.push(125u8) }
+      size = size / s.dims[lv]
+    }
+    if (i + 1u64 < s.ids.len) { b.push(44u8) }
+  }
+  b
+}
+
+partial fun matching(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  rows: U64,
+  seed: U64
+) {
+  var elements = 0i64
+  for (k in 0u64 until KINDS) {
+    val ty = kindSql(k)
+    val n = "$k"
+    for (w in 0u64 until 3u64) { db.exec(
+      net,
+      clock,
+      "CREATE TABLE m${w}_$n (i int8, c $ty[])".utf8,
+      params()
+    ) }
+    // by typed rows
+    db.copyRows(net, clock, pgTable("m0_$n".utf8).column(b"i").column(b"c"))
+    var r = db.newRow()
+    for (i in 0u64 until rows) {
+      val d = Dice(seed *% 1000u64 +% k, i)
+      r.int8(i.truncI64())
+      putList(r, k, d, shapeOf(d))
+      val e = r.err()
+      if (e.failed()) { out.println("WRONG $ty, row $i: ${e.describe()}") }
+      if (!db.putRow(net, clock, r)) { break }
+    }
+    val a = db.copyEnd(net, clock)
+    val ae = db.err()
+    // by COPY in the text format
+    db.copyFrom(net, clock, "COPY m1_$n FROM STDIN".utf8)
+    for (i in 0u64 until rows) {
+      val d = Dice(seed *% 1000u64 +% k, i)
+      val s = shapeOf(d)
+      var line = Buf<U8>()
+      line.append("$i".utf8)
+      line.push(9u8)
+      if (s.none) { line.append(b"\\N") } else { line.append(pgCopyField(literal(k, d, s))) }
+      line.push(10u8)
+      if (!db.put(net, clock, line)) { break }
+    }
+    val b = db.copyEnd(net, clock)
+    val be = db.err()
+    // by INSERT
+    var c = true
+    db.exec(net, clock, b"BEGIN", params())
+    for (i in 0u64 until rows) {
+      val d = Dice(seed *% 1000u64 +% k, i)
+      val s = shapeOf(d)
+      var q = Buf<U8>()
+      q.append("INSERT INTO m2_$n VALUES ($i, ".utf8)
+      if (s.none) { q.append(b"NULL)") } else {
+        q.push(39u8)
+        val l = literal(k, d, s)
+        for (x in l) {
+          if (x == 39u8) { q.push(39u8) }
+          q.push(x)
+        }
+        q.append(b"')")
+      }
+      if (c && !db.exec(net, clock, q, params())) {
+        c = false
+        out.println("WRONG $ty, INSERT $i: ${db.err().describe()}")
+      }
+    }
+    db.exec(net, clock, b"COMMIT", params())
+    db.err()
+    check(out, t, "match $ty: all three", a && b && c, "$a ${ae.describe()} $b ${be.describe()}")
+    for (w in 1u64 until 3u64) {
+      val bad = count(net, clock, db,
+        "SELECT count(*) FROM m0_$n x FULL JOIN m${w}_$n y USING (i) WHERE x.c::text IS DISTINCT FROM y.c::text OR array_send(x.c) IS DISTINCT FROM array_send(y.c)".utf8)
+      check(out, t, "match $ty: way $w", bad == 0i64, "$bad rows differ ${db.err().describe()}")
+      if (bad > 0i64) {
+        db.one(
+          net,
+          clock,
+          "SELECT x.c::text, y.c::text FROM m0_$n x FULL JOIN m${w}_$n y USING (i) WHERE x.c::text IS DISTINCT FROM y.c::text OR array_send(x.c) IS DISTINCT FROM array_send(y.c) LIMIT 1".utf8,
+          params()
+        )
+        val s0 = db.textOrNull(0u64) ?: "NULL"
+        val s1 = db.textOrNull(1u64) ?: "NULL"
+        out.println("list: $s0\nthe other: $s1")
+      }
+    }
+    // and the lists were such as they should be
+    val held = count(net, clock, db, "SELECT count(*) FROM m0_$n".utf8)
+    db.one(
+      net,
+      clock,
+      "SELECT count(DISTINCT array_ndims(c)), count(*) FILTER (WHERE cardinality(c) = 0), count(*) FILTER (WHERE c IS NULL), count(*) FILTER (WHERE array_lower(c, 1) <> 1), coalesce(sum(cardinality(c)), 0) FROM m0_$n".utf8,
+      params()
+    )
+    elements = elements + db.int8(4u64)
+    check(out, t, "match $ty: what was tried", held == rows.truncI64() && (rows < 60u64 || db.int8(0u64) == 6i64 && db.int8(3u64) > 0i64),
+      "$held rows, ${db.int8(0u64)} dimensions, ${db.int8(1u64)} empty, ${db.int8(2u64)} NULL, ${db.int8(3u64)} other first indexes ${db.err().describe()}")
+  }
+  out.println("   copylists: $elements elements in random lists")
+}
+
+// ---- every function against every type of element ----
+
+fun give(r: &mut PgCopyRow, g: U64) {
+  if (g == 0u64) { r.int4(7i32) }
+  if (g == 1u64) { r.int8(7i64) }
+  if (g == 2u64) { r.float4(7.5f32) }
+  if (g == 3u64) { r.float8(7.5f64) }
+  if (g == 4u64) { r.bool(true) }
+  if (g == 5u64) { r.text("7") }
+  if (g == 6u64) { r.bytea(b"7") }
+  if (g == 7u64) { r.numeric("7.50") }
+  if (g == 8u64) { r.uuid(PgUuid(7u64, 7u64)) }
+  if (g == 9u64) { r.date(PgDate(7i32)) }
+  if (g == 10u64) { r.time(PgTime(7i64)) }
+  if (g == 11u64) { r.timestamp(PgTimestamp(7i64)) }
+  if (g == 12u64) { r.timestamptz(PgTimestamptz(7i64)) }
+  if (g == 13u64) { r.interval(PgInterval(0i32, 7i32, 0i64)) }
+  if (g == 14u64) {
+    var b = Buf<I64>()
+    b.push(7i64)
+    r.int8Array(b)
+  }
+  if (g == 15u64) {
+    var b = Buf<String>()
+    b.push("7")
+    r.textArray(b)
+  }
+  if (g == 16u64) {
+    var b = Buf<PgUuid>()
+    b.push(PgUuid(7u64, 7u64))
+    r.uuidArray(b)
+  }
+}
+fun giveNull(r: &mut PgCopyRow, g: U64) {
+  if (g == 0u64) { r.int4(null) }
+  if (g == 1u64) { r.int8(null) }
+  if (g == 2u64) { r.float4(null) }
+  if (g == 3u64) { r.float8(null) }
+  if (g == 4u64) { r.bool(null) }
+  if (g == 5u64) { r.textOrNull(null) }
+  if (g == 6u64) { r.byteaOrNull(null) }
+  if (g == 7u64) { r.numericOrNull(null) }
+  if (g == 8u64) { r.uuid(null) }
+  if (g == 9u64) { r.date(null) }
+  if (g == 10u64) { r.time(null) }
+  if (g == 11u64) { r.timestamp(null) }
+  if (g == 12u64) { r.timestamptz(null) }
+  if (g == 13u64) { r.interval(null) }
+  if (g >= 14u64) { r.sqlNull() }
+}
+fun callOf(g: U64): String {
+  if (g == 0u64) { return "int4()" }
+  if (g == 1u64) { return "int8()" }
+  if (g == 2u64) { return "float4()" }
+  if (g == 3u64) { return "float8()" }
+  if (g == 4u64) { return "bool()" }
+  if (g == 5u64) { return "text()" }
+  if (g == 6u64) { return "bytea()" }
+  if (g == 7u64) { return "numeric()" }
+  if (g == 8u64) { return "uuid()" }
+  if (g == 9u64) { return "date()" }
+  if (g == 10u64) { return "time()" }
+  if (g == 11u64) { return "timestamp()" }
+  if (g == 12u64) { return "timestamptz()" }
+  "interval()"
+}
+fun shown(g: U64): String {
+  if (g <= 1u64) { return "7" }
+  if (g == 2u64 || g == 3u64) { return "7.5" }
+  if (g == 4u64) { return "true" }
+  if (g == 5u64) { return "7" }
+  if (g == 6u64) { return "\\x37" }
+  if (g == 7u64) { return "7.50" }
+  if (g == 8u64 || g == 16u64) { return "00000000-0000-0007-0000-000000000007" }
+  if (g == 9u64) { return "2000-01-08" }
+  if (g == 10u64) { return "00:00:00.000007" }
+  if (g == 11u64) { return "2000-01-01 00:00:00.000007" }
+  if (g == 12u64) { return "2000-01-01 00:00:00.000007+00" }
+  if (g == 13u64) { return "7 days" }
+  "7"
+}
+const GIVERS: U64 = 17u64
+const TYPES: U64 = 29u64
+// the type, the functions that take it, by their numbers, and the one that gives a whole line of it
+fun typeAt(k: U64): (Bytes, Bytes, U64) {
+  if (k == 0u64) { return (b"int2", b"0 1", 14u64) }
+  if (k == 1u64) { return (b"int4", b"0 1", 14u64) }
+  if (k == 2u64) { return (b"int8", b"0 1", 14u64) }
+  if (k == 3u64) { return (b"oid", b"0 1", 99u64) }
+  if (k == 4u64) { return (b"numeric", b"0 1 7", 99u64) }
+  if (k == 5u64) { return (b"float4", b"2", 99u64) }
+  if (k == 6u64) { return (b"float8", b"3", 99u64) }
+  if (k == 7u64) { return (b"bool", b"4", 99u64) }
+  if (k == 8u64) { return (b"text", b"5", 15u64) }
+  if (k == 9u64) { return (b"varchar(20)", b"5", 15u64) }
+  if (k == 10u64) { return (b"char(1)", b"5", 15u64) }
+  if (k == 11u64) { return (b"name", b"5", 15u64) }
+  if (k == 12u64) { return (b"json", b"5", 15u64) }
+  if (k == 13u64) { return (b"jsonb", b"5", 99u64) }
+  if (k == 14u64) { return (b"bytea", b"6", 99u64) }
+  if (k == 15u64) { return (b"uuid", b"8", 16u64) }
+  if (k == 16u64) { return (b"date", b"9", 99u64) }
+  if (k == 17u64) { return (b"time", b"10", 99u64) }
+  if (k == 18u64) { return (b"timestamp", b"11", 99u64) }
+  if (k == 19u64) { return (b"timestamptz", b"12", 99u64) }
+  if (k == 20u64) { return (b"interval", b"13", 99u64) }
+  if (k == 21u64) { return (b"seven", b"5", 15u64) }
+  if (k == 22u64) { return (b"seven2", b"5", 15u64) }
+  if (k == 23u64) { return (b"posint", b"0 1", 14u64) }
+  if (k == 24u64) { return (b"word", b"5", 15u64) }
+  if (k == 25u64) { return (b"day", b"9", 99u64) }
+  if (k == 26u64) { return (b"ct", b"5", 15u64) }
+  if (k == 27u64) { return (b"money2", b"0 1 7", 99u64) }
+  (b"timestamp(6)", b"11", 99u64)
+}
+fun listed(s: &Bytes, g: U64): Bool {
+  var x = 0u64
+  for (c in s) {
+    if (c == 32u8) {
+      if (x == g) { return true }
+      x = 0u64
+    } else {
+      x = x * 10u64 + (c - 48u8).toU64()
+    }
+  }
+  x == g
+}
+// does the text name one of the functions that the type takes, behind these words?
+fun names(m: &String, before: &String, takes: &Bytes): Bool {
+  for (g in 0u64 until 14u64) {
+    if (listed(takes, g)) {
+      val c = callOf(g)
+      if (has(m, "$before$c".utf8)) { return true }
+    }
+  }
+  false
+}
+
+partial fun fits(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  val tt = pgTable(b"tt").column(b"x")
+  var one = Buf<U64>()
+  one.push(7u64)
+  for (k in 0u64 until TYPES) {
+    val (ty, takes, line) = typeAt(k)
+    val tname = String.fromUtf8(ty.share()) ?: ""
+    db.exec(net, clock, b"DROP TABLE IF EXISTS tt, ts", params())
+    db.exec(net, clock, "CREATE TABLE tt (x $tname[])".utf8, params())
+    db.exec(net, clock, "CREATE TABLE ts (x $tname)".utf8, params())
+    // null1: 0 a value, 1 NULL, 2 the value for the element and NULL for the call with null
+    for (g in 0u64 until GIVERS) {
+      for (null1 in 0u64 until 3u64) {
+        db.exec(net, clock, b"TRUNCATE tt", params())
+        val opened = db.copyRows(net, clock, tt)
+        var r = db.newRow()
+        r.list(one) { w, x -> if (null1 == 1u64 || (null1 == 2u64 && x == null)) { giveNull(
+          w,
+          g
+        ) } else { give(w, g) } }
+        val good = listed(takes, g) || g == line || (null1 == 1u64 && g >= 14u64)
+        val e = r.err()
+        val put = db.putRow(net, clock, r)
+        val e2 = db.err()
+        val ended = db.copyEnd(net, clock)
+        db.err()
+        val held = count(net, clock, db, b"SELECT count(*) FROM tt")
+        val what = "fits: function $g, form $null1, in a list of $tname"
+        if (good) {
+          val el = if (null1 != 1u64 && g >= 14u64) { "x[1][1]" } else { "x[1]" }
+          db.one(
+            net,
+            clock,
+            "SELECT coalesce($el::text, 'NULL'), cardinality(x) FROM tt".utf8,
+            params()
+          )
+          val s = db.text(0u64)
+          val x = if (null1 == 1u64) { "NULL" } else { shown(g) }
+          check(
+            out,
+            t,
+            what,
+            opened && !e.failed() && put && ended && held == 1i64 && db.int8(1u64) == 1i64 &&
+              (s == x || (k == 27u64 && s == "7.00")),
+            "$opened $put $ended $held '$s': ${e.message} ${e2.message} ${db.err().describe()}"
+          )
+        } else {
+          check(out, t, what, opened && e.kind == Fail.Untyped && has(
+            e.message,
+            b"column 1 (x): the element"
+          ) && has(e.message, b" does not go there") && !put && e2.kind == Fail.Untyped &&
+              !e2.mayHaveRun && !ended && held == 0i64 && db.alive(),
+            "$opened $put $ended $held: ${e.message} | ${e2.message}")
+        }
+      }
+      // the function itself for the list, and the list for a single value: refused, and the text names a call that is right
+      if (g < 14u64) {
+        db.copyRows(net, clock, tt)
+        var r = db.newRow()
+        give(r, g)
+        val e = r.err()
+        r.clear()
+        r.list(one) { w, x -> giveNull(w, 16u64) }
+        val back = r.err()
+        db.copyStop(net, clock)
+        db.err()
+        check(
+          out,
+          t,
+          "fits: function $g for a list of $tname",
+          e.kind == Fail.Untyped && names(
+            e.message,
+            "does not go there; give list() a block with ",
+            takes
+          ) && !back.failed(),
+          "${e.message} ${back.message}"
+        )
+      }
+    }
+    db.copyRows(net, clock, pgTable(b"ts").column(b"x"))
+    var r = db.newRow()
+    r.list(one) { w, x -> w.sqlNull() }
+    val e = r.err()
+    db.copyStop(net, clock)
+    db.err()
+    check(
+      out,
+      t,
+      "fits: list() for one $tname",
+      e.kind == Fail.Untyped &&
+        names(e.message, ": list() does not go there; give one value with ", takes),
+      e.message
+    )
+  }
+}
+
+// ---- the rules ----
+
+fun nums(a: I64, n: U64): Buf<I64> {
+  var b = Buf<I64>()
+  for (i in 0u64 until n) { b.push(a + i.truncI64()) }
+  b
+}
+fun lines(n: U64, each: U64): Buf<Buf<I64>> {
+  var b = Buf<Buf<I64>>()
+  for (i in 0u64 until n) { b.push(nums((i * 10u64).truncI64(), each)) }
+  b
+}
+// one block that is wrong, or at the edge, by its number: the column is c (int4[]); the words that the text must have, "" for a list that is right, and then what is stored
+fun wrongAt(k: U64, r: &mut PgCopyRow): (String, String) {
+  val v = nums(1i64, 3u64)
+  if (k == 0u64) {
+    r.list(v) { w, x -> if (x == null) { w.int8(null) } else if (x != 2i64) { w.int8(x) } }
+    return (
+      "column 2 (c): the element 2: the block of a list must write exactly one value into the row that it is given, not none",
+      ""
+    )
+  }
+  if (k == 1u64) {
+    r.list(v) { w, x -> if (x == null) { w.int8(null) } else {
+      w.int8(x)
+      if (x == 3i64) { w.int8(x) }
+    } }
+    return (
+      "column 2 (c): the element 3: the block of a list must write exactly one value into the row that it is given, not two",
+      ""
+    )
+  }
+  if (k == 2u64) {
+    r.list(v) { w, x -> if (x != null) { w.int8(x) } }
+    return (
+      "column 2 (c): the block of a list must write exactly one value into the row that it is given, not none (for null, with which it is called first)",
+      ""
+    )
+  }
+  if (k == 3u64) {
+    r.list(v) { w, x -> if (x == null) { w.text("a") } else { w.int8(x) } }
+    return (
+      "column 2 (c): the elements are integer: text() does not go there (for null, with which it is called first)",
+      ""
+    )
+  }
+  if (k == 4u64) {
+    r.list(nums(2147483646i64, 3u64)) { w, x -> w.int8(x) }
+    return ("column 2 (c): the element 3 is integer: the number does not fit it", "")
+  }
+  if (k == 5u64) {
+    var l = lines(2u64, 3u64)
+    l.push(nums(1i64, 2u64))
+    r.list(l) { w, y -> w.listOrNull(y) { z, x -> z.int8(x) } }
+    return (
+      "column 2 (c): the lines of a list must have the same length and the same first index",
+      ""
+    )
+  }
+  if (k == 6u64) {
+    r.list(v) { w, x -> if (x == null || x == 1i64) { w.int8(x) } else { w.int8Array(nums(
+      1i64,
+      1u64
+    )) } }
+    return ("column 2 (c): a list has elements or lines, not both", "")
+  }
+  if (k == 7u64) {
+    r.list(v) { w, x -> if (x == null || x == 1i64) { w.int8Array(nums(
+      1i64,
+      1u64
+    )) } else { w.sqlNull() } }
+    return ("column 2 (c): a list has elements or lines, not both", "")
+  }
+  if (k == 8u64) {
+    val no: Buf<I64>? = null
+    r.list(v) { w, y -> w.listOrNull(no) { z, x -> z.int8(x) } }
+    return ("column 2 (c): a line of a list cannot be NULL, only an element", "")
+  }
+  if (k == 9u64) {
+    r.list(lines(
+      3u64,
+      2u64
+    )) { w, y -> w.listOrNull(y) { z, x -> if (x == null || x != 11i64) { z.int8(x) } else { z.date(PgDate(1i32)) } } }
+    return ("column 2 (c): the line 2: the element 2 is integer: date() does not go there", "")
+  }
+  if (k == 10u64) {
+    val l = nums(1i64, 1u64)
+    r.list(l) { a, x1 -> a.list(l) { b, x2 -> b.list(l) { c, x3 -> c.list(l) { d, x4 -> d.list(l) { e, x5 -> e.list(l) { f, x6 -> f.list(l) { g, x7 -> g.int8(x7) } } } } } } }
+    return ("column 2 (c): a list has more than 6 dimensions, the most that PostgreSQL has", "")
+  }
+  if (k == 11u64) {
+    r.listFrom(2147483645i64, v) { w, x -> w.int8(x) }
+    return ("column 2 (c): a list of 3 elements cannot begin at the index 2147483645", "")
+  }
+  if (k == 12u64) {
+    r.listFrom(-2147483649i64, v) { w, x -> w.int8(x) }
+    return ("column 2 (c): a list of 3 elements cannot begin at the index -2147483649", "")
+  }
+  if (k == 13u64) {
+    r.listFrom(2147483644i64, v) { w, x -> w.int8(x) }
+    return ("", "[2147483644:2147483646]={1,2,3}")
+  }
+  if (k == 14u64) {
+    r.listFrom(-2147483648i64, v) { w, x -> w.int8(x) }
+    return ("", "[-2147483648:-2147483646]={1,2,3}")
+  }
+  if (k == 15u64) {
+    r.list(lines(3u64, 0u64)) { w, y -> w.listOrNull(y) { z, x -> z.int8(x) } }
+    return ("", "{}")
+  }
+  if (k == 16u64) {
+    r.list(v) { w, x -> w.int8Array(nums(1i64, 0u64)) }
+    return ("", "{}")
+  }
+  if (k == 17u64) {
+    // a block that begins again: the row is its own, and what counts is what it holds at the end
+    r.list(v) { w, x ->
+        w.int8Array(nums(5i64, 2u64))
+      w.int8(1i64)
+      w.clear()
+      w.int8(x)
+    }
+    return ("", "{1,2,3}")
+  }
+  if (k == 18u64) {
+    // the first line has no element, and the next one has
+    var l = lines(1u64, 0u64)
+    l.push(nums(1i64, 2u64))
+    r.list(l) { w, y -> w.listOrNull(y) { z, x -> z.int8(x) } }
+    return (
+      "column 2 (c): the lines of a list must have the same length and the same first index",
+      ""
+    )
+  }
+  if (k == 19u64) {
+    r.list(v) { w, x -> w.int8Array(nums(2147483646i64, 3u64)) }
+    return (
+      "column 2 (c): the elements: a number of the list does not fit its elements (for null, with which it is called first)",
+      ""
+    )
+  }
+  if (k == 20u64) {
+    r.list(v) { w, x -> w.textArray(Buf<String>()) }
+    return (
+      "column 2 (c): the elements are integer: textArray() does not go there; give one value with int8() (for null, with which it is called first)",
+      ""
+    )
+  }
+  if (k == 21u64) {
+    // what the block sees of its row
+    r.list(v) { w, x ->
+        val before = w.err()
+      w.int8(x)
+      val after = w.err()
+      if (x != null && (!before.failed() || after.failed())) { w.int8(1i64) }
+    }
+    return ("", "{1,2,3}")
+  }
+  if (k == 22u64) {
+    r.textArray(Buf<String>())
+    return (
+      "column 2 (c) is a list of integer: textArray() does not go there; give list() a block with int8()",
+      ""
+    )
+  }
+  if (k == 23u64) {
+    // a value, and then a list in the same block
+    r.list(v) { w, x ->
+        w.int8(x)
+      if (x != null) { w.list(nums(1i64, 1u64)) { z, y -> z.int8(y) } }
+    }
+    return (
+      "column 2 (c): the element 1: the block of a list must write exactly one value into the row that it is given, not two",
+      ""
+    )
+  }
+  if (k == 24u64) {
+    r.list(v) { w, x ->
+        w.list(nums(1i64, 1u64)) { z, y -> z.int8(y) }
+      if (x != null && x == 2i64) { w.list(nums(1i64, 1u64)) { z, y -> z.int8(y) } }
+    }
+    return (
+      "column 2 (c): the element 2: the block of a list must write exactly one value into the row that it is given, not two",
+      ""
+    )
+  }
+  val no: Buf<I64>? = null
+  r.listOrNull(no) { w, x -> w.date(null) }
+  (
+    "column 2 (c): the elements are integer: date() does not go there (for null, with which it is called first)",
+    ""
+  )
+}
+const WRONGS: U64 = 26u64
+
+partial fun blocks(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  db.exec(net, clock, b"CREATE TABLE bl (b text, c int4[], d text)", params())
+  val tb = pgTable(b"bl").column(b"b").column(b"c").column(b"d")
+  for (k in 0u64 until WRONGS) {
+    db.exec(net, clock, b"TRUNCATE bl", params())
+    // a wrong row is noticed, left out, and what it held is not in the next one
+    db.copyRows(net, clock, tb)
+    var r = db.newRow()
+    r.text("a long text in front of the list, longer than all of the next row")
+    val (words, stored) = wrongAt(k, r)
+    r.text("behind")
+    val e = r.err()
+    if (words == "") {
+      check(out, t, "block $k", !e.failed(), e.describe())
+      db.putRow(net, clock, r)
+    } else {
+      check(
+        out,
+        t,
+        "block $k",
+        e.message == words && (e.kind == Fail.Config || e.kind == Fail.Untyped),
+        "${e.describe()} (due: $words)"
+      )
+      r.clear()
+    }
+    r.text("n")
+    r.list(nums(7i64, 2u64)) { w, x -> w.int8(x) }
+    r.textOrNull(null)
+    db.putRow(net, clock, r)
+    val ended = db.copyEnd(net, clock)
+    val rows = if (words == "") { 2i64 } else { 1i64 }
+    val held = count(net, clock, db, b"SELECT count(*) FROM bl")
+    val next = count(
+      net,
+      clock,
+      db,
+      b"SELECT count(*) FROM bl WHERE b = 'n' AND c::text = '{7,8}' AND d IS NULL"
+    )
+    check(
+      out,
+      t,
+      "block $k: the next row",
+      ended && held == rows && next == 1i64,
+      "$ended $held $next ${db.err().describe()}"
+    )
+    if (words == "") {
+      db.one(net, clock, b"SELECT c::text FROM bl WHERE d = 'behind'", params())
+      check(
+        out,
+        t,
+        "block $k: what is stored",
+        db.text(0u64) == stored,
+        "${db.text(0u64)} ${db.err().describe()}"
+      )
+    } else {
+      // sent all the same: refused, and nothing of the COPY is stored
+      db.exec(net, clock, b"TRUNCATE bl", params())
+      db.copyRows(net, clock, tb)
+      r = db.newRow()
+      r.text("n")
+      r.sqlNull()
+      r.sqlNull()
+      db.putRow(net, clock, r)
+      r.text("a")
+      val (_, _) = wrongAt(k, r)
+      r.text("behind")
+      val put = db.putRow(net, clock, r)
+      val pe = db.err()
+      val end2 = db.copyEnd(net, clock)
+      db.err()
+      val none = count(net, clock, db, b"SELECT count(*) FROM bl")
+      check(
+        out,
+        t,
+        "block $k: sent",
+        !put && !end2 && none == 0i64 && pe.message == words && !pe.mayHaveRun,
+        "$put $end2 $none ${pe.describe()}"
+      )
+    }
+  }
+}
+
+// a block that puts another row in the place of its own: one of a COPY is refused; one that a list has lent before holds one value, which is the element
+partial fun replaced(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  db.exec(net, clock, b"TRUNCATE bl", params())
+  val tb = pgTable(b"bl").column(b"c").column(b"d")
+  val v = nums(1i64, 2u64)
+  db.copyRows(net, clock, tb)
+  var r = db.newRow()
+  val whole = db.newRow()
+  r.list(v) { w, x -> w = whole.share() }
+  val e = r.err()
+  check(
+    out,
+    t,
+    "another row",
+    e.message ==
+      "column 1 (c): the block of a list must write exactly one value into the row that it is given, not into another one (for null, with which it is called first)",
+    e.describe()
+  )
+  r.clear()
+  var kept = db.newRow()
+  r.list(v) { w, x ->
+      w.int8(x)
+    kept = w.share()
+  }
+  r.text("a")
+  db.putRow(net, clock, r)
+  r.list(v) { w, x -> w = kept.share() }
+  r.text("b")
+  val ok = !r.err().failed()
+  db.putRow(net, clock, r)
+  val put = db.putRow(net, clock, kept)
+  val pe = db.err()
+  val ended = db.copyEnd(net, clock)
+  check(
+    out,
+    t,
+    "the row of a block is no row of the COPY",
+    !put && pe.kind == Fail.State && !ended,
+    "$put ${pe.describe()} $ended"
+  )
+  db.err()
+  db.copyRows(net, clock, tb)
+  r = db.newRow()
+  r.list(v) { w, x -> w = kept.share() }
+  r.text("b")
+  db.putRow(net, clock, r)
+  val end2 = db.copyEnd(net, clock)
+  db.one(net, clock, b"SELECT c::text FROM bl", params())
+  check(
+    out,
+    t,
+    "a row that a list has lent before",
+    ok && end2 && db.text(0u64) == "{2,2}",
+    "$ok $end2 ${db.text(0u64)} ${db.err().describe()}"
+  )
+}
+
+// a row that was lent for int4 is no element of a date[], though both are four bytes; and a block is not called again behind its first mistake
+partial fun lent(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  db.exec(net, clock, b"CREATE TABLE le (a int4[], b date[])", params())
+  val v = nums(1i64, 5u64)
+  db.copyRows(net, clock, pgTable(b"le").column(b"a").column(b"b"))
+  var r = db.newRow()
+  var kept = db.newRow()
+  r.list(v) { w, x ->
+      w.int8(x)
+    kept = w.share()
+  }
+  r.list(v) { w, x -> w = kept.share() }
+  val e = r.err()
+  check(
+    out,
+    t,
+    "a row lent for another type",
+    e.message ==
+      "column 2 (b): the block of a list must write exactly one value into the row that it is given, not into another one (for null, with which it is called first)",
+    e.describe()
+  )
+  r.clear()
+  var calls = 0u64
+  r.list(v) { w, x ->
+      calls = calls + 1u64
+    if (x == null || x != 2i64) { w.int8(x) }
+  }
+  val e2 = r.err()
+  check(
+    out,
+    t,
+    "no call behind the first mistake",
+    calls == 3u64 && has(e2.message, b"the element 2: "),
+    "$calls calls, ${e2.describe()}"
+  )
+  // a row of a COPY whose first column has the type of the elements, and a value
+  db.copyStop(net, clock)
+  db.err()
+  db.exec(net, clock, b"CREATE TABLE lf (n int4, a int4[], b int4[])", params())
+  db.copyRows(net, clock, pgTable(b"lf").column(b"n").column(b"a").column(b"b"))
+  r = db.newRow()
+  r.int4(5i32)
+  val first = r.share()
+  r.list(v) { w, x -> w = first.share() }
+  val e3 = r.err()
+  check(
+    out,
+    t,
+    "a row of a COPY that begins with the type of the elements",
+    has(e3.message, b"column 2 (a): ") && has(e3.message, b"not into another one"),
+    e3.describe()
+  )
+  // a row that is broken before the list: its block is not called at all
+  calls = 0u64
+  r.list(v) { w, x ->
+      calls = calls + 1u64
+    w.date(null)
+  }
+  check(out, t, "no call for a row that is broken", calls == 0u64, "$calls calls")
+  db.copyStop(net, clock)
+  db.err()
+}
+
+// random rows, some with a list that does not fit at some element: those are left out, and the table is that of the good ones
+fun mixText(d: &Dice, c: U64, i: U64): String = "${d.row}-$i-${d.of(c + i) % 1000u64}"
+partial fun mixed(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  rows: U64,
+  seed: U64
+) {
+  db.exec(net, clock, b"CREATE TABLE mx (i int8, a int4[], b text[], c date[], e int4)", params())
+  db.exec(net, clock, b"CREATE TABLE my (LIKE mx)", params())
+  db.copyRows(
+    net,
+    clock,
+    pgTable(b"mx").column(b"i").column(b"a").column(b"b").column(b"c").column(b"e")
+  )
+  var r = db.newRow()
+  var good = Buf<U64>()
+  var told = 0u64
+  var bads = 0u64
+  for (i in 0u64 until rows) {
+    val d = Dice(seed, i)
+    val na = d.of(1u64) % 6u64
+    val nb = d.of(2u64) % 6u64
+    val nc = d.of(3u64) % 6u64
+    val how = d.of(4u64) % 8u64
+    val at = d.of(5u64) % 6u64
+    val bad = how == 1u64 && at < na || how == 2u64 && at < nb || how == 3u64 && at < nc ||
+      how == 4u64 && at < nb || how == 5u64
+    r.int8(i.truncI64())
+    r.list(nums(
+      0i64,
+      na
+    )) { w, x -> if (x == null) { w.int8(null) } else if (how == 1u64 && x == at.truncI64()) { w.int8(2147483648i64) } else { w.int8((d.of(100u64 + x.truncU64()) % 100000u64).truncI64()) } }
+    r.list(nums(
+      0i64,
+      nb
+    )) { w, x -> if (x == null) { w.textOrNull(null) } else if (how == 2u64 && x == at.truncI64()) { w.bytea(b"x") } else {
+      w.text(mixText(d, 200u64, x.truncU64()))
+      if (how == 4u64 && x == at.truncI64()) { w.sqlNull() }
+    } }
+    r.list(nums(
+      0i64,
+      nc
+    )) { w, x -> if (x == null) { w.date(null) } else if (how != 3u64 || x != at.truncI64()) { w.date(PgDate((d.of(300u64 + x.truncU64()) % 10000u64).truncI32())) } }
+    if (how == 5u64) { r.sqlNull() }
+    r.int4(i.truncI32())
+    val e = r.err()
+    if (e.failed() == bad) { told = told + 1u64 }
+    if (e.failed()) {
+      bads = bads + 1u64
+      r.clear()
+    } else {
+      good.push(i)
+      db.putRow(net, clock, r)
+    }
+  }
+  val ended = db.copyEnd(net, clock)
+  check(
+    out,
+    t,
+    "mixed: err() says which rows do not fit",
+    told == rows && bads > rows / 5u64,
+    "$told of $rows, $bads bad"
+  )
+  check(
+    out,
+    t,
+    "mixed: the COPY",
+    ended && db.affected() == good.len,
+    "$ended ${db.affected()} of ${good.len} ${db.err().describe()}"
+  )
+  db.exec(net, clock, b"BEGIN", params())
+  for (i in good) {
+    val d = Dice(seed, i)
+    var a = "{"
+    var b = "{"
+    var c = "{"
+    for (j in 0u64 until d.of(1u64) % 6u64) { a = if (j == 0u64) { "$a${d.of(100u64 + j) % 100000u64}" } else { "$a,${d.of(100u64 + j) % 100000u64}" } }
+    for (j in 0u64 until d.of(2u64) % 6u64) { b = if (j == 0u64) { "$b${mixText(d, 200u64, j)}" } else { "$b,${mixText(d, 200u64, j)}" } }
+    for (j in 0u64 until d.of(3u64) % 6u64) {
+      val x = PgDate((d.of(300u64 + j) % 10000u64).truncI32()).text()
+      c = if (j == 0u64) { "$c$x" } else { "$c,$x" }
+    }
+    db.exec(net, clock, "INSERT INTO my VALUES ($i, '$a}', '$b}', '$c}', $i)".utf8, params())
+  }
+  db.exec(net, clock, b"COMMIT", params())
+  val differ = count(
+    net,
+    clock,
+    db,
+    b"SELECT count(*) FROM ((SELECT mx::text FROM mx EXCEPT ALL SELECT my::text FROM my) UNION ALL (SELECT my::text FROM my EXCEPT ALL SELECT mx::text FROM mx)) x"
+  )
+  check(out, t, "mixed: the table", differ == 0i64, "$differ rows differ ${db.err().describe()}")
+}
+
+// lists that are longer than the 64 KiB of a message, with rows in front and behind
+partial fun long(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tally, db: &mut Pg) {
+  db.exec(net, clock, b"CREATE TABLE lo (i int4, a int8[], b text[])", params())
+  db.copyRows(net, clock, pgTable(b"lo").column(b"i").column(b"a").column(b"b"))
+  var r = db.newRow()
+  var words = Buf<I64>()
+  for (i in 0u64 until 20000u64) { words.push(i.truncI64()) }
+  for (i in 0u64 until 3u64) {
+    r.int4(i.truncI32())
+    r.list(nums(
+      0i64,
+      if (i == 1u64) { 200000u64 } else { 2u64 }
+    )) { w, x -> w.int8(if (x == null) { null } else { x * 7i64 }) }
+    if (i == 1u64) { r.list(words) { w, x -> w.text("the word number ${x ?: 0i64} of a long list, with some more behind it") } } else { r.textArray(Buf<String>()) }
+    db.putRow(net, clock, r)
+  }
+  val ended = db.copyEnd(net, clock)
+  val right = count(
+    net,
+    clock,
+    db,
+    b"SELECT count(*) FROM lo WHERE i <> 1 AND a = '{0,7}' AND b = '{}' OR i = 1 AND a = (SELECT array_agg(g * 7 ORDER BY g) FROM generate_series(0::int8, 199999) g) AND b = (SELECT array_agg('the word number ' || g || ' of a long list, with some more behind it' ORDER BY g) FROM generate_series(0, 19999) g)"
+  )
+  check(out, t, "long lists", ended && right == 3i64, "$ended $right ${db.err().describe()}")
+}
+
+// the types of the rows are those of the table for as long as the COPY is open; and a row of the COPY before is not taken when they have changed
+partial fun altered(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  o: &PgOptions
+) {
+  db.exec(net, clock, b"CREATE TABLE al (a timestamp[])", params())
+  var other = pgConnect(net, rng, clock, o, b"")
+  other.exec(net, clock, b"SET lock_timeout = '300ms'", params())
+  val ta = pgTable(b"al").column(b"a")
+  val v = nums(0i64, 2u64)
+  db.copyRows(net, clock, ta)
+  var r = db.newRow()
+  val now = other.exec(net, clock, b"ALTER TABLE al ALTER a TYPE timestamptz[]", params())
+  val e = other.err()
+  r.list(v) { w, x -> w.timestamp(stamp(x ?: null)) }
+  db.putRow(net, clock, r)
+  val ended = db.copyEnd(net, clock)
+  val right = count(
+    net,
+    clock,
+    db,
+    b"SELECT count(*) FROM al WHERE a = '{2000-01-01 00:00:00,2000-01-01 00:00:00.000001}'"
+  )
+  check(
+    out,
+    t,
+    "an ALTER while the COPY is open waits",
+    !now && e.sqlstate == "55P03" && ended && right == 1i64,
+    "$now ${e.describe()} $ended $right"
+  )
+  check(
+    out,
+    t,
+    "and goes on behind it",
+    other.exec(net, clock, b"ALTER TABLE al ALTER a TYPE timestamptz[]", params()),
+    other.err().describe()
+  )
+  db.copyRows(net, clock, ta)
+  r.list(v) { w, x -> w.timestamp(stamp(x ?: null)) }
+  val old = db.putRow(net, clock, r)
+  val oe = db.err()
+  db.copyEnd(net, clock)
+  db.err()
+  check(out, t, "a row of the COPY before", !old && oe.kind == Fail.State, oe.describe())
+  db.copyRows(net, clock, ta)
+  var n = db.newRow()
+  n.list(v) { w, x -> w.timestamp(stamp(x ?: null)) }
+  val ne = n.err()
+  n.clear()
+  n.list(v) { w, x -> w.timestamptz(stampz(x ?: null)) }
+  val put = db.putRow(net, clock, n)
+  val end3 = db.copyEnd(net, clock)
+  check(
+    out,
+    t,
+    "a new row knows the new type",
+    ne.kind == Fail.Untyped && has(
+      ne.message,
+      b"the elements are timestamptz: timestamp() does not go there"
+    ) && put && end3 && count(
+      net,
+      clock,
+      db,
+      b"SELECT count(*) FROM al"
+    ) == 2i64,
+    "${ne.message} $put $end3 ${db.err().describe()}"
+  )
+  other.close(net)
+}
+
+// lists whose elements typed rows do not write: refused with the name, before a byte, and the way that the text names works
+fun oddAt(k: U64): (Bytes, Bytes, Bytes) {
+  if (k == 0u64) { return (b"int2vector", b"1 2", b"the type with oid 22") }
+  if (k == 1u64) { return (b"oidvector", b"1 2", b"the type with oid 30") }
+  if (k == 2u64) { return (b"inet[]", b"{10.0.0.1}", b"a list of the type with oid 869") }
+  if (k == 3u64) { return (b"int4range[]", b"{\"[1,3)\"}", b"a list of the type with oid 3904") }
+  if (k == 4u64) { return (b"int4multirange", b"{[1,3)}", b"the type with oid 4451") }
+  if (k == 5u64) { return (b"pair[]", b"{\"(1,a)\"}", b"") }
+  if (k == 6u64) { return (b"xml[]", b"{<a/>}", b"xml[]") }
+  if (k == 7u64) { return (b"money[]", b"{$1.00}", b"a list of the type with oid 790") }
+  if (k == 8u64) { return (b"timetz[]", b"{10:00:00+00}", b"a list of timetz") }
+  if (k == 9u64) { return (b"loud[]", b"{A}", b"") }
+  if (k == 10u64) { return (b"four[]", b"{\"{1,2}\"}", b"") }
+  (b"doc[]", b"{<a/>}", b"")
+}
+partial fun odd(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  o: &PgOptions
+) {
+  for (learnt in 0u64 until 2u64) {
+    var db = pgConnect(net, rng, clock, o, b"")
+    if (learnt == 1u64) { db.learnTypes(net, clock) }
+    for (k in 0u64 until 12u64) {
+      val (ty, text, words) = oddAt(k)
+      val n = String.fromUtf8(ty.share()) ?: ""
+      db.exec(net, clock, b"DROP TABLE IF EXISTS od", params())
+      db.exec(net, clock, "CREATE TABLE od (x $n)".utf8, params())
+      val opened = db.copyRows(net, clock, pgTable(b"od").column(b"x"))
+      val e = db.err()
+      val ended = db.copyEnd(net, clock)
+      db.err()
+      val held = count(net, clock, db, b"SELECT count(*) FROM od")
+      check(
+        out,
+        t,
+        "$n, learnTypes() $learnt",
+        !opened && !ended && held == 0i64 && e.kind == Fail.Untyped && !e.mayHaveRun && has(
+          e.message,
+          b"column 1 (x) is "
+        ) && has(e.message, words) && has(e.message, b"load it as text with copyFrom()"),
+        e.describe()
+      )
+      db.copyFrom(net, clock, b"COPY od FROM STDIN")
+      db.put(net, clock, pgCopyField(text))
+      db.put(net, clock, b"\n")
+      val way = db.copyEnd(net, clock)
+      db.one(net, clock, b"SELECT x::text FROM od", params())
+      check(
+        out,
+        t,
+        "$n by copyFrom()",
+        way && db.text(0u64).utf8 == text,
+        "${db.text(0u64)} ${db.err().describe()}"
+      )
+    }
+    // the types of the database that are lists of text or of a domain: only learnTypes() tells
+    for (k in 22u64 until 30u64) {
+      if (k != 25u64 && k != 26u64) {
+        val ty = kindSql(k)
+        db.exec(net, clock, b"DROP TABLE IF EXISTS od", params())
+        db.exec(net, clock, "CREATE TABLE od (x $ty[])".utf8, params())
+        val opened = db.copyRows(net, clock, pgTable(b"od").column(b"x"))
+        val e = db.err()
+        db.copyStop(net, clock)
+        db.err()
+        check(
+          out,
+          t,
+          "$ty[], learnTypes() $learnt",
+          if (learnt == 1u64) { opened } else { !opened && e.kind == Fail.Untyped && has(
+            e.message,
+            b"learnTypes()"
+          ) },
+          e.describe()
+        )
+      }
+    }
+    db.close(net)
+  }
+}
+
+// what is said of a list of a domain before learnTypes(), and of one that was made after it; the way works. And the words for the call with null, which are about all elements
+partial fun said(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  o: &PgOptions
+) {
+  var other = pgConnect(net, rng, clock, o, b"")
+  for (made in 0u64 until 2u64) {
+    db.exec(net, clock, b"DROP TABLE IF EXISTS sd", params())
+    db.exec(net, clock, b"DROP DOMAIN IF EXISTS sdom", params())
+    db.exec(net, clock, b"CREATE DOMAIN sdom AS int4", params())
+    db.exec(net, clock, b"CREATE TABLE sd (a sdom[])", params())
+    val opened = other.copyRows(net, clock, pgTable(b"sd").column(b"a"))
+    val e = other.err()
+    val words =
+      if (made == 0u64) { b"cannot write: call learnTypes() first when it is an enum, a text type, or a list of one or of a domain, or load it as text" } else { b"cannot write: call learnTypes() again when the type was made after the last call, or load it as text" }
+    check(
+      out,
+      t,
+      "a list of a new domain, $made",
+      !opened && e.kind == Fail.Untyped && has(e.message, words),
+      e.describe()
+    )
+    other.learnTypes(net, clock)
+    other.copyRows(net, clock, pgTable(b"sd").column(b"a"))
+    var r = other.newRow()
+    r.list(nums(1i64, 2u64)) { w, x -> w.int8(x) }
+    other.putRow(net, clock, r)
+    val ended = other.copyEnd(net, clock)
+    check(
+      out,
+      t,
+      "and after learnTypes(), $made",
+      ended && count(net, clock, db, b"SELECT count(*) FROM sd WHERE a::text = '{1,2}'") == 1i64,
+      other.err().describe()
+    )
+  }
+  other.close(net)
+  db.exec(net, clock, b"CREATE TABLE se (i interval[], n numeric[], w int4[], m name[])", params())
+  db.copyRows(net, clock, pgTable(b"se").column(b"i"))
+  var i = db.newRow()
+  i.list(nums(1i64, 1u64)) { w, _x -> w.interval(pgIntervalInfinity()) }
+  check(
+    out,
+    t,
+    "an infinite interval for null",
+    has(i.err().message, b"the elements are interval: typed rows send no infinite one"),
+    i.err().message
+  )
+  db.copyStop(net, clock)
+  db.err()
+  db.copyRows(net, clock, pgTable(b"se").column(b"n"))
+  var n = db.newRow()
+  n.list(nums(1i64, 1u64)) { w, _x -> w.numeric("x") }
+  check(
+    out,
+    t,
+    "no number for null",
+    has(n.err().message, b"the elements are numeric: the text is no number"),
+    n.err().message
+  )
+  db.copyStop(net, clock)
+  db.err()
+  db.copyRows(net, clock, pgTable(b"se").column(b"w"))
+  var w4 = db.newRow()
+  w4.list(nums(1i64, 1u64)) { w, _x -> w.int8(2147483648i64) }
+  check(
+    out,
+    t,
+    "a number that does not fit for null",
+    has(w4.err().message, b"the elements are integer: the number does not fit it"),
+    w4.err().message
+  )
+  db.copyStop(net, clock)
+  db.err()
+  db.copyRows(net, clock, pgTable(b"se").column(b"m"))
+  var m = db.newRow()
+  m.list(nums(1i64, 1u64)) { w, x -> w.int8(x) }
+  check(
+    out,
+    t,
+    "a list of name",
+    has(m.err().message, b"the elements are name: a whole number does not go there"),
+    m.err().message
+  )
+  db.copyStop(net, clock)
+  db.err()
+}
+
+@limits(heap = 256 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val rows = num(args.bytes(0u64))
+  val seed = num(args.bytes(1u64))
+  val pooled = args.env(b"VIA_POOLER") != null
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(num(args.env(b"PGPORT") ?: b"5432")).plaintext().trust().timeout(60000u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  var t = Tally(0u64, 0u64)
+  if (!pooled) { db.exec(net, clock, b"SET TimeZone = 'UTC'", params()) }
+  check(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+  matching(out, net, clock, t, db, rows, seed)
+  if (!pooled) {
+    fits(out, net, clock, t, db)
+    blocks(out, net, clock, t, db)
+    replaced(out, net, clock, t, db)
+    lent(out, net, clock, t, db)
+    mixed(out, net, clock, t, db, 3000u64, seed)
+    long(out, net, clock, t, db)
+    altered(out, net, rng, clock, t, db, o)
+    odd(out, net, rng, clock, t, o)
+    said(out, net, rng, clock, t, db, o)
+  }
+  db.close(net)
+  if (db.err().failed()) {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG at the end: ${db.err().describe()}")
+  }
+  val way = if (pooled) { " through PgBouncer" } else { "" }
+  out.println("copylists$way: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

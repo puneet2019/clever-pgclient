@@ -689,8 +689,12 @@ internal fun rowOwnInput(r: &Row, t: U32): U64 {
   }
   2u64
 }
-// the oid of the elements of a list of text, 0 for a type that is none
-internal fun rowTextList(r: &Row, t: U32): U64 = listElemOf(r, t, 1u64)
+// the oid of the elements of a list, built in or learned; 0 for a type that is none, or not known
+internal fun rowPartOf(r: &Row, t: U64): U64 =
+  if (hasInside(r, t) == HAS_ELEMENTS) { partOf(r, t) } else { 0u64 }
+// the type whose binary form a value has: of a learned domain what it is over, else itself. (Of a column the server says that; of the elements of a list it names the domain.)
+internal fun rowScalarOf(r: &Row, t: U32): U32 =
+  if (t < 16384u32) { t } else { rowBaseOf(r, t.toU64()).truncU32() }
 // no result: no columns, no current row
 internal fun rowNone(r: &mut Row) {
   r.width = 0u64

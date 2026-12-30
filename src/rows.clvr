@@ -98,12 +98,14 @@ internal fun colKind(t: U32): U8 {
   if (t == OID_TIMESTAMP) { return KC_TIMESTAMP }
   if (t == OID_TIMESTAMPTZ) { return KC_TIMESTAMPTZ }
   if (t == OID_INTERVAL) { return KC_INTERVAL }
-  if (t == OID_INT2A) { return KC_INT2A }
-  if (t == OID_INT4A) { return KC_INT4A }
-  if (t == OID_INT8A) { return KC_INT8A }
-  if (t == OID_UUIDA) { return KC_UUIDA }
   KC_NONE
 }
+// a built-in type of that kind, for the texts
+private fun kindOid(k: U8): U32 =
+  if (k == KC_INT2) { OID_INT2 } else if (k == KC_INT4) { OID_INT4 } else if (k == KC_INT8) { OID_INT8 } else if (k == KC_OID) { OID_OID } else if (k == KC_NUMERIC) { OID_NUMERIC } else if (k == KC_FLOAT4) { OID_FLOAT4 } else if (k == KC_FLOAT8) { OID_FLOAT8 } else if (k == KC_BOOL) { OID_BOOL } else if (k == KC_TEXT) { OID_TEXT } else if (k == KC_JSONB) { OID_JSONB } else if (k == KC_BYTEA) { OID_BYTEA } else if (k == KC_UUID) { OID_UUID } else if (k == KC_DATE) { OID_DATE } else if (k == KC_TIME) { OID_TIME } else if (k == KC_TIMESTAMP) { OID_TIMESTAMP } else if (k == KC_TIMESTAMPTZ) { OID_TIMESTAMPTZ } else { OID_INTERVAL }
+// the function of the row for a value of that kind, for the texts
+private fun kindCall(k: U8): String =
+  if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
 
 private fun givenName(g: U8): String {
   if (g == GV_WHOLE) { return "a whole number" }
@@ -122,6 +124,7 @@ private fun givenName(g: U8): String {
   if (g == GV_WHOLES) { return "int8Array()" }
   if (g == GV_TEXTS) { return "textArray()" }
   if (g == GV_UUIDS) { return "uuidArray()" }
+  if (g == GV_LIST) { return "list()" }
   "sqlNull()"
 }
 
@@ -132,11 +135,16 @@ private fun givenName(g: U8): String {
 //   buf    the row as the server reads it: the number of the columns, then for each its length and its bytes
 //   at     its bytes so far; at least 32 more have room
 //   col    the values so far
+//   part   0 for a row of a COPY. A row that list() lends to its block, for one element at a time, has PART_ASKED (the first call, with null) or PART_ELEM, and nth is the number of the element.
+//          Its kinds are that of the elements and two times KC_NONE, which takes nothing: so it is never whole, and col says what was written, 1 a value or a NULL, 2 a line (a list in the list).
 data PgCopyRow(private val buf: Bytes, private val at: U64, private val col: U64, private val kinds: Buf<U8>, private val types: Buf<U32>,
-  private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>)
+  private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>, private val part: U8, private val nth: U64)
+private const PART_ASKED: U8 = 1u8
+private const PART_ELEM: U8 = 2u8
 
 private const ROW_START: U64 = 256u64
 private const ROW_SPARE: U64 = 32u64
+private const PART_START: U64 = 64u64
 // the longest value the server takes is under 1 GiB
 private const VALUE_MAX: U64 = 0x3FFF_FFFFu64
 
@@ -149,7 +157,29 @@ internal fun copyRowNew(
 ): PgCopyRow {
   var b = Bytes.zeros(ROW_START)
   b.storeBe16(0u64, kinds.len.truncU16())
-  PgCopyRow(b, 2u64, 0u64, kinds, types, names, false, noError(), mine)
+  PgCopyRow(b, 2u64, 0u64, kinds, types, names, false, noError(), mine, 0u8, 0u64)
+}
+// the row that the block of a list gets, for elements of the kind k and the type t
+private fun partRowNew(k: U8, t: U32): PgCopyRow {
+  var kinds = Buf<U8>()
+  kinds.push(k)
+  kinds.push(KC_NONE)
+  kinds.push(KC_NONE)
+  var types = Buf<U32>()
+  types.push(t)
+  PgCopyRow(
+    Bytes.zeros(PART_START),
+    2u64,
+    0u64,
+    kinds,
+    types,
+    Buf<Bytes>(),
+    false,
+    noError(),
+    Atomic<U64>(0u64),
+    PART_ASKED,
+    0u64
+  )
 }
 
 // empty again, its memory kept; what did not fit is forgotten
@@ -169,6 +199,13 @@ fun PgCopyRow.err(&this): PgError {
     false
   ) }
   if (this.broken) { return this.why.share() }
+  if (this.part != 0u8) {
+    return if (this.col == 0u64) { failed(
+      Fail.Config,
+      notOne(this, "none"),
+      false
+    ) } else { noError() }
+  }
   if (this.col != this.kinds.len) {
     val have = this.col
     val all = this.kinds.len
@@ -198,28 +235,54 @@ private fun rowRefuse(r: &mut PgCopyRow, k: Fail, why: &String) {
   r.broken = true
   r.why = failed(k, why, false)
 }
+private const PART_ONE: String =
+  "the block of a list must write exactly one value into the row that it is given, not"
+private fun notOne(e: &PgCopyRow, how: &String): String {
+  val at = placeText(e)
+  if (e.part == PART_ASKED) { "$PART_ONE $how" } else { "$at: $PART_ONE $how" }
+}
 private fun placeText(r: &PgCopyRow): String {
+  if (r.part == PART_ASKED) { return "the elements" }
+  val nth = r.nth
+  if (r.part != 0u8) { return "the element $nth" }
   val n = String.fromUtf8(copyOf(r.names[r.col])) ?: "?"
   val c = r.col + 1u64
   "column $c ($n)"
+}
+private fun placeIs(r: &PgCopyRow): String {
+  val at = placeText(r)
+  if (r.part == PART_ASKED) { "$at are" } else { "$at is" }
 }
 // the value of the sort g does not go here: a column too many, or another type
 private fun misfit(r: &mut PgCopyRow, g: U8) {
   if (r.broken) { return }
   val what = givenName(g)
+  if (r.part != 0u8 && r.col > 0u64) {
+    rowRefuse(r, Fail.Config, notOne(r, "two"))
+    return
+  }
   if (r.col >= r.kinds.len) {
     val all = r.kinds.len
     rowRefuse(r, Fail.Config, "the row has more values than the $all columns of the COPY")
     return
   }
-  val ty = kindName2(r.kinds[r.col], r.types[r.col])
-  val at = placeText(r)
-  rowRefuse(r, Fail.Untyped, "$at is $ty: $what does not go there")
+  val k = r.kinds[r.col]
+  val ty = kindName2(k, r.types[r.col])
+  val at = placeIs(r)
+  // the way, where one of the two is a list and the other is not, or both are lists of something else
+  val way =
+    if (k >= KC_LIST) { "; give list() a block with ${kindCall(k & 63u8)}" } else if (g < GV_WHOLES) { "" } else { "; give one value with ${kindCall(k)}" }
+  rowRefuse(r, Fail.Untyped, "$at $ty: $what does not go there$way")
 }
 private fun kindName2(k: U8, t: U32): String {
-  if (k == KC_TEXTA) { return "a list of text" }
-  if (k == KC_TEXT && t >= 16384u32) { return "a text type or an enum of the database" }
-  typeNameOf(t.toU64())
+  val e = singleName(k & 63u8, t)
+  if (k >= KC_LIST) { "a list of $e" } else { e }
+}
+private fun singleName(k: U8, t: U32): String {
+  if (t < 16384u32) { return typeNameOf(t.toU64()) }
+  if (k == KC_TEXT) { return "a text type or an enum of the database" }
+  val b = typeNameOf(kindOid(k).toU64())
+  "a domain over $b"
 }
 
 // may a value of the sort g come next? If not, the row is marked.
@@ -227,6 +290,20 @@ private inline fun comes(r: &mut PgCopyRow, g: U8): Bool {
   if (!r.broken && r.col < r.kinds.len && colTakes(r.kinds[r.col], g)) { return true }
   misfit(r, g)
   false
+}
+// May a list of the sort g come next? In the row of a block it is a line of the list, and the kind of its elements is that of all. KC_NONE: no, and the row is marked.
+private fun listComes(r: &mut PgCopyRow, g: U8): U8 {
+  if (!r.broken && r.col < r.kinds.len && !(r.part != 0u8 && r.col > 0u64)) {
+    val k = if (r.part != 0u8) { r.kinds[r.col] | KC_LIST } else { r.kinds[r.col] }
+    if (colTakes(k, g)) { return k }
+  }
+  misfit(r, g)
+  KC_NONE
+}
+// a list of n bytes (with its length word) was written
+private fun wroteList(r: &mut PgCopyRow, n: U64) {
+  wrote(r, n)
+  if (r.part != 0u8) { r.col = 2u64 }
 }
 // the value of n bytes (with its length word) was written
 private inline fun wrote(r: &mut PgCopyRow, n: U64) {
@@ -257,9 +334,9 @@ private fun putWhole(r: &mut PgCopyRow, v: I64) {
   if (!comes(r, GV_WHOLE)) { return }
   val k = r.kinds[r.col]
   if (!wholeFits(k, v)) {
-    val at = placeText(r)
-    val ty = typeNameOf(r.types[r.col].toU64())
-    rowRefuse(r, Fail.Config, "$at is $ty: the number does not fit it")
+    val at = placeIs(r)
+    val ty = kindName2(k, r.types[r.col])
+    rowRefuse(r, Fail.Config, "$at $ty: the number does not fit it")
     return
   }
   if (k == KC_INT8) {
@@ -358,8 +435,8 @@ fun PgCopyRow.numeric(&mut this, v: &String) {
   widen(this, numWireRoom(b.len) + 4u64 + ROW_SPARE)
   val n = numWireText(b, this.buf, this.at + 4u64)
   if (n == 0u64) {
-    val at = placeText(this)
-    rowRefuse(this, Fail.Config, "$at is numeric: the text is no number that it can hold")
+    val at = placeIs(this)
+    rowRefuse(this, Fail.Config, "$at numeric: the text is no number that it can hold")
     return
   }
   this.buf.storeBe32(this.at, n.truncU32())
@@ -421,11 +498,11 @@ fun PgCopyRow.interval(&mut this, v: PgInterval?) {
   if (!comes(this, GV_INTERVAL)) { return }
   val w = v
   if (w.isInfinite()) {
-    val at = placeText(this)
+    val at = placeIs(this)
     rowRefuse(
       this,
       Fail.Config,
-      "$at is interval: typed rows send no infinite one; use copyFrom() with the text format, or text() into a temporary table and a cast"
+      "$at interval: typed rows send no infinite one; use copyFrom() with the text format, or text() into a temporary table and a cast"
     )
     return
   }
@@ -463,18 +540,13 @@ private fun listRoom(r: &mut PgCopyRow, n: U64): Bool {
 }
 // for int2[], int4[] and int8[]; a number that does not fit is refused
 fun PgCopyRow.int8Array(&mut this, v: &Buf<I64>) {
-  if (!comes(this, GV_WHOLES)) { return }
-  val k = this.kinds[this.col]
+  val k = listComes(this, GV_WHOLES)
+  if (k == KC_NONE) { return }
   val w = if (k == KC_INT2A) { 2u64 } else if (k == KC_INT4A) { 4u64 } else { 8u64 }
-  val ek = if (k == KC_INT2A) { KC_INT2 } else if (k == KC_INT4A) { KC_INT4 } else { KC_INT8 }
+  val ek = k & 63u8
   if (!listRoom(this, 20u64 + v.len * (4u64 + w))) { return }
   val from = this.at + 4u64
-  var n = putHead(
-    this.buf,
-    from,
-    v.len,
-    if (w == 2u64) { OID_INT2 } else if (w == 4u64) { OID_INT4 } else { OID_INT8 }
-  )
+  var n = putHead(this.buf, from, v.len, this.types[this.col])
   for (x in v) {
     if (!wholeFits(ek, x)) {
       val at = placeText(this)
@@ -492,13 +564,13 @@ fun PgCopyRow.int8Array(&mut this, v: &Buf<I64>) {
     n = n + 4u64 + w
   }
   this.buf.storeBe32(this.at, n.truncU32())
-  wrote(this, 4u64 + n)
+  wroteList(this, 4u64 + n)
 }
 fun PgCopyRow.uuidArray(&mut this, v: &Buf<PgUuid>) {
-  if (!comes(this, GV_UUIDS)) { return }
+  if (listComes(this, GV_UUIDS) == KC_NONE) { return }
   if (!listRoom(this, 20u64 + v.len * 20u64)) { return }
   val from = this.at + 4u64
-  var n = putHead(this.buf, from, v.len, OID_UUID)
+  var n = putHead(this.buf, from, v.len, this.types[this.col])
   for (x in v) {
     this.buf.storeBe32(from + n, 16u32)
     this.buf.storeBe64(from + n + 4u64, x.hi)
@@ -506,11 +578,11 @@ fun PgCopyRow.uuidArray(&mut this, v: &Buf<PgUuid>) {
     n = n + 20u64
   }
   this.buf.storeBe32(this.at, n.truncU32())
-  wrote(this, 4u64 + n)
+  wroteList(this, 4u64 + n)
 }
 // for text[], varchar[], char(n)[] and name[]; after learnTypes() lists of enums and of the text types of the database
 fun PgCopyRow.textArray(&mut this, v: &Buf<String>) {
-  if (!comes(this, GV_TEXTS)) { return }
+  if (listComes(this, GV_TEXTS) == KC_NONE) { return }
   var all = 20u64
   for (s in v) { all = all + 4u64 + s.utf8.len }
   if (!listRoom(this, all)) { return }
@@ -523,5 +595,102 @@ fun PgCopyRow.textArray(&mut this, v: &Buf<String>) {
     n = n + 4u64 + b.len
   }
   this.buf.storeBe32(this.at, n.truncU32())
-  wrote(this, 4u64 + n)
+  wroteList(this, 4u64 + n)
+}
+
+// A list of any type that the row takes as a single value, in the same way as list() of params(): f gets a row of its own for one element, `{ w, x -> w.date(x) }`, and writes exactly one value into it, by the rules
+// of a column of that type; list() in it makes one more dimension. f is called with null first, once for each list, so that a wrong block fails with its first list and not with its first element.
+fun <PgT: Share> PgCopyRow.list(&mut this, v: &Buf<PgT>, f: (&mut PgCopyRow, PgT?) -> Unit) {
+  this.listFrom(1i64, v, f)
+}
+// null is a NULL list
+fun <PgT: Share> PgCopyRow.listOrNull(&mut this, v: &Buf<PgT>?, f: (&mut PgCopyRow, PgT?) -> Unit) {
+  val o = v.share()
+  if (o == null) {
+    val k = listComes(this, GV_LIST)
+    if (k == KC_NONE) { return }
+    var d = draftNew(1i64, 0u64)
+    var e = partRowNew(k & 63u8, this.types[this.col])
+    f(e, null)
+    partAdd(d, e, this, true)
+    if (this.broken) { return }
+    this.buf.storeBe32(this.at, 0xFFFF_FFFFu32)
+    wroteList(this, 4u64)
+    return
+  }
+  val w = o
+  this.listFrom(1i64, w, f)
+}
+// a list whose first element has the index `first`
+fun <PgT: Share> PgCopyRow.listFrom(
+  &mut this,
+  first: I64,
+  v: &Buf<PgT>,
+  f: (&mut PgCopyRow, PgT?) -> Unit
+) {
+  val k = listComes(this, GV_LIST)
+  if (k == KC_NONE) { return }
+  var d = draftNew(first, v.len)
+  var e = partRowNew(k & 63u8, this.types[this.col])
+  f(e, null)
+  partAdd(d, e, this, true)
+  for (i in 0u64 until v.len) {
+    if (this.broken) { break }
+    partNext(e, i + 1u64)
+    f(e, v[i].share())
+    partAdd(d, e, this, false)
+  }
+  partsEnd(d, this)
+}
+// the row of the block for the next element
+private fun partNext(e: &mut PgCopyRow, nth: U64) {
+  e.clear()
+  e.part = PART_ELEM
+  e.nth = nth
+}
+// what the block wrote for one element, or for null (asked); what is wrong marks the row `r` that the list is for. The block can put another row in the place of its
+// own: one that was lent for a list of the same kind holds one value of that kind, whichever block wrote it, and any other is refused
+private fun partAdd(d: &mut Draft, e: &PgCopyRow, r: &mut PgCopyRow, asked: Bool) {
+  val own = e.part != 0u8 && e.kinds[0u64] == (r.kinds[r.col] & 63u8)
+  if (e.broken || !own || e.col == 0u64) {
+    val at = partPlace(r)
+    val k = if (own && e.broken) { e.why.kind } else { Fail.Config }
+    val note =
+      if (asked && r.part != PART_ASKED) { " (for null, with which it is called first)" } else { "" }
+    val why =
+      if (!own) { "$PART_ONE into another one" } else if (e.broken) { e.why.message.share() } else { notOne(
+        e,
+        "none"
+      ) }
+    rowRefuse(r, k, "$at$why$note")
+    return
+  }
+  if (asked) {
+    draftSort(d, r.types[r.col])
+  } else {
+    draftValue(d, e.buf, 2u64, e.at, e.col == 2u64, false)
+  }
+  partWhy(d, r)
+}
+private fun partWhy(d: &Draft, r: &mut PgCopyRow) {
+  if (!d.bad) { return }
+  val at = partPlace(r)
+  rowRefuse(r, if (draftLarge(d)) { Fail.TooLarge } else { Fail.Config }, "$at${draftWhy(d)}")
+}
+// what stands in front of the reason of a list that is for `r`: the column, or the line of the list around it
+private fun partPlace(r: &PgCopyRow): String {
+  if (r.part == PART_ASKED) { return "" }
+  val nth = r.nth
+  if (r.part != 0u8) { return "the line $nth: " }
+  val at = placeText(r)
+  "$at: "
+}
+// the list becomes the next value of the row
+private fun partsEnd(d: &mut Draft, r: &mut PgCopyRow) {
+  if (r.broken) { return }
+  val b = draftSeal(d)
+  if (!listRoom(r, b.len)) { return }
+  r.buf.storeBe32(r.at, b.len.truncU32())
+  r.buf.sub(r.at + 4u64, b.len).copyFrom(b)
+  wroteList(r, 4u64 + b.len)
 }

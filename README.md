@@ -310,11 +310,11 @@ fun main(io: Io): U8 {
   `String`, `Bytes` or a `Buf`: with `?.` the compiler refuses such a field, `cannot move field price out of its record`.
 - **NULL.** For a `Buf<I64?>` write `p.int8(x ?: null)`. `listOrNull(v) { .. }` takes a `Buf` that may be null and sends null as a NULL list, with its type: `$1 IS NULL OR id = ANY($1)` works.
 - **Dimensions.** A list in the block is a line: `list(lines) { p, l -> p.listOrNull(l) { q, x -> q.int8(x) } }` sends a `Buf<Buf<I64>>`. All lines must have the same length, and there are at most six dimensions. `listFrom(0i64, v) { .. }` sends a list whose first index
-  is not 1.
+  is not 1. The rows of `copyRows` have the same three functions, by the same rules and for more types: "Lists in a row", below.
 - **Numbers keep the type that the block gives them.** `numeric[]` for an `int4[]` column is rounded by the server in silence (2.5 is stored as 3), and `int8[]` for a `float8[]` column loses the digits that a float does not hold (9007199254740993 is stored as 9007199254740992),
   both as with the single values. A number in a list is written with digits, a point and an exponent, or as `NaN`, `inf` and `Infinity`; the server's other spellings (`1_000`, `0x1F`, blanks around it) are refused in a list, and the message says which element it is. For the speed of `= ANY` give the ids the type of
   the column (`p.int4(x)` for an `int4` column, see above).
-- **Cost.** An element is a `Params` of its own: about 640 instructions for an `int8`, where `int8Array` takes 34. For very long lists of ids use `int8Array`.
+- **Cost.** An element is a `Params` of its own: about 660 instructions for an `int8`, where `int8Array` takes 34. For very long lists of ids use `int8Array`.
 - **What is refused** is `Fail.Config`, and nothing is sent: a block that gives no value, two values, or values of different types, lines of different lengths, and a value whose type goes open, for an empty list as for a full one. For those the message names the way:
   text with `textArray`; floats, timestamps and intervals as their text with `textArray` and the cast of the column's own type (`$1::float8[]`, `$1::numeric[]`, `$1::timestamptz[]`; see the rule on casts above). With a NULL among them write the array yourself, `text("{1.5,NULL}")` for `$1::float8[]`.
 
@@ -1005,11 +1005,12 @@ fun main(io: Io): U8 {
 | `numeric("12.30")` | `numeric` |
 | `text` | `text`, `varchar`, `char(n)`, `name`, `json`, `jsonb`; enums and text types of your own after `learnTypes()` |
 | `bool`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` | only the type of that name |
-| `int8Array`, `textArray`, `uuidArray` | lists of the types above |
+| `int8Array`; `textArray`; `uuidArray` | lists of `int2`, `int4`, `int8`; of every type that `text` goes into, but `jsonb`; of `uuid`. No NULL elements, one dimension |
+| `list(v) { w, x -> w.date(x) }`, `listOrNull`, `listFrom` | a list of any type of this table, also with NULL elements and up to six dimensions: see "Lists in a row", below |
 | `sqlNull()` | every column; most functions also take `null`, and `textOrNull`, `byteaOrNull`, `numericOrNull` a value that may be null. It counts as one column, like every other call |
 
 - **A row that does not fit fails the whole COPY**, so that no row is lost unseen. To leave such rows out, ask before you send: `if (row.err().failed()) { row.clear() } else { db.putRow(net, clock, row) }`.
-- **A column of another type** (`inet`, a range, a composite) refuses `copyRows` and is named. Load it as text, with `copyFrom` below, or into a temporary table with a text column and then with `INSERT INTO .. SELECT x::inet ..`.
+- **A column of another type** (`inet`, a range, a composite, a list of one of them, `int2vector`) refuses `copyRows` and is named. Load it as text, with `copyFrom` below, or into a temporary table with a text column and then with `INSERT INTO .. SELECT x::inet ..`.
 - **`xml` is such a type**, and so are a domain over it and a list of it. In binary, which typed rows use, the server reads a document in the encoding that the document names: with `encoding="ISO-8859-1"` in front, an `é` sent as UTF-8 would be stored as `Ã©`, without an error. As text it is stored as you gave it, whatever it names.
 - **A text type with an input function of its own is refused too**, and so are a list of it and a domain over it, when `learnTypes()` finds that function to be another than that of `text`, `varchar`, `char` or `name`. A COPY in binary passes such a function by, and with it whatever it checks. `citext` has the one of `text`. Load it as text, with `copyFrom`; reading it and `params()` are as for the other text types.
 - **An infinite `interval` is refused in typed rows.** Send it as text: with `copyFrom` and `infinity` in the text format, or with `text("infinity")` into a temporary table with a text column and then `INSERT INTO .. SELECT x::interval ..`. The reason, as far as we know it: servers before 17 have no such value, and a COPY in binary would hand them its bytes without a check. That was not tested here, only 17 was.
@@ -1026,6 +1027,82 @@ fun main(io: Io): U8 {
 - **A table or view with a rule `ON INSERT DO INSTEAD` refuses `copyRows`** (`0A000`), also when the rule has a condition. `copyFrom` loads such a table, for COPY passes rules by; a view it loads only when that has an `INSTEAD OF INSERT` trigger. The types are asked with an `INSERT` that is described and never run, so no trigger, default or sequence sees it. It has the lock of the COPY, and so a table cannot be exchanged for another of the same name while the COPY waits for somebody else's lock.
 - **What remains:** another session that puts a table of the same name in this one's place, earlier on the search path or by renaming a schema, in the moment between two messages that the server reads one after the other. If its column has another type of the same length, such as `timestamptz` for `timestamp`, the value is stored as another one, without an error. Do not exchange tables in that way while they are loaded.
 - `copySent()` is the number of rows that `putRow` took.
+
+### Lists in a row
+
+`list` writes a list of any type that the row takes as a single value. The block gets a row `w` of its own and one element, and writes that element with one call, as for a column of the element's type.
+
+<!-- program: 21 -->
+```clever
+package p21
+
+import pgclient.*
+
+data Trip(val id: I64, val days: Buf<PgDate>, val temps: Buf<F64?>, val seats: Buf<Buf<I64>>)
+
+fun trip(id: I64, from: I32, n: U64): Trip {
+  var days = Buf<PgDate>()
+  for (i in 0u64 until n) { days.push(PgDate(from + i.truncI32())) }
+  var temps = Buf<F64?>()
+  temps.push(21.5f64)
+  temps.push(null)
+  var seats = Buf<Buf<I64>>()
+  for (i in 0u64 until 2u64) {
+    var line = Buf<I64>()
+    line.push(id)
+    line.push(id + 1i64)
+    seats.push(line)
+  }
+  Trip(id, days, temps, seats)
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  var trips = Buf<Trip>()
+  trips.push(trip(1i64, 9000i32, 2u64))
+  trips.push(trip(2i64, 9100i32, 0u64))
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"CREATE TEMP TABLE trips (id int8, days date[], temps float8[], seats int4[])", params())
+    if (db.copyRows(n, c, pgTable(b"trips").column(b"id").column(b"days").column(b"temps").column(b"seats"))) {
+      var row = db.newRow()
+      for (t in trips) {
+        row.int8(t.id)
+        row.list(t.days) { w, d -> w.date(d) }
+        // NULL elements: a Buf of values that may be null
+        row.list(t.temps) { w, x -> w.float8(x ?: null) }
+        // two dimensions: a list in the list
+        row.list(t.seats) { w, line -> w.listOrNull(line) { z, s -> z.int8(s) } }
+        // a row that does not fit is left out, and said
+        if (row.err().failed()) {
+          out.println(row.err().describe())
+          row.clear()
+        } else { db.putRow(n, c, row) }
+      }
+      db.copyEnd(n, c)
+    }
+    if (db.ok() && db.one(n, c, b"SELECT string_agg(trips::text, chr(10) ORDER BY id) FROM trips", params())) { out.println(db.text(0u64)) }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+(1,"{2024-08-22,2024-08-23}","{21.5,NULL}","{{1,2},{1,2}}")
+(2,{},"{21.5,NULL}","{{2,3},{2,3}}")
+```
+
+- **The rules are those of `list` in `params()`**: the block is called once more, first, with null, and writes one value then too, whose type is looked at and which is not stored; `listOrNull(v)` takes a `Buf` that may be null, for a NULL list; a list in the block is one more dimension, up to six, with lines
+  of equal length; `listFrom(0i64, v) { .. }` sets the first index.
+- **More types go here than in `params()`**: floats, timestamps, intervals, texts and the types that `learnTypes()` finds (enums, domains, text types), for the server has said the type of the column when the COPY started.
+- **An element must fit as a single value must.** `w.timestamp(x)` for a `timestamptz[]`, or 2147483648 for an `int4[]`, breaks the row. So does a block that writes no value, or two. `row.err()` names the column, the element, its type and what was given: `column 2 (days): the elements are date: text() does not go there (for null, with which it is called first)`.
+- **For numbers, texts and uuids without a NULL** `int8Array`, `textArray` and `uuidArray` do the same with less work, also as a line in the block of `list`.
+- **A column that is a list does not say how many dimensions it has**; PostgreSQL does not hold it to `int4[][]` either, and stores what comes.
 
 ### Text, CSV or binary of your own
 
@@ -1490,6 +1567,7 @@ tests/run.sh --suite NAME
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
 | `lists`, `listplants` | what is inside a value: every type with a getter in lists of 1 to 600 elements and in records, 1 to 6 dimensions and other lower bounds, against the same values as rows of their own; types of the database; every shape that is refused, by its message; 17,879 changed and cut values, each judged by the server too: nothing is taken that the server refuses, and nothing is read differently; and each rule of it broken once, after which a suite must be red |
 | `copyrows` | typed rows: random rows of 33 columns against `INSERT` with `params()` and with literals, compared by the server; every function of the row against every type of column; the rules one by one |
+| `copylists` | lists in typed rows: random lists of 31 types of elements, with NULL elements, 1 to 6 dimensions and other first indexes, against the same lists by COPY as text and by `INSERT`, in text and in binary form, directly and through PgBouncer; every function of the row in the block of a list against 29 types; each way to write a wrong block, and the row behind it; 200,000 elements; a type that changes while the COPY is open |
 | `copyrules` | typed rows: a value that is refused at any place among random rows, and what the table holds then; rows, and copies of rows and of the connection, used twice, and random calls on three copies of a connection, for bytes too; the limits of a value, a row and the time |
 | `copyask` | what `copyRows` asks the server first: 43 tables and views as six roles, with triggers, rules, policies, partitions, defaults and sequences, each against `copyFrom`; a table that is exchanged while the COPY waits for it; text types with an input function of their own |
 | `loopend` | a loop over `next()` that ended before the end of the data is never followed by `ok()` true: `copyTo` and `query`, also from the statement cache and in a transaction, ended in 17 ways (another copy of the connection, a loss with and without a word of the server, `close()`, the time limit, an error of the server, `rollback()` and others) behind 0, 1 and 700 rows, and the loop entered again |
