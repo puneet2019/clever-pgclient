@@ -1,0 +1,9 @@
+[package]
+name = "listsend"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "listsend"
+entry = "main.clvr"

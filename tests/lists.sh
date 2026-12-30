@@ -14,6 +14,13 @@ CREATE DOMAIN ids AS int8[];
 CREATE DOMAIN deep AS small;
 CREATE TYPE pt AS (x int4, y int4);
 CREATE DOMAIN dpt AS pt;
+CREATE DOMAIN dts AS timestamp;
+CREATE DOMAIN dtz AS timestamptz;
+CREATE DOMAIN dtm AS time;
+CREATE DOMAIN div AS interval;
+CREATE DOMAIN dre AS real;
+CREATE DOMAIN dfl AS float8;
+CREATE TABLE adv (dre dre, dfl dfl, i2 int2, i4 int4, i8 int8, sm small, ts timestamp, tz timestamptz, d date, tm time, ttz timetz, tx text, iv interval, dts dts, dtz dtz, dd born, dtm dtm, div div);
 CREATE TYPE span AS RANGE (subtype = float8);
 -- pg_stats has values of the type anyarray
 ANALYZE many;

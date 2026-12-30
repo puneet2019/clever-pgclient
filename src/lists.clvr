@@ -1,0 +1,242 @@
+package pgclient
+
+// Lists as parameters: any value that params() sends with its type declared, in a list of any dimension (docs/DESIGN.md "A list as a parameter").
+//
+// ---- the inner form of a value with parts ----
+//
+// A value that is held until its place is known (CK_LATE: in this version no public call makes one) is one PART: its sort (4 bytes), its length (4 bytes, -1 for NULL), its bytes. The sort is the oid of the type
+// that the PROGRAM gave, and the bytes are the server's own binary form of that type. The sorts with parts inside:
+//   PART_LIST    the form of an array: dimensions, flags, the sort of the elements, count and first index of each dimension, then length and bytes of each element
+//   PART_RECORD  the form of a record: how many fields, then each field as a part
+//   PART_RANGE   the sort of the bounds (4 bytes), the flags of the server's form (1 byte), then length and bytes of each bound that is there
+// So a value is read with what reads the server's answers (listHead, arrEl, fieldsFit), a list whose type is declared IS its own part without the first 8 bytes, and nothing has to be guessed from bytes.
+
+internal const PART_LIST: U32 = 2277u32       // anyarray
+internal const PART_RECORD: U32 = 2249u32     // record
+internal const PART_RANGE: U32 = 3831u32      // anyrange
+
+private const LIST_MAX: U64 = 0x3FFF_FFFFu64  // the server takes no value of 1 GiB
+
+// a list while it is written
+//   b     head and elements, as the server reads them; the head has its final size with the first element
+//   elem  the sort of the elements, 0 until one is there
+//   nd    the dimensions of the whole, 0 until an element is there
+//   why   the first reason why it cannot be sent
+internal data Draft(private val b: Bytes, private val elem: U32, private val nd: U64, private val n: U64, private val first: I64,
+  private val nulls: Bool, private val late: Bool, private val none: Bool, val bad: Bool, private val why: String)
+
+internal fun draftNew(first: I64, count: U64): Draft {
+  var d = Draft(Bytes(), 0u32, 0u64, 0u64, first, false, false, false, false, "")
+  // the server counts the index behind the last one too
+  if (first < -0x8000_0000i64 || first > 0x7FFF_FFFFi64 || count > 0x7FFF_FFFFu64 ||
+      !boundFits(first.truncU64() & 0xFFFF_FFFFu64, count)) {
+    draftBad(d, "a list of $count elements cannot begin at the index $first")
+  }
+  d
+}
+private fun draftBad(d: &mut Draft, why: &String) {
+  d.bad = true
+  d.why = why.share()
+}
+internal fun sortName(o: U32): String =
+  if (o == OID_INT8) { "int8" } else if (o == OID_INT4) { "int4" } else if (o == OID_BOOL) { "bool" } else if (o == OID_DATE) { "date" } else if (o == OID_TIME) { "time" } else if (o == OID_UUID) { "uuid" } else if (o == OID_BYTEA) { "bytea" } else if (o == OID_NUMERIC) { "numeric" } else if (o == PART_RECORD) { "record" } else if (o == PART_RANGE) { "range" } else { "the type with oid $o" }
+// the list of `o`, for the types that a list declares; 0 for another
+internal fun listOf(o: U32): U32 =
+  if (o == OID_INT8) { 1016u32 } else if (o == OID_INT4) { 1007u32 } else if (o == OID_BOOL) { 1000u32 } else if (o == OID_DATE) { 1182u32 } else if (o == OID_TIME) { 1183u32 } else if (o == OID_UUID) { 2951u32 } else if (o == OID_BYTEA) { 1001u32 } else if (o == OID_NUMERIC) { 1231u32 } else { 0u32 }
+// why a value whose type goes open cannot be an element yet, with the way out
+private fun openWhy(check: U8): String =
+  if (check == CK_FLOAT || check == CK_FLOATNULL) { "list() sends no floats yet: give their text to textArray(), with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[] (another one converts without an error)" } else if (check == CK_TIMESTAMP) { "list() sends no timestamps yet: for a timestamp column give their text() to textArray(), with ::timestamp[] behind the parameter; for a column of another type give values of that type" } else if (check == CK_TIMESTAMPTZ) { "list() sends no timestamptz yet: for a timestamptz column give their text() to textArray(), with ::timestamptz[] behind the parameter; for a column of another type give values of that type" } else if (check == CK_INTERVAL) { "list() sends no intervals yet: for an interval column give their text() to textArray(), with ::interval[] behind the parameter; for a column of another type give values of that type" } else { "list() sends no text yet: use textArray(), and for more dimensions text() with ::text[] behind the parameter" }
+
+// what the lambda returned for one element. asked: for null, with which it is called first, so only the type counts
+internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
+  if (d.bad) { return }
+  val k = parCount(e)
+  if (k != 1u64) {
+    val more =
+      if (asked) { " (for null, with which it is called first, to learn the type)" } else { "" }
+    draftBad(d, "the lambda of a list must return exactly one value, not $k$more")
+    return
+  }
+  val check = parCheckAt(e, 0u64)
+  if (check == CK_BAD) {
+    val why = parWhy(e, 0u64)
+    val place = d.n + 1u64
+    draftBad(d, if (asked) { why } else { "$why, in the line $place" })
+    return
+  }
+  val late = check == CK_LATE
+  val t = parTypeAt(e, 0u64)
+  if (t == 0u32 && !late) {
+    draftBad(d, openWhy(check))
+    return
+  }
+  val v = parValues(e)
+  // where the length of the value itself stands: behind the sort of a part
+  val at = if (late) { 8u64 } else { 0u64 }
+  val sort = if (late) { v.loadBe32(4u64) } else { t }
+  val part = if (late) { 0u64 } else { builtinPart(t.toU64()) }
+  val line = sort == PART_LIST || part != 0u64
+  val l = v.loadBe32(at).truncI32()
+  val from = at + 4u64
+  // a NULL list of a held sort does not say what its elements are, and its form has no place for it
+  if (l == -1i32 && line && !asked) {
+    draftBad(d, "a line of a list cannot be NULL, only an element")
+    return
+  }
+  val elem =
+    if (!line) { sort } else if (part != 0u64) { part.truncU32() } else if (l != -1i32) { v.loadBe32(from + 8u64) } else { PART_LIST }
+  if (!late && listOf(elem) == 0u32) {
+    val a = sortName(elem)
+    draftBad(d, "list() sends no elements of $a")
+    return
+  }
+  // a NULL list of held elements does not say what they are: the first line does
+  if (d.elem == 0u32 || (d.elem == PART_LIST && late && line && d.n == 0u64)) {
+    d.elem = elem
+    d.late = late
+  } else if (d.elem != elem || d.late != late) {
+    val a = sortName(d.elem)
+    val b = sortName(elem)
+    draftBad(
+      d,
+      if (d.n == 0u64) { "the lambda of a list gives $a for null, with which it is called first, and $b for an element: it must be one type" } else { "the elements of a list must have one type, not $a and $b" }
+    )
+    return
+  }
+  if (asked) { return }
+  val nd = if (line) { v.loadBe32(from).toU64() } else { 0u64 }
+  // the elements of a whole of one dimension that is not one of empty lines are no lines
+  val plain = d.nd == 1u64 && !d.none
+  if (d.n == 0u64) {
+    draftHead(d, line, v, from, nd)
+  } else if (line == plain) {
+    draftBad(d, "a list has elements or lines, not both")
+  } else if (line) {
+    sameLine(d, v, from, nd)
+  }
+  if (d.bad) { return }
+  d.n = d.n + 1u64
+  if (line) {
+    val head = 12u64 + 8u64 * nd
+    if (v.loadBe32(from + 4u64) != 0u32) { d.nulls = true }
+    d.b.append(v.sub(from + head, l.truncU32().toU64() - head))
+  } else if (l == -1i32) {
+    d.nulls = true
+    d.b.pushBe32(0xFFFF_FFFFu32)
+  } else if (sort == OID_NUMERIC) {
+    numberInto(d, v.sub(from, v.len - from))
+  } else {
+    d.b.append(v.sub(at, v.len - at))
+  }
+  if (d.b.len >= LIST_MAX) {
+    draftBad(d, "a list of 1 GiB or more is longer than the server takes")
+  }
+}
+// a number goes in the server's binary form, since a list has one form for all
+private fun numberInto(d: &mut Draft, text: &Bytes) {
+  val at = d.b.len
+  d.b.resize(at + 4u64 + numWireRoom(text.len), 0u8)
+  val n = numWireText(text, d.b, at + 4u64)
+  if (n == 0u64) {
+    // (the element is counted already)
+    val place = d.n
+    draftBad(
+      d,
+      "the element $place of a list of numeric is out of the range of numeric, or not written as a list takes a number: digits, with a point and an exponent, or NaN, inf, Infinity, and no blanks, no 1_000 and no 0x1F"
+    )
+    return
+  }
+  d.b.storeBe32(at, n.truncU32())
+  d.b.resize(at + 4u64 + n, 0u8)
+}
+// the first element decides the dimensions: those of a line stand behind the one of the whole
+private fun draftHead(d: &mut Draft, line: Bool, v: &Bytes, from: U64, nd: U64) {
+  // lines without elements: the whole has none, and no dimension
+  d.none = line && nd == 0u64
+  d.nd = nd + 1u64
+  if (d.nd > 6u64) {
+    draftBad(d, "a list has more than 6 dimensions, the most that PostgreSQL has")
+    return
+  }
+  d.b.resize(20u64, 0u8)
+  if (nd > 0u64) { d.b.append(v.sub(from + 12u64, 8u64 * nd)) }
+}
+private fun sameLine(d: &mut Draft, v: &Bytes, from: U64, nd: U64) {
+  var same = nd + 1u64 == d.nd
+  if (same) {
+    for (i in 0u64 until 2u64 * nd) {
+      if (v.loadBe32(from + 12u64 + 4u64 * i) != d.b.loadBe32(20u64 + 4u64 * i)) { same = false }
+    }
+  }
+  if (!same) {
+    draftBad(d, "the lines of a list must have the same length and the same first index")
+  }
+}
+
+// the list as the next parameter
+internal fun draftEnd(p: Params, d: &mut Draft): Params {
+  if (d.bad) { return addBad(p, d.why) }
+  if (d.n == 0u64 || d.none) { d.b.resize(12u64, 0u8) } else {
+    d.b.storeBe32(0u64, d.nd.truncU32())
+    d.b.storeBe32(4u64, if (d.nulls) { 1u32 } else { 0u32 })
+    d.b.storeBe32(12u64, d.n.truncU32())
+    d.b.storeBe32(16u64, (d.first.truncU64() & 0xFFFF_FFFFu64).truncU32())
+  }
+  d.b.storeBe32(8u64, d.elem)
+  if (d.late) { return addPart(p, PART_LIST, d.b) }
+  addValue(p, listOf(d.elem), 1u16, CK_NONE, d.b)
+}
+internal fun draftNull(p: Params, d: &mut Draft): Params {
+  if (d.bad) { return addBad(p, d.why) }
+  if (d.late) { return addPartNull(p, PART_LIST) }
+  addNull(p, listOf(d.elem), CK_NONE)
+}
+// a value that is held until its place is known
+internal fun addPart(p: Params, sort: U32, v: &Bytes): Params {
+  var b = Bytes()
+  b.pushBe32(sort)
+  b.pushBe32(v.len.truncU32())
+  b.append(v)
+  addValue(p, 0u32, 1u16, CK_LATE, b)
+}
+internal fun addPartNull(p: Params, sort: U32): Params {
+  var b = Bytes()
+  b.pushBe32(sort)
+  b.pushBe32(0xFFFF_FFFFu32)
+  addValue(p, 0u32, 1u16, CK_LATE, b)
+}
+
+// A list: f is given an empty Params and one element, and returns the Params with exactly one value, `{ p, x -> p.date(x) }`; list() in it makes one more dimension. f is called
+// with null first, once for each list: only the type of what it returns there counts, and each element must have that type. So an empty list has its type, and fails as a full one does.
+fun <PgT: Share> Params.list(this, v: &Buf<PgT>, f: (Params, PgT?) -> Params): Params =
+  this.listFrom(1i64, v, f)
+// null is a NULL list, of the type that f gives
+fun <PgT: Share> Params.listOrNull(this, v: &Buf<PgT>?, f: (Params, PgT?) -> Params): Params {
+  val o = v.share()
+  if (o == null) {
+    var d = draftNew(1i64, 0u64)
+    val e = f(params(), null)
+    draftAdd(d, e, true)
+    return draftNull(this, d)
+  }
+  val w = o
+  this.listFrom(1i64, w, f)
+}
+// a list whose first element has the index `first` (PostgreSQL's '[0:2]={1,2,3}' begins at 0)
+fun <PgT: Share> Params.listFrom(
+  this,
+  first: I64,
+  v: &Buf<PgT>,
+  f: (Params, PgT?) -> Params
+): Params {
+  var d = draftNew(first, v.len)
+  var e = params()
+  e = f(e, null)
+  draftAdd(d, e, true)
+  for (i in 0u64 until v.len) {
+    if (d.bad) { break }
+    e = f(e.clear(), v[i].share())
+    draftAdd(d, e, false)
+  }
+  draftEnd(this, d)
+}

@@ -1,0 +1,685 @@
+package castloss
+
+// What the casts that a refusal names do to a value: for every kind of parameter that goes as text with its type open (float8, float4, timestamp, timestamptz, interval, the NULL of a float, and the
+// lists of them), every cast that the texts of the client name, and every built-in column type that takes the result of that cast in an INSERT (from pg_cast, read from the server, and the text types).
+// Awkward values are stored and compared, and the server says what became of them. One line for each pair, held against expected.txt by tests/castloss.sh:
+//   E the exact value   R rounded to a whole number   P the date or the time of day of it   W another value   N a NULL   X an error of the server
+// Whatever is lost (R, P, W, N) must be told by the text of the client. The session is in Asia/Dubai. Needs PGPORT.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val a = s.utf8
+  val b = w.utf8
+  if (b.len > a.len) { return false }
+  for (i in 0u64 until a.len - b.len + 1u64) {
+    var all = true
+    for (j in 0u64 until b.len) { if (a[i + j] != b[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// ---- the kinds of parameters, their values and the casts that the texts name -------------------
+
+const FLOAT8: U64 = 0u64
+const FLOAT4: U64 = 1u64
+const STAMP: U64 = 2u64
+const STAMPTZ: U64 = 3u64
+const INTERVAL: U64 = 4u64
+fun kindName(k: U64): String =
+  if (k == FLOAT8) { "float8" } else if (k == FLOAT4) { "float4" } else if (k == STAMP) { "timestamp" } else if (k == STAMPTZ) { "timestamptz" } else { "interval" }
+fun isFloat(k: U64): Bool = k <= FLOAT4
+fun valuesOf(k: U64): U64 =
+  if (k == FLOAT8) { 9u64 } else if (k == FLOAT4) { 5u64 } else if (k == INTERVAL) { 4u64 } else { 4u64 }
+// the value i as a parameter, and its text, which is what goes over the wire and what a program gives to textArray()
+fun double(i: U64): F64 =
+  if (i == 0u64) { 0.1f64 } else if (i == 1u64) { 0.30000000000000004f64 } else if (i == 2u64) { 1234567890123456.8f64 } else if (i == 3u64) { 2.5f64 } else if (i == 4u64) { 9007199254740992.0f64 }
+else if (i == 5u64) { 16777217.0f64 } else if (i == 6u64) { 7.0f64 } else if (i == 7u64) { 1e300f64 } else { F64.fromBits(0x7FF0_0000_0000_0000u64) }
+fun doubleText(i: U64): String =
+  if (i == 0u64) { "0.1" } else if (i == 1u64) { "0.30000000000000004" } else if (i == 2u64) { "1234567890123456.8" } else if (i == 3u64) { "2.5" } else if (i == 4u64) { "9007199254740992" }
+else if (i == 5u64) { "16777217" } else if (i == 6u64) { "7" } else if (i == 7u64) { "1e300" } else { "Infinity" }
+fun single(i: U64): F32 =
+  if (i == 0u64) { 0.1f32 } else if (i == 1u64) { 2.5f32 } else if (i == 2u64) { 16777216.0f32 } else if (i == 3u64) { 7.0f32 } else { F32.fromBits(0x7F80_0000u32) }
+fun singleText(i: U64): String =
+  if (i == 0u64) { "0.1" } else if (i == 1u64) { "2.5" } else if (i == 2u64) { "16777216" } else if (i == 3u64) { "7" } else { "Infinity" }
+// microseconds from 2000-01-01: 2026-01-02 22:30:00.123456 (the next day in the session), midnight of that day, 0044-03-15 23:59:59.999999 BC, infinity
+fun micros(i: U64): I64 =
+  if (i == 0u64) { 820708200123456i64 } else if (i == 1u64) { 820627200000000i64 } else if (i == 2u64) { -64471939200000001i64 } else { 0x7FFF_FFFF_FFFF_FFFFi64 }
+fun partOf(i: U64): PgInterval =
+  if (i == 0u64) { PgInterval(
+    1i32,
+    0i32,
+    90000000001i64
+  ) } else if (i == 1u64) { PgInterval(
+    0i32,
+    0i32,
+    7200000000i64
+  ) } else if (i == 2u64) { PgInterval(0i32, 1i32, 0i64) } else { pgIntervalInfinity() }
+fun textOf(k: U64, i: U64): String {
+  if (k == FLOAT8) { return doubleText(i) }
+  if (k == FLOAT4) { return singleText(i) }
+  if (k == STAMP) { return PgTimestamp(micros(i)).text() }
+  if (k == STAMPTZ) { return PgTimestamptz(micros(i)).text() }
+  partOf(i).text()
+}
+fun one(k: U64, i: U64): Params {
+  if (k == FLOAT8) { return params().float8(double(i)) }
+  if (k == FLOAT4) { return params().float4(single(i)) }
+  if (k == STAMP) { return params().timestamp(PgTimestamp(micros(i))) }
+  if (k == STAMPTZ) { return params().timestamptz(PgTimestamptz(micros(i))) }
+  params().interval(partOf(i))
+}
+fun many(k: U64, i: U64): Params {
+  var v = Buf<String>()
+  v.push(textOf(k, i))
+  params().textArray(v)
+}
+// the cast of a float that the text names at a money place only
+const CENTS: U64 = 3u64
+// the cast c of the kind k: how it is written behind $1, and the type of its result
+fun castCount(k: U64): U64 = if (isFloat(k)) { 4u64 } else if (k == INTERVAL) { 1u64 } else { 3u64 }
+fun castSql(k: U64, c: U64): String {
+  if (isFloat(k)) { return if (c == 0u64) { "\$1::float8" } else if (c == 1u64) { "\$1::float4" } else if (c == CENTS) { "\$1::numeric::money" } else { "\$1::numeric" } }
+  if (k == INTERVAL) { return "\$1::interval" }
+  val own = kindName(k)
+  if (c == 0u64) { "\$1::$own" } else if (c == 1u64) { "\$1::$own AT TIME ZONE 'UTC'" } else if (k == STAMP) { "(\$1::timestamp)::date" } else { "(\$1::timestamptz AT TIME ZONE 'UTC')::date" }
+}
+fun castType(k: U64, c: U64): String {
+  if (isFloat(k)) { return if (c == 0u64) { "float8" } else if (c == 1u64) { "float4" } else if (c == CENTS) { "money" } else { "numeric" } }
+  if (c == 2u64) { return "date" }
+  if (c == 1u64) { return if (k == STAMP) { "timestamptz" } else { "timestamp" } }
+  kindName(k)
+}
+
+// ---- the server as the judge -------------------------------------------------------------------
+
+fun isWhole(ty: &String): Bool = ty == "int2" || ty == "int4" || ty == "int8"
+fun isText(ty: &String): Bool = ty == "text" || ty == "varchar" || ty == "bpchar" || ty == "name"
+// what became of the value with the text `s` in `e`, an expression of the type ty: one letter
+fun judge(k: U64, ty: &String, e: &String, s: &String): String {
+  var same = "false"
+  var part = "false"
+  var letter = "P"
+  val own = kindName(k)
+  // the moment of the value
+  val moment =
+    if (k == STAMP) { "('$s'::timestamp AT TIME ZONE 'UTC')" } else { "'$s'::timestamptz" }
+  val wall = "($moment AT TIME ZONE 'UTC')"
+  if (isText(ty)) {
+    same =
+      if (isFloat(k) || k == INTERVAL) { "$e::text::$own::text = '$s'::$own::text" } else { "$e::text::$own = '$s'::$own" }
+  } else if (isWhole(ty)) {
+    same = "$e::numeric = '$s'::numeric"
+    part = "abs($e::numeric - '$s'::numeric) <= 0.5"
+    letter = "R"
+  } else if (ty == "money") {
+    same = "$e::numeric = '$s'::numeric"
+    part = "abs($e::numeric - '$s'::numeric) <= 0.005"
+    letter = "R"
+  } else if (isFloat(k) || ty == "interval") {
+    same = "$e::text = '$s'::$ty::text"
+  } else if (ty == "timestamptz") {
+    same = "$e = $moment"
+  } else if (ty == "timestamp") {
+    same = "$e = $wall"
+  } else if (ty == "date") {
+    same = "$e::timestamp = $wall"
+    part = "$e = $wall::date"
+  } else if (ty == "time" && k != INTERVAL) {
+    part = "$e = $wall::time"
+  } else if (ty == "timetz") {
+    part = "$e = $moment::timetz"
+  } else if (ty == "time") {
+    same = "$e::interval::text = '$s'::interval::text"
+  }
+  "CASE WHEN $e IS NULL THEN 'N' WHEN $same THEN 'E' WHEN $part THEN '$letter' ELSE 'W' END"
+}
+// values of the type ty that are, or are beside, the value with the text s; and whether `x` is that value
+fun around(k: U64, ty: &String, s: &String): String {
+  if (isWhole(ty)) { return "(round('$s'::numeric)::$ty), ((round('$s'::numeric) + 1)::$ty)" }
+  if (isFloat(k)) {
+    if (ty == "numeric") { return "('$s'::numeric), ('$s'::numeric + 0.00000000000000000001), ('$s'::float8::numeric)" }
+    if (ty == "float8") { return "('$s'::float8), ('$s'::float4::float8)" }
+    return "('$s'::$ty)"
+  }
+  val moment =
+    if (k == STAMP) { "('$s'::timestamp AT TIME ZONE 'UTC')" } else { "'$s'::timestamptz" }
+  if (ty == "timestamptz") { return "($moment), ($moment - interval '4 hours'), ($moment + interval '4 hours')" }
+  if (ty == "timestamp" || ty == "date") {
+    val wall = "($moment AT TIME ZONE 'UTC')"
+    return "($wall::$ty), (($wall - interval '4 hours')::$ty), (($wall + interval '4 hours')::$ty)"
+  }
+  if (ty == "interval") { return "('$s'::interval), ('$s'::interval + interval '1 us')" }
+  "('$s'::$ty)"
+}
+fun equals(k: U64, ty: &String, s: &String): String {
+  if (isWhole(ty) || ty == "money") { return "(x::numeric = '$s'::numeric)" }
+  if (isFloat(k)) { return "(x = '$s'::$ty)" }
+  if (k == INTERVAL) { return "(x::interval = '$s'::interval)" }
+  val moment =
+    if (k == STAMP) { "('$s'::timestamp AT TIME ZONE 'UTC')" } else { "'$s'::timestamptz" }
+  if (ty == "timestamptz") { "(x = $moment)" } else { "(x::timestamp = ($moment AT TIME ZONE 'UTC'))" }
+}
+// the letter of an answer; an error is read, or the connection would not go on
+fun letter(db: &mut Pg, ok: Bool): String {
+  if (ok) { return db.text(0u64) }
+  if (db.err().failed()) { "X" } else { "?" }
+}
+fun add(seen: &String, l: &String): String = if (has(seen, l)) { "$seen" } else { "$seen$l" }
+// the letters in one order
+fun ordered(seen: &String): String {
+  var o = ""
+  val all = "ERPWNX".utf8
+  for (c in all) {
+    var b = Buf<U8>()
+    b.push(c)
+    val l = String.fromUtf8(b) ?: ""
+    if (has(seen, l)) { o = "$o$l" }
+  }
+  if (o == "") { "-" } else { o }
+}
+fun losses(letters: &String): Bool =
+  has(letters, "R") || has(letters, "P") || has(letters, "W") || has(letters, "N")
+
+const BARE: U64 = 9u64
+// one pair: what is stored, and what a comparison says. list: the parameter is a list and the column one too
+fun stored(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  into: &String,
+  k: U64,
+  c: U64,
+  ty: &String,
+  list: Bool
+): String {
+  var seen = ""
+  for (i in 0u64 until valuesOf(k)) {
+    val s = textOf(k, i)
+    val how = if (c == BARE) { "\$1" } else { castSql(k, c) }
+    val l = if (list) { "[]" } else { "" }
+    val e = if (list) { "l[1]" } else { "c" }
+    val col = if (list) { "l" } else { "c" }
+    // a money in a text has its sign and two digits, and in a numeric two digits
+    val verdict =
+      if (isFloat(k) && c == CENTS && isText(ty)) { "'W'" } else if (isFloat(k) && c == CENTS && ty == "numeric") { "CASE WHEN $e = '$s'::numeric THEN 'E' ELSE 'W' END" } else { judge(
+        k,
+        ty,
+        e,
+        s
+      ) }
+    val p = if (list) { many(k, i) } else { one(k, i) }
+    val ok =
+      db.one(
+        net,
+        clock,
+        "INSERT INTO ${into}_$ty ($col) VALUES ($how$l) RETURNING $verdict".utf8,
+        p
+      )
+    val got = letter(db, ok)
+    seen = add(seen, got)
+  }
+  ordered(seen)
+}
+fun compared(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  k: U64,
+  c: U64,
+  ty: &String,
+  list: Bool
+): String {
+  var seen = ""
+  for (i in 0u64 until valuesOf(k)) {
+    val s = textOf(k, i)
+    val how = castSql(k, c)
+    val xs = around(k, ty, s)
+    val truth = equals(k, ty, s)
+    // values that the type cannot hold are no question
+    if (db.one(net, clock, "SELECT count($truth) FROM (VALUES $xs) v(x)".utf8, params())) {
+      val say =
+        if (list) { "(x = ANY($how[])) = $truth AND (x <> ALL($how[])) = NOT $truth" } else { "(x = $how) = $truth" }
+      val ok = db.one(
+        net,
+        clock,
+        "SELECT CASE WHEN bool_and($say) THEN 'E' ELSE 'W' END FROM (VALUES $xs) v(x)".utf8,
+        if (list) { many(k, i) } else { one(k, i) }
+      )
+      val got = letter(db, ok)
+      seen = add(seen, got)
+    } else { db.err() }
+  }
+  ordered(seen)
+}
+
+// ---- what the text says ------------------------------------------------------------------------
+
+// does the text name the cast c for a column of the type ty?
+fun advised(k: U64, c: U64, ty: &String, list: Bool): Bool {
+  if (isFloat(k)) {
+    val own =
+      if (ty == "numeric") { 2u64 } else if (ty == "money") { CENTS } else if (ty == "float4") { 1u64 } else { 0u64 }
+    return c == own && !(list && (isWhole(ty) || isText(ty) || ty == "money"))
+  }
+  if (list || k == INTERVAL) { return ty == kindName(k) || (!list && isText(ty)) }
+  if (k == STAMP) { return if (ty == "timestamptz") { c == 1u64 } else { c == 0u64 || (c == 2u64 && ty == "date") } }
+  if (ty == "timestamp" || ty == "time") { c == 1u64 } else if (ty == "date") { c >= 1u64 } else { c == 0u64 }
+}
+// the words that tell a loss of the pair (the column, or what is lost)
+fun words(k: U64, c: U64, ty: &String, list: Bool, inComparison: Bool): String {
+  val own = kindName(k)
+  if (list) {
+    return if (isFloat(k)) { "the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[] (another one converts without an error)" } else { "column give their text() to textArray(), with ::$own[] behind the parameter; for a column of another type give values of that type" }
+  }
+  if (isFloat(k)) {
+    if (ty == "money" && c == CENTS) { return "rounds to the smallest unit of money without an error" }
+    if (advised(
+      k,
+      c,
+      ty,
+      false
+    )) { return if (inComparison) { "a comparison with a bigint is one in double precision" } else { "stored, it is rounded" } }
+    return "write the cast of the column's own type: \$1::float8, beside numeric \$1::numeric, beside real \$1::float4 (with another the value can change without an error)"
+  }
+  if (k == INTERVAL) { return "but not to store it in a time column, which would keep a time of day only" }
+  if (advised(
+    k,
+    c,
+    ty,
+    false
+  )) { return if (k == STAMP) { "a date or a time column keeps its part of the value only" } else { "a date, a time or a timetz column keeps its part of the value only" } }
+  if (k == STAMP) { "beside a timestamptz column \$1::timestamp AT TIME ZONE 'UTC'" } else { "beside a timestamp, date or time column \$1::timestamptz AT TIME ZONE 'UTC'" }
+}
+// the text of the client for this kind in a place that says no type; the cast to a date is named at a date only
+fun said(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64, list: Bool): String {
+  if (list) {
+    val v = Buf<I64>()
+    val p =
+      params().list(v) { q, x -> if (k == FLOAT8) { q.float8(null) } else if (k == FLOAT4) { q.float4(null) } else if (k == STAMP) { q.timestamp(null) } else if (k == STAMPTZ) { q.timestamptz(null) } else { q.interval(null) } }
+    db.one(net, clock, b"SELECT $1", p)
+  } else { db.one(net, clock, b"SELECT $1::text", one(k, 0u64)) }
+  db.err().describe()
+}
+
+// the text at a money place
+fun saidAtMoney(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64): String {
+  db.one(net, clock, b"INSERT INTO cell_money (c) VALUES ($1) RETURNING 1", one(k, 0u64))
+  db.err().describe()
+}
+
+partial fun table(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  list: Bool
+) {
+  for (k in 0u64 until 5u64) {
+    val general = said(net, clock, db, k, list)
+    val atMoney = if (isFloat(k)) { saidAtMoney(net, clock, db, k) } else { "" }
+    val kind = kindName(k)
+    val l = if (list) { "[]" } else { "" }
+    for (c in 0u64 until castCount(k)) {
+      if (!list || (isFloat(k) && c != CENTS) || c == 0u64) {
+        val how = castSql(k, c)
+        val from = castType(k, c)
+        // the pairs of this server
+        var to = Buf<String>()
+        db.query(net, clock, PAIRS, params().text(from))
+        while (db.next(net, clock)) { to.push(db.text(0u64)) }
+        check(out, t, "the pairs of $from", to.len > 4u64, "${to.len} ${db.err().describe()}")
+        for (ty in to) {
+          val text =
+            if (isFloat(k) && c == CENTS && ty == "money") { atMoney.share() } else { general.share() }
+          val a = stored(net, clock, db, "cell", k, c, ty, list)
+          val b = compared(net, clock, db, k, c, ty, list)
+          val named = advised(k, c, ty, list)
+          val mark = if (named) { "named for it" } else { "not for it" }
+          out.println("cell $kind$l | $how$l | $ty$l | stored $a | compared $b | $mark")
+          val w = words(k, c, ty, list, false)
+          val z = words(k, c, ty, list, true)
+          // a cast that is named only at a date is told there
+          val atDate = c == 2u64 && !isFloat(k)
+          check(
+            out,
+            t,
+            "$kind$l by $how$l in $ty$l: the loss is told",
+            !losses(a) || atDate || has(text, w),
+            "$text (due: $w)"
+          )
+          check(
+            out,
+            t,
+            "$kind$l by $how$l beside $ty$l: the loss is told",
+            !losses(b) || atDate || has(text, z),
+            "$text (due: $z)"
+          )
+          // the way for a column is right in it: exact, a part that the text names, a whole number that it rounds, or an error
+          check(
+            out,
+            t,
+            "$kind$l by $how$l is right for $ty$l",
+            !named || !has(a, "W") && (!has(a, "N") || has(text, "a NULL for an infinity")),
+            a
+          )
+        }
+      }
+    }
+  }
+}
+// the types that take a value of this one in an INSERT: the casts for an assignment, the type itself, and the text types, which take every type
+const PAIRS: Bytes =
+  b"SELECT typname::text FROM pg_type WHERE oid IN (SELECT casttarget FROM pg_cast WHERE castsource = $1::regtype AND castcontext IN ('a', 'i')) OR oid = $1::regtype OR (typcategory = 'S' AND typtype = 'b' AND oid < 16384) ORDER BY 1"
+
+// ---- the places that say a type: a column, a domain over its type, and the same when learnTypes() has been called -------------
+
+fun typesFor(k: U64): Buf<String> {
+  var v = Buf<String>()
+  if (isFloat(k)) {
+    v.push("float4")
+    v.push("float8")
+    v.push("numeric")
+    v.push("int2")
+    v.push("int4")
+    v.push("int8")
+    v.push("money")
+  } else if (k == INTERVAL) { v.push("interval") } else {
+    v.push("timestamp")
+    v.push("timestamptz")
+    v.push("date")
+    v.push("time")
+    if (k == STAMPTZ) { v.push("timetz") }
+  }
+  v.push("text")
+  v.push("varchar")
+  v
+}
+// the cast that the text of this place must name for the type
+fun chosen(k: U64, ty: &String, column: Bool): U64 {
+  if (isFloat(k)) { return if (ty == "numeric") { 2u64 } else if (ty == "money") { CENTS } else if (ty == "float4") { 1u64 } else { 0u64 } }
+  if (ty == "date" && column) { return 2u64 }
+  if (k == STAMP) { return if (ty == "timestamptz") { 1u64 } else { 0u64 } }
+  if (k == STAMPTZ && (ty == "timestamp" || ty == "time" || ty == "date")) { 1u64 } else { 0u64 }
+}
+fun places(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  into: &String,
+  learnt: Bool
+) {
+  val where =
+    if (into == "cell") { "a column of" } else if (learnt) { "a known domain over" } else { "a domain over" }
+  for (k in 0u64 until 5u64) {
+    val kind = kindName(k)
+    val types = typesFor(k)
+    for (ty in types) {
+      // a whole number, that the server can read as every number type, so that it describes the statement
+      val i = if (k == FLOAT8) { 6u64 } else if (k == FLOAT4) { 3u64 } else { 0u64 }
+      val took =
+        db.one(net, clock, "INSERT INTO ${into}_$ty (c) VALUES (\$1) RETURNING 1".utf8, one(k, i))
+      val e = db.err()
+      if (took) {
+        val a = stored(net, clock, db, into, k, BARE, ty, false)
+        out.println("place $kind | $where $ty | as it is | stored $a")
+        check(out, t, "$kind in $where $ty is stored as it is", !losses(a), a)
+      } else {
+        // a domain over money that is not known: the text has the rule only, and the cast to numeric is the one that the server takes there
+        val open = ty == "money" && into == "dom" && !learnt
+        val c = if (open) { 2u64 } else { chosen(k, ty, into == "cell") }
+        val how = castSql(k, c)
+        val a = stored(net, clock, db, into, k, c, ty, false)
+        out.println("place $kind | $where $ty | $how | stored $a")
+        val m = e.message.share()
+        check(
+          out,
+          t,
+          "$kind in $where $ty: refused, and $how is named",
+          e.kind == Fail.Untyped && has(m, how),
+          e.describe()
+        )
+        // where the type is known, no other cast is named beside it
+        if (!isText(ty) && (into == "cell" || learnt)) {
+          var other = false
+          if (isFloat(k)) { for (z in 0u64 until 3u64) { if (z != c && !(c == CENTS && z == 2u64) && has(
+            m,
+            castSql(k, z)
+          )) { other = true } } } else { other = has(
+            m,
+            "AT TIME ZONE 'UTC'"
+          ) != has(how, "AT TIME ZONE 'UTC'") }
+          check(out, t, "$kind in $where $ty: only $how is named", !other, m)
+        }
+        val told =
+          !has(
+            a,
+            "W"
+          ) && (!has(
+            a,
+            "R"
+          ) || open || (if (ty == "money") { has(
+            m,
+            "rounds to the smallest unit of money without an error"
+          ) } else { has(
+            m,
+            "rounds the value without an error"
+          ) || has(m, "stored, it is rounded") })) &&
+          (!has(
+            a,
+            "P"
+          ) || has(m, "the day") || has(m, "the time of day") ||
+              has(m, "keeps its part")) && (!has(a, "N") || has(m, "NULL"))
+        check(out, t, "$kind in $where $ty by $how: the loss is told", told, "$a $m")
+        check(
+          out,
+          t,
+          "$kind beside $where $ty: the comparison is told",
+          ty != "int8" || has(m, "in double precision"),
+          m
+        )
+      }
+    }
+  }
+}
+
+// ---- a NULL float beside a list: the elements that are there stay as they are ------------------------------------------------
+
+fun nullsBeside(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (z in 0u64 until 6u64) {
+    val ty =
+      if (z == 0u64) { "float4" } else if (z == 1u64) { "float8" } else if (z == 2u64) { "numeric" } else if (z == 3u64) { "int2" } else if (z == 4u64) { "int4" } else { "int8" }
+    val v =
+      if (z == 0u64) { "0.1" } else if (z == 1u64 || z == 2u64) { "0.30000000000000004" } else if (z == 3u64) { "32767" } else if (z == 4u64) { "16777217" } else { "9007199254740993" }
+    val way = if (z < 3u64) { "\$1::$ty" } else { "\$1::float8::$ty" }
+    db.one(net, clock, "SELECT ARRAY['$v'::$ty] || \$1".utf8, params().float8(null))
+    val m = db.err()
+    if (z >= 3u64) { check(
+      out,
+      t,
+      "beside $ty[], a list of another kind",
+      has(
+        m.message,
+        "beside a list of another kind give the NULL of that kind, such as date(null)"
+      ),
+      m.describe()
+    ) }
+    val named =
+      if (z < 3u64) { "write \$1::$ty" } else { "write \$1::float8 and behind it the cast to the type of the elements" }
+    check(
+      out,
+      t,
+      "a NULL float beside $ty[]",
+      m.kind == Fail.Untyped && has(m.message, named),
+      m.describe()
+    )
+    val ways = Pair2("\$1::float8", way)
+    for (n in 0u64 until 2u64) {
+      val how = if (n == 0u64) { ways.a.share() } else { ways.b.share() }
+      val ok = db.one(
+        net,
+        clock,
+        "INSERT INTO cell_$ty (l) VALUES (ARRAY['$v'::$ty] || $how) RETURNING CASE WHEN l::text = ARRAY['$v'::$ty, NULL]::text THEN 'E' ELSE 'W' END".utf8,
+        params().float8(null)
+      )
+      val a = letter(db, ok)
+      out.println("beside a NULL float | $how | $ty[] with $v | stored $a")
+      if (n == 1u64) { check(out, t, "a NULL float beside $ty[] by $how", a == "E", a) }
+    }
+  }
+}
+data Pair2(val a: String, val b: String)
+// the server has no cast from a timestamp to timetz: the text says so and names none
+fun noCast(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  into: &String
+) {
+  db.one(
+    net,
+    clock,
+    "INSERT INTO ${into}_timetz (c) VALUES (\$1) RETURNING 1".utf8,
+    one(STAMP, 0u64)
+  )
+  val e = db.err()
+  check(
+    out,
+    t,
+    "a timestamp for a timetz, $into",
+    e.kind == Fail.Untyped && has(
+      e.message,
+      "has no cast from a timestamp to timetz: give a timestamptz"
+    ) && !has(e.message, "::"),
+    e.describe()
+  )
+  val a = stored(net, clock, db, into, STAMP, 0u64, "timetz", false)
+  check(out, t, "and there is none, $into", a == "X", a)
+}
+
+// the way beside a list of dates, and that the cast which is right beside numbers is refused there
+fun nullOfThatKind(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  db.one(net, clock, b"SELECT ARRAY['2026-01-02'::date] || $1", params().float8(null))
+  val m = db.err()
+  check(
+    out,
+    t,
+    "a NULL float beside date[]",
+    m.kind == Fail.Untyped && has(
+      m.message,
+      "beside a list of another kind give the NULL of that kind, such as date(null)"
+    ),
+    m.describe()
+  )
+  db.one(net, clock, b"SELECT ARRAY['2026-01-02'::date] || $1::float8::date", params().float8(null))
+  val e = db.err()
+  check(
+    out,
+    t,
+    "the server has no cast from a float to a date",
+    has(e.describe(), "42846"),
+    e.describe()
+  )
+  val ok = db.one(
+    net,
+    clock,
+    b"SELECT (ARRAY['2026-01-02'::date] || $1)::text",
+    params().date(null)
+  ) && db.text(0u64) == "{2026-01-02,NULL}"
+  check(out, t, "date(null) beside date[]", ok, db.err().describe())
+}
+// the example of the text at a money place, and the same cast for a list
+fun cents(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val a = db.one(
+    net,
+    clock,
+    b"INSERT INTO cell_money (c) VALUES ($1::numeric::money) RETURNING c::numeric::text",
+    params().float8(0.125)
+  ) && db.text(0u64) == "0.13"
+  check(out, t, "0.125 as money", a, db.err().describe())
+  val b = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM cell_money WHERE c = $1::numeric::money AND c::numeric = 0.13",
+    params().float8(0.125)
+  ) && db.int8(0u64) == 1i64
+  check(out, t, "0.125 as money in a comparison", b, db.err().describe())
+  var v = Buf<String>()
+  v.push("0.125")
+  v.push("2.5")
+  val l = db.one(
+    net,
+    clock,
+    b"SELECT ($1::numeric[]::money[])::numeric[]::text",
+    params().textArray(v)
+  ) && db.text(0u64) == "{0.13,2.50}"
+  check(out, t, "a list as money", l, db.err().describe())
+}
+
+// README: in a text column a timestamp and an interval are stored in the style of the session
+fun styles(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  db.exec(net, clock, b"SET DateStyle = 'SQL, DMY'", params())
+  db.exec(net, clock, b"SET IntervalStyle = 'sql_standard'", params())
+  val a = db.one(
+    net,
+    clock,
+    b"INSERT INTO cell_text (c) VALUES ($1::timestamp) RETURNING c",
+    one(STAMP, 1u64)
+  ) && db.text(0u64) == "02/01/2026 00:00:00"
+  check(out, t, "a timestamp in a text column, DateStyle SQL, DMY", a, db.err().describe())
+  val b = db.one(
+    net,
+    clock,
+    b"INSERT INTO cell_text (c) VALUES ($1::interval) RETURNING c",
+    one(INTERVAL, 1u64)
+  ) && db.text(0u64) == "2:00:00"
+  check(out, t, "an interval in a text column, IntervalStyle sql_standard", b, db.err().describe())
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().set(b"TimeZone", b"Asia/Dubai").timeout(60000u64),
+    b""
+  )
+  var t = Tally(0u64, 0u64)
+  table(out, net, clock, db, t, false)
+  table(out, net, clock, db, t, true)
+  places(out, net, clock, db, t, "cell", false)
+  places(out, net, clock, db, t, "dom", false)
+  nullsBeside(out, net, clock, db, t)
+  nullOfThatKind(out, net, clock, db, t)
+  cents(out, net, clock, db, t)
+  check(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+  places(out, net, clock, db, t, "dom", true)
+  noCast(out, net, clock, db, t, "cell")
+  noCast(out, net, clock, db, t, "dom")
+  styles(out, net, clock, db, t)
+  db.close(net)
+  out.println("castloss: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

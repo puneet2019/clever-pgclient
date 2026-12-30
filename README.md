@@ -140,9 +140,13 @@ as the shortest digits that read back to the same bits). The type that the serve
 leaves open (`$1 < $2` with two floats), for a `bytea`, `name` or `text` column, a domain, and for an integer place (`int2`, `int4`, `int8`: `count(*) / $1` with 2.0 would be a division of
 whole numbers, 3 for 7 rows, since the digits `2` are an integer there) fails with `Fail.Untyped` and names the cast: write `$1::float8` in the SQL. An INSERT of `float8(3.0)` into an integer column
 is refused for the same reason (as one of 3.5 always was): give a whole number parameter, or write `$1::float8`, and then the server rounds in silence (2.5 is stored as 2). The NULL of a float goes open as its value goes and is not checked, except that it
-is `Fail.Untyped` for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing; write `$1::float8`, which appends a NULL element). What a float NULL does,
-its value always did: `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)` and the like need the cast `$1::float8`, and `coalesce($1, 1) / 2` is a division of whole numbers.
-A float beside a `real` column is compared as `real` (its type is left open and takes the column's): write `$1::float8` to compare as double precision. A number given with `text()` takes the type of its place in the same way: use `int8()` or `numeric()` for a number.
+is `Fail.Untyped` for a place that is an array (`af = af || $1` would take it for a NULL list and append nothing; write the cast of its elements' type, `$1::float8` for a `float8[]`, which appends a NULL element; another one converts the elements that are there). What a float NULL does,
+its value always did: `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)` and the like need the cast (the column's own type, below), and `coalesce($1, 1) / 2` is a division of whole numbers.
+A float beside a `real` column is compared as `real` (its type is left open and takes the column's). A number given with `text()` takes the type of its place in the same way: use `int8()` or `numeric()` for a number.
+
+**A cast behind a parameter must be the type of the column**: `$1::float8` beside double precision, `$1::numeric` beside `numeric`, `$1::numeric::money` beside `money`, `$1::float4` beside `real`, and the same with `[]` for a list. The server converts many others without an error, and the value can change: a double precision
+value becomes a `numeric` of 15 digits (0.30000000000000004 is stored as 0.3), 0.1 in double precision is not equal to the 0.1 of a `real` column, and a whole number column rounds. A value of the other kind of timestamp is converted by the program and not by a cast, since
+the server goes by the zone of the session; for one value, `$1::timestamp AT TIME ZONE 'UTC'` says the zone. In a text column a timestamp and an interval are stored in the style of the session (`DateStyle`, `IntervalStyle`).
 
 **uuid.** `uuid(c)` and `uuidOrNull(c)` give a `PgUuid` (two numbers, the first and the last eight bytes; `==` and `<` are those of the bytes, which is the order the
 server gives uuids) from a column of the type `uuid` and from nothing else: a text column that holds a uuid is read by `text()`, and `pgUuid(text)` makes the value
@@ -158,8 +162,8 @@ dimension with the lower bound 1 is read (the empty list too); another dimension
 domain (write `::text[]` in the SQL) or of any other type: `list`, below, reads those. The count in the message is the server's word: it is checked against the bytes before anything is made.
 
 In parameters, `params().int8Array(list)` and `params().uuidArray(list)` go in binary with their type declared (`int8[]`, `uuid[]`): `id = ANY($1)` and `id <> ALL($1)` work
-against `int4`, `int8` and `uuid` columns, an empty list finds nothing in `= ANY` and everything in `<> ALL`. A NULL list and a list with a NULL element can be read but not sent as a parameter:
-write them in the SQL (`NULL::text[]`, `ARRAY['a', NULL]`), or send a NULL list with `textOrNull(null)`. `params().textArray(list)` goes as the array literal with its type left open,
+against `int4`, `int8` and `uuid` columns, an empty list finds nothing in `= ANY` and everything in `<> ALL`. A NULL list, a list with a NULL element and lists of
+other types go with `list` (below); of text, write them in the SQL (`NULL::text[]`, `ARRAY['a', NULL]`), or send a NULL list with `textOrNull(null)`. `params().textArray(list)` goes as the array literal with its type left open,
 every element in double quotes (the server's own text is the oracle: strings of quotes, backslashes, braces, commas, spaces, NULL and control characters come back unchanged), so that
 `= ANY($1)` works against text, enum, citext and uuid columns alike; an element with a zero byte is `Fail.Config`, nothing is sent. The statement is the same for a list of any length, so
 the statement cache hits.
@@ -248,6 +252,71 @@ order 2
 - **What it reads.** Lists of the built-in types and records with any fields, down to the getters above; `text()` also reads a literal without a type, which has none in a record: `ROW('a', 1)`. For lists of enums, of domains and of text types like `citext`, and for a domain inside a record, call `learnTypes()` once.
   Every other shape is refused and the message names the way: a range, a composite type of the database (`c::pt`) and a list of one, `anyarray` (`pg_stats`): `::text`; an `int2vector` (`pg_index.indkey`): `(c::int2[])[:]`, a list.
 - **Cost.** The block reads the element where it was received. Only `list` over more than one dimension, and `inside` over lines, copy. A million ids fit a heap of 64 MiB, as with `int8Array`.
+
+**Lists of any type as parameters.** `list` sends a `Buf` of anything that `params()` sends with its type declared: `int8`, `int4`, `bool`, `date`, `time`, `uuid`, `bytea` and `numeric`. The block gets an empty `Params` and one
+element, and gives back the `Params` with exactly one value:
+
+```clever
+val p = params().list(days) { p, x -> p.date(x) }        // WHERE day = ANY($1)
+```
+
+Records are sent field by field, one list for each column, and the server puts them together again with `unnest`:
+
+<!-- program: 20 -->
+```clever
+package p20
+
+import pgclient.*
+
+data Sale(val item: I64, val day: PgDate, val price: String)
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val first = pgDate(2026i64, 1u8, 2u8) ?: PgDate(0i32)
+  var sales = Buf<Sale>()
+  sales.push(Sale(7i64, first, "80.50"))
+  sales.push(Sale(9i64, PgDate(first.days + 1i32), "59.90"))
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    val p = params()
+      .list(sales) { p, s -> p.int8(s?.item) }
+      .list(sales) { p, s -> p.date(s?.day) }
+      .list(sales) { p, s -> if (s == null) { p.numericOrNull(null) } else { p.numeric(s.price) } }
+    if (db.one(n, c, b"SELECT count(*), sum(price), max(day) FROM unnest($1, $2, $3) s(item, day, price)", p)) {
+      out.println("${db.int8(0u64)} sales, ${db.text(1u64)} in all, the last on ${db.text(2u64)}")
+    }
+    // an empty list is a list of its type: here it means "no filter"
+    val days = Buf<PgDate>()
+    if (db.one(n, c, b"SELECT count(*) FROM (VALUES ('2026-01-02'::date), ('2026-01-03')) v(day) WHERE cardinality($1) = 0 OR day = ANY($1)", params().list(days) { p, x -> p.date(x) })) {
+      out.println("${db.int8(0u64)} without a filter")
+    }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+2 sales, 140.40 in all, the last on 2026-01-03
+2 without a filter
+```
+
+- **The block is called once more than there are elements, the first time with null**, so it must not count or write anything. The client learns the type of the list from that call, since an empty list has no element that could say it; the value that the block gives there is not sent.
+  For null it must give one value, of the same type as for an element: `{ p, x -> if (x == null) { p.int4(null) } else { p.int8(x) } }` is refused. That is asked of every list, so a mistake shows with the first list and not with the first empty one. That is why the element is nullable: `s?.item` for a number, a date or another small value in a record, and `if (s == null) .. else ..`, as above, for a field that is a
+  `String`, `Bytes` or a `Buf`: with `?.` the compiler refuses such a field, `cannot move field price out of its record`.
+- **NULL.** For a `Buf<I64?>` write `p.int8(x ?: null)`. `listOrNull(v) { .. }` takes a `Buf` that may be null and sends null as a NULL list, with its type: `$1 IS NULL OR id = ANY($1)` works.
+- **Dimensions.** A list in the block is a line: `list(lines) { p, l -> p.listOrNull(l) { q, x -> q.int8(x) } }` sends a `Buf<Buf<I64>>`. All lines must have the same length, and there are at most six dimensions. `listFrom(0i64, v) { .. }` sends a list whose first index
+  is not 1.
+- **Numbers keep the type that the block gives them.** `numeric[]` for an `int4[]` column is rounded by the server in silence (2.5 is stored as 3), and `int8[]` for a `float8[]` column loses the digits that a float does not hold (9007199254740993 is stored as 9007199254740992),
+  both as with the single values. A number in a list is written with digits, a point and an exponent, or as `NaN`, `inf` and `Infinity`; the server's other spellings (`1_000`, `0x1F`, blanks around it) are refused in a list, and the message says which element it is. For the speed of `= ANY` give the ids the type of
+  the column (`p.int4(x)` for an `int4` column, see above).
+- **Cost.** An element is a `Params` of its own: about 640 instructions for an `int8`, where `int8Array` takes 34. For very long lists of ids use `int8Array`.
+- **What is refused** is `Fail.Config`, and nothing is sent: a block that gives no value, two values, or values of different types, lines of different lengths, and a value whose type goes open, for an empty list as for a full one. For those the message names the way:
+  text with `textArray`; floats, timestamps and intervals as their text with `textArray` and the cast of the column's own type (`$1::float8[]`, `$1::numeric[]`, `$1::timestamptz[]`; see the rule on casts above). With a NULL among them write the array yourself, `text("{1.5,NULL}")` for `$1::float8[]`.
 
 **Dates.** `date(c)`, `timestamp(c)` and `timestamptz(c)` (and `OrNull`) give a `PgDate`, a `PgTimestamp` and a `PgTimestamptz`: the number of the wire (days, or microseconds, since 2000-01-01;
 a timestamptz is in UTC) and the calendar of the standard library: `value.dateTime()` is a `DateTime` (UTC, an astronomical year: the year 0 is 1 BC, which the server writes `0001 BC`) or
@@ -417,7 +486,7 @@ happy, and a list of 2: sad, ok
 
 **Casts.** A value that goes with its type open (a float, a timestamp, a timestamptz, an interval, a list of text) takes the type of its place: where the server leaves the place open it has none, and the expression
 needs a cast: `$1 + interval '1 day'`, `date_trunc('day', $1)`, `extract(.. FROM $1)`, `unnest($1)`, `cardinality($1)`, `SELECT $1`, `$1 IS NULL OR x > $1`, `concat($1)`, `to_json($1)`
-are written with the value's own type: `$1::timestamp`, `$1::timestamptz`, `$1::interval`, `$1::float8`, and `$1::text[]` for `unnest` and `cardinality`. A list for a place of a type of your own over text (`citext`, a domain) is not noticed until `learnTypes()` has been called, in a comparison, an INSERT or a SET: see Lists.
+are written with the value's own type: `$1::timestamp`, `$1::timestamptz`, `$1::interval`, `$1::float8` (`$1::numeric` and `$1::float4` beside such columns), and `$1::text[]` for `unnest` and `cardinality`. A list for a place of a type of your own over text (`citext`, a domain) is not noticed until `learnTypes()` has been called, in a comparison, an INSERT or a SET: see Lists.
 
 **`Fail.Untyped` can come after the statement has run**, and `mayHaveRun` says so. Outside a transaction an INSERT that is refused in this way has stored its row, with what the server made of the value.
 Look at the table before you correct the call and repeat it, or run such statements in `transaction()`, which then commits nothing. Without the statement cache (the default) this is so at every use; with the cache a single

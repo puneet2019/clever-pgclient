@@ -966,7 +966,13 @@ fun advice(
   o: &PgOptions,
   t: &mut Tally
 ) {
-  var db = pgConnect(net, rng, clock, o.share().set(b"TimeZone", b"Asia/Dubai"), b"")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    o.share().set(b"TimeZone", b"Asia/Dubai").statementCache(100u64),
+    b""
+  )
   way(out, net, clock, db, t, "list", "'[0:2]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
   way(out, net, clock, db, t, "list", "'[-1:1]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
   way(out, net, clock, db, t, "list", "'[5:7]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
@@ -1337,7 +1343,9 @@ fun advice(
     "write (c::int2[])[:] in the SQL"
   )
   nulls(out, net, clock, db, t, "NULL::int8[]", "", "")
+  adviceIn(out, net, clock, db, t, false)
   db.learnTypes(net, clock)
+  adviceIn(out, net, clock, db, t, true)
   nulls(out, net, clock, db, t, "NULL::mood[]", "", "")
   nulls(
     out,
@@ -1350,6 +1358,492 @@ fun advice(
     "is not read yet, nor a list of one"
   )
   db.close(net)
+}
+// the same for the refusal of a parameter: 2026-01-02 22:30, which is the next day in the zone of the session when it is UTC
+fun value(kind: &String): Params {
+  val at = 820708200000000i64
+  if (kind == "float") { return params().float8(2.5f64) }
+  if (kind == "0.1 float4") { return params().float4(0.1f32) }
+  if (kind == "0.1 float8") { return params().float8(0.1f64) }
+  if (kind == "NULL float") { return params().float8(null) }
+  if (kind == "timestamp") { return params().timestamp(PgTimestamp(at)) }
+  if (kind == "timestamptz") { return params().timestamptz(PgTimestamptz(at)) }
+  if (kind == "interval") { return params().interval(PgInterval(1i32, 0i32, 90000000000i64)) }
+  var l = Buf<String>()
+  l.push("a")
+  l.push("b")
+  params().textArray(l)
+}
+// `sql` with $1 for @ is refused with the way out `way` and these words; with `way` for @ it runs and gives `due`
+fun wayIn(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  kind: &String,
+  sql: &String,
+  way: &String,
+  due: &String,
+  words: &String
+) {
+  val p = value(kind)
+  // 2.5 is no integer for the server, which says so (22P02) before it describes the statement: the client's text is seen with 2.0, and with 2.5 once the statement is prepared
+  val asked = if (kind == "float") { params().float8(2.0f64) } else { value(kind) }
+  val took = db.one(net, clock, swap(sql, "\$1").utf8, asked)
+  val e = db.err()
+  check(
+    out,
+    t,
+    "a $kind in $sql names $way",
+    !took && e.kind == Fail.Untyped && has(e.message, way) && has(e.message, words),
+    "${e.describe()} (due: $words)"
+  )
+  val ok = db.one(net, clock, swap(sql, way).utf8, p)
+  val got = if (ok) { orNull(db.textOrNull(0u64)) } else { db.err().describe() }
+  check(out, t, "a $kind in $sql by $way", ok && got == due, "$got (due: $due)")
+}
+fun found(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  sql: &String,
+  way: &String,
+  kind: &String
+): String =
+  if (db.one(
+    net,
+    clock,
+    swap(sql, way).utf8,
+    value(kind)
+  )) { db.text(0u64) } else { db.err().describe() }
+fun orNull(o: String?): String {
+  if (o == null) { return "NULL" }
+  val v = o
+  v
+}
+fun adviceIn(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  learnt: Bool
+) {
+  val rounds = "rounds the value without an error"
+  val inUtc = "\$1::timestamptz AT TIME ZONE 'UTC'"
+  val part = "a date or a time keeps its part of the value only"
+  val day = if (learnt) { "only the day of it is stored" } else { part.share() }
+  val time = if (learnt) { "only the time of day of it is stored" } else { part.share() }
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "INSERT INTO adv (i4) VALUES (@) RETURNING i4::text",
+    "\$1::float8",
+    "2",
+    rounds
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "INSERT INTO adv (i2) VALUES (@) RETURNING i2::text",
+    "\$1::float8",
+    "2",
+    rounds
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "INSERT INTO adv (i8) VALUES (@) RETURNING i8::text",
+    "round(\$1::float8)",
+    "2",
+    rounds
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "INSERT INTO adv (sm) VALUES (@) RETURNING sm::text",
+    "\$1::float8",
+    "2",
+    if (learnt) { rounds.share() } else { "stored, it is rounded" }
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "INSERT INTO adv (tx) VALUES (@) RETURNING tx",
+    "\$1::float8",
+    "2.5",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "float",
+    "SELECT (i < @)::text FROM (VALUES (2)) v(i)",
+    "\$1::float8",
+    "true",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (tz) VALUES (@) RETURNING tz::text",
+    "\$1::timestamp AT TIME ZONE 'UTC'",
+    "2026-01-03 02:30:00+04",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (d) VALUES (@) RETURNING d::text",
+    "(\$1::timestamp)::date",
+    "2026-01-02",
+    "the day of the value"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (tm) VALUES (@) RETURNING tm::text",
+    "\$1::timestamp",
+    "22:30:00",
+    "the time of day of the value"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (tx) VALUES (@) RETURNING tx",
+    "\$1::timestamp",
+    "2026-01-02 22:30:00",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (dts) VALUES (@) RETURNING dts::text",
+    "\$1::timestamp",
+    "2026-01-02 22:30:00",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (dtz) VALUES (@) RETURNING dtz::text",
+    "\$1::timestamp AT TIME ZONE 'UTC'",
+    "2026-01-03 02:30:00+04",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (dd) VALUES (@) RETURNING dd::text",
+    "\$1::timestamp",
+    "2026-01-02",
+    day
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "INSERT INTO adv (dtm) VALUES (@) RETURNING dtm::text",
+    "\$1::timestamp",
+    "22:30:00",
+    time
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (ts) VALUES (@) RETURNING ts::text",
+    inUtc,
+    "2026-01-02 22:30:00",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (d) VALUES (@) RETURNING d::text",
+    "($inUtc)::date",
+    "2026-01-02",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (tm) VALUES (@) RETURNING tm::text",
+    inUtc,
+    "22:30:00",
+    "for the time of day in UTC"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (ttz) VALUES (@) RETURNING ttz::text",
+    "\$1::timestamptz",
+    "02:30:00+04",
+    "the time of day in the session's time zone"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (tx) VALUES (@) RETURNING tx",
+    "\$1::timestamptz",
+    "2026-01-03 02:30:00+04",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (dts) VALUES (@) RETURNING dts::text",
+    inUtc,
+    "2026-01-02 22:30:00",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (dtz) VALUES (@) RETURNING dtz::text",
+    "\$1::timestamptz",
+    "2026-01-03 02:30:00+04",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (dd) VALUES (@) RETURNING dd::text",
+    inUtc,
+    "2026-01-02",
+    day
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "INSERT INTO adv (dtm) VALUES (@) RETURNING dtm::text",
+    inUtc,
+    "22:30:00",
+    time
+  )
+  // 0.1 beside a real and beside a double precision column: each finds its row with the cast of its column only, and the text says which is which
+  val beside = "beside numeric \$1::numeric, beside real \$1::float4"
+  val real = "SELECT count(*)::text FROM (VALUES (0.1::real)) v(x) WHERE @ IS NULL OR x = @"
+  val double = "SELECT count(*)::text FROM (VALUES (0.1::float8)) v(x) WHERE @ IS NULL OR x = @"
+  for (k in 0u64 until 2u64) {
+    val kind = if (k == 0u64) { "0.1 float4" } else { "0.1 float8" }
+    // (without a cast the server refuses the statement itself: 42P08)
+    val a = found(net, clock, db, real, "\$1::float4", kind)
+    val b = found(net, clock, db, double, "\$1::float8", kind)
+    val c = found(net, clock, db, real, "\$1::float8", kind)
+    val d = found(net, clock, db, double, "\$1::float4", kind)
+    val all = "$a $b $c $d"
+    check(out, t, "a $kind with the cast of its column, and with the other", all == "1 1 0 0", all)
+    // `= $1` alone is a place of the column's type, so one float needs no cast there
+    val bareReal = found(
+      net,
+      clock,
+      db,
+      "SELECT count(*)::text FROM (VALUES (0.1::real)) v(x) WHERE x = @",
+      "\$1",
+      kind
+    )
+    val bareDouble = found(
+      net,
+      clock,
+      db,
+      "SELECT count(*)::text FROM (VALUES (0.1::float8)) v(x) WHERE x = @",
+      "\$1",
+      kind
+    )
+    val bare = "$bareReal $bareDouble"
+    check(out, t, "a $kind without a cast", bare == "1 1", bare)
+    val words = if (learnt) { "a type of your own" } else { beside.share() }
+    wayIn(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      kind,
+      "INSERT INTO adv (dre) VALUES (@) RETURNING dre::text",
+      "\$1::float4",
+      "0.1",
+      words
+    )
+    wayIn(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      kind,
+      "INSERT INTO adv (dfl) VALUES (@) RETURNING dfl::text",
+      "\$1::float8",
+      "0.1",
+      words
+    )
+  }
+  // with the types learned a domain over interval is an interval place: nothing is refused
+  if (!learnt) {
+    wayIn(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "interval",
+      "INSERT INTO adv (div) VALUES (@) RETURNING div::text",
+      "\$1::interval",
+      "1 mon 25:00:00",
+      "where it is over interval"
+    )
+  }
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "interval",
+    "INSERT INTO adv (tx) VALUES (@) RETURNING tx",
+    "\$1::interval",
+    "1 mon 25:00:00",
+    ""
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "NULL float",
+    "SELECT ('{1}'::float8[] || @)::text",
+    "\$1::float8",
+    "{1,NULL}",
+    "a NULL here would be taken for a NULL list"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "list",
+    "SELECT count(*)::text FROM (VALUES ('a'), ('b'), ('c')) v(x) WHERE x = @",
+    "ANY(\$1)",
+    "2",
+    "which is not an array"
+  )
+  wayIn(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "list",
+    "INSERT INTO adv (tx) VALUES (@) RETURNING tx",
+    "\$1::text[]",
+    "{a,b}",
+    "stored in a text column it would be the text of the list"
+  )
+  // a whole number is not the condition: prepare() describes the statement without a value, and 2.5 meets the same text there
+  val half = db.prepare(net, clock, b"INSERT INTO adv (i4) VALUES ($1)", value("float"))
+  val e = db.err()
+  check(
+    out,
+    t,
+    "2.5 for an integer column, prepared",
+    half == null && e.kind == Fail.Untyped && has(e.message, rounds) &&
+      has(e.message, "round(\$1::float8)"),
+    e.describe()
+  )
+  db.exec(net, clock, b"DELETE FROM adv", params())
 }
 fun nulls(
   out: &mut Out,

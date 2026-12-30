@@ -718,11 +718,12 @@ partial fun advice(
     has(
       m5,
       b"write $1::timestamp"
-    ) && !has(
+    ) && has(
       m5,
-      b"AT TIME ZONE"
-    ) && a5 == "" && s5 == "2024-02-29 12:00:00" && has(m6, b"write $1::timestamptz") &&
-      !has(m6, b"AT TIME ZONE") && a6 == "" && s6 == "2024-02-29 07:00:00-05",
+      b"beside a timestamptz column $1::timestamp AT TIME ZONE 'UTC'"
+    ) && a5 == "" && s5 == "2024-02-29 12:00:00" &&
+      has(m6, b"write $1::timestamptz, and beside a timestamp, date or time column") &&
+      a6 == "" && s6 == "2024-02-29 07:00:00-05",
     "$m5 | $s5 | $m6 | $s6"
   )
   db.close(net)

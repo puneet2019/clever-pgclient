@@ -93,7 +93,19 @@ else if (oid == 142u64) { "xml" } else if (oid == 143u64) { "xml[]" } else if (o
 else if (oid == 1007u64) { "integer[]" } else if (oid == 1009u64) { "text[]" } else if (oid == 1016u64) { "bigint[]" }
 else { "the type with oid $oid" }
 
-// The failure text of a parameter whose described type does not fit (rules.clvr checkFits): the type found and the cast that cures it.
+// The rule for a float whose place does not say its type: the cast of the column's own type reads the digits that the parameter carries, and any other one converts. 0.1 in double precision
+// is not the 0.1 of a real column, and a double precision value becomes a numeric with 15 digits, both without an error (tests/castloss has the table of all pairs).
+private fun floatRule(num: U64): String =
+  "write the cast of the column's own type: \$${num}::float8, beside numeric \$${num}::numeric, beside real \$${num}::float4 (with another the value can change without an error). Beside a whole number write \$${num}::float8: stored, it is rounded, and a comparison with a bigint is one in double precision"
+// the way for the NULL of a float beside an array of this type: `list || $1` converts the elements that are there to the common type of both
+private fun nullFloatWay(oid: U64, num: U64): String =
+  if (oid == 1231u64) { "write \$${num}::numeric" } else if (oid == 1021u64) { "write \$${num}::float4" } else if (oid == 1022u64) { "write \$${num}::float8" } else { "write \$${num}::float8 and behind it the cast to the type of the elements, such as \$${num}::float8::int8 beside a bigint[] (without it the elements that are there are converted too); beside a list of another kind give the NULL of that kind, such as date(null)" }
+private fun wholeType(o: U64): Bool = o == 20u64 || o == 21u64 || o == 23u64
+// what a domain over a date or a time keeps of a timestamp in an INSERT or an UPDATE
+private fun keptOf(base: U64): String =
+  if (base == 1082u64) { "; only the day of it is stored" } else if (base == 1083u64) { "; only the time of day of it is stored, and a NULL for an infinity" } else { "" }
+// The failure text of a parameter whose described type does not fit (rules.clvr checkFits): the type found and the cast that cures it. Where the server still converts the value of the cast
+// in an INSERT or an UPDATE, without an error, the text says what is lost.
 // `base` is what a type of the database is over, when learnTypes() knows it (0 when it does not): through the domains, a built-in oid, 25 for a text type or an enum of its own.
 internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
   val found = typeNameOf(oid)
@@ -102,6 +114,9 @@ internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
   // a domain, whose base type the client cannot know) both forms are given with their condition. The bare cast alone is named only where it was shown to be right: text, varchar, unknown,
   // a timestamp for a time, a timestamptz for a timetz. For a date the cast is followed by ::date, which is right in INSERT, SET and a comparison.
   if (check == 2u8) {
+    if (oid == 1266u64 || base == 1266u64) {
+      return "the server took the timestamp for \$${num} as $found, and has no cast from a timestamp to timetz: give a timestamptz (params().timestamptz), of which it keeps the time of day in the session's time zone"
+    }
     if (oid == 1184u64) {
       return "the server took the timestamp for \$${num} as timestamptz, not as timestamp (a bare cast would convert by the session's time zone and store another value): give a timestamptz (params().timestamptz), or write \$${num}::timestamp AT TIME ZONE 'UTC'"
     }
@@ -109,7 +124,7 @@ internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
       return "the server took the timestamp for \$${num} as date, not as timestamp: give a date (params().date), or write (\$${num}::timestamp)::date (the day of the value; right in INSERT, SET and a comparison)"
     }
     if (oid == 1083u64) {
-      return "the server took the timestamp for \$${num} as time, not as timestamp: write \$${num}::timestamp (the time of day of the value)"
+      return "the server took the timestamp for \$${num} as time, not as timestamp: write \$${num}::timestamp (the time of day of the value; an infinity becomes a NULL)"
     }
     if (oid >= 16384u64) {
       if (base == 1184u64) {
@@ -117,34 +132,40 @@ internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
       }
       if (base != 0u64) {
         val over = typeNameOf(base)
-        return "the server took the timestamp for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamp"
+        val kept = keptOf(base)
+        return "the server took the timestamp for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamp$kept"
       }
-      return "the server took the timestamp for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamp when it is over timestamp, date, time or text, and \$${num}::timestamp AT TIME ZONE 'UTC' when it is over timestamptz (a bare cast would convert by the session's time zone)"
+      return "the server took the timestamp for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamp when it is over timestamp, date, time or text (a date or a time keeps its part of the value only, a time a NULL for an infinity), and \$${num}::timestamp AT TIME ZONE 'UTC' when it is over timestamptz (a bare cast would convert by the session's time zone)"
     }
-    return "the server took the timestamp for \$${num} as $found, not as timestamp: write \$${num}::timestamp"
+    return "the server took the timestamp for \$${num} as $found, not as timestamp: write \$${num}::timestamp, and beside a timestamptz column \$${num}::timestamp AT TIME ZONE 'UTC' (a bare cast is converted there by the session's time zone); a date or a time column keeps its part of the value only, a time column a NULL for an infinity"
   }
   if (check == 3u8) {
     if (oid == 1114u64) {
       return "the server took the timestamptz for \$${num} as timestamp, not as timestamptz (a bare cast would convert by the session's time zone and store another value): give a timestamp (params().timestamp), or write \$${num}::timestamptz AT TIME ZONE 'UTC'"
     }
     if (oid == 1082u64) {
-      return "the server took the timestamptz for \$${num} as date, not as timestamptz (a bare cast would convert by the session's time zone, and the day could be another): give a date (params().date), or write (\$${num}::timestamptz AT TIME ZONE 'UTC')::date (right in INSERT, SET and a comparison)"
+      return "the server took the timestamptz for \$${num} as date, not as timestamptz (a bare cast would convert by the session's time zone, and the day could be another): give a date (params().date), or write (\$${num}::timestamptz AT TIME ZONE 'UTC')::date (the day in UTC; right in INSERT, SET and a comparison)"
     }
     if (oid == 1083u64) {
-      return "the server took the timestamptz for \$${num} as time, not as timestamptz: write \$${num}::timestamptz AT TIME ZONE 'UTC' for the time of day in UTC (a bare cast gives the time of day of the session's time zone)"
+      return "the server took the timestamptz for \$${num} as time, not as timestamptz: write \$${num}::timestamptz AT TIME ZONE 'UTC' for the time of day in UTC (a bare cast gives the time of day of the session's time zone; an infinity becomes a NULL)"
     }
     if (oid >= 16384u64) {
       if (base == 1114u64 || base == 1082u64 || base == 1083u64) {
         val over = typeNameOf(base)
-        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz AT TIME ZONE 'UTC' (a bare cast would convert by the session's time zone)"
+        val kept = keptOf(base)
+        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz AT TIME ZONE 'UTC' (a bare cast would convert by the session's time zone)$kept"
       }
       if (base != 0u64) {
         val over = typeNameOf(base)
-        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz"
+        val kept =
+          if (base == 1266u64) { "; only the time of day in the session's time zone is stored, and a NULL for an infinity" } else { "" }
+        return "the server took the timestamptz for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::timestamptz$kept"
       }
-      return "the server took the timestamptz for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamptz when it is over timestamptz, timetz or text, and \$${num}::timestamptz AT TIME ZONE 'UTC' when it is over timestamp, date or time (a bare cast would convert by the session's time zone)"
+      return "the server took the timestamptz for \$${num} as a type of your own (oid $oid), whose base type the client cannot know (learnTypes() would tell): write \$${num}::timestamptz when it is over timestamptz, timetz or text, and \$${num}::timestamptz AT TIME ZONE 'UTC' when it is over timestamp, date or time (a bare cast would convert by the session's time zone; a date or a time keeps its part of the value only, a time a NULL for an infinity)"
     }
-    return "the server took the timestamptz for \$${num} as $found, not as timestamptz: write \$${num}::timestamptz"
+    val kept =
+      if (oid == 1266u64) { " (stored there it is the time of day in the session's time zone, with that zone, and a NULL for an infinity)" } else { ", and beside a timestamp, date or time column \$${num}::timestamptz AT TIME ZONE 'UTC' (a bare cast is converted there by the session's time zone); a date, a time or a timetz column keeps its part of the value only, the last two a NULL for an infinity" }
+    return "the server took the timestamptz for \$${num} as $found, not as timestamptz: write \$${num}::timestamptz$kept"
   }
   if (check == 7u8) {
     if (oid == 1083u64 || base == 1083u64) {
@@ -157,7 +178,7 @@ internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
       val over = if (base == 25u64) { "text or an enum" } else { typeNameOf(base) }
       return "the server took the interval for \$${num} as a type of your own (oid $oid) over $over, not as interval: write \$${num}::interval"
     }
-    return "the server took the interval for \$${num} as ${typeNameOf(oid)}, not as interval: write \$${num}::interval"
+    return "the server took the interval for \$${num} as ${typeNameOf(oid)}, not as interval: write \$${num}::interval, but not to store it in a time column, which would keep a time of day only"
   }
   if (check == 4u8) {
     if (oid >= 16384u64 && base != 0u64) {
@@ -167,7 +188,25 @@ internal fun untypedText(check: U8, oid: U64, num: U64, base: U64): String {
     return "the server took the list for \$${num} as $found, which is not an array: use it as = ANY(\$${num}) or write \$${num}::text[] (stored in a text column it would be the text of the list)"
   }
   if (check == 6u8) {
-    return "the server took the NULL float for \$${num} as an array type ($found): a NULL here would be taken for a NULL list; write \$${num}::float8 or \$${num}::float4"
+    return "the server took the NULL float for \$${num} as an array type ($found): a NULL here would be taken for a NULL list; ${nullFloatWay(oid, num)}"
   }
-  "the server took the float for \$${num} as a type that is not float4, float8 or numeric (an integer, a domain, money, json, interval, a text type ..): write \$${num}::float8 or \$${num}::float4"
+  if (wholeType(oid) || wholeType(base)) {
+    val over = typeNameOf(base)
+    val place = if (oid >= 16384u64) { "a type of your own (oid $oid) over $over" } else { found }
+    val beside =
+      if (oid == 20u64 || base == 20u64) { ". A comparison with it is one in double precision" } else { "" }
+    return "the server took the float for \$${num} as $place, a whole number: write \$${num}::float8. An INSERT or an UPDATE of such a column then rounds the value without an error (2.5 is stored as 2): write round(\$${num}::float8) if that is meant, or give the column a type that holds a fraction$beside"
+  }
+  // money takes a numeric and no float
+  if (oid == 790u64 || base == 790u64) {
+    return "the server took the float for \$${num} as money: write \$${num}::numeric::money, which rounds to the smallest unit of money without an error (0.125 is stored as 0.13)"
+  }
+  // a domain over a number type that learnTypes() knows: the cast is certain
+  if (base == 700u64 || base == 701u64 || base == 1700u64) {
+    val over = typeNameOf(base)
+    val own =
+      if (base == 700u64) { "float4" } else if (base == 1700u64) { "numeric" } else { "float8" }
+    return "the server took the float for \$${num} as a type of your own (oid $oid) over $over: write \$${num}::$own"
+  }
+  "the server took the float for \$${num} as a type that is not float4, float8 or numeric (a domain, money, json, interval, a text type ..): ${floatRule(num)}"
 }

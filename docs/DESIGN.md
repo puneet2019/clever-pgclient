@@ -606,7 +606,7 @@ the flag is not a promise); the element oid must be the one of the column's type
 allocated, which bounds the work by the message and not by the number in it; every element's length is checked against what is left, the elements of a whole number against 2, 4 or 8 bytes by the
 element type, a uuid against 16; bytes after the last element are refused. Memory is by the elements (see README, Lists). A text list as a parameter goes as the array literal with every element in
 double quotes and only the backslash and the double quote escaped (100,000 random strings over the characters that matter came back unchanged in the test that found the rule); a zero byte in an
-element marks the parameter `CK_BAD`, which `build` (and the series start) refuses as `Fail.Config` before anything is sent. The three list parameters differ in their type: whole numbers and uuids are
+element makes the parameter one that cannot be sent (`addBad`: the kind `CK_BAD`, with the reason as its bytes), which `build` (and the series start) refuses as `Fail.Config` before anything is sent, with the number of the parameter. The three list parameters differ in their type: whole numbers and uuids are
 declared `int8[]` and `uuid[]` (the server compares `int4 = ANY(int8[])` and inserts into `int4[]` from it), text is open and checked (kind `CK_LIST`).
 
 ## A value inside a value (`list`, `inside`, `dims`: row.clvr, arrays.clvr)
@@ -641,6 +641,44 @@ timestamptz for `date()`, `timestamp()` or `time()`, and a timestamp or a date f
 **The evidence.** `tests/lists` compares with the same values as rows of their own. `tests/listbytes` changes the bytes of twelve values (each byte in eleven ways, each word to fourteen numbers, cut at every place, longer, three words of the head at once) and
 sends every one to the server as a parameter of the type. The client may be stricter for three reasons only: an oid that no built-in type has, which the server passes over; several dimensions of which one is empty; a value of one element that its getter refuses anyway.
 The text getter takes a zero byte, which the server refuses in a text and never sends. Every value is read twice, between bytes 00 and between bytes ff, with the same result.
+
+## A list as a parameter (`list`, `listOrNull`, `listFrom`: lists.clvr)
+
+**Why the element is nullable.** Only the block knows the type of the elements, and for an empty or a NULL list there is no element to call it with. If the type went open then, a statement would work in every test that has elements and fail, or
+mean something else, with the first empty list. Run on PostgreSQL 17 with `'{}'`:
+
+| the statement | the type open | declared `date[]` |
+|---|---|---|
+| `cardinality($1) = 0 OR d = ANY($1)` | 42804 | works |
+| `$1 IS NULL OR d = ANY($1)` | 42P08 | works |
+| `SELECT count(*) FROM unnest($1)` | 42725 | works |
+| `array_length($1, 1) IS NULL` | 42804 | works |
+| `f($1)`, with `f(text)` beside `f(date[])` | takes `f(text)`, without an error | takes `f(date[])` |
+
+So the block is called with null first, once for each list and at each depth, and only the type of what it returns is looked at. It is called so beside elements too, though they would tell the type: a block such as `if (x == null) { p.int4(null) } else { p.int8(x) }` would otherwise send another
+type for an empty list than for a full one, and a block that gives nothing for null would fail with the first empty list only, in production and not in the test. Each element must have the type that the block gave for null. A block that returns no value, two values or a value whose type goes open is refused
+there with the same words as with an element. A NULL list of held elements does not say what they are; the first line does then, and an empty list of such lines has the sort 2277 for its elements, whose types come from the place. `tests/listsend` runs these and seven more statements with NULL and with 0, 1, 2 and 3 elements, against the same list written in the SQL.
+
+**Declared types only.** A list is sent in one flight with the type of the list declared, so it means what the single value means. For values that go open (text, floats, timestamps, intervals) the type of the place has to be asked for first; that is not in this version, and
+the refusal names the way round.
+
+**The rules** (`draftAdd`, one call for each element): exactly one value; one type for all; an element or a line, not both; each line with the dimensions, counts and first indexes of the first line; no line that is NULL; six dimensions; a first index that the server takes
+with its count (`boundFits`, the rule of the reader); less than 1 GiB. The first reason is kept, with the line it came from, and the block is not called again after it; a number that is refused is named by its place, never by its text. A line comes as a finished list (from `list`, `int8Array` or `uuidArray`), and its elements are appended as they are, so more dimensions
+need no rule of their own. A list of empty lines is `{}`, as in the server. A number goes as text by itself and in the server's binary form in a list, by the writer that the rows of COPY use.
+
+**Cost** (one core, release build, instructions counted): about 645 for an element of `list` with `int8`, 34 for one of `int8Array`; the block fills the same `Params` again for each element. The call with null costs about 330 instructions for each list, and the comparison of the types 3 for each element (a plain query of one row: 8,130). A statement without a list costs what it did.
+
+**The inner form of a value with parts.** Lists, composites and ranges whose types have to be asked for will be held until they are known. Their form is fixed now, since `list` already takes such elements: a value is one part, that is its sort (4 bytes), its length (4 bytes, -1 for NULL) and its bytes. The sort is the
+oid of the type that the program gave, and the bytes are the server's own binary form of that type, with parts inside for three sorts:
+
+| sort | the bytes |
+|---|---|
+| 2277, a list | the form of an array: dimensions, flags, the sort of the elements, count and first index of each dimension, then length and bytes of each element |
+| 2249, a composite | the form of a record: the number of fields, then each field as a part |
+| 3831, a range | the sort of the bounds, one byte of flags as in the server's form, then length and bytes of each bound that is there |
+
+So `listHead`, `arrEl` and `fieldsFit` read it, and a list whose elements have a declared type is the same bytes as the parameter that is sent. Whoever puts the oids of the place in stops at 64 levels. A held value has the kind `CK_LATE` (`addPart`), which no public call makes in this version, and which `build` refuses
+like `CK_BAD`. `tests/listparts` makes such values with stand-ins for the calls to come (a list of composites with ranges, lists, and a composite inside), puts in the types with a stand-in for the question, and lets the server compare them with its own.
 
 ## Dates (times.clvr)
 
@@ -682,7 +720,8 @@ One line each: what was planted, which suite is red.
 | the NULL of a float checked as a float, or declared; a float taken for an integer; the NULL of a float for an array place not refused (hit, miss, batch, pipeline) | `nullpar` |
 | numeric: a zero digit first or last accepted, NaN or an infinity with a digit, the scale limit moved, the infinity refused for its scale 32, the I64 minimum refused, a digit lost in `units()`, a zero with a sign or a weight, the text of NaN, the weight of the fraction off by one, a getter that takes any type | `typesnum` |
 | uuid halves swapped, width not checked, upper case digits, declared as text, any type taken, `uuidOrNull` null for any NULL, length 37 accepted | `typesuuid`, `getters` |
-| a list, a record or an advised SQL: 44 rules, each in `tests/listplants.txt` | `lists`, `listbytes` |
+| a list, a record or an advised SQL: 69 rules, each in `tests/listplants.txt` | `lists`, `listbytes`, `castloss` |
+| a list as a parameter: 41 rules, each in `tests/listplants.txt` | `listsend`, `listparts` |
 | a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |
 | only the first of two checked parameters looked at (hit, miss, series gate, series pending failure); the message always naming $1; a timestamptz taken for a date place; a failure text that names the bare cast for a timestamp or date place; a number outside the range with a calendar time | `typestime` |
 | dates: no check of the day of the month, rounding up, no floor correction, the BC suffix dropped, a timestamptz taken as a timestamp, the parameter unchecked, no range check of the wire | `typestime`, `getters` |
@@ -716,6 +755,15 @@ For a `date` place both texts name `params().date` first and then the cast follo
 finds nothing at 02:00. The texts say "a bare cast would convert by the session's time zone", not one of the two casts, since a user is as likely to write the other. The tests of the text: `tests/typestime` "the advice .. followed as INSERT and as SET" (every place:
 domains over the four types, time, timetz, text, varchar), "a date column in a comparison", "two checked parameters"; a timestamptz at a `time` place is refused (its plant, a timestamptz that fits a time, is red there); `units()` has the neighbours of 2^64 (the sum in
 a U64 is checked before it adds); `numericOrNull` of a NULL int4 is Decode.
+
+**What the server converts behind the cast.** An INSERT or an UPDATE converts the value of the cast to the type of the column without an error, and the text says what is lost by it: a float in a whole number is rounded (`$1::float8` stores 2.5 as 2; the
+text names `round($1::float8)` and a column of another type, and the program decides), a timestamp in a domain over a date or a time keeps that part of it, a timestamptz in a `timetz` is the time of day in the session's zone, with that zone. While the
+base type is not known the text gives it as a condition. A 2.5 on a statement that is not in the cache is the server's own 22P02, at Bind and before it describes the statement; 2.0, and any float at `prepare()` or at a hit, is the client's `Untyped`.
+**Every cast that a text names, against every column type.** A cast is right beside one type of column and changes the value beside another, without an error: `::float8` into `numeric` keeps 15 digits, 0.1 in double precision is not the 0.1 of a `real` column, `::timestamp[]` into `timestamptz[]` goes by the zone
+of the session, an infinity in a `time` column is a NULL. So the texts say one rule, the cast of the column's own type (`floatRule`; for lists `openWhy`), and one cast where `learnTypes()` has said what the domain is over. `tests/castloss` is the judge: for float8, float4, timestamp, timestamptz and interval, one value and
+a list, it takes every cast that a text names and every type that takes its result in an INSERT (the pairs from `pg_cast` of the server at hand, and the text types), stores and compares awkward values in a session in Asia/Dubai, and lets the server say what became of them. What is lost must be told by the text, and the table
+must be the one that was read (`tests/castloss/expected.txt`), so a new cast of a later server turns it red. The same for a column, a domain and a known domain of each type, and for a NULL float beside a list, where `list || $1::float8` would convert the elements that are there.
+`tests/lists` (`adviceIn`) takes 32 places before `learnTypes()` and 31 after it, in a session in Asia/Dubai: the refusal must name the SQL, and the SQL, run with the value, must give the text that is written down for it.
 
 ## learnTypes (api.clvr, row.clvr)
 

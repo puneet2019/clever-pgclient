@@ -560,7 +560,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
     return 0u64
   }
   if (parHasBad(p)) {
-    this.failWith(Fail.Config, "an element of a list holds a zero byte: nothing was sent", false)
+    this.failWith(Fail.Config, parBadText(p), false)
     return 0u64
   }
   val need = 700u64 + sql.len + parSize(p) + 8u64 * parCount(p)

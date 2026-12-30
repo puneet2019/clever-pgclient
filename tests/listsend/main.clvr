@@ -1,0 +1,1305 @@
+package listsend
+
+// Lists as parameters: params().list, listOrNull and listFrom, against PostgreSQL 17. The values come from the server and go back to it, and the server compares them with its own. The heap is the
+// one that README names for a million ids. Needs PGPORT; the tables and functions come from tests/listsend.sh.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun orNull(o: String?): String {
+  if (o == null) { return "NULL" }
+  val v = o
+  v
+}
+
+// ---- there and back, each of the eight -------------------------------------------------------
+
+data Kind(val name: String, val sql: String)
+fun kindAt(k: U64): Kind =
+  if (k == 0u64) { Kind(
+    "int8",
+    "(CASE g WHEN 1 THEN 9223372036854775807 WHEN 2 THEN -9223372036854775808 ELSE g::int8 * 1000000007 - 9000000000000 END)::int8"
+  ) }
+else if (k == 1u64) { Kind(
+  "int4",
+  "(CASE g WHEN 1 THEN -2147483648 ELSE g::int8 * 100000007 % 4294967296 - 2147483648 END)::int4"
+) }
+else if (k == 2u64) { Kind("bool", "(g % 3 = 1)") }
+else if (k == 3u64) { Kind(
+  "date",
+  "(CASE g % 11 WHEN 1 THEN 'infinity' WHEN 2 THEN '-infinity' ELSE ('2000-01-01'::date + (g * 97 % 90000 - 45000)::int)::text END)::date"
+) }
+else if (k == 4u64) { Kind(
+  "time",
+  "(CASE g WHEN 1 THEN '24:00'::time ELSE ('00:00'::time + (g * 1234567 % 86400000 || ' ms')::interval)::time END)"
+) }
+else if (k == 5u64) { Kind("uuid", "md5(g::text)::uuid") }
+else if (k == 6u64) { Kind("bytea", "decode(repeat('00ff0a', (g % 20)::int), 'hex')") }
+else { Kind(
+  "numeric",
+  "(CASE g % 9 WHEN 1 THEN 'NaN' WHEN 2 THEN '-Infinity' WHEN 3 THEN '0.000' WHEN 4 THEN repeat('9', 300) || '.' || repeat('1', 200) ELSE round(g::numeric * 1234567.891 / 7, (g % 12)::int)::text END)::numeric"
+) }
+
+// column 0 of the rows that are open, as a list with NULL, by kind
+fun kindList(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64, n: U64, p: Params): Params {
+  if (k == 0u64) {
+    var v = Buf<I64?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.int8OrNull(0u64)) } }
+    return p.list(v) { q, x -> q.int8(x ?: null) }
+  }
+  if (k == 1u64) {
+    var v = Buf<I32?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.int4OrNull(0u64)) } }
+    return p.list(v) { q, x -> q.int4(x ?: null) }
+  }
+  if (k == 2u64) {
+    var v = Buf<Bool?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.boolOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.bool(x ?: null) }
+  }
+  if (k == 3u64) {
+    var v = Buf<PgDate?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.dateOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.date(x ?: null) }
+  }
+  if (k == 4u64) {
+    var v = Buf<PgTime?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.timeOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.time(x ?: null) }
+  }
+  if (k == 5u64) {
+    var v = Buf<PgUuid?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.uuidOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.uuid(x ?: null) }
+  }
+  if (k == 6u64) {
+    var v = Buf<Bytes?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.bytesOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.byteaOrNull(x ?: null) }
+  }
+  var v = Buf<String?>()
+  for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.textOrNull(0u64)) } }
+  p.list(v) { q, x -> q.numericOrNull(x ?: null) }
+}
+// the NULLs of a list: none, the first, the last, every third, all
+fun nullAt(pattern: U64, n: U64): String =
+  if (pattern == 0u64) { "false" } else if (pattern == 1u64) { "g = 1" } else if (pattern == 2u64) { "g = $n" } else if (pattern == 3u64) { "g % 3 = 0" } else { "true" }
+fun kinds(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (k in 0u64 until 8u64) {
+    val y = kindAt(k)
+    for (size in 0u64 until 5u64) {
+      val n = if (size == 4u64) { 600u64 } else { size * size }
+      for (pattern in 0u64 until 5u64) {
+        val e = "CASE WHEN ${nullAt(pattern, n)} THEN NULL ELSE ${y.sql} END"
+        db.query(net, clock, "SELECT $e FROM generate_series(1, $n) g ORDER BY g".utf8, params())
+        val p = kindList(net, clock, db, k, n, params())
+        db.next(net, clock)
+        val sql =
+          "WITH s AS (SELECT coalesce(array_agg($e ORDER BY g), '{}') a FROM generate_series(1, $n) g) SELECT \$1::text = a::text AND \$1 = a, pg_typeof(\$1) = '${y.name}[]'::regtype, left(\$1::text, 80), left(a::text, 80) FROM s"
+        val ok = db.one(net, clock, sql.utf8, p)
+        val same = ok && db.bool(0u64) && db.bool(1u64)
+        val seen =
+          if (ok) { "${db.bool(1u64)} ${db.text(2u64)}, due ${db.text(3u64)}" } else { db.err().describe() }
+        check(out, t, "${y.name} $n, NULLs $pattern", same, seen)
+      }
+    }
+  }
+}
+
+// ---- one to six dimensions -------------------------------------------------------------------
+
+// how many elements and the first index for each of six levels, the outermost first
+data Shape(val count: Buf<U64>, val first: Buf<I64>, val nulls: Bool)
+fun places(o: U64, n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(o * n + i) }
+  b
+}
+fun leaf(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> q.int8(null) }
+  }
+  val v = places(o, s.count[5u64])
+  p.listFrom(
+    s.first[5u64],
+    v
+  ) { q, x -> if (x == null || (s.nulls && x % 5u64 == 2u64)) { q.int8(null) } else { q.int8(x.truncI64()) } }
+}
+fun lines4(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> leaf(q, x, s) }
+  }
+  val v = places(o, s.count[4u64])
+  p.listFrom(s.first[4u64], v) { q, x -> leaf(q, x, s) }
+}
+fun lines3(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> lines4(q, x, s) }
+  }
+  val v = places(o, s.count[3u64])
+  p.listFrom(s.first[3u64], v) { q, x -> lines4(q, x, s) }
+}
+fun lines2(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> lines3(q, x, s) }
+  }
+  val v = places(o, s.count[2u64])
+  p.listFrom(s.first[2u64], v) { q, x -> lines3(q, x, s) }
+}
+fun lines1(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> lines2(q, x, s) }
+  }
+  val v = places(o, s.count[1u64])
+  p.listFrom(s.first[1u64], v) { q, x -> lines2(q, x, s) }
+}
+fun lines0(p: Params, o: U64?, s: &Shape): Params {
+  if (o == null) {
+    val none: Buf<U64>? = null
+    return p.listOrNull(none) { q, x -> lines1(q, x, s) }
+  }
+  val v = places(o, s.count[0u64])
+  p.listFrom(s.first[0u64], v) { q, x -> lines1(q, x, s) }
+}
+// the shape as a parameter of nd dimensions
+fun shaped(nd: U64, s: &Shape): Params =
+  if (nd == 1u64) { leaf(
+    params(),
+    0u64,
+    s
+  ) } else if (nd == 2u64) { lines4(
+    params(),
+    0u64,
+    s
+  ) } else if (nd == 3u64) { lines3(
+    params(),
+    0u64,
+    s
+  ) } else if (nd == 4u64) { lines2(
+    params(),
+    0u64,
+    s
+  ) } else if (nd == 5u64) { lines1(params(), 0u64, s) } else { lines0(params(), 0u64, s) }
+// the same list made by the server: array_agg in array_agg, and the first indexes written before its text
+fun shapedSql(nd: U64, s: &Shape): String {
+  var place = "0::int8"
+  var bounds = ""
+  var none = false
+  for (l in 6u64 - nd until 6u64) {
+    val c = s.count[l]
+    place = "($place * $c + i$l)"
+    if (c == 0u64) { none = true }
+    bounds = "$bounds[${s.first[l]}:${s.first[l] + c.truncI64() - 1i64}]"
+  }
+  if (none) { return "'{}'::int8[]" }
+  var e = if (s.nulls) { "CASE WHEN $place % 5 = 2 THEN NULL ELSE $place END" } else { place }
+  for (k in 0u64 until nd) {
+    val l = 5u64 - k
+    e = "(SELECT array_agg($e ORDER BY i$l) FROM generate_series(0, ${s.count[l] - 1u64}) i$l)"
+  }
+  "('$bounds=' || $e::text)::int8[]"
+}
+fun shapes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  var x = 12345u64
+  for (round in 0u64 until 180u64) {
+    val nd = round % 6u64 + 1u64
+    var count = Buf<U64>()
+    var first = Buf<I64>()
+    for (l in 0u64 until 6u64) {
+      x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+      val r = x / 65536u64
+      // now and then a dimension without elements
+      count.push(if (r % 23u64 == 0u64) { 0u64 } else { r % 3u64 + 1u64 })
+      first.push(if (round % 4u64 < 2u64) { 1i64 } else { (r / 7u64 % 9u64).truncI64() - 4i64 })
+    }
+    val s = Shape(count, first, round % 3u64 == 0u64)
+    val due = shapedSql(nd, s)
+    val ok = db.one(
+      net,
+      clock,
+      "SELECT \$1::text, a::text, \$1 = a FROM (SELECT $due a) z".utf8,
+      shaped(nd, s)
+    )
+    val same = ok && db.text(0u64) == db.text(1u64) && db.bool(2u64)
+    val seen = if (ok) { "${db.text(0u64)}, due ${db.text(1u64)}" } else { db.err().describe() }
+    check(out, t, "shape $round of $nd dimensions", same, seen)
+  }
+}
+
+// ---- an empty list and a NULL list mean what a full one means --------------------------------
+
+fun day(n: I32): PgDate = PgDate(9497i32 + n)
+fun days(n: U64): Buf<PgDate> {
+  var v = Buf<PgDate>()
+  for (i in 0u64 until n) { v.push(day(i.truncU32().truncI32() + 1i32)) }
+  v
+}
+fun statementAt(i: U64): String =
+  if (i == 0u64) { "SELECT count(*)::text FROM t WHERE cardinality(\$1) = 0 OR d = ANY(\$1)" }
+else if (i == 1u64) { "SELECT count(*)::text FROM t WHERE \$1 IS NULL OR d = ANY(\$1)" }
+else if (i == 2u64) { "SELECT count(*)::text FROM unnest(\$1)" }
+else if (i == 3u64) { "SELECT count(*)::text FROM t WHERE array_length(\$1, 1) IS NULL" }
+else if (i == 4u64) { "SELECT f(\$1)" }
+else if (i == 5u64) { "SELECT count(*)::text FROM t WHERE d = ANY(\$1)" }
+else if (i == 6u64) { "SELECT count(*)::text FROM t WHERE d <> ALL(\$1)" }
+else if (i == 7u64) { "SELECT count(*)::text FROM t WHERE ds && \$1" }
+else if (i == 8u64) { "SELECT coalesce(\$1, '{2000-01-01}')::text" }
+else if (i == 9u64) { "SELECT (ds || \$1)::text FROM t WHERE id = 1" }
+else if (i == 10u64) { "UPDATE t SET ds = \$1 WHERE id = 2 RETURNING ds::text" }
+else { "SELECT pg_typeof(\$1)::text" }
+// the same list as SQL
+fun daysSql(n: U64): String {
+  if (n == 9u64) { return "NULL::date[]" }
+  var s = ""
+  val ds = days(n)
+  for (v in ds) { s = if (s == "") { v.text() } else { "$s,${v.text()}" } }
+  "'{$s}'::date[]"
+}
+fun swapped(sql: &String, by: &String): String {
+  var s = sql.share()
+  for (k in 0u64 until 2u64) {
+    val b = s.utf8
+    var at = b.len
+    for (i in 0u64 until b.len - 1u64) { if (at == b.len && b[i] == 36u8 && b[i + 1u64] == 49u8) { at = i } }
+    if (at < b.len) {
+      var o = Buf<U8>()
+      o.append(b.sub(0u64, at))
+      o.append(by.utf8)
+      o.append(b.sub(at + 2u64, b.len - at - 2u64))
+      s = String.fromUtf8(o) ?: "?"
+    }
+  }
+  s
+}
+fun meanings(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (i in 0u64 until 12u64) {
+    val sql = statementAt(i)
+    for (z in 0u64 until 5u64) {
+      // 0, 1, 2, 3 elements, and a NULL list
+      val n = if (z == 4u64) { 9u64 } else { z }
+      val none: Buf<PgDate>? = null
+      val v = days(n)
+      val p =
+        if (n == 9u64) { params().listOrNull(none) { q, x -> q.date(x) } } else { params().list(v) { q, x -> q.date(x) } }
+      val a = if (db.one(
+        net,
+        clock,
+        sql.utf8,
+        p
+      )) { orNull(db.textOrNull(0u64)) } else { db.err().describe() }
+      val b = if (db.one(
+        net,
+        clock,
+        swapped(sql, daysSql(n)).utf8,
+        params()
+      )) { orNull(db.textOrNull(0u64)) } else { db.err().describe() }
+      check(out, t, "$sql with ${daysSql(n)}", a == b && db.ok(), "$a, the server $b")
+    }
+  }
+}
+
+// ---- each way to send ------------------------------------------------------------------------
+
+const SUM: Bytes =
+  b"SELECT cardinality($1)::text || ' ' || $1::text, cardinality($2) FROM t WHERE id = 1"
+fun two(n: U64): Params {
+  val v = days(n)
+  val w = places(0u64, n)
+  params().list(v) { q, x -> q.date(x) }.list(w) { q, x -> q.bool(x == 0u64) }
+}
+fun dueText(n: U64): String {
+  var s = ""
+  val ds = days(n)
+  for (v in ds) { s = if (s == "") { v.text() } else { "$s,${v.text()}" } }
+  "$n {$s}"
+}
+fun row(out: &mut Out, t: &mut Tally, db: &mut Pg, what: &String, n: U64, ok: Bool) {
+  if (!ok) {
+    check(out, t, "$what, $n elements", false, db.err().describe())
+    return
+  }
+  val a = db.text(0u64)
+  val c = db.int4(1u64)
+  check(out, t, "$what, $n elements", a == dueText(n) && c.truncU32().toU64() == n, "$a and $c")
+}
+fun ways(out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, t: &mut Tally) {
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64)
+  var db = pgConnect(net, rng, clock, o.share().statementCache(16u64), b"")
+  // the cache: lists of any length are one statement, and it is parsed once
+  for (round in 0u64 until 3u64) {
+    for (n in 0u64 until 4u64) {
+      val ok = db.one(net, clock, SUM, two(n))
+      row(out, t, db, "the cache, round $round", n, ok)
+    }
+  }
+  val kept = db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%cardinality(%' AND parameter_types = '{date[],boolean[]}'",
+    params()
+  ) && db.int8(0u64) == 1i64
+  check(out, t, "one statement in the cache", kept, "${db.int8OrNull(0u64) ?: -1i64}")
+  val st = db.prepare(
+    net,
+    clock,
+    b"SELECT cardinality($1)::text || ' ' || $1::text, cardinality($2)",
+    two(0u64)
+  )
+  if (st == null) { check(out, t, "prepare", false, db.err().describe()) } else {
+    for (n in 0u64 until 4u64) {
+      val ok = db.queryPrepared(net, clock, st, two(n)) && db.next(net, clock)
+      row(out, t, db, "prepared", n, ok)
+      db.next(net, clock)
+    }
+  }
+  for (kind in 0u64 until 2u64) {
+    var q = queries()
+    for (n in 0u64 until 5u64) { q.add(SUM, two(n)) }
+    val started = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    check(out, t, "a series starts", started, db.err().describe())
+    for (n in 0u64 until 5u64) {
+      val ok = db.nextResult(net, clock) && db.next(net, clock)
+      row(out, t, db, if (kind == 0u64) { "a batch" } else { "a pipeline" }, n, ok)
+      db.endResult(net, clock)
+    }
+    check(out, t, "the series ends", db.finish(net, clock), db.err().describe())
+  }
+  db.begin()
+  val ok = db.one(net, clock, SUM, two(2u64))
+  row(out, t, db, "behind a BEGIN", 2u64, ok)
+  check(out, t, "the block ends", db.rollback(net, clock), db.err().describe())
+  db.close(net)
+  val pool: PgPool = pgPool(net, rng, poolOptions(o), b"")
+  for (n in 0u64 until 4u64) {
+    var a = pool.one(net, clock, SUM, two(n))
+    val good = a.ok()
+    row(out, t, a, "a pool", n, good)
+  }
+  pool.shut(net, clock, 1000u64)
+}
+
+// ---- the fields of records -------------------------------------------------------------------
+
+data Item(
+  val id: I64,
+  val day: PgDate,
+  val at: PgTime?,
+  val price: String,
+  val note: Bytes?,
+  val tags: Buf<I64>
+)
+// 0 to 2 records, column by column: a field that is a number or a small record by ?., one that is a text, bytes or a Buf by if
+fun records(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  var items = Buf<Item>()
+  for (n in 0u64 until 3u64) {
+    if (n == 1u64) { items.push(Item(
+      7i64,
+      day(1i32),
+      PgTime(1000000i64),
+      "1.50",
+      null,
+      places8(2u64)
+    )) }
+    if (n == 2u64) { items.push(Item(8i64, day(2i32), null, "20", two8(), places8(2u64))) }
+    val p = params()
+      .list(items) { p, o -> p.int8(o?.id) }
+      .list(items) { p, o -> p.date(o?.day) }
+      .list(items) { p, o -> p.time(o?.at ?: null) }
+      .list(items) { p, o -> if (o == null) { p.numericOrNull(null) } else { p.numeric(o.price) } }
+      .list(items) { p, o -> if (o == null) { p.byteaOrNull(null) } else { p.byteaOrNull(o.note) } }
+      .list(items) { p, o -> if (o == null) { p.int8Array(Buf<I64>()) } else { p.list(o.tags) { q, x -> q.int8(x) } } }
+    val ok = db.one(
+      net,
+      clock,
+      b"SELECT concat_ws(' ', $1, $2, $3, $4, $5, $6), (SELECT count(*) FROM unnest($1, $2, $3, $4, $5))",
+      p
+    )
+    val due =
+      if (n == 0u64) { "{} {} {} {} {} {}" } else if (n == 1u64) { "{7} {2026-01-02} {00:00:01} {1.50} {NULL} {{0,1}}" } else { "{7,8} {2026-01-02,2026-01-03} {00:00:01,NULL} {1.50,20} {NULL,\"\\\\x6162\"} {{0,1},{0,1}}" }
+    check(
+      out,
+      t,
+      "$n records",
+      ok && db.text(0u64) == due && db.int8(1u64) == n.truncI64(),
+      if (ok) { "${db.text(0u64)}, due $due" } else { db.err().describe() }
+    )
+  }
+}
+
+// ---- what is refused -------------------------------------------------------------------------
+
+// p cannot be sent: by one(), in a batch and in a pipeline behind a good statement; nothing runs, and the connection goes on
+fun refused(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  what: &String,
+  words: &String,
+  p: &Params
+) {
+  db.one(net, clock, b"SELECT runs()", params())
+  val was = db.int8(0u64)
+  val sent = db.one(net, clock, b"SELECT nextval('ran'), $1", p)
+  val e = db.err()
+  check(
+    out,
+    t,
+    what,
+    !sent && e.kind == Fail.Config && !e.mayHaveRun && has(e.message, words) &&
+      has(e.message, "the parameter 1: "),
+    "${e.describe()} (due: $words)"
+  )
+  for (kind in 0u64 until 2u64) {
+    var q = queries()
+    q.add(b"SELECT nextval('ran')", params())
+    q.add(b"SELECT nextval('ran'), $1::text, $2", params().int4(1i32).textArray(Buf<String>()))
+    q.add(b"SELECT nextval('ran'), $1", p)
+    val ok = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val f = db.err()
+    check(
+      out,
+      t,
+      "$what in a series",
+      !ok && f.kind == Fail.Config && !f.mayHaveRun &&
+        has(f.message, "the statement 3, the parameter 1: ") && has(f.message, words),
+      f.describe()
+    )
+  }
+  val on = db.one(net, clock, b"SELECT runs()", params()) && db.int8(0u64) == was
+  check(out, t, "$what: nothing ran, and the connection goes on", on, db.err().describe())
+}
+fun three(): Buf<I64> {
+  var v = Buf<I64>()
+  v.push(1i64)
+  v.push(2i64)
+  v.push(3i64)
+  v
+}
+const ONE: String = "must return exactly one value, not "
+fun refusals(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val v = three()
+  val none = Buf<I64>()
+  val nil: Buf<I64>? = null
+  // the lambda: none, two, those of before
+  refused(out, net, clock, db, t, "no value", "${ONE}0", params().list(v) { p, x -> p })
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two values",
+    "${ONE}2",
+    params().list(v) { p, x -> p.int8(x).int8(x) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two values for one element",
+    "${ONE}2",
+    params().list(v) { p, x -> if (x == 3i64) { p.int8(x).int8(x) } else { p.int8(x) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "no value for one element",
+    "${ONE}0",
+    params().list(v) { p, x -> if (x == 2i64) { p } else { p.int8(x) } }
+  )
+  val before = params().int8(7i64).int4(8i32)
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "the values of before",
+    "${ONE}3",
+    params().list(v) { p, x -> before.share().int8(x) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "no value for an empty list",
+    "${ONE}0 (for null, with which",
+    params().list(none) { p, x -> p }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two values for an empty list",
+    "${ONE}2 (for null, with which",
+    params().list(none) { p, x -> p.int8(x).int8(x) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "no value for a NULL list",
+    "${ONE}0 (for null, with which",
+    params().listOrNull(nil) { p, x -> p }
+  )
+  // two types
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two types",
+    "must have one type, not int8 and int4",
+    params().list(v) { p, x -> if (x == 2i64) { p.int4(5i32) } else { p.int8(x) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two types, one NULL",
+    "gives time for null, with which it is called first, and date for an element: it must be one type",
+    params().list(v) { p, x -> if (x == 1i64) { p.date(null) } else { p.time(null) } }
+  )
+  // what the lambda does for null shows with the first list, not with the first empty one
+  for (z in 0u64 until 2u64) {
+    val w = if (z == 0u64) { v.share() } else { places8(1u64) }
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "another type for null, $z",
+      "the lambda of a list gives int4 for null, with which it is called first, and int8 for an element: it must be one type",
+      params().list(w) { p, x -> if (x == null) { p.int4(null) } else { p.int8(x) } }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "no value for null, $z",
+      "${ONE}0 (for null, with which it is called first",
+      params().list(w) { p, x -> if (x == null) { p } else { p.int8(x) } }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "two values for null, $z",
+      "${ONE}2 (for null, with which it is called first",
+      params().list(w) { p, x -> if (x == null) { p.int8(x).int8(x) } else { p.int8(x) } }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "an open type for null, $z",
+      "use textArray()",
+      params().list(w) { p, x -> if (x == null) { p.textOrNull(null) } else { p.int8(x) } }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "no value for null in a line, $z",
+      "${ONE}0 (for null, with which it is called first",
+      params().list(w) { p, x -> p.list(w) { q, y -> if (y == null) { q } else { q.int8(y) } } }
+    )
+  }
+  var calls = ""
+  val counted = params().list(v) { p, x ->
+      if (x == null) { calls = "$calls null" } else {
+        val y: I64 = x
+        calls = "$calls $y"
+      }
+    p.int8(x)
+  }
+  val sent = db.one(net, clock, b"SELECT $1::text", counted)
+  check(
+    out,
+    t,
+    "null first, and once",
+    sent && calls == " null 1 2 3" && db.text(0u64) == "{1,2,3}",
+    calls
+  )
+  // the way out for floats: 0.1 finds its row with the list of the column's own type, and none with the other
+  var tenth = Buf<String>()
+  tenth.push(0.1f32.toStr())
+  val both = db.one(
+    net,
+    clock,
+    b"SELECT r = ANY($1::float4[]), f = ANY($2::float8[]), r = ANY($3::float8[]), f = ANY($4::float4[]), r <> ALL($1::float4[]), f <> ALL($2::float8[]), r <> ALL($3::float8[]), f <> ALL($4::float4[]) FROM (VALUES (0.1::real, 0.1::float8)) v(r, f)",
+    params().textArray(tenth).textArray(tenth).textArray(tenth).textArray(tenth)
+  )
+  val found =
+    if (both) { "${db.bool(0u64)} ${db.bool(1u64)} ${db.bool(2u64)} ${db.bool(3u64)}, ${db.bool(4u64)} ${db.bool(5u64)} ${db.bool(6u64)} ${db.bool(7u64)}" } else { db.err().describe() }
+  check(
+    out,
+    t,
+    "0.1 in a list beside real and double precision",
+    found == "true true false false, false false true true",
+    found
+  )
+  // and with a NULL among them: the array as a text, with the cast of its type
+  val gaps = db.one(
+    net,
+    clock,
+    b"SELECT r = ANY($1::float4[]), f = ANY($2::float8[]), $2::text, $3::timestamp[] = ARRAY['2026-01-02 22:30'::timestamp, NULL], $4::timestamptz[] = ARRAY['2026-01-02 22:30+00'::timestamptz, NULL], $5::interval[] = ARRAY['1 mon 25:00'::interval, NULL] FROM (VALUES (0.1::real, 0.1::float8)) v(r, f)",
+    params().text("{0.1,NULL}").text("{0.1,NULL}").text("{2026-01-02 22:30:00,NULL}").text(
+      "{2026-01-02 22:30:00+00,NULL}"
+    ).text("{1 mon 25:00:00,NULL}")
+  )
+  val gapped =
+    if (gaps) { "${db.bool(0u64)} ${db.bool(1u64)} ${db.text(2u64)} ${db.bool(3u64)} ${db.bool(4u64)} ${db.bool(5u64)}" } else { db.err().describe() }
+  check(
+    out,
+    t,
+    "lists with a NULL as a text",
+    gapped == "true true {0.1,NULL} true true true",
+    gapped
+  )
+  // types that go open, with the way out: a full list, an empty one, a NULL one
+  for (z in 0u64 until 3u64) {
+    val w: Buf<I64>? =
+      if (z == 0u64) { v.share() } else if (z == 1u64) { none.share() } else { null }
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "float8, $z",
+      "with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[]",
+      params().listOrNull(w) { p, x -> if (x == null) { p.float8(null) } else { p.float8(1.5f64) } }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "float4, $z",
+      "with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[]",
+      params().listOrNull(w) { p, x -> p.float4(1.5f32) }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "timestamp, $z",
+      "for a timestamp column give their text() to textArray(), with ::timestamp[] behind the parameter; for a column of another type",
+      params().listOrNull(w) { p, x -> p.timestamp(null) }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "timestamptz, $z",
+      "for a timestamptz column give their text() to textArray(), with ::timestamptz[] behind the parameter; for a column of another type",
+      params().listOrNull(w) { p, x -> p.timestamptz(null) }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "interval, $z",
+      "for an interval column give their text() to textArray(), with ::interval[] behind the parameter; for a column of another type",
+      params().listOrNull(w) { p, x -> p.interval(null) }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "text, $z",
+      "use textArray()",
+      params().listOrNull(w) { p, x -> p.text("a") }
+    )
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "a NULL text, $z",
+      "use textArray()",
+      params().listOrNull(w) { p, x -> p.textOrNull(null) }
+    )
+    val words = Buf<String>()
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "lists of text, $z",
+      "use textArray()",
+      params().listOrNull(w) { p, x -> p.textArray(words) }
+    )
+  }
+  // lines
+  var lines = Buf<Buf<I64>>()
+  lines.push(three())
+  lines.push(three())
+  lines.push(places8(2u64))
+  val same = "the lines of a list must have the same length and the same first index"
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "lines of another length",
+    same,
+    params().list(lines) { p, l -> p.listOrNull(l) { q, x -> q.int8(x) } }
+  )
+  // 1 x 3 beside 1 x 2: the first dimension of the lines is the same
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "lines that differ in their second dimension",
+    same,
+    params().list(v) { p, x -> p.list(places8(1u64)) { q, y -> q.int8Array(places8(if (x == 2i64) { 2u64 } else { 3u64 })) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "the same by int8Array",
+    same,
+    params().list(lines) { p, l -> if (l == null) { p.int8Array(Buf<I64>()) } else { p.int8Array(l) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "lines that begin elsewhere",
+    same,
+    params().list(v) { p, x -> p.listFrom(x ?: 0i64, three()) { q, y -> q.int8(y) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "an empty line beside a full one",
+    same,
+    params().list(v) { p, x -> p.list(places8(if (x == 2i64) { 0u64 } else { 1u64 })) { q, y -> q.int8(y) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a full line behind an empty one",
+    same,
+    params().list(v) { p, x -> p.list(places8(if (x == 1i64) { 0u64 } else { 1u64 })) { q, y -> q.int8(y) } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a NULL line",
+    "a line of a list cannot be NULL",
+    params().list(v) { p, x -> if (x == 2i64) { p.listOrNull(nil) { q, y -> q.int8(y) } } else { p.list(three()) { q, y -> q.int8(y) } } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a line behind an element",
+    "a list has elements or lines, not both",
+    params().list(v) { p, x -> if (x == 1i64) { p.int8(x) } else { p.list(three()) { q, y -> q.int8(y) } } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "an element behind a line",
+    "a list has elements or lines, not both",
+    params().list(v) { p, x -> if (x == 2i64) { p.int8(x) } else { p.list(three()) { q, y -> q.int8(y) } } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "an element behind an empty line",
+    "a list has elements or lines, not both",
+    params().list(v) { p, x -> if (x == 2i64) { p.int8(x) } else { p.list(none) { q, y -> q.int8(y) } } }
+  )
+  var one = Buf<U64>()
+  var from = Buf<I64>()
+  for (i in 0u64 until 6u64) {
+    one.push(1u64)
+    from.push(1i64)
+  }
+  val s = Shape(one, from, false)
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "seven dimensions",
+    "more than 6 dimensions",
+    params().list(places(0u64, 1u64)) { p, x -> lines0(p, x, s) }
+  )
+  // the first index: the server counts the one behind the last too
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a first index that is too large",
+    "a list of 3 elements cannot begin at the index 2147483645",
+    params().listFrom(2147483645i64, v) { p, x -> p.int8(x) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a first index beyond 32 bits",
+    "cannot begin at the index 4294967297",
+    params().listFrom(4294967297i64, v) { p, x -> p.int8(x) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a first index below 32 bits",
+    "cannot begin at the index -2147483649",
+    params().listFrom(-2147483649i64, v) { p, x -> p.int8(x) }
+  )
+  val froms = listOf2(2147483644i64, -2147483648i64)
+  for (from in froms) {
+    val ok = db.one(
+      net,
+      clock,
+      b"SELECT array_lower($1, 1), $1::text",
+      params().listFrom(from, v) { p, x -> p.int8(x) }
+    )
+    check(out, t, "the first index $from", ok && db.int4(0u64).toI64() == from, db.err().describe())
+  }
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "the first index before the block, for no element",
+    "a list of 0 elements cannot begin at the index 4294967297",
+    params().listFrom(4294967297i64, none) { p, x -> p }
+  )
+  // of two that cannot be sent the first is told: in one statement, and in a series
+  val pair = params().int4(1i32).list(v) { p, x -> p }.list(v) { p, x -> p.float8(1.5f64) }
+  db.one(net, clock, b"SELECT $1, $2, $3", pair)
+  val early = db.err()
+  check(
+    out,
+    t,
+    "the first of two bad parameters",
+    has(early.message, "the parameter 2: ") && has(early.message, "${ONE}0"),
+    early.describe()
+  )
+  var after = queries()
+  after.add(b"SELECT 1", params())
+  after.add(b"SELECT $1", params().list(v) { p, x -> p })
+  after.add(b"SELECT $1", params().list(v) { p, x -> p.float8(1.5f64) })
+  db.batch(net, clock, after)
+  val first = db.err()
+  check(
+    out,
+    t,
+    "the first of two bad statements",
+    has(first.message, "the statement 2, the parameter 1: ") && has(first.message, "${ONE}0"),
+    first.describe()
+  )
+  // a number that is none, and the reason of a line inside
+  val bads = words3("", "1,5", "abc")
+  for (w in bads) {
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "the number '$w'",
+      "the element 1 of a list of numeric is out of the range of numeric, or not written as a list takes a number: ",
+      params().list(v) { p, x -> p.numeric(w) }
+    )
+  }
+  // the server takes the first four for a single value: the text says which element it is and how a list takes a number, and does not quote it
+  var spelled = words3("7_700", "0x77", " 77")
+  spelled.push("77 ")
+  spelled.push("77e131072")
+  for (w in spelled) {
+    val p = params().list(v) { p, x -> if (x == 2i64) { p.numeric(w) } else { p.numeric("1") } }
+    refused(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "the number '$w' as the element 2",
+      "the element 2 of a list of numeric is out of the range",
+      p
+    )
+    db.one(net, clock, b"SELECT $1", p)
+    val e = db.err()
+    val told =
+      "digits, with a point and an exponent, or NaN, inf, Infinity, and no blanks, no 1_000 and no 0x1F"
+    check(
+      out,
+      t,
+      "the spellings are told, and not '$w'",
+      has(e.message, told) && !has(e.message, "77"),
+      e.describe()
+    )
+  }
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a number in a line",
+    "the element 2 of a list of numeric",
+    params().list(v) { p, x -> p.list(v) { q, y -> if (x == 3i64 && y == 2i64) { q.numeric("a") } else { q.numeric("1") } } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "and its line",
+    "no 0x1F, in the line 3",
+    params().list(v) { p, x -> p.list(v) { q, y -> if (x == 3i64 && y == 2i64) { q.numeric("a") } else { q.numeric("1") } } }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "the first reason counts",
+    "${ONE}2",
+    params().list(v) { p, x -> p.list(v) { q, y -> q.int8(y).int8(y) } }
+  )
+  // the second parameter is named
+  db.one(net, clock, b"SELECT $1, $2", params().int8(1i64).list(v) { p, x -> p })
+  val e = db.err()
+  check(
+    out,
+    t,
+    "the second parameter",
+    has(e.message, "the parameter 2: the lambda of a list"),
+    e.describe()
+  )
+}
+fun two8(): Bytes {
+  var b = Bytes()
+  b.push(97u8)
+  b.push(98u8)
+  b
+}
+fun places8(n: U64): Buf<I64> {
+  var v = Buf<I64>()
+  for (i in 0u64 until n) { v.push(i.truncI64()) }
+  v
+}
+fun listOf2(a: I64, b: I64): Buf<I64> {
+  var v = Buf<I64>()
+  v.push(a)
+  v.push(b)
+  v
+}
+fun words3(a: String, b: String, c: String): Buf<String> {
+  var v = Buf<String>()
+  v.push(a)
+  v.push(b)
+  v.push(c)
+  v
+}
+
+// ---- the lambda with null, numbers in another place, much ------------------------------------
+
+fun others(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  // the lambda is called once for each list with null before the elements, and only the type of what it gives there counts, never the value
+  val none = Buf<I64>()
+  val ok = db.one(
+    net,
+    clock,
+    b"SELECT $1::text, pg_typeof($1)::text",
+    params().list(none) { p, x -> p.int8(x ?: 0i64) }
+  )
+  check(
+    out,
+    t,
+    "a value for null is no element",
+    ok && db.text(0u64) == "{}" && db.text(1u64) == "bigint[]",
+    db.err().describe()
+  )
+  val v = three()
+  val full = db.one(net, clock, b"SELECT $1::text", params().list(v) { p, x -> p.int8(x ?: 99i64) })
+  check(
+    out,
+    t,
+    "what is given for null is no element",
+    full && db.text(0u64) == "{1,2,3}",
+    orNull(db.textOrNull(0u64))
+  )
+  val word = db.one(
+    net,
+    clock,
+    b"SELECT $1::text, pg_typeof($1)::text",
+    params().list(none) { p, x -> p.numeric("no number") }
+  )
+  check(
+    out,
+    t,
+    "nor is it looked at",
+    word && db.text(0u64) == "{}" && db.text(1u64) == "numeric[]",
+    db.err().describe()
+  )
+  // int8Array and uuidArray in the block make lines too
+  val lines = db.one(
+    net,
+    clock,
+    b"SELECT $1::text, pg_typeof($1)::text",
+    params().list(v) { p, x -> p.int8Array(three()) }
+  )
+  check(
+    out,
+    t,
+    "lines by int8Array",
+    lines && db.text(0u64) == "{{1,2,3},{1,2,3},{1,2,3}}" && db.text(1u64) == "bigint[]",
+    db.err().describe()
+  )
+  // the spellings of a number that a list takes are those of the server
+  val spelt = b"-0,+5,1e5,-0.00,.5,5.,1E-3,nan,inf,-inf,00012.300,-1.5e2,0e9"
+  var texts = Buf<String>()
+  var from = 0u64
+  for (i in 0u64 until spelt.len + 1u64) {
+    if (i == spelt.len || spelt[i] == 44u8) {
+      texts.push(String.fromUtf8(spelt.sub(from, i - from).toBuf()) ?: "?")
+      from = i + 1u64
+    }
+  }
+  val spelled = db.one(
+    net,
+    clock,
+    b"SELECT $1::text, '{-0,+5,1e5,-0.00,.5,5.,1E-3,nan,inf,-inf,00012.300,-1.5e2,0e9}'::numeric[]::text",
+    params().list(texts) { p, x -> p.numericOrNull(x) }
+  )
+  check(
+    out,
+    t,
+    "the spellings of a number",
+    spelled && db.text(0u64) == db.text(1u64) && texts.len == 13u64,
+    orNull(db.textOrNull(0u64))
+  )
+  // what README says of numbers in a place of another type, each as the single value does it
+  val prices = words3("1.25", "2.5", "-2.5")
+  db.exec(net, clock, b"DELETE FROM n", params())
+  val put = db.exec(
+    net,
+    clock,
+    b"INSERT INTO n (k, i4) VALUES (1, $1)",
+    params().list(prices) { p, x -> p.numericOrNull(x) }
+  )
+  check(out, t, "numeric[] into int4[]", put, db.err().describe())
+  for (w in prices) { db.exec(
+    net,
+    clock,
+    b"INSERT INTO n (k, i1) VALUES (2, $1)",
+    params().numeric(w)
+  ) }
+  db.one(
+    net,
+    clock,
+    b"SELECT (SELECT i4::text FROM n WHERE k = 1), (SELECT array_agg(i1 ORDER BY ctid)::text FROM n WHERE k = 2)",
+    params()
+  )
+  check(
+    out,
+    t,
+    "it is rounded as the single value is",
+    db.text(0u64) == "{1,3,-3}" && db.text(1u64) == "{1,3,-3}",
+    "${db.text(0u64)} and ${db.text(1u64)}"
+  )
+  val big = listOf2(9007199254740993i64, 5i64)
+  val far = db.exec(
+    net,
+    clock,
+    b"INSERT INTO n (k, f8, f1) VALUES (3, $1, $2)",
+    params().list(big) { p, x -> p.int8(x) }.int8(9007199254740993i64)
+  )
+  check(out, t, "int8[] into float8[]", far, db.err().describe())
+  db.one(net, clock, b"SELECT f8[1]::int8, f1::int8 FROM n WHERE k = 3", params())
+  check(
+    out,
+    t,
+    "it loses its last digit as the single value does",
+    db.int8(0u64) == 9007199254740992i64 && db.int8(1u64) == 9007199254740992i64,
+    "${db.int8(0u64)} and ${db.int8(1u64)}"
+  )
+  // a million ids, and an answer that is longer than maxMessage
+  val ids = places8(1000000u64)
+  val many = db.one(
+    net,
+    clock,
+    b"SELECT count(*), sum(x)::int8 FROM unnest($1) x",
+    params().list(ids) { p, x -> p.int8(x) }
+  )
+  check(
+    out,
+    t,
+    "a million ids",
+    many && db.int8(0u64) == 1000000i64 && db.int8(1u64) == 499999500000i64,
+    db.err().describe()
+  )
+}
+fun small(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  t: &mut Tally
+) {
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().maxMessage(65536u64),
+    b""
+  )
+  val ids = places8(20000u64)
+  val ok = db.one(net, clock, b"SELECT cardinality($1)", params().list(ids) { p, x -> p.int8(x) })
+  check(
+    out,
+    t,
+    "maxMessage does not bound what is sent",
+    ok && db.int4(0u64) == 20000i32,
+    db.err().describe()
+  )
+  val back = db.one(net, clock, b"SELECT $1", params().list(ids) { p, x -> p.int8(x) })
+  val e = db.err()
+  check(
+    out,
+    t,
+    "maxMessage bounds the answer",
+    !back && has(e.message, "maxMessage") && e.mayHaveRun,
+    e.describe()
+  )
+  db.close(net)
+}
+
+@limits(heap = 128 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("no server ${db.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  kinds(out, net, clock, db, t)
+  shapes(out, net, clock, db, t)
+  meanings(out, net, clock, db, t)
+  records(out, net, clock, db, t)
+  refusals(out, net, clock, db, t)
+  others(out, net, clock, db, t)
+  db.close(net)
+  ways(out, net, rng, clock, port, t)
+  small(out, net, rng, clock, port, t)
+  out.println("listsend: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

@@ -223,7 +223,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     return false
   }
   if (q.hasBad()) {
-    this.failWith(Fail.Config, "an element of a list holds a zero byte: nothing was sent", false)
+    this.failWith(Fail.Config, q.badText(), false)
     return false
   }
   for (i in 0u64 until q.n) {

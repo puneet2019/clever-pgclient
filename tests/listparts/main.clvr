@@ -1,0 +1,662 @@
+package pgclient
+
+// The inner form of a value with parts (src/lists.clvr), before there is a public call that needs it. What a program will write for a list of composites with ranges is built here from stand-ins on the real
+// Params and the real list(): composite, compositeNull, compositeList, range, rangeOrNull. A stand-in for the question knows the types of the place and turns the parts into the server's form (`fit`), and
+// PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+
+// ---- stand-ins of the calls to come ----------------------------------------------------------
+
+data PgRange<T>(val lower: T?, val upper: T?, val lowerIn: Bool, val upperIn: Bool, val empty: Bool)
+
+// the value `i` of p as a part: a declared type is its sort, an open text is text
+fun fieldInto(b: &mut Buf<U8>, sort: U32, check: U8, v: &Bytes) {
+  if (check == CK_LATE) {
+    b.append(v.sub(4u64, v.len - 4u64))
+    return
+  }
+  b.pushBe32(if (sort == 0u32) { 25u32 } else { sort })
+  if (sort == OID_NUMERIC && v.loadBe32(0u64) != 0xFFFF_FFFFu32) {
+    var w = Bytes.zeros(numWireRoom(v.len))
+    val n = numWireText(v.sub(4u64, v.len - 4u64), w, 0u64)
+    b.pushBe32(n.truncU32())
+    b.append(w.sub(0u64, n))
+    return
+  }
+  b.append(v)
+}
+fun Params.composite(this, f: (Params) -> Params): Params {
+  val e = f(params())
+  var b = Bytes()
+  b.pushBe32(parCount(e).truncU32())
+  val v = parValues(e)
+  var at = 0u64
+  for (i in 0u64 until parCount(e)) {
+    val l = v.loadBe32(at).toU64()
+    val n = 4u64 + (if (l == 0xFFFF_FFFFu64) { 0u64 } else { l })
+    fieldInto(b, parTypeAt(e, i), parCheckAt(e, i), v.sub(at, n))
+    at = at + n
+  }
+  addPart(this, PART_RECORD, b)
+}
+fun Params.compositeNull(this): Params = addPartNull(this, PART_RECORD)
+// a list of records: f gets the element itself, and an empty list needs nobody to ask
+fun <PgT> Params.compositeList(this, v: &Buf<PgT>, f: (Params, &PgT) -> Params): Params {
+  var d = draftNew(1i64, v.len)
+  if (v.len == 0u64) { draftAdd(d, params().compositeNull(), true) }
+  for (x in v) {
+    val e = params().composite { q -> f(q, x) }
+    draftAdd(d, e, false)
+  }
+  draftEnd(this, d)
+}
+// the bounds, each by f; their sort is what f gives for null
+fun <PgT: Share> Params.range(this, r: &PgRange<PgT>, f: (Params, PgT?) -> Params): Params {
+  val none = f(params(), null)
+  var b = Bytes()
+  b.pushBe32(parTypeAt(none, 0u64))
+  var flags = 0u8
+  if (r.empty) { flags = 1u8 } else {
+    if (r.lower == null) { flags = flags | 8u8 } else if (r.lowerIn) { flags = flags | 2u8 }
+    if (r.upper == null) { flags = flags | 16u8 } else if (r.upperIn) { flags = flags | 4u8 }
+  }
+  b.push(flags)
+  if (!r.empty && r.lower != null) {
+    val e = f(params(), r.lower.share())
+    b.append(parValues(e))
+  }
+  if (!r.empty && r.upper != null) {
+    val e = f(params(), r.upper.share())
+    b.append(parValues(e))
+  }
+  addPart(this, PART_RANGE, b)
+}
+fun <PgT: Share> Params.rangeOrNull(this, r: &PgRange<PgT>?, f: (Params, PgT?) -> Params): Params {
+  val o = r.share()
+  if (o == null) { return addPartNull(this, PART_RANGE) }
+  val w = o
+  this.range(w, f)
+}
+
+// ---- a stand-in for the question: the types of the place -------------------------------------
+
+// a type of the server: its oid; kind 0 a value of its own form, 1 a list of `of[0]`, 2 a composite of `of`, 3 a range over of[0], 4 a multirange of the range of[0]. `of` are places in the table
+data Type(val oid: U32, val kind: U64, val of: Buf<U64>)
+data Fit(val b: Bytes, val why: String)
+fun typeAt(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  name: &String,
+  kind: U64,
+  of: Buf<U64>
+): Type {
+  db.one(net, clock, "SELECT '$name'::regtype::oid".utf8, params())
+  Type(db.int8(0u64).truncU64().truncU32(), kind, of)
+}
+fun two(a: U64, b: U64): Buf<U64> {
+  var o = Buf<U64>()
+  o.push(a)
+  o.push(b)
+  o
+}
+// one part's length and bytes for the type `t`, at the end of o.b
+partial fun fit(
+  types: &Buf<Type>,
+  t: U64,
+  sort: U32,
+  null_: Bool,
+  v: &Bytes,
+  depth: U64,
+  o: &mut Fit
+) {
+  val y = types[t].share()
+  if (depth > 64u64) {
+    o.why = "nested over 64 levels"
+    return
+  }
+  if (null_) {
+    o.b.pushBe32(0xFFFF_FFFFu32)
+    return
+  }
+  val lengthAt = o.b.len
+  o.b.pushBe32(0u32)
+  if (y.kind == 0u64) {
+    if (sort == y.oid) { o.b.append(v) } else if (sort == OID_INT8 && y.oid == OID_INT4) {
+      // a whole number in the width of its place
+      val x = v.loadBe64(0u64).truncI64()
+      if (x > 0x7FFF_FFFFi64 || x < -0x8000_0000i64) { o.why = "$x does not fit int4" }
+      o.b.append(v.sub(4u64, 4u64))
+    } else { o.why = "sort $sort for the type ${y.oid}" }
+  } else if (y.kind == 1u64 || y.kind == 4u64) {
+    // a declared list has the oid of its type as its sort, a held one PART_LIST: the same bytes
+    val elem = v.loadBe32(8u64)
+    val h = listHead(v, 0u64, v.len, elem.toU64())
+    if (h.why != "" || (sort != PART_LIST && builtinPart(sort.toU64()) != elem.toU64())) {
+      o.why = "no list: sort $sort, ${h.why}"
+      return
+    }
+    val head = 12u64 + 8u64 * h.nd
+    if (y.kind == 1u64) {
+      o.b.append(v.sub(0u64, 8u64))
+      o.b.pushBe32(types[y.of[0u64]].oid)
+      o.b.append(v.sub(12u64, head - 12u64))
+    } else { o.b.pushBe32(h.count.truncU32()) }
+    var at = head
+    for (i in 0u64 until h.count * h.each) {
+      val x = arrEl(v, at, v.len)
+      if (x.len == -2i64) {
+        o.why = "an element is cut"
+        return
+      }
+      val n = if (x.len == -1i64) { 0u64 } else { x.len.truncU64() }
+      val e: Bytes = v.sub(x.at, n).toBuf()
+      fit(types, y.of[0u64], elem, x.len == -1i64, e, depth + 1u64, o)
+      at = x.next
+    }
+    if (at != v.len) { o.why = "bytes behind the last element" }
+  } else if (y.kind == 2u64) {
+    val n = v.loadBe32(0u64).toU64()
+    if (sort != PART_RECORD || !fieldsFit(n, v.len) || n != y.of.len) {
+      o.why = "no record of ${y.of.len} fields: sort $sort, $n fields"
+      return
+    }
+    o.b.pushBe32(n.truncU32())
+    var at = 4u64
+    for (i in 0u64 until n) {
+      val s = v.loadBe32(at)
+      val x = arrEl(v, at + 4u64, v.len)
+      val m = if (x.len == -1i64) { 0u64 } else { x.len.truncU64() }
+      val e: Bytes = v.sub(x.at, m).toBuf()
+      o.b.pushBe32(types[y.of[i]].oid)
+      fit(types, y.of[i], s, x.len == -1i64, e, depth + 1u64, o)
+      at = x.next
+    }
+    if (at != v.len) { o.why = "bytes behind the last field" }
+  } else {
+    if (sort != PART_RANGE) {
+      o.why = "no range: sort $sort"
+      return
+    }
+    val s = v.loadBe32(0u64)
+    val flags = v[4u64]
+    o.b.push(flags)
+    var at = 5u64
+    if (flags & 1u8 == 0u8) {
+      for (i in 0u64 until 2u64) {
+        if (flags & (if (i == 0u64) { 8u8 } else { 16u8 }) == 0u8) {
+          val x = arrEl(v, at, v.len)
+          val e: Bytes = v.sub(x.at, x.len.truncU64()).toBuf()
+          fit(types, y.of[0u64], s, false, e, depth + 1u64, o)
+          at = x.next
+        }
+      }
+    }
+    if (at != v.len) { o.why = "bytes behind the last bound" }
+  }
+  o.b.storeBe32(lengthAt, (o.b.len - lengthAt - 4u64).truncU32())
+}
+// the held parameter p, as the place `t` takes it, against what the server makes of `sql`
+partial fun same(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  y: &mut Tally,
+  types: &Buf<Type>,
+  what: &String,
+  p: &Params,
+  t: U64,
+  sql: &String
+) {
+  check(
+    out,
+    y,
+    "$what: held",
+    parCount(p) == 1u64 && parCheckAt(p, 0u64) == CK_LATE && parHasBad(p),
+    "${parCheckAt(p, 0u64)}"
+  )
+  if (parCheckAt(p, 0u64) != CK_LATE) {
+    out.println("      ${parWhy(p, 0u64)}")
+    return
+  }
+  val v = parValues(p)
+  var o = Fit(Bytes(), "")
+  val l = v.loadBe32(8u64)
+  fit(types, t, v.loadBe32(4u64), l == 0xFFFF_FFFFu32, v.sub(12u64, v.len - 12u64), 0u64, o)
+  val why = o.why.share()
+  check(out, y, "$what: fits its place", why == "", why)
+  if (why != "") { return }
+  val oid = types[t].oid
+  val q =
+    if (o.b.loadBe32(0u64) == 0xFFFF_FFFFu32) { addNull(params(), oid, CK_NONE) } else { addValue(
+      params(),
+      oid,
+      1u16,
+      CK_NONE,
+      o.b.sub(4u64, o.b.len - 4u64)
+    ) }
+  val nul = "NULL"
+  val took = db.one(net, clock, "SELECT \$1::text, ($sql)::text".utf8, q)
+  val a = db.textOrNull(0u64) ?: nul
+  val b = db.textOrNull(1u64) ?: "NULL"
+  check(out, y, what, took && a == b && db.ok(), "$a, the server $b ${db.err().describe()}")
+  // sent as it is, it is refused before anything leaves
+  val sent = db.one(net, clock, b"SELECT $1", p)
+  val e = db.err()
+  check(
+    out,
+    y,
+    "$what: not sent as it is",
+    !sent && e.kind == Fail.Config && !e.mayHaveRun,
+    e.describe()
+  )
+  var series = queries()
+  series.add(b"SELECT 1", params())
+  series.add(b"SELECT $1", p)
+  val ran = db.batch(net, clock, series)
+  val f = db.err()
+  check(
+    out,
+    y,
+    "$what: nor in a series",
+    !ran && f.kind == Fail.Config && !f.mayHaveRun &&
+      f.message ==
+      "the statement 2, the parameter 1: its type has to be asked for, which this version does not do: nothing was sent",
+    f.describe()
+  )
+}
+
+// ---- what a program will write ---------------------------------------------------------------
+
+data Inner(val x: I64, val during: PgRange<I64>)
+data Address(
+  val street: String,
+  val no: I32?,
+  val since: PgDate,
+  val days: PgRange<PgDate>,
+  val ids: Buf<I64>,
+  val spans: Buf<PgRange<I64>>,
+  val deep: Inner,
+  val price: String,
+  val more: PgRange<PgDate>?
+)
+
+// one address: the fields in the order of CREATE TYPE
+fun fields(q: Params, a: &Address): Params =
+  q.text(a.street)
+  .int4(a.no)
+  .date(a.since)
+  .range(a.days) { r, x -> r.date(x) }
+  .list(a.ids) { r, x -> r.int8(x) }
+  .list(a.spans) { r, s -> r.rangeOrNull(s) { z, x -> z.int8(x) } }
+  .composite { r -> r.int8(a.deep.x).range(a.deep.during) { z, x -> z.int8(x) } }
+  .numeric(a.price)
+  .rangeOrNull(a.more) { r, x -> r.date(x) }
+
+@limits(heap = 3072 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("no server ${db.err().describe()}")
+    return 1u8
+  }
+  var y = Tally(0u64, 0u64)
+  var types = Buf<Type>()
+  val no = Buf<U64>()
+  types.push(typeAt(net, clock, db, "text", 0u64, no.share()))                  // 0
+  types.push(typeAt(net, clock, db, "int4", 0u64, no.share()))                  // 1
+  types.push(typeAt(net, clock, db, "date", 0u64, no.share()))                  // 2
+  types.push(typeAt(net, clock, db, "daterange", 3u64, two(2u64, 0u64)))        // 3
+  types.push(typeAt(net, clock, db, "int8", 0u64, no.share()))                  // 4
+  types.push(typeAt(net, clock, db, "int8[]", 1u64, two(4u64, 0u64)))           // 5
+  types.push(typeAt(net, clock, db, "int4range", 3u64, two(1u64, 0u64)))        // 6
+  types.push(typeAt(net, clock, db, "int4range[]", 1u64, two(6u64, 0u64)))      // 7
+  types.push(typeAt(net, clock, db, "inn", 2u64, two(1u64, 6u64)))              // 8
+  types.push(typeAt(net, clock, db, "numeric", 0u64, no.share()))               // 9
+  var of = Buf<U64>()
+  of.push(0u64)
+  of.push(1u64)
+  of.push(2u64)
+  of.push(3u64)
+  of.push(5u64)
+  of.push(7u64)
+  of.push(8u64)
+  of.push(9u64)
+  of.push(3u64)
+  types.push(typeAt(net, clock, db, "addr", 2u64, of))                          // 10
+  types.push(typeAt(net, clock, db, "addr[]", 1u64, two(10u64, 0u64)))          // 11
+  types.push(typeAt(net, clock, db, "daterange[]", 1u64, two(3u64, 0u64)))      // 12
+  types.push(typeAt(net, clock, db, "datemultirange", 4u64, two(3u64, 0u64)))   // 13
+  types.push(typeAt(net, clock, db, "int4multirange", 4u64, two(6u64, 0u64)))   // 14
+  check(out, y, "the types", db.ok(), db.err().describe())
+
+  val day = PgDate(9498i32)
+  val next = PgDate(9500i32)
+  val span = PgRange<PgDate>(day, next, true, false, false)
+  val open = PgRange<PgDate>(null, day, false, true, false)
+  val none = PgRange<PgDate>(null, null, false, false, true)
+  val all = PgRange<PgDate>(null, null, false, false, false)
+  val s1 = "'[2026-01-02,2026-01-04)'::daterange"
+  val s2 = "'(,2026-01-02]'::daterange"
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a range",
+    params().range(span) { p, x -> p.date(x) },
+    3u64,
+    s1
+  )
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a range without a lower bound",
+    params().range(open) { p, x -> p.date(x) },
+    3u64,
+    s2
+  )
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "an empty range",
+    params().range(none) { p, x -> p.date(x) },
+    3u64,
+    "'empty'::daterange"
+  )
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a range of everything",
+    params().range(all) { p, x -> p.date(x) },
+    3u64,
+    "'(,)'::daterange"
+  )
+  var spans = Buf<PgRange<PgDate>>()
+  spans.push(span.share())
+  spans.push(open.share())
+  spans.push(none.share())
+  val list = params().list(spans) { p, r -> p.rangeOrNull(r) { q, x -> q.date(x) } }
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a list of ranges",
+    list,
+    12u64,
+    "ARRAY[$s1, $s2, 'empty'::daterange]"
+  )
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "the same as a multirange",
+    list,
+    13u64,
+    "datemultirange($s1, $s2)"
+  )
+  val noSpans = Buf<PgRange<PgDate>>()
+  val empty = params().list(noSpans) { p, r -> p.rangeOrNull(r) { q, x -> q.date(x) } }
+  same(out, net, clock, db, y, types, "no range", empty, 12u64, "'{}'::daterange[]")
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "no range as a multirange",
+    empty,
+    13u64,
+    "'{}'::datemultirange"
+  )
+  var some = Buf<PgRange<PgDate>?>()
+  some.push(null)
+  some.push(span.share())
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a list of ranges with NULL",
+    params().list(some) { p, r -> p.rangeOrNull(r ?: null) { q, x -> q.date(x) } },
+    12u64,
+    "ARRAY[NULL, $s1]"
+  )
+  val nil: Buf<PgRange<PgDate>>? = null
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a NULL list of ranges",
+    params().listOrNull(nil) { p, r -> p.rangeOrNull(r) { q, x -> q.date(x) } },
+    12u64,
+    "NULL::daterange[]"
+  )
+  // two dimensions of ranges
+  var lines = Buf<Buf<PgRange<PgDate>>>()
+  lines.push(spans.share())
+  lines.push(spans.share())
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "lines of ranges",
+    params().list(lines) { p, l -> p.listOrNull(l) { q, r -> q.rangeOrNull(r) { z, x -> z.date(x) } } },
+    12u64,
+    "ARRAY[[$s1, $s2, 'empty'::daterange], [$s1, $s2, 'empty'::daterange]]"
+  )
+
+  // composites with ranges, lists, a composite and NULLs inside
+  val w1 = PgRange<I64>(1i64, 5i64, true, false, false)
+  val w2 = PgRange<I64>(7i64, null, false, false, false)
+  var ws = Buf<PgRange<I64>>()
+  ws.push(w1.share())
+  ws.push(w2.share())
+  var ids = Buf<I64>()
+  ids.push(1i64)
+  ids.push(-2i64)
+  var rows = Buf<Address>()
+  rows.push(Address(
+    "Main \"St\", 1",
+    4i32,
+    day,
+    span.share(),
+    ids.share(),
+    ws.share(),
+    Inner(3i64, w1.share()),
+    "12.30",
+    null
+  ))
+  rows.push(Address(
+    "",
+    null,
+    next,
+    none.share(),
+    Buf<I64>(),
+    Buf<PgRange<I64>>(),
+    Inner(-1i64, w2.share()),
+    "0.5",
+    open.share()
+  ))
+  val r1 =
+    "ROW('Main \"St\", 1', 4, '2026-01-02', $s1, '{1,-2}'::int8[], ARRAY['[1,5)'::int4range, '(7,)'::int4range], ROW(3, '[1,5)'::int4range)::inn, 12.30, NULL)::addr"
+  val r2 =
+    "ROW('', NULL, '2026-01-04', 'empty'::daterange, '{}'::int8[], '{}'::int4range[], ROW(-1, '(7,)'::int4range)::inn, 0.5, $s2)::addr"
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a composite",
+    params().composite { q -> fields(q, rows[0u64]) },
+    10u64,
+    r1
+  )
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a list of composites",
+    params().compositeList(rows) { q, a -> fields(q, a) },
+    11u64,
+    "ARRAY[$r1, $r2]"
+  )
+  val noRows = Buf<Address>()
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "no composite",
+    params().compositeList(noRows) { q, a -> fields(q, a) },
+    11u64,
+    "'{}'::addr[]"
+  )
+  // the same with list(): the element is nullable there, so the program asks
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a list of composites by list()",
+    params().list(rows) { p, a -> if (a == null) { p.compositeNull() } else { p.composite { q -> fields(
+      q,
+      a
+    ) } } },
+    11u64,
+    "ARRAY[$r1, $r2]"
+  )
+  // two sorts in one list, and a held value beside a declared one
+  var n = 0u64
+  var two = Buf<I64>()
+  two.push(1i64)
+  two.push(2i64)
+  val mixed = params().list(two) { p, x -> if (x == 1i64) { p.compositeNull() } else { p.int8(x) } }
+  check(
+    out,
+    y,
+    "record and int8 in one list",
+    parCheckAt(mixed, 0u64) == CK_BAD &&
+      parWhy(
+        mixed,
+        0u64
+      ) ==
+      "the lambda of a list gives int8 for null, with which it is called first, and record for an element: it must be one type",
+    parWhy(mixed, 0u64)
+  )
+  // the flag for NULL, which the server does not read, is set as the server sets it: from the elements and from the lines
+  val whole = params().list(two) { p, x -> p.list(two) { q, z -> q.int8(z) } }
+  val gaps =
+    params().list(two) { p, x -> p.list(two) { q, z -> if (z == x) { q.int8(null) } else { q.int8(z) } } }
+  val b0 = parValues(whole)
+  val b1 = parValues(gaps)
+  check(
+    out,
+    y,
+    "the flag for NULL",
+    b0.loadBe32(8u64) == 0u32 && b1.loadBe32(8u64) == 1u32,
+    "${b0.loadBe32(8u64)} ${b1.loadBe32(8u64)}"
+  )
+  // a declared type of which list() knows no list, and a list of 1 GiB: 1,024 values of 1 MiB
+  val money = params().list(two) { p, x -> addValue(p, 790u32, 1u16, CK_NONE, b"12345678") }
+  check(
+    out,
+    y,
+    "a type without a list",
+    parCheckAt(money, 0u64) == CK_BAD &&
+      parWhy(money, 0u64) == "list() sends no elements of the type with oid 790",
+    parWhy(money, 0u64)
+  )
+  val mb = Bytes.zeros(1048576u64)
+  var much = Buf<U64>()
+  for (i in 0u64 until 1024u64) { much.push(i) }
+  val huge = params().list(much) { p, x -> p.bytea(mb) }
+  check(
+    out,
+    y,
+    "a list of 1 GiB",
+    parCheckAt(huge, 0u64) == CK_BAD &&
+      parWhy(huge, 0u64) == "a list of 1 GiB or more is longer than the server takes",
+    parWhy(huge, 0u64)
+  )
+  // 70 composites in one another: the walk of the question stops, it does not run away
+  var deep = params().int8(1i64)
+  for (i in 0u64 until 70u64) {
+    val inner = deep.share()
+    deep = params().composite { q -> inner.share() }
+  }
+  var self = Buf<Type>()
+  self.push(Type(1u32, 2u64, one0()))
+  var o = Fit(Bytes(), "")
+  val v = parValues(deep)
+  fit(self, 0u64, v.loadBe32(4u64), false, v.sub(12u64, v.len - 12u64), 0u64, o)
+  val why = o.why.share()
+  check(out, y, "70 levels", why == "nested over 64 levels", why)
+  db.close(net)
+  out.println("listparts: ${y.right} right, ${y.wrong} wrong")
+  if (y.wrong == 0u64) { 0u8 } else { 1u8 }
+}
+fun one0(): Buf<U64> {
+  var o = Buf<U64>()
+  o.push(0u64)
+  o
+}

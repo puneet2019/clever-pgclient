@@ -211,5 +211,6 @@ fun Params.textArray(this, v: &Buf<String>): Params {
     b.push(34u8)
   }
   b.push(125u8)
-  addValue(this, 0u32, 0u16, if (bad) { CK_BAD } else { CK_LIST }, b)
+  if (bad) { return addBad(this, "an element of a list holds a zero byte") }
+  addValue(this, 0u32, 0u16, CK_LIST, b)
 }

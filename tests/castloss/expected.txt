@@ -1,0 +1,327 @@
+cell float8 | $1::float8 | bpchar | stored E | compared X | named for it
+cell float8 | $1::float8 | float4 | stored EX | compared EW | not for it
+cell float8 | $1::float8 | float8 | stored E | compared E | named for it
+cell float8 | $1::float8 | int2 | stored ERX | compared E | named for it
+cell float8 | $1::float8 | int4 | stored ERX | compared E | named for it
+cell float8 | $1::float8 | int8 | stored ERX | compared EW | named for it
+cell float8 | $1::float8 | name | stored E | compared X | named for it
+cell float8 | $1::float8 | numeric | stored EW | compared EW | not for it
+cell float8 | $1::float8 | text | stored E | compared X | named for it
+cell float8 | $1::float8 | varchar | stored E | compared X | named for it
+cell float8 | $1::float4 | bpchar | stored EWX | compared X | not for it
+cell float8 | $1::float4 | float4 | stored EX | compared E | named for it
+cell float8 | $1::float4 | float8 | stored EWX | compared EW | not for it
+cell float8 | $1::float4 | int2 | stored ERX | compared E | not for it
+cell float8 | $1::float4 | int4 | stored ERWX | compared EW | not for it
+cell float8 | $1::float4 | int8 | stored ERWX | compared EW | not for it
+cell float8 | $1::float4 | name | stored EWX | compared X | not for it
+cell float8 | $1::float4 | numeric | stored EWX | compared EWX | not for it
+cell float8 | $1::float4 | text | stored EWX | compared X | not for it
+cell float8 | $1::float4 | varchar | stored EWX | compared X | not for it
+cell float8 | $1::numeric | bpchar | stored E | compared X | not for it
+cell float8 | $1::numeric | float4 | stored EX | compared EW | not for it
+cell float8 | $1::numeric | float8 | stored E | compared E | not for it
+cell float8 | $1::numeric | int2 | stored ERX | compared E | not for it
+cell float8 | $1::numeric | int4 | stored ERX | compared E | not for it
+cell float8 | $1::numeric | int8 | stored ERX | compared E | not for it
+cell float8 | $1::numeric | money | stored ERX | compared X | not for it
+cell float8 | $1::numeric | name | stored EW | compared X | not for it
+cell float8 | $1::numeric | numeric | stored E | compared E | named for it
+cell float8 | $1::numeric | text | stored E | compared X | not for it
+cell float8 | $1::numeric | varchar | stored E | compared X | not for it
+cell float8 | $1::numeric::money | bpchar | stored WX | compared X | not for it
+cell float8 | $1::numeric::money | money | stored ERX | compared EW | named for it
+cell float8 | $1::numeric::money | name | stored WX | compared X | not for it
+cell float8 | $1::numeric::money | numeric | stored EWX | compared X | not for it
+cell float8 | $1::numeric::money | text | stored WX | compared X | not for it
+cell float8 | $1::numeric::money | varchar | stored WX | compared X | not for it
+cell float4 | $1::float8 | bpchar | stored E | compared X | named for it
+cell float4 | $1::float8 | float4 | stored E | compared EW | not for it
+cell float4 | $1::float8 | float8 | stored E | compared E | named for it
+cell float4 | $1::float8 | int2 | stored ERX | compared E | named for it
+cell float4 | $1::float8 | int4 | stored ERX | compared E | named for it
+cell float4 | $1::float8 | int8 | stored ERX | compared E | named for it
+cell float4 | $1::float8 | name | stored E | compared X | named for it
+cell float4 | $1::float8 | numeric | stored E | compared EW | not for it
+cell float4 | $1::float8 | text | stored E | compared X | named for it
+cell float4 | $1::float8 | varchar | stored E | compared X | named for it
+cell float4 | $1::float4 | bpchar | stored E | compared X | not for it
+cell float4 | $1::float4 | float4 | stored E | compared E | named for it
+cell float4 | $1::float4 | float8 | stored EW | compared EW | not for it
+cell float4 | $1::float4 | int2 | stored ERX | compared E | not for it
+cell float4 | $1::float4 | int4 | stored ERX | compared E | not for it
+cell float4 | $1::float4 | int8 | stored ERX | compared E | not for it
+cell float4 | $1::float4 | name | stored E | compared X | not for it
+cell float4 | $1::float4 | numeric | stored EW | compared EW | not for it
+cell float4 | $1::float4 | text | stored E | compared X | not for it
+cell float4 | $1::float4 | varchar | stored E | compared X | not for it
+cell float4 | $1::numeric | bpchar | stored E | compared X | not for it
+cell float4 | $1::numeric | float4 | stored E | compared EW | not for it
+cell float4 | $1::numeric | float8 | stored E | compared E | not for it
+cell float4 | $1::numeric | int2 | stored ERX | compared E | not for it
+cell float4 | $1::numeric | int4 | stored ERX | compared E | not for it
+cell float4 | $1::numeric | int8 | stored ERX | compared E | not for it
+cell float4 | $1::numeric | money | stored EX | compared X | not for it
+cell float4 | $1::numeric | name | stored E | compared X | not for it
+cell float4 | $1::numeric | numeric | stored E | compared E | named for it
+cell float4 | $1::numeric | text | stored E | compared X | not for it
+cell float4 | $1::numeric | varchar | stored E | compared X | not for it
+cell float4 | $1::numeric::money | bpchar | stored WX | compared X | not for it
+cell float4 | $1::numeric::money | money | stored EX | compared E | named for it
+cell float4 | $1::numeric::money | name | stored WX | compared X | not for it
+cell float4 | $1::numeric::money | numeric | stored EX | compared X | not for it
+cell float4 | $1::numeric::money | text | stored WX | compared X | not for it
+cell float4 | $1::numeric::money | varchar | stored WX | compared X | not for it
+cell timestamp | $1::timestamp | bpchar | stored E | compared X | named for it
+cell timestamp | $1::timestamp | date | stored EP | compared E | named for it
+cell timestamp | $1::timestamp | name | stored E | compared X | named for it
+cell timestamp | $1::timestamp | text | stored E | compared X | named for it
+cell timestamp | $1::timestamp | time | stored PN | compared - | named for it
+cell timestamp | $1::timestamp | timestamp | stored E | compared E | named for it
+cell timestamp | $1::timestamp | timestamptz | stored EW | compared EW | not for it
+cell timestamp | $1::timestamp | varchar | stored E | compared X | named for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | bpchar | stored EW | compared X | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | date | stored EW | compared EW | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | name | stored EW | compared X | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | text | stored EW | compared X | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | time | stored WN | compared - | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | timestamp | stored EW | compared EW | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | timestamptz | stored E | compared E | named for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | timetz | stored PN | compared - | not for it
+cell timestamp | $1::timestamp AT TIME ZONE 'UTC' | varchar | stored EW | compared X | not for it
+cell timestamp | ($1::timestamp)::date | bpchar | stored EW | compared X | not for it
+cell timestamp | ($1::timestamp)::date | date | stored EP | compared EW | named for it
+cell timestamp | ($1::timestamp)::date | name | stored EW | compared X | not for it
+cell timestamp | ($1::timestamp)::date | text | stored EW | compared X | not for it
+cell timestamp | ($1::timestamp)::date | timestamp | stored EW | compared EW | not for it
+cell timestamp | ($1::timestamp)::date | timestamptz | stored EW | compared EW | not for it
+cell timestamp | ($1::timestamp)::date | varchar | stored EW | compared X | not for it
+cell timestamptz | $1::timestamptz | bpchar | stored E | compared X | named for it
+cell timestamptz | $1::timestamptz | date | stored EW | compared EW | not for it
+cell timestamptz | $1::timestamptz | name | stored E | compared X | named for it
+cell timestamptz | $1::timestamptz | text | stored E | compared X | named for it
+cell timestamptz | $1::timestamptz | time | stored WN | compared - | not for it
+cell timestamptz | $1::timestamptz | timestamp | stored EW | compared EW | not for it
+cell timestamptz | $1::timestamptz | timestamptz | stored E | compared E | named for it
+cell timestamptz | $1::timestamptz | timetz | stored PN | compared - | named for it
+cell timestamptz | $1::timestamptz | varchar | stored E | compared X | named for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | bpchar | stored EW | compared X | not for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | date | stored EP | compared E | named for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | name | stored EW | compared X | not for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | text | stored EW | compared X | not for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | time | stored PN | compared - | named for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | timestamp | stored E | compared E | named for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | timestamptz | stored EW | compared EW | not for it
+cell timestamptz | $1::timestamptz AT TIME ZONE 'UTC' | varchar | stored EW | compared X | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | bpchar | stored EW | compared X | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | date | stored EP | compared EW | named for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | name | stored EW | compared X | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | text | stored EW | compared X | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | timestamp | stored EW | compared EW | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | timestamptz | stored EW | compared EW | not for it
+cell timestamptz | ($1::timestamptz AT TIME ZONE 'UTC')::date | varchar | stored EW | compared X | not for it
+cell interval | $1::interval | bpchar | stored E | compared X | named for it
+cell interval | $1::interval | interval | stored E | compared E | named for it
+cell interval | $1::interval | name | stored E | compared X | named for it
+cell interval | $1::interval | text | stored E | compared X | named for it
+cell interval | $1::interval | time | stored EWX | compared E | not for it
+cell interval | $1::interval | varchar | stored E | compared X | named for it
+cell float8[] | $1::float8[] | bpchar[] | stored E | compared X | not for it
+cell float8[] | $1::float8[] | float4[] | stored EX | compared EW | not for it
+cell float8[] | $1::float8[] | float8[] | stored E | compared E | named for it
+cell float8[] | $1::float8[] | int2[] | stored ERX | compared E | not for it
+cell float8[] | $1::float8[] | int4[] | stored ERX | compared E | not for it
+cell float8[] | $1::float8[] | int8[] | stored ERX | compared EW | not for it
+cell float8[] | $1::float8[] | name[] | stored E | compared X | not for it
+cell float8[] | $1::float8[] | numeric[] | stored EW | compared EW | not for it
+cell float8[] | $1::float8[] | text[] | stored E | compared X | not for it
+cell float8[] | $1::float8[] | varchar[] | stored E | compared X | not for it
+cell float8[] | $1::float4[] | bpchar[] | stored EWX | compared X | not for it
+cell float8[] | $1::float4[] | float4[] | stored EX | compared E | named for it
+cell float8[] | $1::float4[] | float8[] | stored EWX | compared EW | not for it
+cell float8[] | $1::float4[] | int2[] | stored ERX | compared E | not for it
+cell float8[] | $1::float4[] | int4[] | stored ERWX | compared EW | not for it
+cell float8[] | $1::float4[] | int8[] | stored ERWX | compared EW | not for it
+cell float8[] | $1::float4[] | name[] | stored EWX | compared X | not for it
+cell float8[] | $1::float4[] | numeric[] | stored EWX | compared EWX | not for it
+cell float8[] | $1::float4[] | text[] | stored EWX | compared X | not for it
+cell float8[] | $1::float4[] | varchar[] | stored EWX | compared X | not for it
+cell float8[] | $1::numeric[] | bpchar[] | stored E | compared X | not for it
+cell float8[] | $1::numeric[] | float4[] | stored EX | compared EW | not for it
+cell float8[] | $1::numeric[] | float8[] | stored E | compared E | not for it
+cell float8[] | $1::numeric[] | int2[] | stored ERX | compared E | not for it
+cell float8[] | $1::numeric[] | int4[] | stored ERX | compared E | not for it
+cell float8[] | $1::numeric[] | int8[] | stored ERX | compared E | not for it
+cell float8[] | $1::numeric[] | money[] | stored ERX | compared X | not for it
+cell float8[] | $1::numeric[] | name[] | stored EW | compared X | not for it
+cell float8[] | $1::numeric[] | numeric[] | stored E | compared E | named for it
+cell float8[] | $1::numeric[] | text[] | stored E | compared X | not for it
+cell float8[] | $1::numeric[] | varchar[] | stored E | compared X | not for it
+cell float4[] | $1::float8[] | bpchar[] | stored E | compared X | not for it
+cell float4[] | $1::float8[] | float4[] | stored E | compared EW | not for it
+cell float4[] | $1::float8[] | float8[] | stored E | compared E | named for it
+cell float4[] | $1::float8[] | int2[] | stored ERX | compared E | not for it
+cell float4[] | $1::float8[] | int4[] | stored ERX | compared E | not for it
+cell float4[] | $1::float8[] | int8[] | stored ERX | compared E | not for it
+cell float4[] | $1::float8[] | name[] | stored E | compared X | not for it
+cell float4[] | $1::float8[] | numeric[] | stored E | compared EW | not for it
+cell float4[] | $1::float8[] | text[] | stored E | compared X | not for it
+cell float4[] | $1::float8[] | varchar[] | stored E | compared X | not for it
+cell float4[] | $1::float4[] | bpchar[] | stored E | compared X | not for it
+cell float4[] | $1::float4[] | float4[] | stored E | compared E | named for it
+cell float4[] | $1::float4[] | float8[] | stored EW | compared EW | not for it
+cell float4[] | $1::float4[] | int2[] | stored ERX | compared E | not for it
+cell float4[] | $1::float4[] | int4[] | stored ERX | compared E | not for it
+cell float4[] | $1::float4[] | int8[] | stored ERX | compared E | not for it
+cell float4[] | $1::float4[] | name[] | stored E | compared X | not for it
+cell float4[] | $1::float4[] | numeric[] | stored EW | compared EW | not for it
+cell float4[] | $1::float4[] | text[] | stored E | compared X | not for it
+cell float4[] | $1::float4[] | varchar[] | stored E | compared X | not for it
+cell float4[] | $1::numeric[] | bpchar[] | stored E | compared X | not for it
+cell float4[] | $1::numeric[] | float4[] | stored E | compared EW | not for it
+cell float4[] | $1::numeric[] | float8[] | stored E | compared E | not for it
+cell float4[] | $1::numeric[] | int2[] | stored ERX | compared E | not for it
+cell float4[] | $1::numeric[] | int4[] | stored ERX | compared E | not for it
+cell float4[] | $1::numeric[] | int8[] | stored ERX | compared E | not for it
+cell float4[] | $1::numeric[] | money[] | stored EX | compared X | not for it
+cell float4[] | $1::numeric[] | name[] | stored E | compared X | not for it
+cell float4[] | $1::numeric[] | numeric[] | stored E | compared E | named for it
+cell float4[] | $1::numeric[] | text[] | stored E | compared X | not for it
+cell float4[] | $1::numeric[] | varchar[] | stored E | compared X | not for it
+cell timestamp[] | $1::timestamp[] | bpchar[] | stored E | compared X | not for it
+cell timestamp[] | $1::timestamp[] | date[] | stored EP | compared E | not for it
+cell timestamp[] | $1::timestamp[] | name[] | stored E | compared X | not for it
+cell timestamp[] | $1::timestamp[] | text[] | stored E | compared X | not for it
+cell timestamp[] | $1::timestamp[] | time[] | stored PN | compared - | not for it
+cell timestamp[] | $1::timestamp[] | timestamp[] | stored E | compared E | named for it
+cell timestamp[] | $1::timestamp[] | timestamptz[] | stored EW | compared EW | not for it
+cell timestamp[] | $1::timestamp[] | varchar[] | stored E | compared X | not for it
+cell timestamptz[] | $1::timestamptz[] | bpchar[] | stored E | compared X | not for it
+cell timestamptz[] | $1::timestamptz[] | date[] | stored EW | compared EW | not for it
+cell timestamptz[] | $1::timestamptz[] | name[] | stored E | compared X | not for it
+cell timestamptz[] | $1::timestamptz[] | text[] | stored E | compared X | not for it
+cell timestamptz[] | $1::timestamptz[] | time[] | stored WN | compared - | not for it
+cell timestamptz[] | $1::timestamptz[] | timestamp[] | stored EW | compared EW | not for it
+cell timestamptz[] | $1::timestamptz[] | timestamptz[] | stored E | compared E | named for it
+cell timestamptz[] | $1::timestamptz[] | timetz[] | stored PN | compared - | not for it
+cell timestamptz[] | $1::timestamptz[] | varchar[] | stored E | compared X | not for it
+cell interval[] | $1::interval[] | bpchar[] | stored E | compared X | not for it
+cell interval[] | $1::interval[] | interval[] | stored E | compared E | named for it
+cell interval[] | $1::interval[] | name[] | stored E | compared X | not for it
+cell interval[] | $1::interval[] | text[] | stored E | compared X | not for it
+cell interval[] | $1::interval[] | time[] | stored EWX | compared E | not for it
+cell interval[] | $1::interval[] | varchar[] | stored E | compared X | not for it
+place float8 | a column of float4 | as it is | stored EX
+place float8 | a column of float8 | as it is | stored E
+place float8 | a column of numeric | as it is | stored E
+place float8 | a column of int2 | $1::float8 | stored ERX
+place float8 | a column of int4 | $1::float8 | stored ERX
+place float8 | a column of int8 | $1::float8 | stored ERX
+place float8 | a column of money | $1::numeric::money | stored ERX
+place float8 | a column of text | $1::float8 | stored E
+place float8 | a column of varchar | $1::float8 | stored E
+place float4 | a column of float4 | as it is | stored E
+place float4 | a column of float8 | as it is | stored E
+place float4 | a column of numeric | as it is | stored E
+place float4 | a column of int2 | $1::float8 | stored ERX
+place float4 | a column of int4 | $1::float8 | stored ERX
+place float4 | a column of int8 | $1::float8 | stored ERX
+place float4 | a column of money | $1::numeric::money | stored EX
+place float4 | a column of text | $1::float8 | stored E
+place float4 | a column of varchar | $1::float8 | stored E
+place timestamp | a column of timestamp | as it is | stored E
+place timestamp | a column of timestamptz | $1::timestamp AT TIME ZONE 'UTC' | stored E
+place timestamp | a column of date | ($1::timestamp)::date | stored EP
+place timestamp | a column of time | $1::timestamp | stored PN
+place timestamp | a column of text | $1::timestamp | stored E
+place timestamp | a column of varchar | $1::timestamp | stored E
+place timestamptz | a column of timestamp | $1::timestamptz AT TIME ZONE 'UTC' | stored E
+place timestamptz | a column of timestamptz | as it is | stored E
+place timestamptz | a column of date | ($1::timestamptz AT TIME ZONE 'UTC')::date | stored EP
+place timestamptz | a column of time | $1::timestamptz AT TIME ZONE 'UTC' | stored PN
+place timestamptz | a column of timetz | $1::timestamptz | stored PN
+place timestamptz | a column of text | $1::timestamptz | stored E
+place timestamptz | a column of varchar | $1::timestamptz | stored E
+place interval | a column of interval | as it is | stored E
+place interval | a column of text | $1::interval | stored E
+place interval | a column of varchar | $1::interval | stored E
+place float8 | a domain over float4 | $1::float4 | stored EX
+place float8 | a domain over float8 | $1::float8 | stored E
+place float8 | a domain over numeric | $1::numeric | stored E
+place float8 | a domain over int2 | $1::float8 | stored ERX
+place float8 | a domain over int4 | $1::float8 | stored ERX
+place float8 | a domain over int8 | $1::float8 | stored ERX
+place float8 | a domain over money | $1::numeric | stored ERX
+place float8 | a domain over text | $1::float8 | stored E
+place float8 | a domain over varchar | $1::float8 | stored E
+place float4 | a domain over float4 | $1::float4 | stored E
+place float4 | a domain over float8 | $1::float8 | stored E
+place float4 | a domain over numeric | $1::numeric | stored E
+place float4 | a domain over int2 | $1::float8 | stored ERX
+place float4 | a domain over int4 | $1::float8 | stored ERX
+place float4 | a domain over int8 | $1::float8 | stored ERX
+place float4 | a domain over money | $1::numeric | stored EX
+place float4 | a domain over text | $1::float8 | stored E
+place float4 | a domain over varchar | $1::float8 | stored E
+place timestamp | a domain over timestamp | $1::timestamp | stored E
+place timestamp | a domain over timestamptz | $1::timestamp AT TIME ZONE 'UTC' | stored E
+place timestamp | a domain over date | $1::timestamp | stored EP
+place timestamp | a domain over time | $1::timestamp | stored PN
+place timestamp | a domain over text | $1::timestamp | stored E
+place timestamp | a domain over varchar | $1::timestamp | stored E
+place timestamptz | a domain over timestamp | $1::timestamptz AT TIME ZONE 'UTC' | stored E
+place timestamptz | a domain over timestamptz | $1::timestamptz | stored E
+place timestamptz | a domain over date | $1::timestamptz AT TIME ZONE 'UTC' | stored EP
+place timestamptz | a domain over time | $1::timestamptz AT TIME ZONE 'UTC' | stored PN
+place timestamptz | a domain over timetz | $1::timestamptz | stored PN
+place timestamptz | a domain over text | $1::timestamptz | stored E
+place timestamptz | a domain over varchar | $1::timestamptz | stored E
+place interval | a domain over interval | $1::interval | stored E
+place interval | a domain over text | $1::interval | stored E
+place interval | a domain over varchar | $1::interval | stored E
+beside a NULL float | $1::float8 | float4[] with 0.1 | stored E
+beside a NULL float | $1::float4 | float4[] with 0.1 | stored E
+beside a NULL float | $1::float8 | float8[] with 0.30000000000000004 | stored E
+beside a NULL float | $1::float8 | float8[] with 0.30000000000000004 | stored E
+beside a NULL float | $1::float8 | numeric[] with 0.30000000000000004 | stored W
+beside a NULL float | $1::numeric | numeric[] with 0.30000000000000004 | stored E
+beside a NULL float | $1::float8 | int2[] with 32767 | stored E
+beside a NULL float | $1::float8::int2 | int2[] with 32767 | stored E
+beside a NULL float | $1::float8 | int4[] with 16777217 | stored E
+beside a NULL float | $1::float8::int4 | int4[] with 16777217 | stored E
+beside a NULL float | $1::float8 | int8[] with 9007199254740993 | stored W
+beside a NULL float | $1::float8::int8 | int8[] with 9007199254740993 | stored E
+place float8 | a known domain over float4 | $1::float4 | stored EX
+place float8 | a known domain over float8 | $1::float8 | stored E
+place float8 | a known domain over numeric | $1::numeric | stored E
+place float8 | a known domain over int2 | $1::float8 | stored ERX
+place float8 | a known domain over int4 | $1::float8 | stored ERX
+place float8 | a known domain over int8 | $1::float8 | stored ERX
+place float8 | a known domain over money | $1::numeric::money | stored ERX
+place float8 | a known domain over text | $1::float8 | stored E
+place float8 | a known domain over varchar | $1::float8 | stored E
+place float4 | a known domain over float4 | $1::float4 | stored E
+place float4 | a known domain over float8 | $1::float8 | stored E
+place float4 | a known domain over numeric | $1::numeric | stored E
+place float4 | a known domain over int2 | $1::float8 | stored ERX
+place float4 | a known domain over int4 | $1::float8 | stored ERX
+place float4 | a known domain over int8 | $1::float8 | stored ERX
+place float4 | a known domain over money | $1::numeric::money | stored EX
+place float4 | a known domain over text | $1::float8 | stored E
+place float4 | a known domain over varchar | $1::float8 | stored E
+place timestamp | a known domain over timestamp | $1::timestamp | stored E
+place timestamp | a known domain over timestamptz | $1::timestamp AT TIME ZONE 'UTC' | stored E
+place timestamp | a known domain over date | $1::timestamp | stored EP
+place timestamp | a known domain over time | $1::timestamp | stored PN
+place timestamp | a known domain over text | $1::timestamp | stored E
+place timestamp | a known domain over varchar | $1::timestamp | stored E
+place timestamptz | a known domain over timestamp | $1::timestamptz AT TIME ZONE 'UTC' | stored E
+place timestamptz | a known domain over timestamptz | $1::timestamptz | stored E
+place timestamptz | a known domain over date | $1::timestamptz AT TIME ZONE 'UTC' | stored EP
+place timestamptz | a known domain over time | $1::timestamptz AT TIME ZONE 'UTC' | stored PN
+place timestamptz | a known domain over timetz | $1::timestamptz | stored PN
+place timestamptz | a known domain over text | $1::timestamptz | stored E
+place timestamptz | a known domain over varchar | $1::timestamptz | stored E
+place interval | a known domain over interval | as it is | stored E
+place interval | a known domain over text | $1::interval | stored E
+place interval | a known domain over varchar | $1::interval | stored E

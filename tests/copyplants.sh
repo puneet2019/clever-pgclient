@@ -35,13 +35,13 @@ while IFS='|' read -r name file suite change; do
   log=$out/plant$seen.log
   if cmp -s "src/$file" "$D/pkg/src/$file"; then echo "   WRONG: copy plant $name: its text is not in $file"; continue; fi
   watch=
-  # listbytes is built by its script, from a copy of src/
-  if [[ $suite != listbytes ]] && ! (cd "$D/pkg/tests/$suite" && ../../tools/clever.sh build --no-lock -o "$D/bin/$suite") > "$log" 2>&1; then
+  # listbytes and listparts are built by their scripts, from a copy of src/
+  if [[ $suite != listbytes && $suite != listparts ]] && ! (cd "$D/pkg/tests/$suite" && ../../tools/clever.sh build --no-lock -o "$D/bin/$suite") > "$log" 2>&1; then
     echo "   WRONG: copy plant $name: it does not build: $(tail -1 "$log")"; cp "src/$file" "$D/pkg/src/$file"; continue
   fi
-  [[ $whole == 1 || $suite == listbytes ]] || { first "$log" "$D/bin/$suite/$suite" & watch=$!; }
+  [[ $whole == 1 || $suite == listbytes || $suite == listparts ]] || { first "$log" "$D/bin/$suite/$suite" & watch=$!; }
   if [[ $suite == copyfake ]]; then "$D/pkg/tests/copyfake.sh" "$D/bin/copyfake/copyfake" > "$log" 2>&1 < /dev/null
-  elif [[ $suite == listbytes ]]; then (cd "$D/pkg" && tests/pg.sh tests/listbytes.sh) > "$log" 2>&1 < /dev/null
+  elif [[ $suite == listbytes || $suite == listparts ]]; then (cd "$D/pkg" && tests/pg.sh "tests/$suite.sh") > "$log" 2>&1 < /dev/null
   else (cd "$D/pkg" && tests/pg.sh "tests/$suite.sh" "$D/bin/$suite/$suite") > "$log" 2>&1 < /dev/null; fi
   s=$?
   [[ -z $watch ]] || { kill "$watch"; wait "$watch"; } 2> /dev/null
@@ -50,7 +50,7 @@ while IFS='|' read -r name file suite change; do
   elif ! grep -q '^WRONG ' "$log"; then grep -q 'does not build' <<< "$(tail -1 "$log")" || echo "   WRONG: copy plant $name: $suite ended with $s and no WRONG line of its own: $(tail -1 "$log" | cut -c1-120)"
   else
     red=$((red + 1))
-    echo "   copy plant $name: red ($suite: $(grep -c '^WRONG ' "$log") lines, $(grep -m1 '^WRONG ' "$log" | cut -c7-140))"
+    echo "   copy plant $name: red ($suite: $(grep -c '^WRONG ' "$log") lines, $(grep -am1 '^WRONG ' "$log" | cut -c7-140))"
   fi
 done < "${PLANTFILE:-tests/copyplants.txt}"
 echo "   copy plants: $red of $all red"

@@ -38,9 +38,75 @@ the slice that list() names drops elements|row.clvr|lists|s/or write c\[:\] in t
 the slice that int8Array() names drops elements|arrays.clvr|lists|s/write c\[:\] \(all/write c[1:3] (all/
 date() names the bare cast for a timestamptz|row.clvr|lists|s/write \(\(c\) AT TIME ZONE 'UTC'\)::date in/write ::date in/
 timestamptz() names AT TIME ZONE without the brackets|row.clvr|lists|s/write \(c\) AT TIME ZONE 'UTC' in the SQL \(::timestamptz/write c AT TIME ZONE 'UTC' in the SQL (::timestamptz/
+a float in an integer place is not told of the rounding|error.clvr|lists|s/  if \(wholeType\(oid\) \|\| wholeType\(base\)\) \{/  if (false) {/
+a float in a place that is not known is not told of the rounding|error.clvr|castloss|s/: stored, it is rounded, and a comparison/: a comparison/
+a domain over a date is not told what it keeps|error.clvr|lists|s/  if \(base == 1082u64\) \{ "; only the day/  if (false) { "; only the day/
+a timestamptz in a timetz place is not told of the zone|error.clvr|lists|s/if \(oid == 1266u64\) \{ " \(stored there/if (false) { " (stored there/
+a float beside a real column is told the cast to double precision only|error.clvr|castloss|s/, beside real \\\$\$\{num\}::float4//
+a float beside a numeric column is told the cast to double precision only|error.clvr|castloss|s/, beside numeric \\\$\$\{num\}::numeric//
+a list of floats is told the cast to double precision only|lists.clvr|castloss|s/::float8\[\], ::numeric\[\] or ::float4\[\]/::float8[]/
+a list of floats is not told that another cast converts|lists.clvr|castloss|s/ \(another one converts without an error\)//
+a domain over a float that is known is told every cast|error.clvr|castloss|s/  if \(base == 700u64 \|\| base == 701u64 \|\| base == 1700u64\) \{/  if (false) {/
+a domain over a real is told the cast to double precision|error.clvr|castloss|s/if \(base == 700u64\) \{ "float4" \}/if (false) { "float4" }/
+a domain over a numeric is told the cast to double precision|error.clvr|castloss|s/if \(base == 1700u64\) \{ "numeric" \}/if (false) { "numeric" }/
+a float for money is told the cast to double precision|error.clvr|castloss|s/  if \(oid == 790u64 \|\| base == 790u64\) \{/  if (false) {/
+a float for money is told the cast to numeric only|error.clvr|castloss|s/::numeric::money, which/::numeric, which/
+the rounding of money is not told|error.clvr|castloss|s/, which rounds to the smallest unit of money without an error \(0\.125 is stored as 0\.13\)//
+a NULL float beside a list of dates is told a cast that the server has not|error.clvr|castloss|s/; beside a list of another kind give the NULL of that kind, such as date\(null\)//
+a comparison with a bigint is not told|error.clvr|castloss|s/if \(oid == 20u64 \|\| base == 20u64\) \{ "\. A comparison/if (false) { ". A comparison/
+a NULL float beside a list of numeric is told the cast to double precision|error.clvr|castloss|s/  if \(oid == 1231u64\) \{ "write \\\$\$\{num\}::numeric" \}/  if (false) { "write \\\$\${num}::numeric" }/
+a NULL float beside a list of whole numbers is not told of the second cast|error.clvr|castloss|s/ and behind it the cast to the type of the elements, such as/, such as/
+a list of timestamps is told its cast for every column|lists.clvr|castloss|s/(with ::timestamp\[\] behind the parameter); for a column of another type give values of that type/$1/
+a list of intervals is told its cast for every column|lists.clvr|castloss|s/(with ::interval\[\] behind the parameter); for a column of another type give values of that type/$1/
+a timestamp for a timetz is told a cast that the server has not|error.clvr|castloss|s/    if \(oid == 1266u64 \|\| base == 1266u64\) \{/    if (false) {/
+a timestamp in a text place is not told of the zone|error.clvr|castloss|s/, and beside a timestamptz column \\\$\$\{num\}::timestamp AT TIME ZONE 'UTC'//
+an interval in a text place is not told of a time column|error.clvr|castloss|s/, but not to store it in a time column, which would keep a time of day only//
+the NULL that an infinity leaves in a time column is not told|error.clvr|castloss|s/, a time column a NULL for an infinity//
 numeric() names the cast that drops digits|row.clvr|lists|s/write ::text::numeric in/write ::numeric in/
 a NULL of another type is sent to the OrNull form|row.clvr|lists|s/  if \(h != k && h != k2\) \{ otherShape\(r, c, what\) \}\n  true/  h == k || h == k2/
 a part forgets that learnTypes() was called|row.clvr|lists|s/(private fun partRow.*?    r\.lr\.share\(\),\n)    r\.learnt\n/$1    false\n/s
 the answer of a pool forgets the learned types|row.clvr|lists|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n/
 columns() without a row is that of the last one|row.clvr|lists|s/if \(this\.base == NO_ROW\) \{ 0u64 \} else \{ this\.width \}/this.width/
 a literal without a type is refused|row.clvr|lists|s/ && t != OID_UNKNOWN//
+# lists as parameters (lists.clvr)
+an empty list goes open|lists.clvr|listsend|s/  addValue\(p, listOf\(d\.elem\), 1u16, CK_NONE, d\.b\)/  if (d.n == 0u64) { return addValue(p, 0u32, 0u16, CK_NONE, b"{}") }\n  addValue(p, listOf(d.elem), 1u16, CK_NONE, d.b)/
+a NULL list goes open|lists.clvr|listsend|s/  addNull\(p, listOf\(d\.elem\), CK_NONE\)/  addNull(p, 0u32, CK_NONE)/
+what is given for null is an element beside others|lists.clvr|listsend|s/  e = f\(e, null\)\n  draftAdd\(d, e, true\)\n/  e = f(e, null)\n  draftAdd(d, e, v.len == 0u64)\n/
+an element has another type than null|lists.clvr|listsend|s/  if \(d\.elem == 0u32 \|\| /  if (d.n == 0u64 || /
+what the block gives for null is an element|lists.clvr|listsend|s/  if \(asked\) \{ return \}\n//
+two values of the block are taken for one|lists.clvr|listsend|s/  if \(k != 1u64\) \{/  if (k == 0u64) {/
+no value of the block is passed over|lists.clvr|listsend|s/  if \(k != 1u64\) \{/  if (k == 0u64) { return }\n  if (k != 1u64) {/
+the values of the element before stay|lists.clvr|listsend|s/    e = f\(e\.clear\(\), /    e = f(e, /
+an element of another type is taken|lists.clvr|listsend|s/ else if \(d\.elem != elem \|\| d\.late != late\) \{/ else if (d.late != late) {/
+a line behind an element is taken for an uneven line|lists.clvr|listsend|s/ else if \(line == plain\) \{/ else if (!line \&\& !plain) {/
+an element behind a line is taken|lists.clvr|listsend|s/ else if \(line == plain\) \{/ else if (line \&\& plain) {/
+an element behind an empty line is taken|lists.clvr|listsend|s/  val plain = d\.nd == 1u64 && !d\.none/  val plain = d.nd == 1u64 \&\& (!line || !d.none)/
+a full line behind an empty one is taken|lists.clvr|listsend|s/  var same = nd \+ 1u64 == d\.nd\n/  if (d.none) { return }\n  var same = nd + 1u64 == d.nd\n/
+the length of a line is not compared|lists.clvr|listsend|s/  if \(same\) \{\n    for \(i in 0u64 until 2u64 \* nd\) \{\n/  if (same) {\n    for (i in 0u64 until 2u64 * nd) {\n      if (i % 2u64 == 0u64) { v.loadBe32(from) } else\n/
+the first index of a line is not compared|lists.clvr|listsend|s/  if \(same\) \{\n    for \(i in 0u64 until 2u64 \* nd\) \{\n/  if (same) {\n    for (i in 0u64 until 2u64 * nd) {\n      if (i % 2u64 == 1u64) { v.loadBe32(from) } else\n/
+a NULL line is taken|lists.clvr|listsend|s/  if \(l == -1i32 && line && !asked\) \{.*?\n  \}\n/  if (l == -1i32 \&\& line \&\& !asked) { return }\n/s
+seven dimensions are sent|lists.clvr|listsend|s/  if \(d\.nd > 6u64\) \{/  if (d.nd > 7u64) {/
+the first index is not checked|lists.clvr|listsend|s/      !boundFits\([^\n]*\n/      false) {\n/
+the first index is left at 1|lists.clvr|listsend|s/\(d\.first\.truncU64\(\) & 0xFFFF_FFFFu64\)\.truncU32\(\)/1u32/
+the dimensions of the lines are lost|lists.clvr|listsend|s/  if \(nd > 0u64\) \{ d\.b\.append\([^\n]*\n/  if (nd > 0u64) { d.b.resize(20u64 + 8u64 * nd, 0u8) }\n/
+a list of empty lines has a dimension|lists.clvr|listsend|s/  if \(d\.n == 0u64 \|\| d\.none\) \{/  if (d.n == 0u64) {/
+a word that is no number goes as nothing|lists.clvr|listsend|s/(numWireText\(text, d\.b, at \+ 4u64\)\n  if \(n == 0u64\) \{\n).*?(    return\n)/$1$2/s
+a value that goes open is sent as text|lists.clvr|listsend|s/  val t = parTypeAt\(e, 0u64\)/  val t = if (check == CK_NONE \&\& parTypeAt(e, 0u64) == 0u32) { 17u32 } else { parTypeAt(e, 0u64) }/
+the block hides the reason before it|lists.clvr|listsend|s/  if \(d\.bad\) \{ return \}\n  val k = parCount\(e\)/  val k = parCount(e)/
+a list that cannot be sent is sent (one statement)|core.clvr|listsend|s/  if \(parHasBad\(p\)\) \{/  if (false) {/
+the reason of another parameter is told|params.clvr|listsend|s/(internal fun parWhy.*?)    at = at \+ 4u64 \+ \(/$1    at = at + 0u64 * (/s
+the flag of NULL is not set by a line|lists.clvr|listparts|s/    if \(v\.loadBe32\(from \+ 4u64\) != 0u32\) \{ d\.nulls = true \}\n//
+a type without a list goes open|lists.clvr|listparts|s/  if \(!late && listOf\(elem\) == 0u32\) \{.*?\n  \}\n//s
+a list of 1 GiB is taken|lists.clvr|listparts|s/  if \(d\.b\.len >= LIST_MAX\) \{\n[^\n]*\n  \}\n//
+a held value is sent|params.clvr|listparts|s/    if \(k >= CK_BAD\) \{ return true \}/    if (k == CK_BAD) { return true }/
+a held element and a declared one make one list|lists.clvr|listparts|s/ else if \(d\.elem != elem \|\| d\.late != late\) \{/ else if (false) {/
+a part has its length before its sort|lists.clvr|listparts|s/  b\.pushBe32\(sort\)\n  b\.pushBe32\(v\.len\.truncU32\(\)\)/  b.pushBe32(v.len.truncU32())\n  b.pushBe32(sort)/
+only the first dimension of the lines is compared|lists.clvr|listsend|s/for \(i in 0u64 until 2u64 \* nd\)/for (i in 0u64 until if (nd == 0u64) { 0u64 } else { 2u64 })/
+the last bad statement is told|params.clvr|listsend|s/  for \(i in 0u64 until this\.n\) \{\n    val p = this\.paramsOf\(i\)/  for (z in 0u64 until this.n) {\n    val i = this.n - 1u64 - z\n    val p = this.paramsOf(i)/
+the last bad parameter is told|params.clvr|listsend|s/(internal fun parBadText.*?)  for \(i in 0u64 until p\.checks\.len\) \{/$1  for (z in 0u64 until p.checks.len) {\n    val i = p.checks.len - 1u64 - z/s
+a held value in a series is sent|params.clvr|listparts|s/(fun Qa\.hasBad.*?)k >= CK_BAD/$1k == CK_BAD/s
+the place of a bad number is one too large|lists.clvr|listsend|s/    val place = d\.n\n/    val place = d.n + 1u64\n/
+the line of a bad number is not told|lists.clvr|listsend|s/if \(asked\) \{ why \} else \{ "\$why, in the line \$place" \}/why/
+a list that cannot be sent is sent (a series)|series.clvr|listsend|s/  if \(q\.hasBad\(\)\) \{/  if (false) {/
+the block is called with null for an empty list only|lists.clvr|listsend|s/  e = f\(e, null\)\n  draftAdd\(d, e, true\)\n/  if (v.len == 0u64) {\n    e = f(e, null)\n    draftAdd(d, e, true)\n  }\n/
+the first line does not say what a NULL list left open|lists.clvr|listparts|s/ \|\| \(d\.elem == PART_LIST && late && line && d\.n == 0u64\)//

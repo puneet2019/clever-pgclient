@@ -98,6 +98,14 @@ fun copied(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   if (!db.put(net, clock, pgCopyField(b"a\tb"))) { db.copyStop(net, clock) }
   if (db.copyEnd(net, clock)) { db.copySent() } else { 0u64 }
 }
+fun listed(): Params {
+  val ids = Buf<I64>()
+  val none: Buf<I64>? = null
+  params()
+    .list(ids) { p, x -> p.int8(x) }
+    .listOrNull(none) { p, x -> p.int8(x) }
+    .listFrom(0i64, ids) { p, x -> p.int8(x) }
+}
 fun parts(db: &mut Pg, r: &mut Row): U64 {
   val a: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
   val b: Buf<I64>? = db.listOrNull(0u64) { e -> e.int8(0u64) }
