@@ -449,7 +449,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 
 ## What the library does not have
 
-No TLS or channel binding, no typed rows out of a COPY. `Row.text` refuses a type made in the database and proposes `::text`.
+No TLS or channel binding, no typed rows out of a COPY, no ranges or composite types as values. `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
 (Net has none): the default time limit of 30 s is what notices a peer that vanished.
 
@@ -609,6 +609,39 @@ double quotes and only the backslash and the double quote escaped (100,000 rando
 element marks the parameter `CK_BAD`, which `build` (and the series start) refuses as `Fail.Config` before anything is sent. The three list parameters differ in their type: whole numbers and uuids are
 declared `int8[]` and `uuid[]` (the server compares `int4 = ANY(int8[])` and inserts into `int4[]` from it), text is open and checked (kind `CK_LIST`).
 
+## A value inside a value (`list`, `inside`, `dims`: row.clvr, arrays.clvr)
+
+The parts of a value are columns of a small `Row` of their own, so that every getter there is reads them, with its rules and its texts, and no getter exists twice. `list` moves one element at a time under column 0;
+`inside` puts all fields of a record, or all elements of a list, side by side.
+
+**The buffer is lent.** The part row takes the receive buffer from its row (`rowTakeBuf`) while the block runs and gives it back after (`listClose`, `partsClose`), so nothing is copied and nothing outside it can be read by accident:
+the spans are made from checked lengths only. The compiler keeps the outer row out of the block, for it is passed as `&mut`. A line of a list with more dimensions is copied, since it needs a head of its own (one dimension less, the same
+element oid, the remaining dimensions with their bounds); so the inner `list` or `inside` is the outer one again, and a lower bound is checked at each depth by the one rule. A part that a program keeps (`e.share()`) shares the buffer, which is copied
+when the connection writes to it next.
+
+**What is checked before anything is made** (`listHead`, `fieldsFit`): flags 0 or 1, the oid of the elements that the list's type has, 6 dimensions at most, each count against the bytes with the product of the counts before it (`countFits`; both factors are
+under 2^31), the lower bound with its count (`boundFits`, the server's own rule), the number of fields against 8 bytes for each. Then each length against what is left (`partFits`), and no byte may follow the last part. The laws of `src/laws.clvr` hold these rules
+for all numbers.
+
+**A misfit** stays with the part row as its reason, and `taken` carries it up, once per level and with the place in front; the counter of the misfits is shared, so the connection knows of it at once, also for a part that was kept. The walk of `list` ends
+with the first misfit, and its `Buf` is empty then.
+
+**Types.** The elements of a built-in list are looked up in a sorted table of the 82 that `pg_type` has below 10,000 (`builtinPart`; `tests/listbytes` compares it and the list of the ranges with the server, both ways). The server describes a column whose type is a
+domain by what the domain is over, but names the domain inside a value; `readAs` therefore does the same for a learned domain that is not over text.
+
+**The type parameter is called `PgT`.** A program that has a type of its own named like a type parameter of a library does not compile (0.4.3: ``type parameter `T` of `pgclient::Row$list` would hide the record `T` ``), so the usual
+`T` would refuse every program that has a `T`; `tests/live` is one.
+
+**The oid 705** (`unknown`) is that of a literal without a type inside a record, `ROW('a', 1)`; its binary form is the text, so `text()` reads it. A column never has it: the server makes it a `text`.
+
+**A failure text names SQL that keeps the value.** Two rare cases are left: `::timestamptz` of a text without a zone takes the zone of the session, and `::text::numeric` of a float needs `extra_float_digits` at 1 or more, which is the default. A slice with numbers drops elements (`('[0:2]={1,2,3}'::int8[])[1:3]` is `{2,3}`), so the text for another lower bound says `c[:]`, which keeps all and counts from 1 in every dimension. The same holds for the texts of the other getters: a
+timestamptz for `date()`, `timestamp()` or `time()`, and a timestamp or a date for `timestamptz()`, name `(c) AT TIME ZONE 'UTC'`, since the bare cast goes by the zone of the session (with the brackets, since AT TIME ZONE binds closer than `+`); a float for `numeric()` names `::text::numeric`, since `::numeric` keeps 15 digits (6 of a `real`); `int8Array()` says that `::int8[]` rounds. `tests/lists`
+(`advice`) takes each text, runs the SQL that it names in a session that is not in UTC, reads it by the call that it names and compares the whole value.
+
+**The evidence.** `tests/lists` compares with the same values as rows of their own. `tests/listbytes` changes the bytes of twelve values (each byte in eleven ways, each word to fourteen numbers, cut at every place, longer, three words of the head at once) and
+sends every one to the server as a parameter of the type. The client may be stricter for three reasons only: an oid that no built-in type has, which the server passes over; several dimensions of which one is empty; a value of one element that its getter refuses anyway.
+The text getter takes a zero byte, which the server refuses in a text and never sends. Every value is read twice, between bytes 00 and between bytes ff, with the same result.
+
 ## Dates (times.clvr)
 
 `PgDate` (days) and `PgTimestamp` / `PgTimestamptz` (microseconds) hold the wire's number: the server's range is measured (a date -2,451,545 to 2,145,031,948 days, a timestamp -211,813,488,000,000,000 to
@@ -649,6 +682,7 @@ One line each: what was planted, which suite is red.
 | the NULL of a float checked as a float, or declared; a float taken for an integer; the NULL of a float for an array place not refused (hit, miss, batch, pipeline) | `nullpar` |
 | numeric: a zero digit first or last accepted, NaN or an infinity with a digit, the scale limit moved, the infinity refused for its scale 32, the I64 minimum refused, a digit lost in `units()`, a zero with a sign or a weight, the text of NaN, the weight of the fraction off by one, a getter that takes any type | `typesnum` |
 | uuid halves swapped, width not checked, upper case digits, declared as text, any type taken, `uuidOrNull` null for any NULL, length 37 accepted | `typesuuid`, `getters` |
+| a list, a record or an advised SQL: 44 rules, each in `tests/listplants.txt` | `lists`, `listbytes` |
 | a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |
 | only the first of two checked parameters looked at (hit, miss, series gate, series pending failure); the message always naming $1; a timestamptz taken for a date place; a failure text that names the bare cast for a timestamp or date place; a number outside the range with a calendar time | `typestime` |
 | dates: no check of the day of the month, rounding up, no floor correction, the BC suffix dropped, a timestamptz taken as a timestamp, the parameter unchecked, no range check of the wire | `typestime`, `getters` |

@@ -1,0 +1,488 @@
+package pgclient
+
+// Hostile values: the binary form of lists and records with each byte and each word changed, cut at every place, longer, and with several changes at once. `listbytes PORT`. PostgreSQL 17 gets the same bytes as
+// a parameter of the type and says whether it is one, and what is in it. list(), inside() and dims() must
+//   - refuse what the server refuses, and read what the server reads (its text, its dimensions),
+//   - give the same between other bytes: nothing outside the value is read,
+//   - agree with int8Array() where that reads the list too.
+// Where the client refuses what the server takes, the reason is a known one: an oid of the elements or of a field that no built-in type has (the server passes over it, the client reads by it), several dimensions of
+// which one is empty, or a value of one element that the getter by itself refuses too (`stricter` in the output).
+
+data Seen(val ok: Bool, val text: String, val dims: String, val why: String)
+data Tally(val cases: U64, val taken: U64, val stricter: U64, val oids: U64, val wrong: U64)
+
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
+// the value between `pad` bytes, as the only column of a row
+fun rowOf(v: &Bytes, oid: U64, pad: U8, n: U64): Row {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(pad) }
+  b.append(v)
+  for (i in 0u64 until n) { b.push(pad) }
+  var types = Buf<U32>()
+  types.push(oid.truncU32())
+  var spans = Buf<U32>()
+  spans.push(n.truncU32())
+  spans.push(v.len.truncU32())
+  var r = rowOn(b)
+  rowShape(r, types, Buf<Bytes>())
+  rowPutSpans(r, spans)
+  rowAt(r, 0u64)
+  r
+}
+
+// ---- what is in a list, element by element ---------------------------------------------------
+
+const PT_LIST: U64 = 5u64
+// the getters: 0 int8, 1 text, 2 numeric, 3 date, 4 bool, 5 the record of tests/listbytes.sh
+fun one(r: &mut Row, c: U64, get: U64): String {
+  if (get == 1u64) { return r.textOrNull(c) ?: "NULL" }
+  if (get == 0u64) {
+    val o = r.int8OrNull(c)
+    if (o == null) { return "NULL" }
+    val v = o
+    return "$v"
+  }
+  if (get == 2u64) {
+    val o = r.numericOrNull(c)
+    if (o == null) { return "NULL" }
+    val v = o
+    return v.text()
+  }
+  if (get == 3u64) {
+    val o = r.dateOrNull(c)
+    if (o == null) { return "NULL" }
+    val v = o
+    return v.text()
+  }
+  val o = r.boolOrNull(c)
+  if (o == null) { return "NULL" }
+  val v = o
+  if (v) { "t" } else { "f" }
+}
+fun ids(q: &mut Row): String {
+  var o = Buf<String>()
+  for (i in 0u64 until q.columns()) { o.push(one(q, i, 0u64)) }
+  join(o)
+}
+fun point(r: &mut Row, c: U64): String {
+  val o: String? = r.insideOrNull(c) { p ->
+      val t = rowTypes(p)
+    if (t.len == 4u64 && t[0u64] == 23u32 && t[1u64] == 25u32 && t[2u64] == 1082u32 && t[3u64] == 1007u32) {
+      val a = one(p, 0u64, 0u64)
+      val b = one(p, 1u64, 1u64)
+      val d = one(p, 2u64, 3u64)
+      val l: String? = p.insideOrNull(3u64) { q -> ids(q) }
+      val m = l ?: "NULL"
+      "$a/$b/$d/$m"
+    } else { "another shape: ${p.int8(99u64)}" }
+  }
+  o ?: "NULL"
+}
+fun part(r: &mut Row, c: U64, get: U64): String =
+  if (get == PT_LIST) { point(r, c) } else { one(r, c, get) }
+fun join(b: &Buf<String>): String {
+  var s = Bytes()
+  for (i in 0u64 until b.len) {
+    if (i > 0u64) { s.push(124u8) }
+    s.append(b[i].utf8)
+  }
+  String.fromUtf8(s) ?: "?"
+}
+fun each(p: &mut Row, get: U64): String {
+  var o = Buf<String>()
+  for (i in 0u64 until p.columns()) { o.push(part(p, i, get)) }
+  join(o)
+}
+// the same for a list of d dimensions, by inside() in inside() and by list() in list(): a function for each depth, since a lambda calls no function that may not end
+fun in1(r: &mut Row, c: U64, get: U64): String = r.inside(c) { p -> each(p, get) }
+fun li1(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> part(e, 0u64, get) }
+  join(b)
+}
+fun in2(r: &mut Row, c: U64, get: U64): String =
+  r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(in1(p, i, get)) }
+    join(o)
+  }
+fun li2(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> li1(e, get) }
+  join(b)
+}
+fun in3(r: &mut Row, c: U64, get: U64): String =
+  r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(in2(p, i, get)) }
+    join(o)
+  }
+fun li3(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> li2(e, get) }
+  join(b)
+}
+fun in4(r: &mut Row, c: U64, get: U64): String =
+  r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(in3(p, i, get)) }
+    join(o)
+  }
+fun li4(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> li3(e, get) }
+  join(b)
+}
+fun in5(r: &mut Row, c: U64, get: U64): String =
+  r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(in4(p, i, get)) }
+    join(o)
+  }
+fun li5(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> li4(e, get) }
+  join(b)
+}
+fun in6(r: &mut Row, c: U64, get: U64): String =
+  r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(in5(p, i, get)) }
+    join(o)
+  }
+fun li6(r: &mut Row, get: U64): String {
+  val b: Buf<String> = r.list(0u64) { e -> li5(e, get) }
+  join(b)
+}
+fun byInside(r: &mut Row, get: U64, d: U64): String =
+  if (d <= 1u64) { in1(
+    r,
+    0u64,
+    get
+  ) } else if (d == 2u64) { in2(
+    r,
+    0u64,
+    get
+  ) } else if (d == 3u64) { in3(
+    r,
+    0u64,
+    get
+  ) } else if (d == 4u64) { in4(
+    r,
+    0u64,
+    get
+  ) } else if (d == 5u64) { in5(r, 0u64, get) } else { in6(r, 0u64, get) }
+fun byList(r: &mut Row, get: U64, d: U64): String =
+  if (d <= 1u64) { li1(
+    r,
+    get
+  ) } else if (d == 2u64) { li2(
+    r,
+    get
+  ) } else if (d == 3u64) { li3(
+    r,
+    get
+  ) } else if (d == 4u64) { li4(r, get) } else if (d == 5u64) { li5(r, get) } else { li6(r, get) }
+
+fun dimText(d: &Buf<PgDim>): String {
+  var s = ""
+  for (i in 0u64 until d.len) { s = "$s[${d[i].first}:${d[i].first + d[i].count.truncI64() - 1i64}]" }
+  "$s"
+}
+fun usual(d: &Buf<PgDim>): Bool {
+  for (i in 0u64 until d.len) { if (d[i].first != 1i64) { return false } }
+  true
+}
+
+// one value read in every way; `ways` says which of them do not agree
+fun read(v: &Bytes, oid: U64, get: U64, pad: U8, n: U64, ways: &mut Buf<String>): Seen {
+  val record = oid == 2249u64
+  var a = rowOf(v, oid, pad, n)
+  if (record) {
+    val s = point(a, 0u64)
+    return Seen(a.ok(), s, "", rowWhy(a))
+  }
+  val d = a.dims(0u64)
+  val head = a.ok()
+  val s = byInside(a, get, d.len)
+  val good = a.ok()
+  var b = rowOf(v, oid, pad, n)
+  val l = byList(b, get, d.len)
+  val empty = d.len == 1u64 && d[0u64].count == 0u64
+  val due = good && (usual(d) || empty)
+  if (b.ok() != due) { ways.push("list() says ${b.ok()} (${rowWhy(b)}), inside() $good") }
+  if (due && l != s) { ways.push("list() has $l, inside() $s") }
+  // what dims() says is there has room in the bytes: 4 for the length of each element
+  var need = 1u64
+  for (x in d) { need = if (need > 100000u64 || x.count > 100000u64) { 100001u64 } else { need * x.count } }
+  if (head && (d.len > 6u64 || d.len > 0u64 && need * 4u64 > v.len)) { ways.push("dims() has ${dimText(d)} for ${v.len} bytes") }
+  if (!head && good) { ways.push("dims() refuses what inside() takes") }
+  if (get == 0u64 && d.len <= 1u64) {
+    var c = rowOf(v, oid, pad, n)
+    val o = c.int8Array(0u64)
+    // int8Array() refuses a NULL element, which "NULL" stands for here
+    if (c.ok() != (due && !has(
+      s,
+      "NULL"
+    ))) { ways.push("int8Array() says ${c.ok()} (${rowWhy(c)}), inside() $good: $s") }
+    if (c.ok()) {
+      var p = Buf<String>()
+      for (x in o) { p.push("$x") }
+      if (join(p) != s) { ways.push("int8Array() has other numbers") }
+    }
+  }
+  Seen(good, s, if (empty) { "" } else { dimText(d) }, rowWhy(a))
+}
+
+// The table of the built-in lists and ranges against pg_type, both ways: every oid below 10,000 (the types above are the rows of the catalog and of information_schema)
+fun table(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  var parts = Buf<U64>.zeros(10000u64)
+  var ranges = Buf<U64>.zeros(10000u64)
+  var lists = 0u64
+  val read = db.each(
+    net,
+    clock,
+    b"SELECT oid, typarray, typtype IN ('r', 'm') FROM pg_type WHERE oid < 10000",
+    params()
+  ) { r ->
+      val o = r.int8(0u64).truncU64()
+    val a = r.int8(1u64).truncU64()
+    if (a > 0u64 && a < 10000u64) {
+      parts[a] = o
+      lists = lists + 1u64
+    }
+    if (o < 10000u64) { if (r.bool(2u64)) { ranges[o] = 1u64 } }
+  }
+  var off = 0u64
+  for (o in 0u64 until 10000u64) {
+    if (builtinPart(o) != parts[o] || builtinRange(o) != (ranges[o] == 1u64)) {
+      off = off + 1u64
+      out.println("WRONG the type with oid $o: ${builtinPart(o)} ${builtinRange(o)}, the server has ${parts[o]} ${ranges[o]}")
+    }
+  }
+  if (!read || off != 0u64) { t.wrong = t.wrong + 1u64 }
+  out.println("listbytes: $lists built-in lists as in pg_type, $off not")
+}
+
+data Kind(val name: String, val oid: U64, val sent: U64, val get: U64, val ask: String)
+fun judge(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  k: &Kind,
+  v: &Bytes,
+  server: &Bytes,
+  reasons: &mut Buf<String>
+) {
+  t.cases = t.cases + 1u64
+  var ways = Buf<String>()
+  val a = read(v, k.oid, k.get, 0u8, 9u64, ways)
+  val b = read(v, k.oid, k.get, 255u8, 9u64, ways)
+  if (a.ok != b.ok || a.text != b.text || a.dims != b.dims) { ways.push("other bytes around it change what is read") }
+  val sql = k.ask.utf8
+  val took = db.one(net, clock, sql, addValue(params(), k.sent.truncU32(), 1u16, CK_NONE, server))
+  if (!took) {
+    val e = db.err()
+    if (e.sqlstate == "") { ways.push("the question failed: ${e.describe()}") }
+    // text() by itself takes a zero byte, which the server never has in a text
+    if (a.ok && !(e.sqlstate == "22021" && zero(a.text))) { ways.push("the server refuses it: ${e.describe()}; the client has ${a.dims} ${a.text}") }
+  } else {
+    t.taken = t.taken + 1u64
+    val s = db.textOrNull(0u64) ?: ""
+    val d = db.textOrNull(1u64) ?: ""
+    if (a.ok) {
+      if (s != a.text || d != a.dims) { ways.push("the server has $d $s, the client ${a.dims} ${a.text}") }
+    } else {
+      t.stricter = t.stricter + 1u64
+      if (!has(
+        a.why,
+        "dimensions and no element"
+      ) && !has(a.why, "bool") &&
+          !has(
+            a.why,
+            "numeric"
+          ) && !has(
+            a.why,
+            "has elements of the type with oid"
+          ) && !has(
+            a.why,
+            "int8: column 99 is not there"
+          )) { ways.push("refused, and the server has $d $s: ${a.why}") }
+      if (has(
+        a.why,
+        "has elements of the type with oid"
+      )) { t.oids = t.oids + 1u64 } else if (reasons.len < 4000u64) { reasons.push(a.why.share()) }
+    }
+  }
+  if (ways.len > 0u64) {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 60u64) {
+      val own: Bytes = v.toBuf()
+      out.println("WRONG ${k.name} $own")
+      for (w in ways) { out.println("      $w") }
+    }
+  }
+}
+// The server knows the record as pt: in a list of them it wants its oid where the client reads 2249
+fun forServer(k: &Kind, v: &Bytes, pt: U64): Bytes {
+  var b: Bytes = v.toBuf()
+  if (k.get == PT_LIST && k.oid == 2287u64 && b.len >= 12u64) {
+    val e = b.loadBe32(8u64).toU64()
+    val x = if (e == 2249u64) { pt } else if (e == pt) { 2249u64 } else { e }
+    for (i in 0u64 until 4u64) { b[8u64 + i] = (x / (1u64 << (24u64 - 8u64 * i))).truncU8() }
+  }
+  b
+}
+fun zero(s: &String): Bool {
+  val b = s.utf8
+  for (c in b) { if (c == 0u8) { return true } }
+  false
+}
+// Is byte n of a list of one dimension one of the digits of a numeric? tests/typesnum has the changed ones of those; here the heads and the lengths change
+fun digitAt(k: &Kind, v: &Bytes, n: U64): Bool {
+  if (k.get != 2u64) { return false }
+  var at = 20u64
+  for (i in 0u64 until v.len) {
+    if (at + 4u64 > v.len || n < at + 4u64) { return false }
+    val l = v.loadBe32(at).toU64()
+    at = at + 4u64
+    if (l != 0xFFFF_FFFFu64) {
+      if (n < at + l) { return true }
+      at = at + l
+    }
+  }
+  false
+}
+fun put32(b: &mut Bytes, at: U64, x: U64) {
+  for (i in 0u64 until 4u64) { b[at + i] = (x / (1u64 << (24u64 - 8u64 * i))).truncU8() }
+}
+fun next(x: U64): U64 = (x * 1103515245u64 + 12345u64) % 2147483648u64
+
+fun kind(k: U64, pt: U64, pts: U64): Kind {
+  val list = "SELECT array_to_string(\$1, '|', 'NULL'), array_dims(\$1)"
+  val rec =
+    "coalesce((p).a::text, 'NULL') || '/' || coalesce((p).t, 'NULL') || '/' || coalesce((p).d::text, 'NULL') || '/' || coalesce(array_to_string((p).l, '|', 'NULL'), 'NULL')"
+  if (k <= 4u64) { return Kind("int4[]", 1007u64, 1007u64, 0u64, "$list") }
+  if (k == 5u64) { return Kind("int8[]", 1016u64, 1016u64, 0u64, "$list") }
+  if (k == 6u64) { return Kind("text[]", 1009u64, 1009u64, 1u64, "$list") }
+  if (k == 7u64) { return Kind("numeric[]", 1231u64, 1231u64, 2u64, "$list") }
+  if (k == 8u64) { return Kind("date[]", 1182u64, 1182u64, 3u64, "$list") }
+  if (k == 9u64) { return Kind("bool[]", 1000u64, 1000u64, 4u64, "$list") }
+  if (k == 10u64) { return Kind(
+    "record",
+    2249u64,
+    pt,
+    PT_LIST,
+    "SELECT $rec, '' FROM (SELECT \$1 AS p) s"
+  ) }
+  Kind(
+    "record[]",
+    2287u64,
+    pts,
+    PT_LIST,
+    "SELECT string_agg($rec, '|' ORDER BY o), array_dims(\$1) FROM unnest(\$1) WITH ORDINALITY u(a, t, d, l, o), LATERAL (SELECT ROW(a, t, d, l)::pt AS p) s"
+  )
+}
+fun seed(k: U64): String =
+  if (k == 0u64) { "'{1,NULL,-3}'::int4[]" } else if (k == 1u64) { "'{}'::int4[]" } else if (k == 2u64) { "'{{1,2,3},{4,5,NULL}}'::int4[]" } else if (k == 3u64) { "'[0:1][-2:-1]={{1,2},{3,4}}'::int4[]" } else if (k == 4u64) { "'{{{{{{7}}}}}}'::int4[]" } else if (k == 5u64) { "'{1,9000000000}'::int8[]" } else if (k == 6u64) { "ARRAY['a', '', NULL, 'éx']" } else if (k == 7u64) { "'{1.50,NULL,-12345.678,NaN}'::numeric[]" } else if (k == 8u64) { "'{2026-01-02,infinity,NULL}'::date[]" } else if (k == 9u64) { "'{t,f,NULL}'::bool[]" } else if (k == 10u64) { "ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[])" } else { "ARRAY[ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[]), ROW(NULL::int4, ''::text, NULL::date, '{}'::int4[])]" }
+const WORDS: Array<U32, 14> =
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE, 0x40000001]
+
+@limits(heap = 64 MiB)
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.bytes(0u64))
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(32u64)
+  var db = pgConnect(net, rng, clock, o, b"")
+  if (!db.one(net, clock, b"SELECT 'pt'::regtype::oid, 'pt[]'::regtype::oid", params())) {
+    out.println("no server ${db.err().describe()}")
+    return 1u8
+  }
+  val pt = db.int8(0u64).truncU64()
+  val pts = db.int8(1u64).truncU64()
+  var t = Tally(0u64, 0u64, 0u64, 0u64, 0u64)
+  table(out, net, clock, db, t)
+  var reasons = Buf<String>()
+  var x = 99u64
+  for (s in 0u64 until 12u64) {
+    val k = kind(s, pt, pts)
+    val send = if (k.oid == 2249u64) { "record_send" } else { "array_send" }
+    db.one(net, clock, "SELECT $send(${seed(s)})".utf8, params())
+    val v: Bytes = db.bytes(0u64)
+    if (!db.ok() || v.len < 12u64) { t.wrong = t.wrong + 1u64 }
+    val was = t.taken
+    judge(out, net, clock, db, t, k, v, forServer(k, v, pt), reasons)
+    // the value itself is one that both take
+    if (t.taken != was + 1u64 || t.stricter != 0u64 && s == 0u64) { t.wrong = t.wrong + 1u64; out.println("WRONG ${k.name}: the seed $s") }
+    if (s == 4u64) {
+      // the list of six dimensions with a seventh, which has its bytes too
+      var b = Bytes()
+      b.pushBe32(7u32)
+      b.append(v.sub(4u64, 16u64))
+      b.append(v.sub(12u64, v.len - 12u64))
+      judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+    }
+    for (n in 0u64 until v.len) {
+      val c: Bytes = v.sub(0u64, n).toBuf()
+      judge(out, net, clock, db, t, k, c, forServer(k, c, pt), reasons)
+      for (m in 0u64 until (if (digitAt(k, v, n)) { 0u64 } else { 11u64 })) {
+        var b: Bytes = v.toBuf()
+        val y = b[n]
+        b[n] =
+          if (m == 0u64) { 0u8 } else if (m == 1u64) { 255u8 } else if (m == 2u64) { y ^ 255u8 } else { y ^ (1u64 << (m - 3u64)).truncU8() }
+        judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+      }
+    }
+    for (n in 1u64 until 13u64) {
+      var b: Bytes = v.toBuf()
+      for (i in 0u64 until n) { b.push(if (n % 2u64 == 0u64) { 0u8 } else { 255u8 }) }
+      judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+    }
+    for (w in 0u64 until v.len / 4u64) {
+      for (m in 0u64 until (if (digitAt(k, v, 4u64 * w)) { 0u64 } else { 14u64 })) {
+        var b: Bytes = v.toBuf()
+        put32(b, 4u64 * w, WORDS[m].toU64())
+        judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+      }
+    }
+    // several words of the head at once: counts that multiply, dimensions that take the place of elements
+    val head =
+      if (k.get == 2u64) { 6u64 } else if (v.len / 4u64 < 9u64) { v.len / 4u64 } else { 9u64 }
+    for (round in 0u64 until 600u64) {
+      var b: Bytes = v.toBuf()
+      for (m in 0u64 until 3u64) {
+        x = next(x)
+        val w = (x / 65536u64) % head
+        x = next(x)
+        put32(b, 4u64 * w, WORDS[(x / 65536u64) % 14u64].toU64())
+      }
+      judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+    }
+  }
+  var said = Buf<String>()
+  for (r in reasons) {
+    var known = false
+    for (i in 0u64 until said.len) { if (said[i] == r) { known = true } }
+    if (!known && said.len < 12u64) { said.push(r.share()) }
+  }
+  for (r in said) { out.println("  stricter: $r") }
+  db.close(net)
+  out.println("listbytes: ${t.cases} values, the server takes ${t.taken}, the client refuses ${t.stricter} of them (${t.oids} for the oid of the elements), ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

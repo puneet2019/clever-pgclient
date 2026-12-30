@@ -1,0 +1,10 @@
+package inside_nothing
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  db.inside(0u64) { p -> out.println("${p.int8(0u64)}") }
+  0u8
+}

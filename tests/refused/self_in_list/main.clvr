@@ -1,0 +1,15 @@
+package self_in_list
+
+import pgclient.*
+
+fun depth(r: &mut Row, left: U64): U64 decreases (left) {
+  if (left == 0u64) { return 0u64 }
+  val l: Buf<U64> = r.list(0u64) { e -> depth(e, left - 1u64) }
+  l.len
+}
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val a: Buf<U64> = db.list(0u64) { e -> depth(e, 3u64) }
+  0u8
+}

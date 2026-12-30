@@ -21,3 +21,10 @@ cancel_key is private
 cancel_pid is private
 cancel_host is private
 queries_private is private
+list_untyped cannot infer PgT
+db_in_list `db` is passed as `&mut`
+row_in_inside `row` is passed as `&mut`
+return_in_list non-local exit
+partial_in_list cannot call partial fun
+self_in_list recursive cycle
+inside_nothing cannot infer PgT

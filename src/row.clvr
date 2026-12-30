@@ -37,6 +37,8 @@ internal const OID_XML: U32 = 142u32
 internal const OID_BPCHAR: U32 = 1042u32
 internal const OID_VARCHAR: U32 = 1043u32
 internal const OID_JSONB: U32 = 3802u32
+// a literal without a type: only inside a record (ROW('a', 1)), since the server makes a column of it a text; its binary form is that of a text
+internal const OID_UNKNOWN: U32 = 705u32
 
 internal fun rowNew(size: U64): Row = rowOn(Bytes.zeros(size))
 // a row over a buffer that is there already
@@ -207,6 +209,9 @@ private fun whatOf(k: U64): String {
   if (k == 15u64) { return "numeric" }
   if (k == 16u64) { return "time" }
   if (k == 17u64) { return "interval" }
+  if (k == 18u64) { return "list" }
+  if (k == 19u64) { return "inside" }
+  if (k == 20u64) { return "dims" }
   "bytes"
 }
 
@@ -238,7 +243,14 @@ private inline fun isNull(r: &Row, c: U64): Bool {
 
 private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
   val t = r.types[c]
-  miss(r, c, "$what: column $c has the type with oid $t; $what reads $reads")
+  // inside a value the server names a domain, where it describes a column by what the domain is over
+  val more =
+    if (t < 16384u32 || rowClassOf(r, t.toU64()) != 0u64) { "" } else if (r.learnt) {
+      " (a type of the database that learnTypes() did not find)"
+    } else {
+      " (a type of the database that this connection does not know: a domain is read as what it is over after learnTypes())"
+    }
+  miss(r, c, "$what: column $c has the type with oid $t$more; $what reads $reads")
 }
 
 // the kind of the type of a column, for the fast way (see the top of this file)
@@ -400,7 +412,8 @@ fun Row.text(&mut this, c: U64): String {
   }
   // a type made in the database that learnTypes() found to be a text type, an enum or a domain over one is read as text; the others are refused with the way out
   val lk = if (t >= 16384u32 && !textLike(t)) { learnedText(this, t) } else { 0u8 }
-  if (!textLike(t) && lk == 0u8) {
+  // the literal without a type is asked for last: a text column pays nothing for it
+  if (!textLike(t) && lk == 0u8 && t != OID_UNKNOWN) {
     if (t == OID_BYTEA) {
       miss(
         this,
@@ -540,10 +553,14 @@ fun Row.float8OrNull(&mut this, c: U64): F64? {
   v
 }
 fun Row.textOrNull(&mut this, c: U64): String? {
-  if (isNull(this, c) && (textLike(this.types[c]) || binaryText(this.types[c]) || learnedText(
+  if (isNull(
     this,
-    this.types[c]
-  ) != 0u8)) { return null }
+    c
+  ) &&
+      (textLike(this.types[c]) || this.types[c] == OID_UNKNOWN || binaryText(this.types[c]) || learnedText(
+        this,
+        this.types[c]
+      ) != 0u8)) { return null }
   val v = this.text(c)
   if (this.bad != 0u64) { return null }
   v
@@ -588,7 +605,11 @@ fun Row.column(&mut this, name: &Bytes): U64 {
     }
   }
   if (found == NONE || twice) {
-    miss(this, 0u64, "column: no single column has this name")
+    miss(
+      this,
+      0u64,
+      if (this.names.len == 0u64 && this.width != 0u64) { "column: the parts of a value have no names: read them by their place" } else { "column: no single column has this name" }
+    )
     return 0u64
   }
   found
@@ -772,7 +793,7 @@ private fun readList(r: &mut Row, c: U64, k: U64): ArrOut {
   val elem = listElemOf(r, t, k)
   if (elem == 0u64) {
     val reads =
-      if (k == 0u64) { "int2[], int4[] and int8[]; write ::int8[] in the SQL" } else if (k == 1u64) {
+      if (k == 0u64) { "int2[], int4[] and int8[]; read a list of another type with list(), or write ::int8[] in the SQL (which rounds a fraction)" } else if (k == 1u64) {
         "text[], varchar[], char[] and name[] (and, after learnTypes(), a list of an enum, citext or a domain over text); write ::text[] in the SQL for a list of any other type"
       } else { "uuid[]; write ::uuid[] in the SQL" }
     wrongType(r, c, what, reads)
@@ -928,7 +949,7 @@ fun Row.date(&mut this, c: U64): PgDate {
       this,
       c,
       "date",
-      "date; write ::date in the SQL for another type, or read it with text()"
+      if (this.types[c] == OID_TIMESTAMPTZ) { "date; this column is a timestamptz: read it with timestamptz(), or write ((c) AT TIME ZONE 'UTC')::date in the SQL (::date alone takes the day in the time zone of the session)" } else { "date; write ::date in the SQL for another type, or read it with text()" }
     )
     return PgDate(0i32)
   }
@@ -955,7 +976,7 @@ fun Row.timestamp(&mut this, c: U64): PgTimestamp {
   if (s == NONE) { return PgTimestamp(0i64) }
   if (this.types[c] != OID_TIMESTAMP) {
     val other =
-      if (this.types[c] == OID_TIMESTAMPTZ) { "; this column is a timestamptz: read it with timestamptz(), or write ::timestamp in the SQL" } else { "; write ::timestamp in the SQL for another type" }
+      if (this.types[c] == OID_TIMESTAMPTZ) { "; this column is a timestamptz: read it with timestamptz(), or write (c) AT TIME ZONE 'UTC' in the SQL (::timestamp converts by the time zone of the session)" } else { "; write ::timestamp in the SQL for another type" }
     wrongType(this, c, "timestamp", "timestamp$other")
     return PgTimestamp(0i64)
   }
@@ -981,7 +1002,7 @@ fun Row.timestamptz(&mut this, c: U64): PgTimestamptz {
   if (s == NONE) { return PgTimestamptz(0i64) }
   if (this.types[c] != OID_TIMESTAMPTZ) {
     val other =
-      if (this.types[c] == OID_TIMESTAMP) { "; this column is a timestamp without a time zone: read it with timestamp(), or write ::timestamptz in the SQL" } else { "; write ::timestamptz in the SQL for another type" }
+      if (this.types[c] == OID_TIMESTAMP) { "; this column is a timestamp without a time zone: read it with timestamp(), or write (c) AT TIME ZONE 'UTC' in the SQL (::timestamptz converts by the time zone of the session)" } else if (this.types[c] == OID_DATE) { "; this column is a date: read it with date(), or write (c)::timestamp AT TIME ZONE 'UTC' in the SQL (::timestamptz takes midnight in the time zone of the session)" } else { "; write ::timestamptz in the SQL for another type" }
     wrongType(this, c, "timestamptz", "timestamptz$other")
     return PgTimestamptz(0i64)
   }
@@ -1012,7 +1033,7 @@ fun Row.numeric(&mut this, c: U64): PgNumeric {
       this,
       c,
       "numeric",
-      "numeric; write ::numeric in the SQL for another type, or read it with text()"
+      if (this.types[c] == OID_FLOAT8 || this.types[c] == OID_FLOAT4) { "numeric; this column is a float: read it with float8(), or write ::text::numeric in the SQL (::numeric alone drops digits)" } else { "numeric; write ::numeric in the SQL for another type, or read it with text()" }
     )
     return pgNumericZero()
   }
@@ -1043,7 +1064,7 @@ fun Row.time(&mut this, c: U64): PgTime {
       this,
       c,
       "time",
-      "time; write ::time in the SQL for another type (a timetz too: the zone is dropped), or read it with text()"
+      if (this.types[c] == OID_TIMESTAMPTZ) { "time; this column is a timestamptz: read it with timestamptz(), or write ((c) AT TIME ZONE 'UTC')::time in the SQL (::time alone takes the time in the time zone of the session)" } else if (this.types[c] == OID_INTERVAL) { "time; this column is an interval: read it with interval() (::time would drop its months and days)" } else { "time; write ::time in the SQL for another type (a timetz too: the zone is dropped), or read it with text()" }
     )
     return PgTime(0i64)
   }
@@ -1089,4 +1110,380 @@ fun Row.intervalOrNull(&mut this, c: U64): PgInterval? {
   val v = this.interval(c)
   if (this.bad != 0u64) { return null }
   v
+}
+
+// ---- a value inside a value: lists of any type and records (docs/DESIGN.md "A value inside a value") ---------------------------------------------------------
+//
+// The parts of a value are the columns of a small Row of their own, read with the getters above. It has the receive buffer while the lambda runs (lent, not copied; the row it comes from
+// cannot be used in that time) and shares the counter of the misfits, so that a misfit inside is one of the connection. Only list() of more than one dimension copies: one line at a time.
+
+// what a type has inside
+private const HAS_NOTHING: U64 = 0u64
+private const HAS_ELEMENTS: U64 = 1u64
+private const HAS_FIELDS: U64 = 2u64
+private const HAS_BOUNDS: U64 = 3u64
+private const IS_VECTOR: U64 = 4u64
+private const IS_ANYARRAY: U64 = 5u64
+private const NOT_KNOWN: U64 = 6u64
+private const OVER_UNREAD: U64 = 7u64
+private const OID_RECORD: U64 = 2249u64
+
+internal fun builtinRange(t: U64): Bool =
+  t == 3904u64 || t == 3906u64 || t == 3908u64 || t == 3910u64 ||
+  t == 3912u64 || t == 3926u64 || t == 4451u64 || t == 4532u64 || t == 4533u64 || t == 4534u64 ||
+  t == 4535u64 || t == 4536u64
+private fun hasInside(r: &Row, t: U64): U64 {
+  if (t == OID_RECORD) { return HAS_FIELDS }
+  if (t >= 16384u64) {
+    val c = rowClassOf(r, t)
+    if (c == 4u64) { return HAS_ELEMENTS }
+    if (c == 0u64) { return NOT_KNOWN }
+    // a domain that leads to no type that is known
+    return if (c == 3u64 && rowBaseOf(r, t) == 0u64) { OVER_UNREAD } else { HAS_NOTHING }
+  }
+  if (builtinPart(t) != 0u64) { return HAS_ELEMENTS }
+  if (builtinRange(t)) { return HAS_BOUNDS }
+  if (t == 22u64 || t == 30u64) { return IS_VECTOR }
+  if (t == 2277u64) { IS_ANYARRAY } else { HAS_NOTHING }
+}
+private fun partOf(r: &Row, t: U64): U64 =
+  if (t < 16384u64) { builtinPart(t) } else { learnedRef(r, t) }
+// The type that a part is read as. The server describes a column whose type is a domain by what the domain is over; inside a value it names the domain, so the client does the same
+// here when it has learned it. A domain over text or an enum stays what it is, since text() knows it.
+private fun readAs(r: &Row, o: U64): U32 {
+  if (o >= 16384u64 && rowClassOf(r, o) == 3u64 && learnedText(r, o.truncU32()) == 0u8) {
+    val b = rowBaseOf(r, o)
+    if (b != 0u64) { return b.truncU32() }
+  }
+  o.truncU32()
+}
+
+// the misfit of a column that has not the shape that is asked for: it names the right call
+private fun otherShape(r: &mut Row, c: U64, what: &String) {
+  val t = r.types[c].toU64()
+  val k = hasInside(r, t)
+  val why =
+    if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range or a multirange (oid $t): write ::text in the SQL" } else if (k == IS_VECTOR) {
+      val a = if (t == 22u64) { "int2" } else { "oid" }
+      "is an ${a}vector: write (c::$a[])[:] in the SQL and read it with list()"
+    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that is not read yet (a composite or a range of the database, or a type made after learnTypes()): write ::text in the SQL" } else if (k == NOT_KNOWN && !r.learnt) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the lists of enums, of domains and of text types), or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, which learnTypes() did not find (a composite or a range of the database is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL" } else { "has the type with oid $t, which is no list and no record: read it with the getter of its type, or write ::text in the SQL" }
+  miss(r, c, "$what: column $c $why")
+}
+
+// a row for parts: no names, the counter and the learned types of the row that it comes from
+private fun partRow(r: &Row, buf: Bytes, origin: U64, spans: Buf<U32>, types: Buf<U32>): Row {
+  val w = types.len
+  var kinds = Buf<U8>()
+  for (t in types) { kinds.push(kindOf(t)) }
+  Row(
+    buf,
+    spans,
+    types,
+    Buf<Bytes>(),
+    0u64,
+    w,
+    0u64,
+    "",
+    origin,
+    0u64,
+    r.total.share(),
+    kinds,
+    r.lt.share(),
+    r.lc.share(),
+    r.lr.share(),
+    r.learnt
+  )
+}
+private fun noParts(r: &Row): Row = partRow(r, Bytes(), 0u64, Buf<U32>(), Buf<U32>())
+// a misfit inside is one of the row, once and with the place in front (the connection has counted it)
+private fun taken(r: &mut Row, e: &Row, place: &String) {
+  if (e.bad == 0u64) { return }
+  r.misses = r.misses + 1u64
+  if (r.bad == 0u64) {
+    r.bad = 1u64
+    val w = e.why.share()
+    r.why = "in $place: $w"
+  }
+}
+
+// how many columns this row has: those of the result, or the parts of a value
+fun Row.columns(&this): U64 = if (this.base == NO_ROW) { 0u64 } else { this.width }
+
+// the walk over the elements of a list
+//   e     the element as a row of one column. One dimension: with the buffer of the row it comes from; more: with a line, a list of one dimension less that has a head of its own
+//   held  that buffer meanwhile, when e has a line
+//   at    where the next element begins, `end` where the value ends; both from the beginning of the buffer
+internal data Walk(val e: Row, private val held: Bytes, private val lent: Bool,
+  private val nd: U64, private val at: U64, private val end: U64, private val count: U64,
+  private val each: U64, private val i: U64, private val head: U64)
+
+private fun noWalk(r: &Row): Walk =
+  Walk(noParts(r), Bytes(), false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+internal fun listOpen(r: &mut Row, c: U64): Walk {
+  val s = need(r, c, 18u64)
+  if (s == NONE) { return noWalk(r) }
+  val t = r.types[c].toU64()
+  if (hasInside(r, t) != HAS_ELEMENTS) {
+    otherShape(r, c, "list")
+    return noWalk(r)
+  }
+  val at = colAt(r, s)
+  val n = colLen(r, s)
+  val part = partOf(r, t)
+  val h = listHead(r.buf, at, n, part)
+  if (h.why != "") {
+    miss(r, c, "list: column $c ${h.why}")
+    return noWalk(r)
+  }
+  if (h.count > 0u64 && h.lower != 1i64) {
+    miss(
+      r,
+      c,
+      "list: column $c has the lower bound ${h.lower}, and a Buf begins at 0: read it with inside(), which counts from 0 too, and dims(), which says where it begins; or write c[:] in the SQL (all elements, counted from 1)"
+    )
+    return noWalk(r)
+  }
+  var types = Buf<U32>()
+  types.push(if (h.nd > 1u64) { r.types[c] } else { readAs(r, part) })
+  var spans = Buf<U32>()
+  spans.push(0u32)
+  spans.push(0u32)
+  val origin = r.origin
+  var e = partRow(r, Bytes(), if (h.nd > 1u64) { 0u64 } else { origin }, spans, types)
+  val buf = rowTakeBuf(r)
+  if (h.nd > 1u64) { return Walk(e, buf, true, h.nd, h.first, at + n, h.count, h.each, 0u64, at) }
+  e.buf = buf
+  Walk(e, Bytes(), true, h.nd, h.first, at + n, h.count, 1u64, 0u64, at)
+}
+// the next element, for the lambda; false at the end and behind a misfit
+internal fun listNext(w: &mut Walk): Bool {
+  if (w.i >= w.count || w.e.bad != 0u64) { return false }
+  if (w.nd > 1u64) { return lineNext(w) }
+  val x = arrEl(w.e.buf, w.at, w.end)
+  if (x.len == -2i64) {
+    miss(w.e, 0u64, "the value is cut there, or has a wrong length")
+    return false
+  }
+  w.e.spans[0u64] = (x.at - w.e.origin).truncU32()
+  w.e.spans[1u64] = if (x.len == -1i64) { 0xFFFF_FFFFu32 } else { x.len.truncU64().truncU32() }
+  w.at = x.next
+  w.i = w.i + 1u64
+  true
+}
+// the next line of a list with more dimensions: a copy of its elements behind a head of one dimension less
+private fun lineNext(w: &mut Walk): Bool {
+  var off = w.at
+  for (k in 0u64 until w.each) {
+    val x = arrEl(w.held, off, w.end)
+    if (x.len == -2i64) {
+      miss(w.e, 0u64, "the value is cut there, or has a wrong length")
+      return false
+    }
+    off = x.next
+  }
+  var b = rowTakeBuf(w.e)
+  b.clear()
+  putLine(b, w.held, w.head, w.nd, w.at, off)
+  w.e.spans[1u64] = b.len.truncU32()
+  w.e.buf = b
+  w.at = off
+  w.i = w.i + 1u64
+  true
+}
+// a line as a value: the head at `head` of `held` without its first dimension, and the elements held[from, to)
+private fun putLine(b: &mut Buf<U8>, held: &Bytes, head: U64, nd: U64, from: U64, to: U64) {
+  b.pushBe32((nd - 1u64).truncU32())
+  b.append(held.sub(head + 4u64, 8u64))
+  b.append(held.sub(head + 20u64, 8u64 * (nd - 1u64)))
+  b.append(held.sub(from, to - from))
+}
+// the end of the walk: the row has its buffer again, and knows of a misfit inside
+internal fun listClose(r: &mut Row, w: &mut Walk, c: U64) {
+  if (!w.lent) { return }
+  if (w.nd > 1u64) { r.buf = w.held.share(); w.held = Bytes() } else { r.buf = rowTakeBuf(w.e) }
+  if (w.e.bad != 0u64) {
+    // the element that the lambda has read is the last one that was opened; a cut value has none
+    val i = if (w.i > 0u64) { w.i - 1u64 } else { 0u64 }
+    taken(r, w.e, "element $i of column $c")
+  } else if (w.at != w.end) {
+    miss(r, c, "list: column $c has bytes after its last element")
+  }
+}
+
+// A list, element by element: f gets each one as column 0 of a row and gives what goes into the Buf. A list with more dimensions is a list of lists: its element is read with list() again. A NULL element
+// is read with a getter OrNull. The list is empty when anything in it did not fit.
+fun <PgT> Row.list(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT> {
+  val was = this.misses
+  var w = listOpen(this, c)
+  var o = Buf<PgT>()
+  for (k in 0u64 until 0xFFFF_FFFFu64) {
+    if (!listNext(w)) { break }
+    o.push(f(w.e))
+  }
+  listClose(this, w, c)
+  if (this.misses != was) { return Buf<PgT>() }
+  o
+}
+// null for a NULL list
+fun <PgT> Row.listOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT>? {
+  if (nullWith(this, c, HAS_ELEMENTS, HAS_ELEMENTS, "list")) { return null }
+  val was = this.misses
+  val o: Buf<PgT> = this.list(c, f)
+  if (this.misses != was) { return null }
+  o
+}
+// is column c NULL? Its type must have the one thing or the other inside: a NULL of another type is a misfit, which names the call for that type
+internal fun nullWith(r: &mut Row, c: U64, k: U64, k2: U64, what: &String): Bool {
+  if (!isNull(r, c)) { return false }
+  val h = hasInside(r, r.types[c].toU64())
+  if (h != k && h != k2) { otherShape(r, c, what) }
+  true
+}
+
+// the parts of column c as the columns of a row, which has the buffer meanwhile (or, for a list with more dimensions, a copy of the lines)
+internal data Parts(val e: Row, private val lent: Bool)
+internal fun partsOpen(r: &mut Row, c: U64): Parts {
+  val s = need(r, c, 19u64)
+  if (s == NONE) { return Parts(noParts(r), false) }
+  val t = r.types[c].toU64()
+  val k = hasInside(r, t)
+  if (k == HAS_FIELDS) { return recordParts(r, c, colAt(r, s), colLen(r, s)) }
+  if (k == HAS_ELEMENTS) { return listParts(r, c, colAt(r, s), colLen(r, s)) }
+  otherShape(r, c, "inside")
+  Parts(noParts(r), false)
+}
+private fun badParts(r: &mut Row, c: U64, why: &String): Parts {
+  miss(r, c, "inside: column $c $why")
+  Parts(noParts(r), false)
+}
+private fun putSpan(spans: &mut Buf<U32>, x: &ArrEl, origin: U64) {
+  spans.push((x.at - origin).truncU32())
+  spans.push(if (x.len == -1i64) { 0xFFFF_FFFFu32 } else { x.len.truncU64().truncU32() })
+}
+// the binary form of a record: the number of its fields, then for each the oid of its type, its length and its bytes
+private fun recordParts(r: &mut Row, c: U64, at: U64, n: U64): Parts {
+  if (at > r.buf.len || n > r.buf.len - at || n < 4u64) { return badParts(
+    r,
+    c,
+    "is not the binary form of a record (it has $n bytes)"
+  ) }
+  val count = r.buf.loadBe32(at).toU64()
+  if (!fieldsFit(count, n)) { return badParts(
+    r,
+    c,
+    "says that it has $count fields, more than its $n bytes can hold"
+  ) }
+  val end = at + n
+  var types = Buf<U32>()
+  var spans = Buf<U32>()
+  var off = at + 4u64
+  for (i in 0u64 until count) {
+    if (end - off < 8u64) { return badParts(r, c, "is cut inside its field $i") }
+    types.push(readAs(r, r.buf.loadBe32(off).toU64()))
+    val x = arrEl(r.buf, off + 4u64, end)
+    if (x.len == -2i64) { return badParts(
+      r,
+      c,
+      "is cut inside its field $i, or that has a wrong length"
+    ) }
+    putSpan(spans, x, r.origin)
+    off = x.next
+  }
+  if (off != end) { return badParts(r, c, "has bytes after its last field") }
+  var e = partRow(r, Bytes(), r.origin, spans, types)
+  e.buf = rowTakeBuf(r)
+  Parts(e, true)
+}
+private fun listParts(r: &mut Row, c: U64, at: U64, n: U64): Parts {
+  val t = r.types[c]
+  val part = partOf(r, t.toU64())
+  val h = listHead(r.buf, at, n, part)
+  if (h.why != "") { return badParts(r, c, h.why) }
+  val lines = h.nd > 1u64
+  val type = if (lines) { t } else { readAs(r, part) }
+  val end = at + n
+  var types = Buf<U32>()
+  var spans = Buf<U32>()
+  var b = Bytes()
+  var off = h.first
+  for (i in 0u64 until h.count) {
+    types.push(type)
+    val from = off
+    for (k in 0u64 until h.each) {
+      val x = arrEl(r.buf, off, end)
+      if (x.len == -2i64) { return badParts(
+        r,
+        c,
+        "is cut inside its element $i, or that has a wrong length"
+      ) }
+      off = x.next
+      if (!lines) { putSpan(spans, x, r.origin) }
+    }
+    if (lines) {
+      spans.push(b.len.truncU32())
+      val was = b.len
+      putLine(b, r.buf, at, h.nd, from, off)
+      spans.push((b.len - was).truncU32())
+    }
+  }
+  if (off != end) { return badParts(r, c, "has bytes after its last element") }
+  if (lines) { return Parts(partRow(r, b, 0u64, spans, types), false) }
+  var e = partRow(r, Bytes(), r.origin, spans, types)
+  e.buf = rowTakeBuf(r)
+  Parts(e, true)
+}
+internal fun partsClose(r: &mut Row, p: &mut Parts, c: U64) {
+  if (p.lent) { r.buf = rowTakeBuf(p.e) }
+  // what the lambda did not find behind a misfit of the column itself is no second reason
+  taken(r, p.e, "column $c")
+}
+
+// The parts of a value, all at once: f gets a row whose columns are the fields of a record, or the elements of a list by their place from 0 (of its lines, when it has more dimensions), and gives what it
+// makes of them. It is called once in every case: behind a misfit with a row that has no column.
+fun <PgT> Row.inside(&mut this, c: U64, f: (&mut Row) -> PgT): PgT {
+  var p = partsOpen(this, c)
+  val v = f(p.e)
+  partsClose(this, p, c)
+  v
+}
+// null for a NULL value
+fun <PgT> Row.insideOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgT? {
+  if (nullWith(this, c, HAS_FIELDS, HAS_ELEMENTS, "inside")) { return null }
+  val was = this.misses
+  val v: PgT = this.inside(c, f)
+  if (this.misses != was) { return null }
+  v
+}
+// the dimensions of a list, the outermost first: none for a list without elements
+fun Row.dims(&mut this, c: U64): Buf<PgDim> {
+  var o = Buf<PgDim>()
+  if (isNull(this, c)) {
+    miss(
+      this,
+      c,
+      "dims: column $c is NULL, which has no dimensions: read it with listOrNull() or insideOrNull()"
+    )
+    return o
+  }
+  val s = need(this, c, 20u64)
+  if (s == NONE) { return o }
+  val t = this.types[c].toU64()
+  if (hasInside(this, t) != HAS_ELEMENTS) {
+    otherShape(this, c, "dims")
+    return o
+  }
+  val at = colAt(this, s)
+  val h = listHead(this.buf, at, colLen(this, s), partOf(this, t))
+  if (h.why != "") {
+    miss(this, c, "dims: column $c ${h.why}")
+    return o
+  }
+  for (i in 0u64 until h.nd) {
+    val d = at + 12u64 + 8u64 * i
+    o.push(PgDim(
+      this.buf.loadBe32(d).toU64(),
+      this.buf.loadBe32(d + 4u64).truncI32().toI64()
+    ))
+  }
+  o
 }

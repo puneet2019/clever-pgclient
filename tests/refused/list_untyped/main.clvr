@@ -1,0 +1,10 @@
+package list_untyped
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val a = db.list(0u64) { e -> e.int8(0u64) }
+  0u8
+}

@@ -730,3 +730,24 @@ law a_block_rolled_back_or_ended_with_its_session_before_a_commit_kept_nothing()
   false
 )
   proof by bv
+
+// ---- a value inside a value ------------------------------------------------------------------
+
+// what fits ends inside the value, and a negative length never fits
+law a_part_ends_inside(u: U64, d: U64, end: U64): !(d <= end && partFits(u, d, end)) ||
+  (d +% u >= d && d +% u <= end)
+  proof by bv
+law a_negative_length_is_refused(u: U64, d: U64, end: U64): !(d <= end &&
+    u >= 0x8000_0000_0000_0000u64 &&
+    end < 0x8000_0000_0000_0000u64) || !partFits(u, d, end)
+  proof by bv
+// a count over the room is refused as long as there is an element to multiply it with
+law a_count_over_the_room_is_refused(e: U64, c: U64, r: U64): !(c > r && e >= 1u64) ||
+  !countFits(e, c, r)
+  proof by bv
+law a_bound_that_fits_has_a_last_number(b: U64, c: U64): !(b < 0x8000_0000u64 && boundFits(b, c)) ||
+  (b +% c <= 0x7FFF_FFFFu64 && c <= 0x7FFF_FFFFu64)
+  proof by bv
+law a_record_has_room_for_its_fields(c: U64, n: U64): !fieldsFit(c, n) ||
+  (n >= 4u64 && c <= n / 8u64)
+  proof by bv

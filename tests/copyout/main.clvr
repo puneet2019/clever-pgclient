@@ -229,12 +229,12 @@ partial fun spelled(
 
 // ---- inside a transaction: the rollback undoes the rows and not the file. Every way to send a COPY that fails, with the loop of the README: again while isRetryable() says so, three times at most
 const STATES: U64 = 4u64
-const SENDS: U64 = 8u64
+const SENDS: U64 = 9u64
 fun stateName(s: U64): String =
   if (s == 0u64) { "40001" } else if (s == 1u64) { "40P01" } else if (s == 2u64) { "22012" } else { "38000" }
 fun sendName(w: U64): String =
   if (w == 0u64) { "copyFrom()" } else if (w == 1u64) { "copyTo()" } else if (w == 2u64) { "exec()" } else if (w == 3u64) { "query()" }
-else if (w == 4u64) { "queryPrepared()" } else if (w == 5u64) { "batch()" } else if (w == 6u64) { "pipeline()" } else { "script()" }
+else if (w == 4u64) { "queryPrepared()" } else if (w == 5u64) { "batch()" } else if (w == 6u64) { "pipeline()" } else if (w == 7u64) { "script()" } else { "script(), behind another statement" }
 fun placeName(p: U64): String =
   if (p == 0u64) { "alone" } else if (p == 1u64) { "begin()" } else if (p == 2u64) { "transaction()" } else { "the pool's transaction()" }
 // one statement; its failure is left for the caller
@@ -249,7 +249,11 @@ fun sendBy(net: &mut Net, clock: &mut Clock, db: &mut Pg, w: U64, sql: &String):
     if (st == null) { return false }
     return db.queryPrepared(net, clock, st, params()) && db.skip(net, clock)
   }
-  if (w == 7u64) { db.script(net, clock, s) } else {
+  if (w == 7u64) { db.script(net, clock, s) } else if (w == 8u64) { db.script(
+    net,
+    clock,
+    "SET LOCAL work_mem = '1MB'; $sql".utf8
+  ) } else {
     var q = queries()
     q.add(s, params())
     if (w == 5u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
@@ -365,7 +369,7 @@ partial fun undone(
       "${e.mayHaveRun} ${e.describe()}"
     )
   }
-  for (w in 0u64 until SENDS - 1u64) {
+  for (w in 0u64 until SENDS - 2u64) {
     for (place in 1u64 until 4u64) {
       val e = sendAt(net, rng, clock, o, pool, place, w, "COPY (SELECT 1) TO PROGRAM cat")
       check(

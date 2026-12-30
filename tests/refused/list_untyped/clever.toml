@@ -1,0 +1,9 @@
+[package]
+name = "list_untyped"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "list_untyped"
+entry = "main.clvr"

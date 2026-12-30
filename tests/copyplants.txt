@@ -148,5 +148,6 @@ close() with a result open denies its statement|pump.clvr|copyto|s/    if \(this
 a refused call denies the statement of a pipeline|series.clvr|copyto|s/  if \(this\.ser\.rend && this\.pend\.kind == Fail\.None && this\.blocked\(\)\) \{ this\.alsoRan\(true\) \}\n//
 a refused call says that a cancelled statement ran|pump.clvr|copyto|s/ && !this\.srvErr && this\.aliveNow\(\)/ \&\& this.aliveNow()/
 a refused call says that a lost transaction may be kept|pump.clvr|copyto|s/ && !this\.srvErr && this\.aliveNow\(\)/ \&\& !this.srvErr/
+a script is judged by its first statement|rules.clvr|copyout|s/(fun scriptOutside\([^\n]*= )wordIn/$1firstWord/
 copyStop() drops an unseen failure|copy.clvr|copyto|s/(fun Core\.cpCut\([^\n]*\n)  val free = !this\.blocked\(\)\n/$1  val free = true\n/
 the end of the connection is the end of the result|pump.clvr|loopend|s/    this\.fail\(fe\)\n  \}\n  this\.settle\(net\)\n/    if (kind != Fail.Closed || this.logging) { this.fail(fe) }\n  }\n  this.settle(net)\n/

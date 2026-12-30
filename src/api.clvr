@@ -283,6 +283,15 @@ fun Pg.uuidArray(&mut this, c: U64): Buf<PgUuid> = this.core.row.uuidArray(c)
 fun Pg.int8ArrayOrNull(&mut this, c: U64): Buf<I64?>? = this.core.row.int8ArrayOrNull(c)
 fun Pg.textArrayOrNull(&mut this, c: U64): Buf<String?>? = this.core.row.textArrayOrNull(c)
 fun Pg.uuidArrayOrNull(&mut this, c: U64): Buf<PgUuid?>? = this.core.row.uuidArrayOrNull(c)
+// what is inside a value (row.clvr): list() a list of any type, inside() a record or a list, dims() the dimensions of a list
+fun <PgT> Pg.list(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT> = this.core.row.list(c, f)
+fun <PgT> Pg.listOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT>? =
+  this.core.row.listOrNull(c, f)
+fun <PgT> Pg.inside(&mut this, c: U64, f: (&mut Row) -> PgT): PgT = this.core.row.inside(c, f)
+fun <PgT> Pg.insideOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgT? =
+  this.core.row.insideOrNull(c, f)
+fun Pg.dims(&mut this, c: U64): Buf<PgDim> = this.core.row.dims(c)
+fun Pg.columns(&this): U64 = this.core.row.columns()
 fun Pg.uuidOrNull(&mut this, c: U64): PgUuid? = this.core.row.uuidOrNull(c)
 fun Pg.int4OrNull(&mut this, c: U64): I32? = this.core.row.int4OrNull(c)
 fun Pg.int8OrNull(&mut this, c: U64): I64? = this.core.row.int8OrNull(c)

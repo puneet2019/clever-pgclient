@@ -1,0 +1,9 @@
+[package]
+name = "row_in_inside"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "row_in_inside"
+entry = "main.clvr"

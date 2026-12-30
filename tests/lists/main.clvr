@@ -1,0 +1,1644 @@
+package lists
+
+// What is inside a value: list(), listOrNull(), inside(), insideOrNull(), dims() and columns(), against PostgreSQL 17. Expected values are the server's own: the same values as rows of one value each, and as
+// ::text. The heap is the one of README ("1,000,000 ids fit 64 MiB"). Needs PGPORT; the tables and types come from tests/lists.sh.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    out.println("WRONG $what: $seen")
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+// one statement of one row
+fun ask(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  sql: &String
+): Bool {
+  val ok = db.one(net, clock, sql.utf8, params())
+  if (!ok) {
+    val e = db.err()
+    check(out, t, "the statement", false, "$sql: ${e.describe()}")
+  }
+  ok
+}
+// the failure that is there must hold these words
+fun fails(out: &mut Out, t: &mut Tally, db: &mut Pg, what: &String, words: &String) {
+  val bad = !db.ok()
+  val e = db.err()
+  check(
+    out,
+    t,
+    what,
+    bad && e.kind == Fail.Decode && has(e.message, words),
+    "${e.describe()} (due: $words)"
+  )
+}
+
+// ---- every built-in type that has a getter ---------------------------------------------------
+
+const TYPES: U64 = 22u64
+// the type, its value number g in SQL, and the getter: 0 int8, 1 int4, 2 bool, 3 float4, 4 float8, 5 text, 6 uuid, 7 bytes, 8 date, 9 time, 10 timestamp, 11 timestamptz, 12 interval, 13 numeric
+data Kind(val name: String, val sql: String, val get: U64)
+fun kindAt(k: U64): Kind =
+  if (k == 0u64) { Kind("int2", "(g * 7919 % 65536 - 32768)::int2", 0u64) }
+else if (k == 1u64) { Kind("int4", "(g * 100000007 % 4294967296 - 2147483648)::int4", 1u64) }
+else if (k == 2u64) { Kind("int8", "(g * 1000000007 - 9000000000000)::int8", 0u64) }
+else if (k == 3u64) { Kind("oid", "(g * 100000007 % 4294967296)::oid", 0u64) }
+else if (k == 4u64) { Kind("bool", "(g % 3 = 1)", 2u64) }
+else if (k == 5u64) { Kind(
+  "float4",
+  "(CASE g % 9 WHEN 7 THEN 'NaN' WHEN 8 THEN '-Infinity' ELSE (g / 7.0)::text END)::float4",
+  3u64
+) }
+else if (k == 6u64) { Kind(
+  "float8",
+  "(CASE g % 9 WHEN 7 THEN 'NaN' WHEN 8 THEN 'Infinity' ELSE (g / 7.0)::text END)::float8",
+  4u64
+) }
+else if (k == 7u64) { Kind("numeric", "round(g::numeric * 1234567.891 / 7, (g % 12)::int)", 13u64) }
+else if (k == 8u64) { Kind(
+  "text",
+  "(CASE g % 5 WHEN 0 THEN '' WHEN 1 THEN 'NULL' WHEN 2 THEN E'a\"b\\\\c,{}' ELSE repeat('é', (g % 90)::int) END)",
+  5u64
+) }
+else if (k == 9u64) { Kind("varchar", "('v' || g)::varchar", 5u64) }
+else if (k == 10u64) { Kind("bpchar", "('b' || g)::char(9)", 5u64) }
+else if (k == 11u64) { Kind("name", "('n' || g)::name", 5u64) }
+else if (k == 12u64) { Kind("json", "json_build_object('g', g)", 5u64) }
+else if (k == 13u64) { Kind("jsonb", "jsonb_build_object('g', g)", 5u64) }
+else if (k == 14u64) { Kind("uuid", "md5(g::text)::uuid", 6u64) }
+else if (k == 15u64) { Kind("bytea", "decode(repeat('00ff0a', (g % 20)::int), 'hex')", 7u64) }
+else if (k == 16u64) { Kind(
+  "date",
+  "(CASE g % 11 WHEN 9 THEN 'infinity' ELSE ('2000-01-01'::date + (g * 97 % 90000 - 45000)::int)::text END)::date",
+  8u64
+) }
+else if (k == 17u64) { Kind(
+  "time",
+  "('00:00'::time + (g * 1234567 % 86400000 || ' ms')::interval)::time",
+  9u64
+) }
+else if (k == 18u64) { Kind(
+  "timestamp",
+  "('2000-01-01'::timestamp + (g * 1234567 - 90000000 || ' s')::interval)",
+  10u64
+) }
+else if (k == 19u64) { Kind(
+  "timestamptz",
+  "('2000-01-01Z'::timestamptz + (g * 1234567 - 90000000 || ' s')::interval)",
+  11u64
+) }
+else if (k == 20u64) { Kind(
+  "interval",
+  "((g % 30) || ' mon ' || (g % 7 - 3) || ' day ' || g || ' s')::interval",
+  12u64
+) }
+else { Kind("xml", "('<g>' || g || '</g>')::xml", 5u64) }
+
+fun hex(b: &Bytes): String {
+  val own: Bytes = b.toBuf()
+  "\\x$own"
+}
+// column c of a row, by the getter of its kind, as the server writes it (a float by its bits)
+fun show(r: &mut Row, c: U64, get: U64): String {
+  val nul = "NULL"
+  if (get == 0u64) {
+    val o = r.int8OrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return "$v"
+  }
+  if (get == 1u64) {
+    val o = r.int4OrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return "$v"
+  }
+  if (get == 2u64) {
+    val o = r.boolOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return "$v"
+  }
+  if (get == 3u64) {
+    val o = r.float4OrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return "${v.toBits()}"
+  }
+  if (get == 4u64) {
+    val o = r.float8OrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return "${v.toBits()}"
+  }
+  if (get == 6u64) {
+    val o = r.uuidOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 7u64) {
+    val v = r.bytesOrNull(c)
+    if (v == null) { return nul }
+    return hex(v)
+  }
+  if (get == 8u64) {
+    val o = r.dateOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 9u64) {
+    val o = r.timeOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 10u64) {
+    val o = r.timestampOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 11u64) {
+    val o = r.timestamptzOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 12u64) {
+    val o = r.intervalOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  if (get == 13u64) {
+    val o = r.numericOrNull(c)
+    if (o == null) { return nul }
+    val v = o
+    return v.text()
+  }
+  r.textOrNull(c) ?: nul
+}
+fun nullsAt(k: U64, n: U64): String =
+  if (k == 0u64) { "false" } else if (k == 1u64) { "g = 1" } else if (k == 2u64) { "g = $n" } else if (k == 3u64) { "g % 3 = 0" } else { "true" }
+fun sizeAt(k: U64): U64 = if (k == 0u64) { 1u64 } else if (k == 1u64) { 7u64 } else { 600u64 }
+
+fun types(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val nul = "NULL"
+  for (k in 0u64 until TYPES) {
+    val x = kindAt(k)
+    val get = x.get
+    for (s in 0u64 until 3u64) {
+      val n = sizeAt(s)
+      for (z in 0u64 until 5u64) {
+        val at = "${x.name}[$n], NULL where ${nullsAt(z, n)}"
+        val from =
+          "(SELECT g, CASE WHEN ${nullsAt(z, n)} THEN NULL ELSE ${x.sql} END AS v FROM generate_series(1::int8, $n) g) s"
+        // the same values, a row for each
+        var due = Buf<String>()
+        var same = true
+        val rows =
+          "SELECT v, CASE WHEN v IS NOT NULL THEN format('%s', v) END FROM $from ORDER BY g"
+        val read = db.each(net, clock, rows.utf8, params()) { r ->
+            val a = show(r, 0u64, get)
+          val b = r.textOrNull(1u64) ?: "NULL"
+          // where our text of the value is the one of the server
+          if (get != 2u64 && get != 3u64 && get != 4u64 && a != b) { same = false }
+          due.push(a.share())
+        }
+        check(
+          out,
+          t,
+          "$at: the values by themselves",
+          read && same && due.len == n,
+          "$read $same ${due.len} ${db.err().describe()}"
+        )
+        ask(out, net, clock, db, t, "SELECT array_agg(v ORDER BY g) FROM $from")
+        val seen: Buf<String> = db.list(0u64) { e -> show(e, 0u64, get) }
+        var good = seen.len == due.len && db.ok()
+        var first = ""
+        if (good) {
+          for (i in 0u64 until n) {
+            if (good && seen[i] != due[i]) {
+              good = false
+              first = "element $i: ${seen[i]}, not ${due[i]}"
+            }
+          }
+        }
+        check(out, t, "$at: list()", good, "${seen.len} $first ${db.err().describe()}")
+        val again: String = db.inside(0u64) { p ->
+            var w = "${p.columns()}"
+          for (i in 0u64 until p.columns()) { if (i >= due.len || show(
+            p,
+            i,
+            get
+          ) != due[i]) { w = "element $i" } }
+          w.share()
+        }
+        check(out, t, "$at: inside()", again == "$n" && db.ok(), again)
+      }
+    }
+    // no element, no list
+    ask(out, net, clock, db, t, "SELECT '{}'::${x.name}[], NULL::${x.name}[]")
+    val none: Buf<String> = db.list(0u64) { e -> show(e, 0u64, get) }
+    val nil: Buf<String>? = db.listOrNull(1u64) { e -> show(e, 0u64, get) }
+    val some: Buf<String>? = db.listOrNull(0u64) { e -> show(e, 0u64, get) }
+    val left: U64? = db.insideOrNull(1u64) { p -> p.columns() }
+    val zero: U64 = db.inside(0u64) { p -> p.columns() }
+    check(
+      out,
+      t,
+      "${x.name}[]: no element, and NULL",
+      none.len == 0u64 && nil == null && some != null && left == null && zero == 0u64 &&
+        db.dims(0u64).len == 0u64 && db.ok(),
+      "${none.len} $zero ${db.err().describe()}"
+    )
+    val no: Buf<String> = db.list(1u64) { e -> show(e, 0u64, get) }
+    check(out, t, "${x.name}[]: a NULL list by list()", no.len == 0u64, "${no.len}")
+    fails(
+      out,
+      t,
+      db,
+      "${x.name}[]: a NULL list by list()",
+      "list: column 1 is NULL; use listOrNull"
+    )
+  }
+}
+
+// ---- dimensions and lower bounds -------------------------------------------------------------
+
+fun braces(b: &Buf<String>): String {
+  var s = Bytes()
+  s.push(123u8)
+  for (i in 0u64 until b.len) {
+    if (i > 0u64) { s.push(44u8) }
+    s.append(b[i].utf8)
+  }
+  s.push(125u8)
+  String.fromUtf8(s) ?: ""
+}
+// a list as the server writes it, by list() in list(); one function for each depth, since a lambda calls no function that may not end
+fun l1(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> show(e, 0u64, 0u64) }
+  braces(b)
+}
+fun l2(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> l1(e) }
+  braces(b)
+}
+fun l3(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> l2(e) }
+  braces(b)
+}
+fun l4(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> l3(e) }
+  braces(b)
+}
+fun l5(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> l4(e) }
+  braces(b)
+}
+fun l6(r: &mut Row): String {
+  val b: Buf<String> = r.list(0u64) { e -> l5(e) }
+  braces(b)
+}
+// the same by inside(), which takes any lower bound
+fun i1(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(show(p, i, 0u64)) }
+    o.share()
+  }
+  braces(b)
+}
+fun i2(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(i1(p, i)) }
+    o.share()
+  }
+  braces(b)
+}
+fun i3(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(i2(p, i)) }
+    o.share()
+  }
+  braces(b)
+}
+fun i4(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(i3(p, i)) }
+    o.share()
+  }
+  braces(b)
+}
+fun i5(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(i4(p, i)) }
+    o.share()
+  }
+  braces(b)
+}
+fun i6(r: &mut Row, c: U64): String {
+  val b: Buf<String> = r.inside(c) { p ->
+      var o = Buf<String>()
+    for (i in 0u64 until p.columns()) { o.push(i5(p, i)) }
+    o.share()
+  }
+  braces(b)
+}
+fun byList(r: &mut Row, d: U64): String =
+  if (d == 1u64) { l1(r) } else if (d == 2u64) { l2(r) } else if (d == 3u64) { l3(r) } else if (d == 4u64) { l4(r) } else if (d == 5u64) { l5(r) } else { l6(r) }
+fun byInside(r: &mut Row, d: U64): String =
+  if (d == 1u64) { i1(
+    r,
+    0u64
+  ) } else if (d == 2u64) { i2(
+    r,
+    0u64
+  ) } else if (d == 3u64) { i3(
+    r,
+    0u64
+  ) } else if (d == 4u64) { i4(r, 0u64) } else if (d == 5u64) { i5(r, 0u64) } else { i6(r, 0u64) }
+
+// what is behind the bounds in the server's text: "[0:1][2:3]={{1,2},{3,4}}"
+fun behind(s: &String): String {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 61u8) { return String.fromUtf8(b.sub(i + 1u64, b.len - i - 1u64).toBuf()) ?: "" }
+  }
+  "$s"
+}
+fun next(x: U64): U64 = (x * 1103515245u64 + 12345u64) % 2147483648u64
+
+fun dimensions(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  var x = 7u64
+  for (round in 0u64 until 240u64) {
+    val d = round % 6u64 + 1u64
+    var counts = Buf<U64>()
+    var firsts = Buf<I64>()
+    var total = 1u64
+    for (i in 0u64 until d) {
+      x = next(x)
+      counts.push((x / 65536u64) % 3u64 + 1u64)
+      total = total * counts[i]
+      x = next(x)
+      // every other round has the lower bounds of the usual list
+      firsts.push(if (round / 6u64 % 2u64 == 0u64) { 1i64 } else { ((x / 65536u64) % 7u64).truncI64() - 3i64 })
+    }
+    // the elements in a row, then line by line put in braces from the innermost dimension on
+    var parts = Buf<String>()
+    for (i in 0u64 until total) { parts.push(if ((i + round) % 5u64 == 4u64) { "NULL" } else { "${i + 1u64}" }) }
+    for (back in 0u64 until d) {
+      val c = counts[d - 1u64 - back]
+      var up = Buf<String>()
+      for (i in 0u64 until parts.len / c) {
+        var line = Buf<String>()
+        for (j in 0u64 until c) { line.push(parts[i * c + j].share()) }
+        up.push(braces(line))
+      }
+      parts = up
+    }
+    var bounds = ""
+    for (i in 0u64 until d) {
+      bounds = "$bounds[${firsts[i]}:${firsts[i] + counts[i].truncI64() - 1i64}]"
+    }
+    val text = parts[0u64].share()
+    if (!ask(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "SELECT x, x::text FROM (SELECT '$bounds=$text'::int4[] AS x) s"
+    )) { return }
+    val server = db.text(1u64)
+    val what = "$bounds=$text"
+    check(out, t, "$what: the server", behind(server) == text, server)
+    var usual = true
+    for (i in 0u64 until d) { if (firsts[i] != 1i64) { usual = false } }
+    val ds = db.dims(0u64)
+    var right = ds.len == d
+    if (right) { for (i in 0u64 until d) { if (ds[i].count != counts[i] || ds[i].first != firsts[i]) { right = false } } }
+    check(out, t, "$what: dims()", right && db.ok(), "${ds.len}")
+    db.each(net, clock, "SELECT '$bounds=$text'::int4[]".utf8, params()) { r ->
+        val b = byInside(r, d)
+      check(out, t, "$what: inside() in inside()", b == text && r.ok(), b)
+      val a = byList(r, d)
+      check(
+        out,
+        t,
+        "$what: list() in list()",
+        if (usual) { a == text && r.ok() } else { !r.ok() },
+        a
+      )
+    }
+    if (usual) { check(out, t, what, db.ok(), db.err().describe()) } else {
+      fails(out, t, db, "$what: list()", "and a Buf begins at 0: read it with inside()")
+    }
+  }
+  // a getter for an element at a list of two dimensions
+  ask(out, net, clock, db, t, "SELECT ARRAY[[1,2],[3,4]]")
+  val flat: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
+  check(out, t, "two dimensions read as one", flat.len == 0u64, "${flat.len}")
+  fails(
+    out,
+    t,
+    db,
+    "two dimensions read as one",
+    "in element 0 of column 0: int8: column 0 has the type with oid 1007"
+  )
+}
+
+// ---- records ---------------------------------------------------------------------------------
+
+data Line(val item: I64, val name: String, val price: String, val tags: Buf<I64>, val day: String)
+fun readLine(e: &mut Row, c: U64): Line =
+  e.inside(c) { p ->
+      Line(
+        p.int8(0u64),
+        p.text(1u64),
+        p.textOrNull(2u64) ?: "NULL",
+        p.list(3u64) { x -> x.int8(0u64) },
+        p.inside(4u64) { q -> q.dateOrNull(1u64)?.text() ?: "NULL" }
+      )
+  }
+
+fun records(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  // every kind of value as a field
+  var fields = ""
+  var texts = ""
+  for (k in 0u64 until TYPES) {
+    val x = kindAt(k)
+    val sep = if (k == 0u64) { "" } else { ", " }
+    fields = "$fields$sep${x.sql}"
+  }
+  for (g in 1u64 until 13u64) {
+    var due = Buf<String>()
+    val plain = "SELECT $fields FROM (SELECT ${g}::int8 AS g) s"
+    db.each(net, clock, plain.utf8, params()) { r ->
+        for (k in 0u64 until TYPES) {
+          val x = kindAt(k)
+          due.push(show(r, k, x.get))
+        }
+    }
+    ask(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "SELECT ROW($fields), ROW(ROW($fields)), ROW(), NULL::record FROM (SELECT ${g}::int8 AS g) s"
+    )
+    val bad: U64 = db.inside(0u64) { p ->
+        var n = if (p.columns() == TYPES) { 0u64 } else { 1000u64 }
+      for (k in 0u64 until p.columns()) { val x = kindAt(k); if (show(
+        p,
+        k,
+        x.get
+      ) != due[k]) { n = n + 1u64 } }
+      n
+    }
+    val deep: U64 = db.inside(1u64) { q ->
+        val one = q.columns() == 1u64
+      q.inside(0u64) { p ->
+          var n = if (p.columns() == TYPES && one) { 0u64 } else { 1000u64 }
+        for (k in 0u64 until p.columns()) { val x = kindAt(k); if (show(
+          p,
+          k,
+          x.get
+        ) != due[k]) { n = n + 1u64 } }
+        n
+      }
+    }
+    val empty: U64 = db.inside(2u64) { p -> p.columns() }
+    val nil: U64? = db.insideOrNull(3u64) { p -> p.columns() }
+    check(
+      out,
+      t,
+      "a record of every type, $g",
+      bad == 0u64 && deep == 0u64 && empty == 0u64 && nil == null && db.ok() && due.len == TYPES,
+      "$bad $deep $empty ${db.err().describe()}"
+    )
+  }
+  // a list of records with a list and a record inside, against the same from the server's hand
+  val line =
+    "ROW(g, 'n' || g, CASE WHEN g % 4 = 0 THEN NULL ELSE (g / 8.0)::numeric(9,3) END, ARRAY[g, g + 1], ROW(true, CASE WHEN g % 3 = 0 THEN NULL ELSE '2026-01-01'::date + g::int END))"
+  val same =
+    "'n' || g || ' ' || coalesce((g / 8.0)::numeric(9,3)::text, '') || ' ' || g + 1 || ' ' || coalesce(('2026-01-01'::date + g::int)::text, '')"
+  ask(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "SELECT array_agg($line ORDER BY g), array_agg(('2026-01-01'::date + g::int)::text ORDER BY g), array_agg((g / 8.0)::numeric(9,3)::text ORDER BY g) FROM generate_series(1::int8, 500) g"
+  )
+  val lines: Buf<Line> = db.list(0u64) { e -> readLine(e, 0u64) }
+  val days = db.textArray(1u64)
+  val prices = db.textArray(2u64)
+  var wrong = 0u64
+  if (lines.len == 500u64) {
+    for (i in 0u64 until lines.len) {
+      val g = i + 1u64
+      val day = if (g % 3u64 == 0u64) { "NULL" } else { days[i].share() }
+      val price = if (g % 4u64 == 0u64) { "NULL" } else { prices[i].share() }
+      if (lines[i].item != g.truncI64() || lines[i].name != "n$g" || lines[i].price != price ||
+          lines[i].tags.len != 2u64 ||
+          lines[i].tags[1u64] != g.truncI64() + 1i64 ||
+          lines[i].day != day) { wrong = wrong + 1u64 }
+    }
+  }
+  check(
+    out,
+    t,
+    "500 records with a list and a record inside",
+    lines.len == 500u64 && wrong == 0u64 && db.ok(),
+    "${lines.len} $wrong ${db.err().describe()}"
+  )
+  // a misfit two levels down says where
+  val off: Buf<I64> =
+    db.list(0u64) { e -> e.inside(0u64) { p -> p.inside(4u64) { q -> q.int8(1u64) } } }
+  check(out, t, "a wrong getter two levels down", off.len == 0u64, "${off.len}")
+  fails(
+    out,
+    t,
+    db,
+    "a wrong getter two levels down",
+    "in element 0 of column 0: in column 0: in column 4: int8: column 1 has the type with oid 1082"
+  )
+  // a place that is not there, and a name
+  ask(out, net, clock, db, t, "SELECT ROW(1, 2) AS r")
+  val far: I64 = db.inside(0u64) { p -> p.int8(2u64) }
+  fails(
+    out,
+    t,
+    db,
+    "a field that is not there: $far",
+    "in column 0: int8: column 2 is not there (the row has 2)"
+  )
+  val named: U64 = db.inside(0u64) { p -> p.column(b"r") }
+  fails(
+    out,
+    t,
+    db,
+    "a part by its name: $named",
+    "in column 0: column: the parts of a value have no names"
+  )
+}
+
+// ---- each call takes its own shape -----------------------------------------------------------
+
+fun shape(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  sql: &String,
+  asList: &String,
+  asInside: &String,
+  asDims: &String
+) {
+  if (!ask(out, net, clock, db, t, "SELECT $sql")) { return }
+  val a: Buf<U64> = db.list(0u64) { e -> e.columns() }
+  if (asList == "") { check(
+    out,
+    t,
+    "list() of $sql",
+    db.ok(),
+    "${a.len} ${db.err().describe()}"
+  ) } else { fails(out, t, db, "list() of $sql", asList) }
+  if (asList != "") { check(out, t, "list() of $sql is empty", a.len == 0u64, "${a.len}") }
+  ask(out, net, clock, db, t, "SELECT $sql")
+  val b: U64 = db.inside(0u64) { p -> p.columns() }
+  if (asInside == "") { check(
+    out,
+    t,
+    "inside() of $sql",
+    db.ok(),
+    "$b ${db.err().describe()}"
+  ) } else { fails(out, t, db, "inside() of $sql", asInside) }
+  if (asInside != "") { check(out, t, "inside() of $sql has no column", b == 0u64, "$b") }
+  ask(out, net, clock, db, t, "SELECT $sql")
+  val c = db.dims(0u64)
+  if (asDims == "") { check(
+    out,
+    t,
+    "dims() of $sql",
+    db.ok(),
+    "${c.len} ${db.err().describe()}"
+  ) } else { fails(out, t, db, "dims() of $sql", asDims) }
+}
+
+fun shapes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  shape(out, net, clock, db, t, "ARRAY[1,2]", "", "", "")
+  shape(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "ROW(5, 9)",
+    "is a record: read it with inside()",
+    "",
+    "is a record: read it with inside()"
+  )
+  shape(out, net, clock, db, t, "ARRAY[ROW(5, 9)]", "", "", "")
+  val range = "is a range or a multirange (oid"
+  shape(out, net, clock, db, t, "'[1,5)'::int4range", range, range, range)
+  shape(out, net, clock, db, t, "'(,5)'::int8range", range, range, range)
+  shape(out, net, clock, db, t, "'empty'::daterange", range, range, range)
+  shape(out, net, clock, db, t, "'[1,5)'::numrange", range, range, range)
+  shape(out, net, clock, db, t, "'(,)'::tsrange", range, range, range)
+  shape(out, net, clock, db, t, "'(,)'::tstzrange", range, range, range)
+  shape(out, net, clock, db, t, "'{[1,5)}'::int4multirange", range, range, range)
+  shape(out, net, clock, db, t, "'{[1,5)}'::int8multirange", range, range, range)
+  shape(out, net, clock, db, t, "'{[1,5)}'::nummultirange", range, range, range)
+  shape(out, net, clock, db, t, "'{}'::datemultirange", range, range, range)
+  shape(out, net, clock, db, t, "'{}'::tsmultirange", range, range, range)
+  shape(out, net, clock, db, t, "'{}'::tstzmultirange", range, range, range)
+  val vector = "is an int2vector: write (c::int2[])[:] in the SQL"
+  shape(out, net, clock, db, t, "'1 2'::int2vector", vector, vector, vector)
+  val oids = "is an oidvector: write (c::oid[])[:] in the SQL"
+  shape(out, net, clock, db, t, "'1 2'::oidvector", oids, oids, oids)
+  // the way out that is named
+  shape(out, net, clock, db, t, "'1 2'::int2vector::int2[]", "has the lower bound 0", "", "")
+  val any = "is of the type anyarray: write ::text in the SQL"
+  shape(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "most_common_vals FROM pg_stats WHERE most_common_vals IS NOT NULL LIMIT 1",
+    any,
+    any,
+    any
+  )
+  shape(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "most_common_vals::text::text[] FROM pg_stats WHERE most_common_vals IS NOT NULL LIMIT 1",
+    "",
+    "",
+    ""
+  )
+  val none = "which is no list and no record: read it with the getter of its type"
+  shape(out, net, clock, db, t, "5", none, none, none)
+  shape(out, net, clock, db, t, "'{1,2}'::text", none, none, none)
+  shape(out, net, clock, db, t, "'(10.0.0.1/8)'::text", none, none, none)
+  shape(out, net, clock, db, t, "'(1,2)'::point", none, none, none)
+  // the NULL of a type that is not a list is no NULL list
+  ask(out, net, clock, db, t, "SELECT NULL::int4, NULL::record")
+  val a: Buf<I64>? = db.listOrNull(0u64) { e -> e.int8(0u64) }
+  check(out, t, "listOrNull() of a NULL int4", a == null && !db.ok(), "${db.ok()}")
+  db.err()
+  ask(out, net, clock, db, t, "SELECT NULL::int4, NULL::record")
+  val b: Buf<I64>? = db.listOrNull(1u64) { e -> e.int8(0u64) }
+  check(out, t, "listOrNull() of a NULL record", b == null && !db.ok(), "${db.ok()}")
+  db.err()
+  ask(out, net, clock, db, t, "SELECT NULL::int4[]")
+  db.dims(0u64)
+  fails(out, t, db, "dims() of a NULL list", "dims: column 0 is NULL")
+}
+
+// ---- types of the database -------------------------------------------------------------------
+
+const OWN: Bytes =
+  b"SELECT ARRAY['ok',NULL]::mood[], ARRAY[1,NULL]::small[], ARRAY['2026-01-02']::born[], ARRAY['w']::word[], ARRAY['sad']::feel[], ROW(7::small, '2026-01-02'::born, 'w'::word, 'ok'::mood, 'sad'::feel, '{5,6}'::ids, 8::deep, ARRAY[9]::deep[])"
+fun own(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  t: &mut Tally
+) {
+  var db = pgConnect(net, rng, clock, o.share(), b"")
+  db.one(net, clock, OWN, params())
+  for (k in 0u64 until 5u64) {
+    val a: Buf<String?> = db.list(k) { e -> e.textOrNull(0u64) }
+    fails(
+      out,
+      t,
+      db,
+      "an own list before learnTypes(), $k: ${a.len}",
+      "which this connection does not know: call learnTypes() once"
+    )
+  }
+  val early: I64 = db.inside(5u64) { p -> p.int8(0u64) }
+  fails(
+    out,
+    t,
+    db,
+    "a domain inside a record before learnTypes(): $early",
+    "a type of the database that this connection does not know: a domain is read as what it is over after learnTypes()"
+  )
+  check(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+  db.one(net, clock, OWN, params())
+  val nul = "NULL"
+  val moods: Buf<String> = db.list(0u64) { e -> e.textOrNull(0u64) ?: "NULL" }
+  val smalls: Buf<I64> = db.list(1u64) { e -> e.int8OrNull(0u64) ?: -1i64 }
+  val borns: Buf<PgDate> = db.list(2u64) { e -> e.date(0u64) }
+  val words: Buf<String> = db.list(3u64) { e -> e.text(0u64) }
+  val feels: Buf<String> = db.list(4u64) { e -> e.text(0u64) }
+  check(
+    out,
+    t,
+    "own lists",
+    db.ok() &&
+      moods.len == 2u64 &&
+      moods[0u64] == "ok" &&
+      moods[1u64] == "NULL" &&
+      smalls.len == 2u64 && smalls[0u64] == 1i64 && smalls[1u64] == -1i64 && borns.len == 1u64 &&
+      borns[0u64].text() == "2026-01-02" && words[0u64] == "w" && feels[0u64] == "sad",
+    db.err().describe()
+  )
+  val r: String = db.inside(5u64) { p ->
+      val ids: Buf<I64> = p.list(5u64) { e -> e.int8(0u64) }
+    val deeps: Buf<I64> = p.list(7u64) { e -> e.int8(0u64) }
+    "${p.int8(0u64)} ${p.date(1u64).text()} ${p.text(2u64)} ${p.text(3u64)} ${p.text(4u64)} ${ids.len} ${p.int8(6u64)} ${deeps.len}"
+  }
+  check(
+    out,
+    t,
+    "domains inside a record",
+    db.ok() && r == "7 2026-01-02 w ok sad 2 8 1",
+    "$r ${db.err().describe()}"
+  )
+  // a domain over a composite: by its own reason, in a list and in a record
+  db.one(
+    net,
+    clock,
+    b"SELECT ARRAY[ROW(1,2)::pt::dpt], ROW(ROW(1,2)::pt::dpt), ROW(ROW(1,2)::pt::dpt::text)",
+    params()
+  )
+  val over =
+    "a domain over a type that is not read yet (a composite or a range of the database, or a type made after learnTypes()): write ::text in the SQL"
+  val d1: Buf<U64> = db.list(0u64) { e -> e.inside(0u64) { p -> p.columns() } }
+  fails(out, t, db, "a domain over a composite in a list: ${d1.len}", over)
+  val d2: Buf<U64> = db.inside(1u64) { p -> p.list(0u64) { e -> e.columns() } }
+  fails(out, t, db, "a domain over a composite in a record: ${d2.len}", over)
+  db.one(net, clock, b"SELECT 1, 2, ROW(ROW(1,2)::pt::dpt::text)", params())
+  val d3: String = db.inside(2u64) { p -> p.text(0u64) }
+  check(out, t, "a domain over a composite as text", db.ok() && d3 == "(1,2)", d3)
+  // a part knows that learnTypes() was called, and what it found: in the text of a refusal, and when the part is kept
+  db.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[], ROW(ROW(1,2)::pt)", params())
+  val inPart: U64 = db.inside(1u64) { p -> p.inside(0u64) { q -> q.columns() } }
+  fails(out, t, db, "a part behind learnTypes(): $inPart", "which learnTypes() did not find")
+  db.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[]", params())
+  var keep: Buf<Row> = db.list(0u64) { e -> e.share() }
+  check(
+    out,
+    t,
+    "a kept part reads a learned type",
+    keep.len == 2u64 && keep[0u64].text(0u64) == "ok" && keep[1u64].text(0u64) == "sad" && db.ok(),
+    db.err().describe()
+  )
+  // what is not read yet is refused by its name
+  for (k in 0u64 until 4u64) {
+    val q =
+      if (k == 0u64) { "SELECT ROW(1,2)::pt" } else if (k == 1u64) { "SELECT ARRAY[ROW(1,2)::pt]" } else if (k == 2u64) { "SELECT '[1,2)'::span" } else { "SELECT ARRAY['[1,2)'::span]" }
+    db.one(net, clock, q.utf8, params())
+    val n: U64 = db.inside(0u64) { p -> p.columns() }
+    fails(
+      out,
+      t,
+      db,
+      "$q by inside(): $n",
+      "is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL"
+    )
+    db.one(net, clock, q.utf8, params())
+    val l: Buf<U64> = db.list(0u64) { e -> e.columns() }
+    fails(out, t, db, "$q by list(): ${l.len}", "write ::text in the SQL")
+  }
+  db.close(net)
+}
+
+// ---- the SQL that a failure names --------------------------------------------------------------
+
+// Every way out that a text names is written as it says and read as it says, and gives the whole value. The session is not in UTC, so that a cast which goes by its zone shows.
+fun swap(s: &String, by: &String): String {
+  val b = s.utf8
+  var o = Buf<U8>()
+  for (x in b) { if (x == 64u8) { o.append(by.utf8) } else { o.push(x) } }
+  String.fromUtf8(o) ?: "?"
+}
+fun joined(l: &Buf<String>): String {
+  var o = ""
+  var first = true
+  for (x in l) {
+    o = if (first) { "$x" } else { "$o,$x" }
+    first = false
+  }
+  "{$o}"
+}
+fun numbers(l: &Buf<I64>): String {
+  var o = Buf<String>()
+  for (x in l) { o.push("$x") }
+  joined(o)
+}
+// column 0 by the call `how`, as text
+fun by(db: &mut Pg, how: &String): String {
+  if (how == "list") {
+    val l: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
+    return numbers(l)
+  }
+  if (how == "list of text") {
+    val l: Buf<String> = db.list(0u64) { e -> e.text(0u64) }
+    return joined(l)
+  }
+  if (how == "lines") {
+    val l: Buf<String> = db.list(0u64) { e ->
+        val x: Buf<I64> = e.list(0u64) { y -> y.int8(0u64) }
+      numbers(x)
+    }
+    return joined(l)
+  }
+  if (how == "inside") {
+    val n: U64 = db.inside(0u64) { p -> p.columns() }
+    return "$n"
+  }
+  if (how == "dims") {
+    val d = db.dims(0u64)
+    return "${d.len}"
+  }
+  if (how == "int8Array") {
+    val l = db.int8Array(0u64)
+    return numbers(l)
+  }
+  if (how == "textArray") {
+    val l = db.textArray(0u64)
+    return joined(l)
+  }
+  if (how == "uuidArray") {
+    val l = db.uuidArray(0u64)
+    var o = Buf<String>()
+    for (x in l) { o.push(x.text()) }
+    return joined(o)
+  }
+  if (how == "date") { return db.date(0u64).text() }
+  if (how == "timestamp") { return db.timestamp(0u64).text() }
+  if (how == "timestamptz") { return db.timestamptz(0u64).text() }
+  if (how == "time") { return db.time(0u64).text() }
+  if (how == "interval") { return db.interval(0u64).text() }
+  if (how == "numeric") { return db.numeric(0u64).text() }
+  if (how == "uuid") { return db.uuid(0u64).text() }
+  db.text(0u64)
+}
+// the call `how` refuses the value `sql` and names the SQL `way`, where @ stands for the column (`c` in the text, nothing before a bare cast); written so and read by `then` it is `due`
+fun way(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  how: &String,
+  sql: &String,
+  way: &String,
+  then: &String,
+  due: &String
+) {
+  ask(out, net, clock, db, t, "SELECT $sql")
+  by(db, how)
+  val w = way.utf8
+  val bare = w.len > 2u64 && w[0u64] == 64u8 && w[1u64] == 58u8 && !has(way, " ")
+  val named = if (bare) { swap(way, "") } else { swap(way, "c") }
+  val words = if (way == "@") { "read it with $then()" } else { "write $named" }
+  val e = db.err()
+  check(
+    out,
+    t,
+    "$how() of $sql names its way out",
+    e.kind == Fail.Decode && has(e.message, words),
+    "${e.describe()} (due: $words)"
+  )
+  // a text that has the brackets itself gets the value without: they are what is tested
+  val col = if (has(way, "(@)")) { sql.share() } else { "($sql)" }
+  val text = swap(way, col)
+  ask(out, net, clock, db, t, "SELECT $text")
+  val got = by(db, then)
+  check(
+    out,
+    t,
+    "$sql by the way out of $how()",
+    db.ok() && got == due,
+    "$got (due: $due) ${db.err().describe()}"
+  )
+}
+fun advice(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  t: &mut Tally
+) {
+  var db = pgConnect(net, rng, clock, o.share().set(b"TimeZone", b"Asia/Dubai"), b"")
+  way(out, net, clock, db, t, "list", "'[0:2]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
+  way(out, net, clock, db, t, "list", "'[-1:1]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
+  way(out, net, clock, db, t, "list", "'[5:7]={1,2,3}'::int8[]", "@[:]", "list", "{1,2,3}")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "list",
+    "'[0:1][0:1]={{1,2},{3,4}}'::int8[]",
+    "@[:]",
+    "lines",
+    "{{1,2},{3,4}}"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "lines",
+    "'[1:2][5:6]={{1,2},{3,4}}'::int8[]",
+    "@[:]",
+    "lines",
+    "{{1,2},{3,4}}"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "int8Array",
+    "'[0:2]={1,2,3}'::int8[]",
+    "@[:]",
+    "int8Array",
+    "{1,2,3}"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "int8Array",
+    "'[5:7]={1,2,3}'::int4[]",
+    "@[:]",
+    "int8Array",
+    "{1,2,3}"
+  )
+  way(out, net, clock, db, t, "textArray", "'[0:1]={a,b}'::text[]", "@[:]", "textArray", "{a,b}")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "uuidArray",
+    "'[0:1]={a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}'::uuid[]",
+    "@[:]",
+    "uuidArray",
+    "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}"
+  )
+  way(out, net, clock, db, t, "int8Array", "'{7,8}'::text[]", "@::int8[]", "int8Array", "{7,8}")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "textArray",
+    "'{2026-01-02}'::date[]",
+    "@::text[]",
+    "textArray",
+    "{2026-01-02}"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "uuidArray",
+    "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::text[]",
+    "@::uuid[]",
+    "uuidArray",
+    "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}"
+  )
+  way(out, net, clock, db, t, "list", "'3 4 5'::int2vector", "(@::int2[])[:]", "list", "{3,4,5}")
+  way(out, net, clock, db, t, "inside", "'3 4 5'::int2vector", "(@::int2[])[:]", "list", "{3,4,5}")
+  way(out, net, clock, db, t, "dims", "'3 4 5'::oidvector", "(@::oid[])[:]", "list", "{3,4,5}")
+  way(out, net, clock, db, t, "list", "'[1,5)'::int4range", "@::text", "text", "[1,5)")
+  way(out, net, clock, db, t, "inside", "'{[1,5)}'::int4multirange", "@::text", "text", "{[1,5)}")
+  way(out, net, clock, db, t, "dims", "ROW(1,2)::pt", "@::text", "text", "(1,2)")
+  way(out, net, clock, db, t, "list", "ARRAY[ROW(1,2)::pt]", "@::text", "text", "{\"(1,2)\"}")
+  way(out, net, clock, db, t, "inside", "5", "@::text", "text", "5")
+  way(out, net, clock, db, t, "text", "'(1,2)'::point", "@::text", "text", "(1,2)")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "date",
+    "'2026-01-02 22:00+00'::timestamptz",
+    "((@) AT TIME ZONE 'UTC')::date",
+    "date",
+    "2026-01-02"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "date",
+    "'2026-01-02 22:00'::timestamp",
+    "@::date",
+    "date",
+    "2026-01-02"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "'2026-01-02 22:00+00'::timestamptz",
+    "(@) AT TIME ZONE 'UTC'",
+    "timestamp",
+    "2026-01-02 22:00:00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "'2026-01-02'::date",
+    "@::timestamp",
+    "timestamp",
+    "2026-01-02 00:00:00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "'2026-01-02 22:00'::timestamp",
+    "(@) AT TIME ZONE 'UTC'",
+    "timestamptz",
+    "2026-01-02 22:00:00+00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "'2026-01-02'::date",
+    "(@)::timestamp AT TIME ZONE 'UTC'",
+    "timestamptz",
+    "2026-01-02 00:00:00+00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "time",
+    "'2026-01-02 22:00+00'::timestamptz",
+    "((@) AT TIME ZONE 'UTC')::time",
+    "time",
+    "22:00:00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "'2026-01-02'::date + '10:00'::time",
+    "(@) AT TIME ZONE 'UTC'",
+    "timestamptz",
+    "2026-01-02 10:00:00+00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamptz",
+    "'2026-01-02'::date + 1",
+    "(@)::timestamp AT TIME ZONE 'UTC'",
+    "timestamptz",
+    "2026-01-03 00:00:00+00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "timestamp",
+    "'2026-01-02'::date + '02:00+04'::timetz",
+    "(@) AT TIME ZONE 'UTC'",
+    "timestamp",
+    "2026-01-01 22:00:00"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "date",
+    "'2026-01-02'::date + '02:00+04'::timetz",
+    "((@) AT TIME ZONE 'UTC')::date",
+    "date",
+    "2026-01-01"
+  )
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "time",
+    "'2026-01-02'::date + '02:00+04'::timetz",
+    "((@) AT TIME ZONE 'UTC')::time",
+    "time",
+    "22:00:00"
+  )
+  way(out, net, clock, db, t, "time", "'22:00+02'::timetz", "@::time", "time", "22:00:00")
+  way(out, net, clock, db, t, "time", "'1 mon 25:00'::interval", "@", "interval", "1 mon 25:00:00")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "numeric",
+    "'0.1'::float8 + '0.2'::float8",
+    "@::text::numeric",
+    "numeric",
+    "0.30000000000000004"
+  )
+  way(out, net, clock, db, t, "numeric", "'7'::int8", "@::numeric", "numeric", "7")
+  way(out, net, clock, db, t, "interval", "'22:00'::time", "@::interval", "interval", "22:00:00")
+  way(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "uuid",
+    "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::text",
+    "@::uuid",
+    "uuid",
+    "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+  )
+  // two that name a call: the elements of numeric[] keep their fraction by list(), and lines are read by list() in list()
+  ask(out, net, clock, db, t, "SELECT '{1.5,2.5}'::numeric[]")
+  db.int8Array(0u64)
+  fails(
+    out,
+    t,
+    db,
+    "int8Array() of a numeric[]",
+    "read a list of another type with list(), or write ::int8[] in the SQL (which rounds a fraction)"
+  )
+  ask(out, net, clock, db, t, "SELECT '{1.5,2.5}'::numeric[]")
+  check(
+    out,
+    t,
+    "a numeric[] by list()",
+    by(db, "list of text") == "{1.5,2.5}" && db.ok(),
+    db.err().describe()
+  )
+  ask(out, net, clock, db, t, "SELECT '{{1,2},{3,4}}'::int8[]")
+  db.int8Array(0u64)
+  fails(
+    out,
+    t,
+    db,
+    "int8Array() of two dimensions",
+    "read it with list() in list(), or write unnest(c) or ::text in the SQL"
+  )
+  ask(out, net, clock, db, t, "SELECT '{{1,2},{3,4}}'::int8[]")
+  check(
+    out,
+    t,
+    "two dimensions by list() in list()",
+    by(db, "lines") == "{{1,2},{3,4}}" && db.ok(),
+    db.err().describe()
+  )
+  db.query(net, clock, b"SELECT unnest('{{1,2},{3,4}}'::int8[])", params())
+  var all = Buf<I64>()
+  for (k in 0u64 until 9u64) {
+    if (!db.next(net, clock)) { break }
+    all.push(db.int8(0u64))
+  }
+  check(out, t, "two dimensions by unnest(c)", numbers(all) == "{1,2,3,4}" && db.ok(), numbers(all))
+  // a literal without a type has the oid 705 in a record: text() reads it
+  ask(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "SELECT ROW('a', 1, '', 'é,\"x\"', NULL), array_agg(ROW('x', n)) FROM generate_series(1, 3) n"
+  )
+  val u: String = db.inside(0u64) { p ->
+      val nil = "NULL"
+    "${p.text(0u64)}|${p.int8(1u64)}|${p.textOrNull(2u64) ?: nil.share()}|${p.text(3u64)}|${p.textOrNull(4u64) ?: nil.share()}"
+  }
+  val xs: Buf<String> = db.list(1u64) { e -> e.inside(0u64) { p -> p.text(0u64) } }
+  check(
+    out,
+    t,
+    "a literal without a type",
+    db.ok() && u == "a|1||é,\"x\"|NULL" && joined(xs) == "{x,x,x}",
+    "$u ${db.err().describe()}"
+  )
+  val gone: String = db.inside(0u64) { p -> p.text(4u64) }
+  fails(out, t, db, "a NULL literal without a type by text(): $gone", "text: column 4 is NULL")
+  // the OrNull forms on a NULL of another type name the way of that type, and never themselves
+  nulls(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "NULL::int4range",
+    "is a range or a multirange (oid",
+    "is a range or a multirange (oid"
+  )
+  nulls(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "NULL::int8",
+    "read it with the getter of its type",
+    "read it with the getter of its type"
+  )
+  nulls(out, net, clock, db, t, "NULL::mood[]", "call learnTypes() once", "call learnTypes() once")
+  nulls(out, net, clock, db, t, "NULL::pt", "call learnTypes() once", "call learnTypes() once")
+  nulls(out, net, clock, db, t, "NULL::record", "is a record: read it with inside()", "")
+  nulls(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "NULL::int2vector",
+    "write (c::int2[])[:] in the SQL",
+    "write (c::int2[])[:] in the SQL"
+  )
+  nulls(out, net, clock, db, t, "NULL::int8[]", "", "")
+  db.learnTypes(net, clock)
+  nulls(out, net, clock, db, t, "NULL::mood[]", "", "")
+  nulls(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "NULL::pt",
+    "is not read yet, nor a list of one",
+    "is not read yet, nor a list of one"
+  )
+  db.close(net)
+}
+fun nulls(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  sql: &String,
+  asList: &String,
+  asInside: &String
+) {
+  ask(out, net, clock, db, t, "SELECT $sql")
+  val a: Buf<U64>? = db.listOrNull(0u64) { e -> e.columns() }
+  val e = db.err()
+  check(
+    out,
+    t,
+    "listOrNull() of $sql",
+    a == null && !has(e.message, "listOrNull") && has(e.message, asList) &&
+      (asList == "") == !e.failed(),
+    e.describe()
+  )
+  ask(out, net, clock, db, t, "SELECT $sql")
+  val b: U64? = db.insideOrNull(0u64) { p -> p.columns() }
+  val f = db.err()
+  check(
+    out,
+    t,
+    "insideOrNull() of $sql",
+    b == null && !has(f.message, "insideOrNull") && !has(f.message, "listOrNull") &&
+      has(f.message, asInside) && (asInside == "") == !f.failed(),
+    f.describe()
+  )
+}
+
+// ---- the buffer goes back, and a misfit is told ----------------------------------------------
+
+fun rows(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  db: &mut Pg,
+  t: &mut Tally
+) {
+  // the columns before and behind, twice, in every row of a long result
+  var n = 0u64
+  var bad = 0u64
+  val e0 =
+    db.each(net, clock, b"SELECT g, a, ROW(g, t), t, m FROM many ORDER BY g", params()) { r ->
+        n = n + 1u64
+      val g = n.truncI64()
+      for (twice in 0u64 until 2u64) {
+        val a: Buf<I64> = r.list(1u64) { e -> e.int8(0u64) }
+        val s: String = r.inside(2u64) { p -> "${p.int8(0u64)}/${p.text(1u64)}" }
+        val m: Buf<Buf<I64>> = r.list(4u64) { e -> e.list(0u64) { x -> x.int8(0u64) } }
+        if (r.int8(0u64) != g || r.text(3u64) != "row $g" || a.len != 3u64 || a[2u64] != g + 2i64 ||
+            s != "$g/row $g" ||
+            m.len != 2u64 ||
+            m[1u64][1u64] != g ||
+            m[0u64][0u64] != g) { bad = bad + 1u64 }
+      }
+    }
+  check(
+    out,
+    t,
+    "5000 rows, each value read twice between others",
+    e0 && n == 5000u64 && bad == 0u64,
+    "$n $bad ${db.err().describe()}"
+  )
+  // behind a misfit of each sort the row is whole
+  ask(out, net, clock, db, t, "SELECT 7, ARRAY[1,2], ROW(1, 'x'), ARRAY[[1],[2]], 8")
+  for (k in 0u64 until 6u64) {
+    if (k == 0u64) { val a: Buf<PgDate> = db.list(1u64) { e -> e.date(0u64) } } else if (k == 1u64) { val a: PgDate = db.inside(1u64) { p -> p.date(1u64) } } else if (k == 2u64) { val a: PgDate = db.inside(2u64) { p -> p.date(0u64) } } else if (k == 3u64) { val a: Buf<I64> = db.list(3u64) { e -> e.int8(0u64) } } else if (k == 4u64) { val a: I64 = db.inside(3u64) { p -> p.int8(0u64) } } else { val a: Buf<Buf<PgDate>> = db.list(3u64) { e -> e.list(0u64) { x -> x.date(0u64) } } }
+    check(out, t, "misfit $k: the connection has failed", !db.ok(), "ok")
+    val why = db.err()
+    val a: Buf<I64> = db.list(1u64) { e -> e.int8(0u64) }
+    check(
+      out,
+      t,
+      "misfit $k: the row behind it",
+      db.int8(0u64) == 7i64 && db.int8(4u64) == 8i64 && a.len == 2u64 && a[1u64] == 2i64,
+      "${a.len} ${why.describe()}"
+    )
+  }
+  // a misfit in another column before is not one of the list; it stays the reason that is told
+  ask(out, net, clock, db, t, "SELECT 7, ARRAY[1,2], ROW(1, 'x')")
+  db.date(0u64)
+  val fits: Buf<I64> = db.list(1u64) { e -> e.int8(0u64) }
+  val fits2: Buf<I64>? = db.listOrNull(1u64) { e -> e.int8(0u64) }
+  val fits3: I64? = db.insideOrNull(2u64) { p -> p.int8(0u64) }
+  check(
+    out,
+    t,
+    "a list behind a misfit of another column",
+    fits.len == 2u64 && fits2 != null && fits3 != null,
+    "${fits.len}"
+  )
+  fails(
+    out,
+    t,
+    db,
+    "a list behind a misfit of another column",
+    "date: column 0 has the type with oid 23"
+  )
+  // the row says it, and the connection
+  ask(out, net, clock, db, t, "SELECT 1")
+  var said = false
+  db.each(net, clock, b"SELECT ARRAY[1, NULL, 3]", params()) { r ->
+      val a: Buf<I64> = r.list(0u64) { e -> e.int8(0u64) }
+    said = !r.ok() && a.len == 0u64
+  }
+  check(out, t, "a misfit inside: r.ok()", said, "true")
+  fails(
+    out,
+    t,
+    db,
+    "a misfit inside: the connection",
+    "in element 1 of column 0: int8: column 0 is NULL; use int8OrNull"
+  )
+  // an element and a row that are kept: their own values, and a misfit in them is one of the connection
+  ask(out, net, clock, db, t, "SELECT ARRAY[11, 12], ROW(13, 14)")
+  var kept: Buf<Row> = db.list(0u64) { e -> e.share() }
+  var part: Row = db.inside(1u64) { p -> p.share() }
+  ask(out, net, clock, db, t, "SELECT 'something longer than what was there before', 99")
+  check(
+    out,
+    t,
+    "kept over the next statement",
+    kept.len == 2u64 && kept[0u64].int8(0u64) == 11i64 && kept[1u64].int8(0u64) == 12i64 &&
+      part.int8(1u64) == 14i64 && db.int8(1u64) == 99i64 && db.ok(),
+    db.err().describe()
+  )
+  part.date(0u64)
+  check(out, t, "a misfit in what is kept", !db.ok(), "ok")
+  db.err()
+  // a misfit inside gives null, never the value that the block made of it
+  ask(out, net, clock, db, t, "SELECT ROW(1, 2), ARRAY[1, 2]")
+  val lost: I64? = db.insideOrNull(0u64) { p ->
+      p.date(1u64)
+    p.int8(0u64)
+  }
+  check(out, t, "insideOrNull() with a misfit", lost == null && !db.ok(), "${lost ?: 0i64}")
+  db.err()
+  val lost2: Buf<I64>? = db.listOrNull(1u64) { e ->
+      e.date(0u64)
+    7i64
+  }
+  check(out, t, "listOrNull() with a misfit", lost2 == null && !db.ok(), "a list")
+  db.err()
+  // a misfit in a copy of the element is known to the connection only, and the list is whole
+  ask(out, net, clock, db, t, "SELECT ARRAY[1, NULL, 3]")
+  val copied: Buf<I64> = db.list(0u64) { e ->
+      var x = e.share()
+    x.int8(0u64)
+  }
+  check(
+    out,
+    t,
+    "a misfit in a copy of the element",
+    copied.len == 3u64 && !db.ok(),
+    "${copied.len}"
+  )
+  db.err()
+  // the columns of a result before its first row and behind its last
+  db.query(net, clock, b"SELECT 1, 2, 3", params())
+  val c0 = db.columns()
+  db.next(net, clock)
+  val c1 = db.columns()
+  db.next(net, clock)
+  check(
+    out,
+    t,
+    "columns() without a row",
+    c0 == 0u64 && c1 == 3u64 && db.columns() == 0u64,
+    "$c0 $c1 ${db.columns()}"
+  )
+  var q = queries()
+  q.add(b"SELECT 1, 2, 3", params())
+  db.pipeline(net, clock, q)
+  val open = db.nextResult(net, clock)
+  val c2 = db.columns()
+  db.next(net, clock)
+  val c3 = db.columns()
+  check(
+    out,
+    t,
+    "columns() of a result of a series before its first row",
+    open && c2 == 0u64 && c3 == 3u64 && db.finish(net, clock),
+    "$c2 $c3"
+  )
+  // no row, and a column that is not there
+  db.exec(net, clock, b"SET search_path = public", params())
+  val before: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
+  check(
+    out,
+    t,
+    "no row is current",
+    before.len == 0u64 && db.columns() == 0u64 && !db.ok(),
+    "${db.columns()}"
+  )
+  db.err()
+  val none: Buf<I64>? = db.listOrNull(0u64) { e -> e.int8(0u64) }
+  fails(out, t, db, "listOrNull() without a row: ${none == null}", "list: no row is current")
+  val zero: I64? = db.insideOrNull(0u64) { p -> p.int8(0u64) }
+  fails(out, t, db, "insideOrNull() without a row: ${zero == null}", "inside: no row is current")
+  db.dims(0u64)
+  fails(out, t, db, "dims() without a row", "dims: no row is current")
+  ask(out, net, clock, db, t, "SELECT 1, 2, 3")
+  db.dims(3u64)
+  fails(
+    out,
+    t,
+    db,
+    "dims() of a column that is not there",
+    "dims: column 3 is not there (the row has 3)"
+  )
+  check(out, t, "columns()", db.columns() == 3u64, "${db.columns()}")
+  val gone: Buf<I64> = db.list(3u64) { e -> e.int8(0u64) }
+  fails(
+    out,
+    t,
+    db,
+    "a column that is not there: ${gone.len}",
+    "list: column 3 is not there (the row has 3)"
+  )
+  // the answer of a pool that learns the types keeps them
+  val knows: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  var own1 = knows.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[], ROW(ROW(1,2)::pt)", params())
+  val own2 = knows.exec(net, clock, b"SELECT 1", params())
+  val moods: Buf<String> = own1.list(0u64) { e -> e.text(0u64) }
+  check(
+    out,
+    t,
+    "the answer of a pool with types of the database",
+    moods.len == 2u64 && moods[1u64] == "sad" && own1.ok() && own2.ok(),
+    own1.err().describe()
+  )
+  knows.shut(net, clock, 1000u64)
+  // the answer of a pool, whose connection is another's already
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  var ans = pool.one(net, clock, b"SELECT ARRAY[1.5, 2.5], ROW(1, ARRAY['a', 'b'])", params())
+  var other = pool.one(net, clock, b"SELECT ARRAY[9.5, 9.5, 9.5], 0", params())
+  val nums: Buf<String> = ans.list(0u64) { e -> e.text(0u64) }
+  val ab: Buf<String> = ans.inside(1u64) { p -> p.list(1u64) { e -> e.text(0u64) } }
+  check(
+    out,
+    t,
+    "the answer of a pool",
+    nums.len == 2u64 && nums[1u64] == "2.5" && ab.len == 2u64 && ab[1u64] == "b" && ans.ok() &&
+      other.ok(),
+    "${nums.len} ${ab.len} ${ans.err().describe()}"
+  )
+  pool.shut(net, clock, 1000u64)
+}
+
+@limits(heap = 64 MiB)
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).set(b"TimeZone", b"UTC")
+  var db = pgConnect(net, rng, clock, o.share(), b"")
+  if (!db.ok()) {
+    out.println("no server ${db.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  types(out, net, clock, db, t)
+  dimensions(out, net, clock, db, t)
+  records(out, net, clock, db, t)
+  shapes(out, net, clock, db, t)
+  own(out, net, rng, clock, o, t)
+  advice(out, net, rng, clock, o, t)
+  rows(out, net, rng, clock, o, db, t)
+  // a million numbers in the heap of this program, by both ways
+  ask(out, net, clock, db, t, "SELECT array_agg(g) FROM generate_series(1::int8, 1000000) g")
+  val a: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
+  check(
+    out,
+    t,
+    "a million numbers",
+    a.len == 1000000u64 && a[999999u64] == 1000000i64 && db.ok(),
+    "${a.len} ${db.err().describe()}"
+  )
+  check(out, t, "the end", db.close(net), db.err().describe())
+  out.println("lists: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

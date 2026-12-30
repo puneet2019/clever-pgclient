@@ -702,6 +702,19 @@ internal fun lossless(b: &Bytes, at: U64, n: U64): String {
   String.fromUtf8(t) ?: ""
 }
 
+// ---- a value inside a value (arrays.clvr, row.clvr) ----------------------------------------------
+
+// Do `u` bytes that begin at d lie before end? u is the length word of the message as 64 bits with its sign: a negative one is a large number here. The caller knows that d <= end
+internal inline fun partFits(u: U64, d: U64, end: U64): Bool = u <= end - d
+// May a list whose dimensions so far hold `each` elements have a next one of `c`, when its bytes have room for `room` elements? The product of two numbers under 2^31 cannot wrap
+internal fun countFits(each: U64, c: U64, room: U64): Bool =
+  each <= 0x7FFF_FFFFu64 && c <= 0x7FFF_FFFFu64 && each * c <= room
+// Does a dimension of `c` elements that begins at the 32-bit number with the bits b (negative ones from 2^31 on) have a number for each, as the server demands? It counts the one behind the last too
+internal fun boundFits(b: U64, c: U64): Bool = b >= 0x8000_0000u64 || (c <= 0x7FFF_FFFFu64 &&
+    b + c <= 0x7FFF_FFFFu64)
+// how many fields a record of n bytes can have at most: 4 bytes of count, and 8 (oid and length) for each
+internal fun fieldsFit(count: U64, n: U64): Bool = n >= 4u64 && count <= (n - 4u64) / 8u64
+
 // ---- typed rows of a COPY (rows.clvr) ------------------------------------------------------------
 
 // what a column is, one byte for each; 0: a type whose binary form is not written here

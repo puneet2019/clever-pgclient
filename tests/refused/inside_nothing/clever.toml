@@ -1,0 +1,9 @@
+[package]
+name = "inside_nothing"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "inside_nothing"
+entry = "main.clvr"

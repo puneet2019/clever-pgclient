@@ -1,0 +1,12 @@
+package row_in_inside
+
+import pgclient.*
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  db.each(net, clock, b"SELECT 1", params()) { row ->
+      val a: I64 = row.inside(0u64) { p -> p.int8(0u64) + row.int8(1u64) }
+  }
+  0u8
+}

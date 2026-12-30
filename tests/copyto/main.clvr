@@ -499,7 +499,12 @@ partial fun leaves(
     "COPY (WITH d AS (DELETE FROM kd WHERE id = ${t.id}) SELECT generate_series(1, 1000000000), repeat('x', 100)) TO STDOUT".utf8
   )
   db.next(net, clock)
-  check(out, t, "copyStop()", db.copyStop(net, clock) && db.ok(), "false: ${db.err().describe()}")
+  // a billion rows: it ends by the cancel. Without one it reads until the time limit of 20 s strikes, and says true too: so half of that is asked for
+  val from = clock.now()
+  val stopped = db.copyStop(net, clock)
+  val took = (clock.now() - from) / 1000000u64
+  check(out, t, "copyStop()", stopped && db.ok(), "false: ${db.err().describe()}")
+  check(out, t, "copyStop() cancels and does not read the rest", took < 10000u64, "$took ms")
   after(out, net, clock, ck, t, db, "copyStop()", Fail.None, "", false, true, 5i64)
   // twice, and with none open
   db.copyTo(net, clock, ENDLESS)

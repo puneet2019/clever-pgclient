@@ -1,6 +1,6 @@
 package pgclient
 
-// Lists of one dimension: the reader of the binary form of an array (the getters of row.clvr call it) and the parameters. The binary form is: the number of
+// Lists: the reader of the binary form of an array (the getters of row.clvr call it) and the parameters. The binary form is: the number of
 // dimensions (4 bytes), a flags word (0 or 1: 1 says that a NULL may be inside, and the server sends it also for a list that has none), the oid of the elements,
 // then for each dimension its count and its lower bound, then the elements, each a length (4 bytes, -1 for NULL) and its bytes. The count in the message is the
 // server's word: it is checked against the bytes that are there before anything is made. docs/DESIGN.md "Lists".
@@ -40,7 +40,7 @@ internal fun arrHead(buf: &Bytes, at: U64, n: U64, elem: U64): ArrHead {
   }
   if (ndim != 1i32) {
     return ArrHead(
-      "has $ndim dimensions: only one is read; write unnest(..) or ::text in the SQL",
+      "has $ndim dimensions: only one is read; read it with list() in list(), or write unnest(c) or ::text in the SQL",
       0u64,
       0u64
     )
@@ -50,7 +50,7 @@ internal fun arrHead(buf: &Bytes, at: U64, n: U64, elem: U64): ArrHead {
   val lb = buf.loadBe32(at + 16u64).truncI32()
   if (c < 0i32) { return ArrHead("has the count $c", 0u64, 0u64) }
   if (lb != 1i32) { return ArrHead(
-    "has the lower bound $lb: only 1 is read; write a slice a[1:n] or ::text in the SQL",
+    "has the lower bound $lb: only 1 is read; write c[:] (all elements, counted from 1) or ::text in the SQL",
     0u64,
     0u64
   ) }
@@ -73,8 +73,83 @@ internal fun arrEl(buf: &Bytes, off: U64, end: U64): ArrEl {
   if (l < 0i64) { return ArrEl(-2i64, 0u64, off) }
   val d = off + 4u64
   val u = l.truncU64()
-  if (u > end - d) { return ArrEl(-2i64, 0u64, off) }
+  if (!partFits(u, d, end)) { return ArrEl(-2i64, 0u64, off) }
   ArrEl(l, d, d + u)
+}
+
+// ---- lists of any type, with any number of dimensions (`list`, `inside` and `dims` of row.clvr) ---------------------------------------------------------------
+
+// one dimension of a list: how many elements it has, and the number that its first one bears (1 unless the list says otherwise)
+data PgDim(val count: U64, val first: I64)
+
+// the built-in lists, ascending, and what their elements are (tests/lists compares both with pg_type). int2vector and oidvector are no lists here: they are not described as one
+private const LISTS: Array<U32, 82> = [
+  143, 199, 210, 270, 271, 272, 273, 629, 651, 719, 775, 791, 1000, 1001, 1002, 1003, 1005, 1006,
+  1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022,
+  1027, 1028, 1034, 1040, 1041, 1115, 1182, 1183, 1185, 1187, 1231, 1263, 1270, 1561, 1563, 2201,
+  2207, 2208, 2209, 2210, 2211, 2287, 2949, 2951, 3221, 3643, 3644, 3645, 3735, 3770, 3807, 3905,
+  3907, 3909, 3911, 3913, 3927, 4073, 4090, 4097, 4192, 5039, 6150, 6151, 6152, 6153, 6155, 6157
+]
+private const LIST_PARTS: Array<U32, 82> = [
+  142, 114, 71, 75, 5069, 81, 83, 628, 650, 718, 774, 790, 16, 17, 18, 19, 21, 22, 23, 24, 25, 27,
+  28, 29, 30, 1042, 1043, 20, 600, 601, 602, 603, 700, 701, 604, 26, 1033, 829, 869, 1114, 1082,
+  1083, 1184, 1186, 1700, 2275, 1266, 1560, 1562, 1790, 2202, 2203, 2204, 2205, 2206, 2249, 2970,
+  2950, 3220, 3614, 3642, 3615, 3734, 3769, 3802, 3904, 3906, 3908, 3910, 3912, 3926, 4072, 4089,
+  4096, 4191, 5038, 4451, 4532, 4533, 4534, 4535, 4536
+]
+// what the elements of the built-in list `o` are, 0 for a type that is none
+internal fun builtinPart(o: U64): U64 {
+  var lo = 0u64
+  var hi = 82u64
+  for (i in 0u64 until 8u64) {
+    if (lo >= hi) { break }
+    val mid = (lo + hi) / 2u64
+    val v = LISTS[mid].toU64()
+    if (v == o) { return LIST_PARTS[mid].toU64() }
+    if (v < o) { lo = mid + 1u64 } else { hi = mid }
+  }
+  0u64
+}
+
+// the head of a list: `why` as in ArrHead; `nd` dimensions; `count` parts along the first of them, each of `each` elements; the lower bound of the first; where the elements begin
+internal data ListHead(val why: String, val nd: U64, val count: U64, val each: U64, val lower: I64,
+  val first: U64)
+private fun badList(why: String): ListHead = ListHead(why, 0u64, 0u64, 0u64, 1i64, 0u64)
+// buf[at, at + n) is the value, `elem` the oid that its elements must have. The counts are the server's word: their product is checked against the bytes that are there (countFits) before anything is made
+internal fun listHead(buf: &Bytes, at: U64, n: U64, elem: U64): ListHead {
+  if (at > buf.len || n > buf.len - at || n < 12u64) {
+    return badList("is not the binary form of an array (it has $n bytes)")
+  }
+  val nd = buf.loadBe32(at).toU64()
+  val flags = buf.loadBe32(at + 4u64).toU64()
+  val eo = buf.loadBe32(at + 8u64).toU64()
+  if (flags > 1u64) { return badList("has the flags $flags: only 0 and 1 exist") }
+  if (eo != elem) { return badList("has elements of the type with oid $eo, not $elem") }
+  if (nd > 6u64) { return badList("has $nd dimensions: PostgreSQL has 6 at most") }
+  val first = 12u64 + 8u64 * nd
+  if (n < first) { return badList("is cut inside its head") }
+  var each = 1u64
+  var count = 0u64
+  var lower = 1i64
+  for (i in 0u64 until nd) {
+    val c = buf.loadBe32(at + 12u64 + 8u64 * i).toU64()
+    if (!countFits(each, c, (n - first) / 4u64)) {
+      return badList("has the count $c, more than its $n bytes can hold")
+    }
+    // a list with no element has no dimension (the server), or one (the getters of one dimension take it too)
+    if (c == 0u64 && nd > 1u64) { return badList("has $nd dimensions and no element") }
+    if (i == 0u64) {
+      count = c
+      lower = buf.loadBe32(at + 16u64).truncI32().toI64()
+    }
+    if (!boundFits(buf.loadBe32(at + 16u64 + 8u64 * i).toU64(), c)) {
+      return badList("has a lower bound that is too large for its $c elements")
+    }
+    // while the counts are multiplied, `each` holds the product of all so far
+    each = if (c == 0u64) { 1u64 } else { each * c }
+  }
+  if (count > 0u64) { each = each / count }
+  ListHead("", nd, count, each, lower, at + first)
 }
 
 // ---- parameters --------------------------------------------------------------------------------------------------------------------------------------------

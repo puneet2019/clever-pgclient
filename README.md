@@ -13,8 +13,9 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
   password, but whoever can read the traffic can try guesses against it offline, and sees every query and every row. Use it on
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
 - **COPY** into a table, with rows of typed values or with the program's own text, CSV or binary ("Load many rows with COPY"), and out of one, as the bytes that the server sends ("Write a table or a query out with COPY").
-- **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and lists of
-  one dimension of whole numbers, text and uuids; `numeric` is read as an exact value and sent as its text. No other arrays, no ranges, composites or enums as values (write `::text`).
+- **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and `numeric` is
+  read as an exact value and sent as its text. Lists of any of these, and records (`ROW(..)`), are read ("Lists of any type, and records"); as parameters go lists of whole numbers, text and uuids.
+  No ranges and no composite types of the database yet (write `::text`).
 
 Version 0.1.0 is new code. Its tests and proofs are described in [docs/DESIGN.md](docs/DESIGN.md); nobody outside the project has audited it yet.
 
@@ -154,7 +155,7 @@ write `$1::text` there. A text parameter against a uuid column still works as be
 `textArray` reads `text[]`, `varchar[]`, `char[]` and `name[]`. A NULL list and a NULL element are `Fail.Decode` (the message names the `OrNull` form); `int8ArrayOrNull(c)`,
 `textArrayOrNull(c)` and `uuidArrayOrNull(c)` give `Buf<I64?>?`, `Buf<String?>?` and `Buf<PgUuid?>?`: null for a NULL list, a null in the list for a NULL element. Only one
 dimension with the lower bound 1 is read (the empty list too); another dimension count or lower bound is `Fail.Decode` and says so, as does the array of an enum or a
-domain (write `::text[]` in the SQL) or of any other type. The count in the message is the server's word: it is checked against the bytes before anything is made.
+domain (write `::text[]` in the SQL) or of any other type: `list`, below, reads those. The count in the message is the server's word: it is checked against the bytes before anything is made.
 
 In parameters, `params().int8Array(list)` and `params().uuidArray(list)` go in binary with their type declared (`int8[]`, `uuid[]`): `id = ANY($1)` and `id <> ALL($1)` work
 against `int4`, `int8` and `uuid` columns, an empty list finds nothing in `= ANY` and everything in `<> ALL`. A NULL list and a list with a NULL element can be read but not sent as a parameter:
@@ -174,6 +175,79 @@ A list is checked against the type that the server describes for its place: a li
 
 Memory: a list takes heap by its elements, not by the bytes of the message: measured, 3,000,000 empty strings (a 12 MB message) need a heap between 64 and 128 MiB (about 40 bytes each),
 1,000,000 ids fit 64 MiB and not 32 MiB; give `main` `@limits(heap = ..)` for the longest list it reads. `maxMessage` bounds the message, 16 MiB by default.
+
+**Lists of any type, and records.** `list` reads a list of anything that has a getter. The block gets one element at a time, as column 0 of a small row, and gives what goes into the `Buf`:
+
+```clever
+val days: Buf<PgDate> = db.list(0u64) { e -> e.date(0u64) }
+```
+
+**Write the type of the result**, as here: the compiler cannot find it by itself (`cannot infer PgT`). `inside` opens a whole value at once: the fields of a record, or the elements of a list, are the columns of the row that
+the block gets, and its result is that of the block. Both work on a row and on `db`, and one in the other, so a query can bring an order with its lines:
+
+<!-- program: 19 -->
+```clever
+package p19
+
+import pgclient.*
+
+data Line(val item: String, val price: String, val sizes: Buf<I64>)
+
+const ORDERS: Bytes =
+  b"SELECT o.id, array_agg(ROW(l.item, l.price, l.sizes) ORDER BY l.item) FROM (VALUES (1::int8), (2)) o(id) JOIN (VALUES (1::int8, 'coat', 80.50, ARRAY[48, 50]), (1, 'hat', NULL, '{}'), (2, 'shoe', 59.90, ARRAY[42])) l(id, item, price, sizes) ON l.id = o.id GROUP BY o.id ORDER BY o.id"
+
+fun line(e: &mut Row): Line =
+  e.inside(0u64) { p ->
+    Line(p.text(0u64), p.textOrNull(1u64) ?: "no price", p.list(2u64) { s -> s.int8(0u64) })
+  }
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.each(n, c, ORDERS, params()) { row ->
+      val id = row.int8(0u64)
+      val lines: Buf<Line> = row.list(1u64) { e -> line(e) }
+      if (row.ok()) {
+        out.println("order $id")
+        for (l in lines) { out.println("  ${l.item}, ${l.price}, ${l.sizes.len} sizes") }
+      }
+    }
+    // a list with two dimensions is a list of lists
+    if (db.one(n, c, b"SELECT ARRAY[[1, 2, 3], [4, 5, 6]]", params())) {
+      val lines: Buf<Buf<I64>> = db.list(0u64) { e -> e.list(0u64) { x -> x.int8(0u64) } }
+      if (db.ok()) { out.println("${lines.len} lines, the last ends with ${lines[1u64][2u64]}") }
+    }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+order 1
+  coat, 80.50, 2 sizes
+  hat, no price, 0 sizes
+order 2
+  shoe, 59.90, 1 sizes
+2 lines, the last ends with 6
+```
+
+- **What the block cannot do.** Six things do not compile: using `db` in it, or the row that `list` or `inside` was called on, since both are lent to the block (read what you need before); `return`; calling a `partial fun`, one that has a
+  `while` without a measure; a function that calls itself through the block (a tree in lists of records): write one function for each depth; and a block that gives nothing, `inside(0u64) { p -> out.println(..) }`: let it give something, `true` say.
+- **NULL.** An element is read like a column: `e.int8(0u64)` for one that must be there, `e.int8OrNull(0u64)` for one that may be NULL. `listOrNull(c)` and `insideOrNull(c)` give null for a value that is NULL as a whole.
+- **What does not fit** is `Fail.Decode` as everywhere, and the message says where: `in element 1 of column 0: int8: column 0 is NULL; use int8OrNull ..`. `list` then gives an empty `Buf`, never a part of the list. The block of
+  `inside` runs once in every case, behind a misfit with a row without columns: ask `row.ok()` or `db.ok()` before the result leaves. A misfit in a copy of the element (`e.share()`) is known to `db.ok()` only, and `list` then does not come back empty.
+- **`columns()`** is the number of columns of a row, inside a value too. The fields of a record have no names, only places; `column(name)` is refused there.
+- **Dimensions.** PostgreSQL does not keep the first index of a list at 1: `'[0:2]={1,2,3}'` begins at 0. `list` refuses such a list; `c[:]` in the SQL gives all its elements counted from 1. `inside` takes it as it is, with the first element as column 0, and `dims(c)` says for each dimension
+  its `count` and the index of its `first` element.
+- **What it reads.** Lists of the built-in types and records with any fields, down to the getters above; `text()` also reads a literal without a type, which has none in a record: `ROW('a', 1)`. For lists of enums, of domains and of text types like `citext`, and for a domain inside a record, call `learnTypes()` once.
+  Every other shape is refused and the message names the way: a range, a composite type of the database (`c::pt`) and a list of one, `anyarray` (`pg_stats`): `::text`; an `int2vector` (`pg_index.indkey`): `(c::int2[])[:]`, a list.
+- **Cost.** The block reads the element where it was received. Only `list` over more than one dimension, and `inside` over lines, copy. A million ids fit a heap of 64 MiB, as with `int8Array`.
 
 **Dates.** `date(c)`, `timestamp(c)` and `timestamptz(c)` (and `OrNull`) give a `PgDate`, a `PgTimestamp` and a `PgTimestamptz`: the number of the wire (days, or microseconds, since 2000-01-01;
 a timestamptz is in UTC) and the calendar of the standard library: `value.dateTime()` is a `DateTime` (UTC, an astronomical year: the year 0 is 1 BC, which the server writes `0001 BC`) or
@@ -286,7 +360,7 @@ what to do (call `learnTypes()` once, or write `::text` in the SQL). The reason 
 The call asks once, with one statement that the statement cache does not keep, for every enum, every domain and every `citext`-like text type of the database and for their lists (in a test database of 2,000 tables
 there were 4,040 types above the built-in ones, and the call read 26 of them: the types of the tables are left out), and keeps the answer on the connection as three small lists (about 17 bytes a type; no row
 copies it). After it `text()` reads an enum, a `citext`, a domain over text and over an enum, and `textArray()` a list of them (a zero byte in such a value, and the single byte 01 of an enum, are refused: no
-text of PostgreSQL is that); hstore, a composite and a range stay refused with `::text` as the way out. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
+text of PostgreSQL is that); hstore, a composite type and a range stay refused with `::text` as the way out. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
 Call it again when a type was made, dropped or made again after the call (a dropped and made again type has a new oid; `text()` says that the call did not find the type, and calling it again does), and after a switch of the
 database behind a pooler, whose oids are another's. It works behind PgBouncer, in a transaction and in a block. The library never calls it by itself, except in a pool whose options say `learnTypes()`.
 If the call fails (a role that may not read `pg_type` gets the server's 42501, a failed transaction 25P02) it learns nothing and forgets what it knew. A call that is refused before it sends anything (a result still
@@ -1345,6 +1419,7 @@ tests/run.sh --suite NAME
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
+| `lists`, `listplants` | what is inside a value: every type with a getter in lists of 1 to 600 elements and in records, 1 to 6 dimensions and other lower bounds, against the same values as rows of their own; types of the database; every shape that is refused, by its message; 17,879 changed and cut values, each judged by the server too: nothing is taken that the server refuses, and nothing is read differently; and each rule of it broken once, after which a suite must be red |
 | `copyrows` | typed rows: random rows of 33 columns against `INSERT` with `params()` and with literals, compared by the server; every function of the row against every type of column; the rules one by one |
 | `copyrules` | typed rows: a value that is refused at any place among random rows, and what the table holds then; rows, and copies of rows and of the connection, used twice, and random calls on three copies of a connection, for bytes too; the limits of a value, a row and the time |
 | `copyask` | what `copyRows` asks the server first: 43 tables and views as six roles, with triggers, rules, policies, partitions, defaults and sequences, each against `copyFrom`; a table that is exchanged while the COPY waits for it; text types with an input function of their own |

@@ -98,6 +98,22 @@ fun copied(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   if (!db.put(net, clock, pgCopyField(b"a\tb"))) { db.copyStop(net, clock) }
   if (db.copyEnd(net, clock)) { db.copySent() } else { 0u64 }
 }
+fun parts(db: &mut Pg, r: &mut Row): U64 {
+  val a: Buf<I64> = db.list(0u64) { e -> e.int8(0u64) }
+  val b: Buf<I64>? = db.listOrNull(0u64) { e -> e.int8(0u64) }
+  val c: I64 = db.inside(0u64) { p -> p.int8(0u64) }
+  val d: I64? = db.insideOrNull(0u64) { p -> p.int8(0u64) }
+  val e: Buf<I64> = r.list(0u64) { x -> x.int8(0u64) }
+  val f: Buf<I64>? = r.listOrNull(0u64) { x -> x.int8(0u64) }
+  val g: I64 = r.inside(0u64) { p -> p.int8(0u64) }
+  val h: I64? = r.insideOrNull(0u64) { p -> p.int8(0u64) }
+  val i: Buf<PgDim> = r.dims(0u64)
+  val j = db.dims(0u64)
+  var n = a.len + e.len + db.columns() + r.columns()
+  for (x in i) { if (x.first == 1i64) { n = n + x.count } }
+  if (b == null || f == null || d == null || h == null || c == g) { n = n + j.len }
+  n
+}
 fun rowed(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
   if (!db.copyRows(
     net,

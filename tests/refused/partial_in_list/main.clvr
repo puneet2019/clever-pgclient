@@ -1,0 +1,15 @@
+package partial_in_list
+
+import pgclient.*
+
+partial fun slow(e: &mut Row): I64 {
+  var n = e.int8(0u64)
+  while (n > 100i64) { n = n / 2i64 }
+  n
+}
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, _) = io
+  var db = pgConnect(net, rng, clock, pgOptions(b"h", b"u").plaintext().trust(), b"")
+  val a: Buf<I64> = db.list(0u64) { e -> slow(e) }
+  0u8
+}

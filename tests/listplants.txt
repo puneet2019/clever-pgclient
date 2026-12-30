@@ -1,0 +1,46 @@
+# One broken rule of the lists and records per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+the count of a list is not checked against its bytes|rules.clvr|listbytes|s/ && each \* c <= room//
+a dimension of a list is left out|arrays.clvr|lists|s/    each = if \(c == 0u64\) \{ 1u64 \} else \{ each \* c \}/    each = if (c == 0u64) { 1u64 } else { c }/
+more dimensions are read as one|arrays.clvr|lists|s/  ListHead\("", nd, count, each, lower, at \+ first\)/  ListHead("", if (nd > 1u64) { 1u64 } else { nd }, count * each, 1u64, lower, at + first)/
+seven dimensions are taken|arrays.clvr|listbytes|s/  if \(nd > 6u64\) \{ return [^\n]*\n//
+the lower bound of a list is passed over|row.clvr|lists|s/  if \(h\.count > 0u64 && h\.lower != 1i64\) \{/  if (h.lower == 77777i64) {/
+the lower bound of a line is passed over|row.clvr|lists|s/  b\.append\(held\.sub\(head \+ 20u64, 8u64 \* \(nd - 1u64\)\)\)/  for (i in 0u64 until nd - 1u64) {\n    b.append(held.sub(head + 20u64 + 8u64 * i, 4u64))\n    b.pushBe32(1u32)\n  }/
+a lower bound that is too large is taken|arrays.clvr|listbytes|s/    if \(!boundFits\([^\n]*\n[^\n]*\n    \}\n//
+the flags of a list are not looked at|arrays.clvr|listbytes|s/  if \(flags > 1u64\) \{ return [^\n]*\n//
+the oid of the elements is not compared|arrays.clvr|listbytes|s/  if \(eo != elem\) \{ return [^\n]*\n//
+bytes after the last element are taken by list()|row.clvr|listbytes|s/ else if \(w\.at != w\.end\) \{\n[^\n]*\n  \}//
+bytes after the last element are taken by inside()|row.clvr|listbytes|s/  if \(off != end\) \{ return badParts\(r, c, "has bytes after its last element"\) \}\n//
+bytes after the last field are taken|row.clvr|listbytes|s/  if \(off != end\) \{ return badParts\(r, c, "has bytes after its last field"\) \}\n//
+a NULL element is an empty one|row.clvr|lists|s/  w\.e\.spans\[1u64\] = if \(x\.len == -1i64\) \{ 0xFFFF_FFFFu32 \}/  w.e.spans[1u64] = if (x.len == -1i64) { 0u32 }/
+a NULL field is an empty one|row.clvr|lists|s/  spans\.push\(if \(x\.len == -1i64\) \{ 0xFFFF_FFFFu32 \}/  spans.push(if (x.len == -1i64) { 0u32 }/
+the row does not get its buffer back from list()|row.clvr|lists|s/ else \{ r\.buf = rowTakeBuf\(w\.e\) \}//
+the row does not get its buffer back from list() of lines|row.clvr|lists|s/  if \(w\.nd > 1u64\) \{ r\.buf = w\.held\.share\(\); w\.held = Bytes\(\) \}/  if (w.nd > 1u64) { w.held = Bytes() }/
+the row does not get its buffer back from inside()|row.clvr|lists|s/  if \(p\.lent\) \{ r\.buf = rowTakeBuf\(p\.e\) \}\n//
+the row is not told of a misfit inside|row.clvr|lists|s/(private fun taken\([^\n]*\n)/$1  if (r.width != 0u64) { return }\n/
+the connection is not told of a misfit inside|row.clvr|lists|s/  r\.misses = r\.misses \+ 1u64\n(  if \(r\.bad == 0u64\) \{\n    r\.bad = 1u64\n    val w)/$1/
+a list with a misfit is given out in part|row.clvr|lists|s/  if \(this\.misses != was\) \{ return Buf<PgT>\(\) \}\n//
+the walk goes on behind a misfit|row.clvr|lists|s/  if \(w\.i >= w\.count \|\| w\.e\.bad != 0u64\) \{ return false \}/  if (w.i >= w.count) { return false }/
+the place of a misfit is one too far|row.clvr|lists|s/if \(w\.i > 0u64\) \{ w\.i - 1u64 \} else \{ 0u64 \}/w.i/
+a misfit in what was kept is one of nobody|row.clvr|lists|s/    r\.total\.share\(\),\n    kinds,\n    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt\n/    Atomic<U64>(0u64),\n    kinds,\n    r.lt.share(),\n    r.lc.share(),\n    r.lr.share(),\n    r.learnt\n/
+a built-in list has another element|arrays.clvr|listbytes|s/(private const LIST_PARTS[^\n]*\n[^\n]*?)\b142\b/${1}143/
+list() reads a record|row.clvr|lists|s/(internal fun listOpen\(.*?)  if \(hasInside\(r, t\) != HAS_ELEMENTS\) \{/$1  if (hasInside(r, t) != HAS_ELEMENTS \&\& hasInside(r, t) != HAS_FIELDS) {/s
+a range is taken for a scalar|row.clvr|lists|s/  if \(builtinRange\(t\)\) \{ return HAS_BOUNDS \}\n//
+an int2vector is taken for a list|row.clvr|lists|s/  if \(t == 22u64 \|\| t == 30u64\) \{ return IS_VECTOR \}/  if (t == 22u64 || t == 30u64) { return HAS_ELEMENTS }/
+an anyarray is taken for a scalar|row.clvr|lists|s/if \(t == 2277u64\) \{ IS_ANYARRAY \} else \{ HAS_NOTHING \}/HAS_NOTHING/
+a type that is not known is taken for a scalar|row.clvr|lists|s/    if \(c == 0u64\) \{ return NOT_KNOWN \}\n//
+a scalar is told as a list|row.clvr|lists|s/ else \{ HAS_NOTHING \}\n\}\nprivate fun partOf/ else { HAS_ELEMENTS }\n}\nprivate fun partOf/
+a domain inside a value keeps its own oid|row.clvr|lists|s/  if \(o >= 16384u64 && rowClassOf\(r, o\) == 3u64/  if (o >= 99999999u64 \&\& rowClassOf(r, o) == 3u64/
+the NULL of a scalar is a NULL list|row.clvr|lists|s/  if \(h != k && h != k2\) \{ otherShape\(r, c, what\) \}\n//
+a negative length is a NULL|arrays.clvr|listbytes|s/  if \(l == -1i64\) \{ return ArrEl\(-1i64/  if (l < 0i64) { return ArrEl(-1i64/
+insideOrNull() gives out the value of a misfit|row.clvr|lists|s/(PgT = this\.inside\(c, f\)\n)  if \(this\.misses != was\) \{ return null \}\n/$1/
+listOrNull() gives out an empty list for a misfit|row.clvr|lists|s/(Buf<PgT> = this\.list\(c, f\)\n)  if \(this\.misses != was\) \{ return null \}\n/$1/
+the slice that list() names drops elements|row.clvr|lists|s/or write c\[:\] in the SQL/or write c[1:3] in the SQL/
+the slice that int8Array() names drops elements|arrays.clvr|lists|s/write c\[:\] \(all/write c[1:3] (all/
+date() names the bare cast for a timestamptz|row.clvr|lists|s/write \(\(c\) AT TIME ZONE 'UTC'\)::date in/write ::date in/
+timestamptz() names AT TIME ZONE without the brackets|row.clvr|lists|s/write \(c\) AT TIME ZONE 'UTC' in the SQL \(::timestamptz/write c AT TIME ZONE 'UTC' in the SQL (::timestamptz/
+numeric() names the cast that drops digits|row.clvr|lists|s/write ::text::numeric in/write ::numeric in/
+a NULL of another type is sent to the OrNull form|row.clvr|lists|s/  if \(h != k && h != k2\) \{ otherShape\(r, c, what\) \}\n  true/  h == k || h == k2/
+a part forgets that learnTypes() was called|row.clvr|lists|s/(private fun partRow.*?    r\.lr\.share\(\),\n)    r\.learnt\n/$1    false\n/s
+the answer of a pool forgets the learned types|row.clvr|lists|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n/
+columns() without a row is that of the last one|row.clvr|lists|s/if \(this\.base == NO_ROW\) \{ 0u64 \} else \{ this\.width \}/this.width/
+a literal without a type is refused|row.clvr|lists|s/ && t != OID_UNKNOWN//

@@ -1,0 +1,9 @@
+[package]
+name = "partial_in_list"
+
+[deps]
+pgclient = { path = "../../.." }
+
+[[bin]]
+name = "partial_in_list"
+entry = "main.clvr"
