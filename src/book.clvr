@@ -688,18 +688,48 @@ internal fun bookNew(id: U64, most: U64, line: U64, blocks: U64, life: U64, afte
 }
 
 // What rests in one slot: the connection as words and as values that are moved (what they mean is the
-// matter of rest.clvr): the statement cache and the learned types packed, the receive buffer, the send
-// buffer, the reply queue. Moved: when the lock ends nobody else may hold a reference to one of them,
+// matter of rest.clvr): the statement cache packed, the receive buffer, the send
+// buffer, the reply queue, the learned types. Moved: when the lock ends nobody else may hold a reference to one of them,
 // or all of it is copied; so the caller's record is emptied here. A full slot takes nothing (the
 // connection is still the caller's), and an empty one gives nothing: false, and the book is wrong.
-internal data Held(val pack: Bytes, val buf: Bytes, val snd: Bytes, val q: Buf<U64>)
-internal fun heldNew(): Held = Held(Bytes(), Bytes(), Bytes(), Buf<U64>())
+internal data Held(
+  val pack: Bytes,
+  val buf: Bytes,
+  val snd: Bytes,
+  val q: Buf<U64>,
+  val types: Learned
+)
+internal fun heldNew(): Held = Held(Bytes(), Bytes(), Bytes(), Buf<U64>(), learnedNone())
+// what learnTypes() found (row.clvr lt, lc, lr) and the fields of the composites (Core.fields); yes: false for a connection that has learned nothing
+internal data Learned(
+  val lt: Buf<U64>,
+  val lc: Buf<U8>,
+  val lr: Buf<U64>,
+  val fields: Bytes,
+  val yes: Bool
+)
+internal fun learnedNone(): Learned =
+  Learned(Buf<U64>(), Buf<U8>(), Buf<U64>(), Bytes(), false)
+private fun heldMove(x: &Held): Held =
+  Held(
+    x.pack.share(),
+    x.buf.share(),
+    x.snd.share(),
+    x.q.share(),
+    Learned(
+      x.types.lt.share(),
+      x.types.lc.share(),
+      x.types.lr.share(),
+      x.types.fields.share(),
+      x.types.yes
+    )
+  )
 internal const REST_WORDS: U64 = 48u64
 internal locked class Slot(var words: Array<U64, 48>, var held: Held, var full: Bool) {
   fun lay(w: &Array<U64, 48>, x: &mut Held): Bool {
     if (full) { return false }
     words = w
-    held = Held(x.pack.share(), x.buf.share(), x.snd.share(), x.q.share())
+    held = heldMove(x)
     x = heldNew()
     full = true
     true
@@ -708,7 +738,7 @@ internal locked class Slot(var words: Array<U64, 48>, var held: Held, var full: 
     val was = full
     w = words
     words = [0; 48]
-    x = Held(held.pack.share(), held.buf.share(), held.snd.share(), held.q.share())
+    x = heldMove(held)
     held = heldNew()
     full = false
     was

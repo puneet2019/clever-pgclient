@@ -1,8 +1,8 @@
 # One broken rule of the pool per line: NAME|FILE|CASE|PERL CHANGE over the whole file (tests/pool.sh plants). The case of tests/pool.sh must turn red. The rules of the book have their own: tests/book/plants.txt.
 the connection of a single call does not come back|poolcalls.clvr|calls|s/val e = poolGive\(pool, net, clock, c\)/val e = noError()/
 what came behind an answer is lost|row.clvr|reset|s/  r = rowOn\(fresh\)\n//
-an answer does not know the learned types|row.clvr|calls|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt\n  \)\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n    r.learnt\n  )\n/
-a connection forgets its types when an answer leaves it|row.clvr|calls|s/  if \(a\.learnt\) \{ rowLearn\(r, [^\n]*\n//
+an answer does not know the learned types|row.clvr|calls|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt,\n    r\.strange\.share\(\)\n  \)\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n    r.learnt,\n    r.strange.share()\n  )\n/
+a connection forgets its types when an answer leaves it|row.clvr|calls|s/  r\.lt = a\.lt\.share\(\)\n  r\.lc = a\.lc\.share\(\)\n  r\.lr = a\.lr\.share\(\)\n//
 BEGIN through the pool|poolcalls.clvr|calls|s/  if \(poolRefuses\(sql\)\) \{ return poolNoBlock\(this\) \}\n//g
 a block runs without a connection|poolcalls.clvr|blocks|s/  if \(!db\.ok\(\)\) \{ return db\.err\(\) \}\n//g
 a connection that a copy took over is lost|poolcalls.clvr|blocks|s/    if \(v == G_COPY\) \{\n.*?\n    \}\n//s
@@ -29,7 +29,7 @@ the Closes that are owed do not rest|rest.clvr|cases|s/  b\.pushBe32\(this\.clos
 the names begin again with Never|rest.clvr|cases|s/  b\.pushBe64\(this\.counter\)\n/  b.pushBe64(0u64)\n/
 shut keeps the key of the random numbers|pool.clvr|cases|s/  this\.numbers\.wipe\(\)\n//g
 the option learnTypes() does nothing|pool.clvr|learn|s/pool\.learns && c\.look\(\)/false/g
-what one user learned stays|pool.clvr|learn|s/  if \(!pool\.learns\) \{ rowUnlearn\(c\.row\) \}\n  var rests = c\.mayRest\(\) && rowLearnt\(c\.row\) == pool\.learns\n/  var rests = c.mayRest()\n/
+what one user learned stays|pool.clvr|learn|s/ else \{ c\.unlearn\(\) \}\n  var rests = c\.mayRest\(\) && rowLearnt\(c\.row\) == pool\.learns\n/\n  var rests = c.mayRest()\n/
 a connection that lost its types is lent|pool.clvr|learn|s/ && rowLearnt\(c\.row\) == pool\.learns//
 learning has the time of a statement|pool.clvr|learn|s/  c\.once = until1 - now\n//
 learning has a grace time on top|pool.clvr|learn|s/  c\.cancel\.grace = 0u64\n//
@@ -130,3 +130,31 @@ too little time for a login is a server that is away|login.clvr|tend|s/Fail\.Tim
 a count that is not taken is a matter of time|rules.clvr|tend|s/if \(n < least \|\| n > most\) \{ ITER_REFUSED \} else //
 a login that gives up in good time says that the server is away|pool.clvr|tend|s/e\.kind == Fail\.Timeout \|\| clock/clock/g
 what the pooler announces is ignored|core.clvr|bouncer|s/(fun Core\.notePooler\(&mut this, name: &Bytes, value: &Bytes\) \{\n)/$1  if (name.len < 1000u64) { return }\n/
+a type that somebody met is not told to the pool|pool.clvr|sought|s/if \(pool\.learns\) \{ soughtNote\(pool, c\) \} else/if (pool.learns) { } else/
+only who met it learns again|pool.clvr|sought|s/pool\.learns && c\.learnedAt != soughtNow\(pool, now\)/pool.learns \&\& (c.learnedAt == 0u64 || (rowStrangers(c.row).len != 0u64 \&\& c.learnedAt != soughtNow(pool, now)))/
+a failure on an older map raises the number|pool.clvr|sought|s/mine != number \|\| //
+a type sought in vain is sought every time|pool.clvr|sought|s/oids\[k\] == due\[i\] && till\[k\] > now/oids[k] == due[i] \&\& till[k] < 1u64/
+a type sought in vain is sought once for ever|pool.clvr|sought|s/oids\[k\] == due\[i\] && till\[k\] > now/oids[k] == due[i]/
+there is no pause between two numbers|pool.clvr|sought|s/n == 0u64 \|\| now < next/n == 0u64/
+what is met in the pause is forgotten|pool.clvr|sought|s/    dues = n\n    if \(n == 0u64 \|\| now < next\) \{ return number \}/    dues = n\n    if (n == 0u64 || now < next) {\n      dues = 0u64\n      return number\n    }/
+the number is read behind the question|pool.clvr|sought|s/  c\.learnedAt = number\n/  c.learnedAt = soughtNow(pool, clock.now())\n/g
+what a user learned himself is lent to the next one|rest.clvr|sought|s/if \(this\.ownLearn\) \{ 0u64 \} else \{ this\.learnedAt \}/this.learnedAt/
+who meets a failed learning loses his place|pool.clvr|sought|s/r = learnedWell\(c\)/r = if (c.look()) { RD_WELL } else { RD_LATE }/g
+learning again begins with no time for it|pool.clvr|sought|s/if \(limit < 2u64 \* NS_PER_MS\) \{ r = RD_LATE \}/if (limit == 0u64) { r = RD_LATE }/g
+an answer of the pool tells nobody|poolcalls.clvr|sought|s/    poolMeets\(pool, a\)\n//g
+the pool does not look inside the records of an answer|row.clvr|sought|s/  if \(k == HAS_FIELDS\) \{ return true \}\n  k == HAS_ELEMENTS &&/  k == HAS_ELEMENTS \&\&/
+the pool does not look inside the lists of an answer|row.clvr|sought|s/  k == HAS_ELEMENTS && hasInside/  k == 99u64 \&\& hasInside/
+the look at an answer has no limit|row.clvr|sought|s/MEET_MOST: U64 = 1000u64/MEET_MOST: U64 = 100000u64/
+the look at an answer stops one early|row.clvr|sought|s/MEET_MOST: U64 = 1000u64/MEET_MOST: U64 = 999u64/
+the look at an answer reads past the end of a field|row.clvr|sought|s/    if \(x\.len == -2i64\) \{ return \}\n    meetPart\(r, todo, t,/    meetPart(r, todo, t,/
+a NULL in an answer ends the look at it|row.clvr|sought|s/meetPart\(r, todo, t, x\.len != -1i64, x\.at, x\.next\)/if (x.len == -1i64) { return }\n    meetPart(r, todo, t, true, x.at, x.next)/
+an answer of the pool does not know its number|poolcalls.clvr|sought|s/  a\.learnedAt = this\.learnedAt\n//
+what is met inside a value is forgotten|row.clvr|sought|s/  for \(i in 0u64 until e\.strange\.len\) \{ addStrange\(r, e\.strange\[i\]\) \}\n//
+a place that is not known is not told|ask.clvr|sought|s/        rowStrange\(this\.row, t\.toU64\(\)\)\n//g
+a column of a COPY that is not known is not told|copy.clvr|sought|s/      rowStrange\(this\.row, t\.toU64\(\)\)\n//
+the option of the pool is not named|row.clvr|sought|s/r\.learnt == POOLED/false/
+a NULL of a type that nobody has learned is not told|row.clvr|sought|s/  rowStrange\(r, t\.toU64\(\)\)\n  val m = /  val m = /
+a NULL of a type that is not read is to be read by the other form|row.clvr|sought|s/  if \(readsType\(r, t, k\)\) \{\n/  rowStrange(r, t.toU64())\n  if (r.width != 0u64) {\n/
+what is met with no place left takes the place of another|pool.clvr|sought|s/put < n && till\[k\] <= now/put < n/
+what is met with no place left raises the number|pool.clvr|sought|s/    if \(put == 0u64\) \{ return number \}\n//
+the types sought in vain have 16 places|pool.clvr|sought|s/for \(k in 0u64 until 64u64\) \{\n      if \(put < n/for (k in 0u64 until 16u64) {\n      if (put < n/

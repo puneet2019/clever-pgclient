@@ -22,8 +22,14 @@ data Row(private val buf: Bytes, private val spans: Buf<U32>, private val types:
   private val names: Buf<Bytes>, private val base: U64, private val width: U64,
   private val bad: U64, private val why: String, private val origin: U64,
   private val misses: U64, private val total: Atomic<U64>, private val kinds: Buf<U8>,
-  // the types made in the database that learnTypes() found: their oids (ascending), what each is (1 text, 2 enum, 3 domain, 4 array) and what it is over
-  private val lt: Buf<U64>, private val lc: Buf<U8>, private val lr: Buf<U64>, private val learnt: Bool)
+  // the types made in the database that learnTypes() found: their oids (ascending), what each is (rowClassOf) and what it is over. learnt: LEARNT and the bits beside it;
+  // strange: the oids that a refusal was about because nobody has learned them, for the pool that learns (rowStrange)
+  private val lt: Buf<U64>, private val lc: Buf<U8>, private val lr: Buf<U64>, private val learnt: U8, private val strange: Buf<U32>)
+
+// the types are learned; the connection is one of a pool; that pool learns
+private const LEARNT: U8 = 1u8
+private const POOLED: U8 = 2u8
+private const AGAIN: U8 = 4u8
 
 internal const NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 // `base` while no row is current though the columns are known: behind the end of every span, so that no getter finds one
@@ -59,7 +65,8 @@ internal fun rowOn(buf: Bytes): Row =
     Buf<U64>(),
     Buf<U8>(),
     Buf<U64>(),
-    false
+    0u8,
+    Buf<U32>()
   )
 
 // ---- the types that learnTypes() found (docs/DESIGN.md "learnTypes") ----------------------------------------------------------------------------------------
@@ -68,39 +75,156 @@ internal fun rowLearn(r: &mut Row, lt: Buf<U64>, lc: Buf<U8>, lr: Buf<U64>) {
   r.lt = lt
   r.lc = lc
   r.lr = lr
-  r.learnt = true
+  r.learnt = r.learnt | LEARNT
 }
 // forgotten: a failed lookup, or the connection is closed
 internal fun rowUnlearn(r: &mut Row) {
   r.lt = Buf<U64>()
   r.lc = Buf<U8>()
   r.lr = Buf<U64>()
-  r.learnt = false
+  r.learnt = r.learnt & (POOLED | AGAIN)
 }
-internal fun rowLearnt(r: &Row): Bool = r.learnt
-// the learned types as bytes for a connection that rests, and back (rest.clvr)
-internal fun rowPackLearnt(r: &Row, b: &mut Buf<U8>) {
-  b.pushBe64(r.lt.len)
-  for (i in 0u64 until r.lt.len) {
-    b.pushBe64(r.lt[i])
-    b.push(r.lc[i])
-    b.pushBe64(r.lr[i])
-  }
+internal fun rowLearnt(r: &Row): Bool = (r.learnt & LEARNT) != 0u8
+// The learned types leave the row for a connection that rests, and come back (rest.clvr). Moved and not copied, so that a take() costs the same however many there are
+internal fun rowTakeLearnt(r: &mut Row, fields: Bytes): Learned {
+  if (!rowLearnt(r)) { return learnedNone() }
+  val l = Learned(r.lt.share(), r.lc.share(), r.lr.share(), fields, true)
+  rowUnlearn(r)
+  l
 }
-internal fun rowUnpackLearnt(r: &mut Row, b: &Bytes, from: U64) {
-  val n = b.loadBe64(from)
-  var lt = Buf<U64>()
-  var lc = Buf<U8>()
-  var lr = Buf<U64>()
-  for (i in 0u64 until n) {
-    val at = from + 8u64 + 17u64 * i
-    lt.push(b.loadBe64(at))
-    lc.push(b[at + 8u64])
-    lr.push(b.loadBe64(at + 9u64))
-  }
-  rowLearn(r, lt, lc, lr)
+internal fun rowPutLearnt(r: &mut Row, l: &Learned) {
+  if (l.yes) { rowLearn(r, l.lt.share(), l.lc.share(), l.lr.share()) }
 }
 internal fun rowLearnedCount(r: &Row): U64 = r.lt.len
+// the connection is lent by a pool; learns: one that learns the types itself
+internal fun rowPooled(r: &mut Row, learns: Bool) {
+  r.learnt = r.learnt | POOLED | (if (learns) { AGAIN } else { 0u8 })
+}
+
+// The oid that nobody has learned and that keeps the type t from being read or written: its own, or that of what it is over; 0 when there is none
+internal fun rowMissing(r: &Row, t: U64): U64 {
+  var o = t
+  for (i in 0u64 until 17u64) {
+    if (o < 16384u64) { return 0u64 }
+    val c = rowClassOf(r, o)
+    if (c == 0u64) { return o }
+    if (c != 3u64 && c != 4u64 && c != 6u64 && c != 7u64) { return 0u64 }
+    o = learnedRef(r, o)
+  }
+  0u64
+}
+// A value or a place of the type t was refused. When that is because of a type that nobody has learned, a pool that learns is told of it (Sought in pool.clvr)
+private const STRANGE_MOST: U64 = 16u64
+internal fun rowStrange(r: &mut Row, t: U64) {
+  if ((r.learnt & AGAIN) == 0u8) { return }
+  val o = rowMissing(r, t)
+  if (o != 0u64) { addStrange(r, o.truncU32()) }
+}
+private fun addStrange(r: &mut Row, o: U32) {
+  if (r.strange.len >= STRANGE_MOST) { return }
+  for (i in 0u64 until r.strange.len) { if (r.strange[i] == o) { return } }
+  r.strange.push(o)
+}
+internal fun rowStrangers(r: &Row): Buf<U32> = r.strange.share()
+// The same before anybody reads the row: each type in it that nobody has learned, of its columns and of the fields and elements inside them. For an answer of the pool,
+// whose connection goes back before the program has the row (poolcalls.clvr). The columns' oids decide whether a value is looked at. It looks into MEET_MOST values with something
+// inside, so that deep at the most too, and not into ranges; each of their heads is read once. What is no right form ends the look into it: nothing is marked, the getter says it
+private const MEET_MOST: U64 = 1000u64
+private const OID_RECORDS: U64 = 2287u64
+internal fun rowMeet(r: &mut Row) {
+  if ((r.learnt & AGAIN) == 0u8) { return }
+  // the values to look into: the type, where it begins, where it ends
+  var todo = Buf<U64>()
+  for (c in 0u64 until r.types.len) {
+    val t = r.types[c].toU64()
+    if (!saysAll(t)) {
+      rowStrange(r, t)
+      val s = spanOf(r, c)
+      if (s != NONE && deep(r, rowReadAs(r, t).toU64())) {
+        val at = colAt(r, s)
+        val n = colLen(r, s)
+        if (n != NULL_LEN && at <= r.buf.len && n <= r.buf.len - at) { meetLater(
+          todo,
+          rowReadAs(r, t).toU64(),
+          at,
+          at + n
+        ) }
+      }
+    }
+  }
+  for (k in 0u64 until MEET_MOST) {
+    if (3u64 * k >= todo.len) { break }
+    val t = todo[3u64 * k]
+    val at = todo[3u64 * k + 1u64]
+    val end = todo[3u64 * k + 2u64]
+    if (hasInside(r, t) == HAS_FIELDS) { meetFields(r, todo, at, end) } else { meetElements(
+      r,
+      todo,
+      partOf(r, t),
+      at,
+      end
+    ) }
+  }
+}
+// a built-in type is known, and only a record and a list of records can have another one inside
+private inline fun saysAll(t: U64): Bool = t < 16384u64 && t != OID_RECORD && t != OID_RECORDS
+// can a value of this type have a type inside that its own does not tell? The elements of a list are looked at when they have something inside themselves
+private fun deep(r: &Row, b: U64): Bool {
+  val k = hasInside(r, b)
+  if (k == HAS_FIELDS) { return true }
+  k == HAS_ELEMENTS && hasInside(r, rowReadAs(r, partOf(r, b)).toU64()) == HAS_FIELDS
+}
+private fun meetLater(todo: &mut Buf<U64>, b: U64, at: U64, end: U64) {
+  if (todo.len >= 3u64 * MEET_MOST) { return }
+  todo.push(b)
+  todo.push(at)
+  todo.push(end)
+}
+private fun meetPart(r: &mut Row, todo: &mut Buf<U64>, t: U64, there: Bool, at: U64, end: U64) {
+  if (saysAll(t)) { return }
+  rowStrange(r, t)
+  val b = rowReadAs(r, t).toU64()
+  if (there && deep(r, b)) { meetLater(todo, b, at, end) }
+}
+private fun meetFields(r: &mut Row, todo: &mut Buf<U64>, at: U64, end: U64) {
+  if (end - at < 4u64) { return }
+  val count = r.buf.loadBe32(at).toU64()
+  if (!fieldsFit(count, end - at)) { return }
+  var off = at + 4u64
+  for (i in 0u64 until count) {
+    if (end - off < 8u64) { return }
+    val t = r.buf.loadBe32(off).toU64()
+    val x = arrEl(r.buf, off + 4u64, end)
+    if (x.len == -2i64) { return }
+    meetPart(r, todo, t, x.len != -1i64, x.at, x.next)
+    off = x.next
+  }
+}
+private fun meetElements(r: &mut Row, todo: &mut Buf<U64>, part: U64, at: U64, end: U64) {
+  val h = listHead(r.buf, at, end - at, part)
+  if (h.why != "") { return }
+  var off = h.first
+  // all have one type, which the type of the list has marked already
+  val b = rowReadAs(r, part).toU64()
+  for (i in 0u64 until h.count) {
+    if (todo.len >= 3u64 * MEET_MOST) { return }
+    val x = arrEl(r.buf, off, end)
+    if (x.len == -2i64) { return }
+    if (x.len != -1i64) { meetLater(todo, b, x.at, x.next) }
+    off = x.next
+  }
+}
+
+// for the texts: what to do about a type that is not known
+private fun poolToo(r: &Row): String =
+  if ((r.learnt & AGAIN) != 0u8) { ", and by the pool at a later take()" } else { "" }
+private fun poolOption(r: &Row): String =
+  if (r.learnt == POOLED) { ", or give the pool the option learnTypes()" } else { "" }
+internal fun rowLater(r: &Row): String {
+  val more = poolToo(r)
+  val option = poolOption(r)
+  if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again$more" } else { "which this connection does not know: call learnTypes() first$option" }
+}
 
 // the place of an oid in the learned ones, or NONE
 private fun learnedAt(r: &Row, oid: U64): U64 {
@@ -115,7 +239,8 @@ private fun learnedAt(r: &Row, oid: U64): U64 {
   }
   NONE
 }
-// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array, 5 a text type with an input function of its own, 6 a range (over its bounds), 7 a multirange (over its range)
+// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array, 5 a text type with an input function of its own, 6 a range (over its bounds), 7 a multirange (over its range),
+// 8 a composite of CREATE TYPE (what stands beside it is where its fields begin, Core.fields)
 internal fun rowClassOf(r: &Row, oid: U64): U64 {
   val i = learnedAt(r, oid)
   if (i == NONE) { return 0u64 }
@@ -126,6 +251,9 @@ private fun learnedRef(r: &Row, oid: U64): U64 {
   if (i == NONE) { return 0u64 }
   r.lr[i]
 }
+// where the fields of the composite begin among those of all (Core.fieldsOf), or NONE for a type that is none
+internal fun rowFieldsAt(r: &Row, oid: U64): U64 =
+  if (rowClassOf(r, oid) == 8u64) { learnedRef(r, oid) } else { NONE }
 private fun builtinText(o: U64): Bool = o == 25u64 || o == 1043u64 || o == 1042u64 || o == 19u64
 
 // does a value of this type read as text: 0 no (or not known), 1 a text type, 2 an enum (through the domains over it)
@@ -142,14 +270,14 @@ private fun learnedText(r: &Row, t: U32): U8 {
   0u8
 }
 
-// what the oid is over, through the domains: a built-in oid, 25 for a text type or an enum of our own, the oid of an array, a range or a multirange, or 0 when it is not learned
+// what the oid is over, through the domains: a built-in oid, 25 for a text type or an enum of our own, the oid of an array, a range, a multirange or a composite, or 0 when it is not learned
 internal fun rowBaseOf(r: &Row, oid: U64): U64 {
   var o = oid
   for (i in 0u64 until 16u64) {
     if (o < 16384u64) { return o }
     val c = rowClassOf(r, o)
     if (c == 1u64 || c == 2u64 || c == 5u64) { return 25u64 }
-    if (c == 4u64 || c == 6u64 || c == 7u64) { return o }
+    if (c == 4u64 || c == 6u64 || c == 7u64 || c == 8u64) { return o }
     if (c != 3u64) { return 0u64 }
     o = learnedRef(r, o)
   }
@@ -229,11 +357,57 @@ private fun need(r: &mut Row, c: U64, k: U64): U64 {
     return NONE
   }
   if (colLen(r, s) == NULL_LEN) {
-    val what = whatOf(k)
-    miss(r, c, "$what: column $c is NULL; use ${what}OrNull for a value that may be NULL")
+    nullMiss(r, c, k)
     return NONE
   }
   s
+}
+
+// Does the getter of the kind k (whatOf) read the type t? The one table for both forms of a getter and for what is said of a NULL
+private inline fun readsType(r: &Row, t: U32, k: U64): Bool {
+  if (k == 1u64) { return t == OID_INT4 || t == OID_INT2 }
+  if (k == 2u64) { return t == OID_INT8 || t == OID_INT4 || t == OID_INT2 || t == OID_OID }
+  if (k == 3u64) { return t == OID_BOOL }
+  if (k == 4u64) { return t == OID_FLOAT4 }
+  if (k == 5u64) { return t == OID_FLOAT8 || t == OID_FLOAT4 }
+  if (k == 6u64) { return textLike(t) || t == OID_UNKNOWN || binaryText(t) || learnedText(
+    r,
+    t
+  ) != 0u8 }
+  if (k == 8u64) { return t == OID_UUID }
+  if (k >= 9u64 && k <= 11u64) { return listElemOf(r, t, k - 9u64) != 0u64 }
+  if (k == 12u64) { return t == OID_DATE }
+  if (k == 13u64) { return t == OID_TIMESTAMP }
+  if (k == 14u64) { return t == OID_TIMESTAMPTZ }
+  if (k == 15u64) { return t == OID_NUMERIC_T }
+  if (k == 16u64) { return t == OID_TIME }
+  if (k == 17u64) { return t == OID_INTERVAL }
+  if (k >= 18u64) {
+    val h = hasInside(r, t.toU64())
+    return if (k == 18u64) { h == HAS_ELEMENTS || h == HAS_RANGES } else if (k == 19u64) { h == HAS_FIELDS || h == HAS_ELEMENTS } else if (k == 20u64) { h == HAS_ELEMENTS } else { h == HAS_BOUNDS }
+  }
+  // bytes: any type
+  true
+}
+// A NULL that a getter did not take. One of a type that it reads: the other form of the getter takes it. One of another type is refused for its type, as a value would be: the other
+// form refuses it too, so it is not named, and a pool that learns is told of a type that nobody has learned
+private fun nullMiss(r: &mut Row, c: U64, k: U64) {
+  val what = whatOf(k)
+  val t = r.types[c]
+  if (readsType(r, t, k)) {
+    miss(r, c, "$what: column $c is NULL; use ${what}OrNull for a value that may be NULL")
+    return
+  }
+  if (k >= 18u64) {
+    otherShape(r, c, what)
+    return
+  }
+  rowStrange(r, t.toU64())
+  val m = rowMissing(r, t.toU64())
+  val why =
+    if (m == t.toU64()) { ", ${rowLater(r)}" } else if (m != 0u64) { " over the one with oid $m, ${rowLater(r)}" } else { "${shapeCall(r, t)}, which $what does not read" }
+  val way = if (k == 6u64) { "; for another type write ::text in the SQL" } else { "" }
+  miss(r, c, "$what: column $c is NULL and has the type with oid $t$why$way")
 }
 
 // the column is NULL (a NULL of any type)
@@ -242,14 +416,19 @@ private inline fun isNull(r: &Row, c: U64): Bool {
   s != NONE && colLen(r, s) == NULL_LEN
 }
 
+// is it a NULL that the getter of the kind k gives as null?
+private inline fun nullFor(r: &Row, c: U64, k: U64): Bool =
+  isNull(r, c) && readsType(r, r.types[c], k)
+
 private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
   val t = r.types[c]
+  rowStrange(r, t.toU64())
   // inside a value the server names a domain, where it describes a column by what the domain is over
   val more =
     if (shapeCall(r, t) != "") { shapeCall(r, t) } else if (t < 16384u32 || rowClassOf(
       r,
       t.toU64()
-    ) != 0u64) { "" } else if (r.learnt) {
+    ) != 0u64) { "" } else if (rowLearnt(r)) {
       " (a type of the database that learnTypes() did not find)"
     } else {
       " (a type of the database that this connection does not know: a domain is read as what it is over after learnTypes())"
@@ -257,10 +436,10 @@ private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
   miss(r, c, "$what: column $c has the type with oid $t$more; $what reads $reads")
 }
 
-// for a getter of one value that meets a range or a multirange: the call that reads it, or ""
+// for a getter of one value that meets a range, a multirange or a composite: the call that reads it, or ""
 private fun shapeCall(r: &Row, t: U32): String {
   val k = hasInside(r, t.toU64())
-  if (k == HAS_BOUNDS) { " (a range: read it with range())" } else if (k == HAS_RANGES) { " (a multirange: read it with list(), and range() in its block)" } else { "" }
+  if (k == HAS_BOUNDS) { " (a range: read it with range())" } else if (k == HAS_RANGES) { " (a multirange: read it with list(), and range() in its block)" } else if (k == HAS_FIELDS && t.toU64() != OID_RECORD) { " (a composite: read it with inside())" } else { "" }
 }
 // the kind of the type of a column, for the fast way (see the top of this file)
 private fun kindOf(t: U32): U8 =
@@ -423,23 +602,26 @@ fun Row.text(&mut this, c: U64): String {
   val lk = if (t >= 16384u32 && !textLike(t)) { learnedText(this, t) } else { 0u8 }
   // the literal without a type is asked for last: a text column pays nothing for it
   if (!textLike(t) && lk == 0u8 && t != OID_UNKNOWN) {
+    rowStrange(this, t.toU64())
     if (t == OID_BYTEA) {
       miss(
         this,
         c,
         "text: column $c is a bytea, or a piece of a copyTo(): read it with bytes() or lend()"
       )
-    } else if (t >= 16384u32 && !this.learnt) {
+    } else if (t >= 16384u32 && !rowLearnt(this)) {
+      val option = poolOption(this)
       miss(
         this,
         c,
-        "text: column $c has the type with oid $t, which this connection does not know: call learnTypes() once (it reads the enums, citext and the domains over text of the database), or write ::text in the SQL"
+        "text: column $c has the type with oid $t, which this connection does not know: call learnTypes() once (it reads the enums, citext and the domains over text of the database)$option, or write ::text in the SQL"
       )
     } else if (t >= 16384u32 && rowClassOf(this, t.toU64()) == 0u64) {
+      val more = poolToo(this)
       miss(
         this,
         c,
-        "text: column $c has the type with oid $t, which learnTypes() did not find as a text type, an enum or a domain over one (a type made after it is found by calling it again): write ::text in the SQL"
+        "text: column $c has the type with oid $t, which learnTypes() did not find as a text type, an enum or a domain over one (a type made after it is found by calling it again$more): write ::text in the SQL"
       )
     } else {
       val way = shapeCall(this, t)
@@ -527,56 +709,43 @@ fun Row.bytes(&mut this, c: U64): Bytes {
 }
 
 fun Row.int4OrNull(&mut this, c: U64): I32? {
-  if (isNull(this, c) && (this.types[c] == OID_INT4 || this.types[c] == OID_INT2)) { return null }
+  if (nullFor(this, c, 1u64)) { return null }
   val v = this.int4(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.int8OrNull(&mut this, c: U64): I64? {
-  if (isNull(this, c) && (this.types[c] == OID_INT8 || this.types[c] == OID_INT4 ||
-      this.types[c] == OID_INT2 ||
-      this.types[c] == OID_OID)) {
-    return null
-  }
+  if (nullFor(this, c, 2u64)) { return null }
   val v = this.int8(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.boolOrNull(&mut this, c: U64): Bool? {
-  if (isNull(this, c) && this.types[c] == OID_BOOL) { return null }
+  if (nullFor(this, c, 3u64)) { return null }
   val v = this.bool(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.float4OrNull(&mut this, c: U64): F32? {
-  if (isNull(this, c) && this.types[c] == OID_FLOAT4) { return null }
+  if (nullFor(this, c, 4u64)) { return null }
   val v = this.float4(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.float8OrNull(&mut this, c: U64): F64? {
-  if (isNull(this, c) && (this.types[c] == OID_FLOAT8 || this.types[c] == OID_FLOAT4)) {
-    return null
-  }
+  if (nullFor(this, c, 5u64)) { return null }
   val v = this.float8(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.textOrNull(&mut this, c: U64): String? {
-  if (isNull(
-    this,
-    c
-  ) &&
-      (textLike(this.types[c]) || this.types[c] == OID_UNKNOWN || binaryText(this.types[c]) || learnedText(
-        this,
-        this.types[c]
-      ) != 0u8)) { return null }
+  if (nullFor(this, c, 6u64)) { return null }
   val v = this.text(c)
   if (this.bad != 0u64) { return null }
   v
 }
 fun Row.uuidOrNull(&mut this, c: U64): PgUuid? {
-  if (isNull(this, c) && this.types[c] == OID_UUID) { return null }
+  if (nullFor(this, c, 8u64)) { return null }
   val v = this.uuid(c)
   if (this.bad != 0u64) { return null }
   v
@@ -651,10 +820,14 @@ internal fun rowPart(r: &mut Row, fresh: Bytes): Row {
     r.lt.share(),
     r.lc.share(),
     r.lr.share(),
-    r.learnt
+    r.learnt,
+    r.strange.share()
   )
   r = rowOn(fresh)
-  if (a.learnt) { rowLearn(r, a.lt.share(), a.lc.share(), a.lr.share()) }
+  r.lt = a.lt.share()
+  r.lc = a.lc.share()
+  r.lr = a.lr.share()
+  r.learnt = a.learnt
   a
 }
 internal fun rowPutBuf(r: &mut Row, b: Bytes) {
@@ -937,7 +1110,7 @@ fun Row.uuidArray(&mut this, c: U64): Buf<PgUuid> {
 }
 // null for a NULL list; a NULL element is a null in the list
 fun Row.int8ArrayOrNull(&mut this, c: U64): Buf<I64?>? {
-  if (isNull(this, c) && listElemOf(this, this.types[c], 0u64) != 0u64) { return null }
+  if (nullFor(this, c, 9u64)) { return null }
   val o = readList(this, c, 0u64)
   if (this.bad != 0u64) { return null }
   var r = Buf<I64?>()
@@ -945,7 +1118,7 @@ fun Row.int8ArrayOrNull(&mut this, c: U64): Buf<I64?>? {
   r
 }
 fun Row.textArrayOrNull(&mut this, c: U64): Buf<String?>? {
-  if (isNull(this, c) && listElemOf(this, this.types[c], 1u64) != 0u64) { return null }
+  if (nullFor(this, c, 10u64)) { return null }
   val o = readList(this, c, 1u64)
   if (this.bad != 0u64) { return null }
   var r = Buf<String?>()
@@ -953,7 +1126,7 @@ fun Row.textArrayOrNull(&mut this, c: U64): Buf<String?>? {
   r
 }
 fun Row.uuidArrayOrNull(&mut this, c: U64): Buf<PgUuid?>? {
-  if (isNull(this, c) && listElemOf(this, this.types[c], 2u64) != 0u64) { return null }
+  if (nullFor(this, c, 11u64)) { return null }
   val o = readList(this, c, 2u64)
   if (this.bad != 0u64) { return null }
   var r = Buf<PgUuid?>()
@@ -988,7 +1161,7 @@ fun Row.date(&mut this, c: U64): PgDate {
   d ?: PgDate(0i32)
 }
 fun Row.dateOrNull(&mut this, c: U64): PgDate? {
-  if (isNull(this, c) && this.types[c] == OID_DATE) { return null }
+  if (nullFor(this, c, 12u64)) { return null }
   val v = this.date(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1015,7 +1188,7 @@ fun Row.timestamp(&mut this, c: U64): PgTimestamp {
   PgTimestamp(m ?: 0i64)
 }
 fun Row.timestampOrNull(&mut this, c: U64): PgTimestamp? {
-  if (isNull(this, c) && this.types[c] == OID_TIMESTAMP) { return null }
+  if (nullFor(this, c, 13u64)) { return null }
   val v = this.timestamp(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1041,7 +1214,7 @@ fun Row.timestamptz(&mut this, c: U64): PgTimestamptz {
   PgTimestamptz(m ?: 0i64)
 }
 fun Row.timestamptzOrNull(&mut this, c: U64): PgTimestamptz? {
-  if (isNull(this, c) && this.types[c] == OID_TIMESTAMPTZ) { return null }
+  if (nullFor(this, c, 14u64)) { return null }
   val v = this.timestamptz(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1072,7 +1245,7 @@ fun Row.numeric(&mut this, c: U64): PgNumeric {
   v ?: pgNumericZero()
 }
 fun Row.numericOrNull(&mut this, c: U64): PgNumeric? {
-  if (isNull(this, c) && this.types[c] == OID_NUMERIC_T) { return null }
+  if (nullFor(this, c, 15u64)) { return null }
   val v = this.numeric(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1103,7 +1276,7 @@ fun Row.time(&mut this, c: U64): PgTime {
   v ?: PgTime(0i64)
 }
 fun Row.timeOrNull(&mut this, c: U64): PgTime? {
-  if (isNull(this, c) && this.types[c] == OID_TIME) { return null }
+  if (nullFor(this, c, 16u64)) { return null }
   val v = this.time(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1129,7 +1302,7 @@ fun Row.interval(&mut this, c: U64): PgInterval {
   v ?: PgInterval(0i32, 0i32, 0i64)
 }
 fun Row.intervalOrNull(&mut this, c: U64): PgInterval? {
-  if (isNull(this, c) && this.types[c] == OID_INTERVAL) { return null }
+  if (nullFor(this, c, 17u64)) { return null }
   val v = this.interval(c)
   if (this.bad != 0u64) { return null }
   v
@@ -1157,6 +1330,7 @@ private fun hasInside(r: &Row, t: U64): U64 {
   if (t == OID_RECORD) { return HAS_FIELDS }
   if (t >= 16384u64) {
     val c = rowClassOf(r, t)
+    if (c == 8u64) { return HAS_FIELDS }
     if (c == 4u64) { return HAS_ELEMENTS }
     if (c == 6u64) { return HAS_BOUNDS }
     if (c == 7u64) { return HAS_RANGES }
@@ -1189,11 +1363,12 @@ internal fun rowReadAs(r: &Row, o: U64): U32 {
 private fun otherShape(r: &mut Row, c: U64, what: &String) {
   val t = r.types[c].toU64()
   val k = hasInside(r, t)
+  rowStrange(r, t)
   val why =
-    if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range: read it with range()" } else if (k == HAS_RANGES) { "is a multirange: read it with list(), and range() in its block" } else if (k == IS_VECTOR) {
+    if (k == HAS_FIELDS && t != OID_RECORD) { "is a composite: read it with inside()" } else if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range: read it with range()" } else if (k == HAS_RANGES) { "is a multirange: read it with list(), and range() in its block" } else if (k == IS_VECTOR) {
       val a = if (t == 22u64) { "int2" } else { "oid" }
       "is an ${a}vector: write (c::$a[])[:] in the SQL and read it with list()"
-    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that is not read yet (a composite of the database, or a type made after learnTypes()): write ::text in the SQL" } else if (k == NOT_KNOWN && !r.learnt) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the ranges, and the lists of enums, of domains, of ranges and of text types), or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, which learnTypes() did not find (a composite of the database is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL" } else { "has the type with oid $t, which is no list, no record and no range: read it with the getter of its type, or write ::text in the SQL" }
+    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that learnTypes() did not find: write ::text in the SQL (a type made later is found by calling it again${poolToo(r)})" } else if (k == NOT_KNOWN && !rowLearnt(r)) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the composites, the ranges, and the lists of enums, of domains, of composites, of ranges and of text types)${poolOption(r)}, or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, ${rowLater(r)}; the row of a table t is read as ROW(t.*); for any other type write ::text in the SQL" } else { "has the type with oid $t, which is no list, no record and no range: read it with the getter of its type, or write ::text in the SQL" }
   miss(r, c, "$what: column $c $why")
 }
 
@@ -1218,13 +1393,15 @@ private fun partRow(r: &Row, buf: Bytes, origin: U64, spans: Buf<U32>, types: Bu
     r.lt.share(),
     r.lc.share(),
     r.lr.share(),
-    r.learnt
+    r.learnt,
+    Buf<U32>()
   )
 }
 private fun noParts(r: &Row): Row = partRow(r, Bytes(), 0u64, Buf<U32>(), Buf<U32>())
 // a misfit inside is one of the row, once and with the place in front (the connection has counted it)
 private fun taken(r: &mut Row, e: &Row, place: &String) {
   if (e.bad == 0u64) { return }
+  for (i in 0u64 until e.strange.len) { addStrange(r, e.strange[i]) }
   r.misses = r.misses + 1u64
   if (r.bad == 0u64) {
     r.bad = 1u64
@@ -1596,7 +1773,7 @@ fun <PgT> Row.insideOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgT? {
 // the dimensions of a list, the outermost first: none for a list without elements
 fun Row.dims(&mut this, c: U64): Buf<PgDim> {
   var o = Buf<PgDim>()
-  if (isNull(this, c)) {
+  if (nullFor(this, c, 20u64)) {
     miss(
       this,
       c,

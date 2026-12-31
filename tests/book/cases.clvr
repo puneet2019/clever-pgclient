@@ -847,7 +847,7 @@ fun resting(t: &mut Tally, out: &mut Out) {
   h.buf = Bytes.zeros(100u64)
   h.snd = Bytes.zeros(200u64)
   h.q.push(3u64)
-  var s2 = Held(h.pack.share(), h.buf.share(), h.snd.share(), h.q.share())
+  var s2 = Held(h.pack.share(), h.buf.share(), h.snd.share(), h.q.share(), learnedNone())
   val laid = slotLay(s, x, h, 0u64)
   t.eq(out, "an empty slot is filled", flag(laid.yes), 1u64)
   t.eq(

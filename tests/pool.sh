@@ -14,6 +14,7 @@
 #   tend   tend(), shut() from two tasks, during a login, during a look, with some who wait; a password that changes while logins are held, and setPassword() one step at a time (tests/pool/steps.txt); how long tend() keeps one; a login that has too little time left (its main is suspended by hand, both forms)
 #   once   inserts through a proxy that goes silent and cuts, with ages, questions and tend(): each call is compared with the rows, nothing is there twice: ONCE="MS SEEDS" (6000 2)
 #   learn  the option learnTypes(): 10 connections with and without it, a failure and the end of the time while a connection learns
+#   sought a pool that learns again: a type made later, sought in vain (70 of them at once too), used before its commit, met while another connection learns; what a user learned himself; every way to meet a type; a learning that fails (both forms, its main is suspended by hand)
 #   chaos  24 tasks that misbehave over 1 to 5 connections, in peace and while the server crashes: CHAOS worlds (4) each
 #   bouncer the pool behind PgBouncer in transaction mode: right with the cache off, and what README says of it with the cache on; 24 tasks at once (herd.clvr), with controls that go wrong
 #   cases  whose connection it is, copies, options, shut, a dead one, the random numbers, 1,000 takes with failures of ten kinds
@@ -182,6 +183,10 @@ for c in "$@"; do
     learn)
       build learn
       scripted learn 200 tests/pg.sh "$D/learn/out/learn" "$PGPORT" "$SRV_PORT"
+      ;;
+    sought)
+      build sought asis
+      for form in 0 1; do scripted "sought$form" 300 tests/pg.sh "$D/sought/out/sought" "$PGPORT" "$SRV_PORT" "$form"; done
       ;;
     chaos)
       build chaos asis

@@ -43,7 +43,8 @@ fun PgPoolOptions.wait(this, ms: U64): PgPoolOptions =
 fun PgPoolOptions.reset(this, r: PgReset): PgPoolOptions =
   PgPoolOptions(this.options.share(), this.most, this.waits, r, this.learns, this.lives, this.asks)
 // Each connection learns the types of the database (Pg.learnTypes) when it is opened, within the time of
-// the take() that opens it, and keeps them. Without it what somebody learned ends with his give().
+// the take() that opens it, and keeps them; after somebody met a type that nobody had learned, at its next
+// take() again. Without it what somebody learned ends with his give().
 fun PgPoolOptions.learnTypes(this): PgPoolOptions =
   PgPoolOptions(
     this.options.share(),
@@ -97,6 +98,78 @@ internal locked class LastLogin(var said: Said, var password: U64) {
 }
 internal fun textOf(b: &Bytes): String = String.fromUtf8(b.toBuf()) ?: "(not UTF-8)"
 
+// ---- types that nobody has learned -----------------------------------------------------------
+
+// how long an oid that made the pool learn again does not do it a second time, found or not. A type can be there
+// a moment later though nobody found it (its transaction was prepared, and is committed now), so it is not for ever;
+// and a program that reads a type of no known kind in every call has one query more on each connection in that time
+internal const SOUGHT_NS: U64 = 30000000000u64
+// the shortest time between two numbers, so that types made for a moment (temporary tables) do not make every take() learn
+internal const SOUGHT_GAP_NS: U64 = 1000000000u64
+// Under which number the types of a connection must have been learned (docs/DESIGN.md "The pool").
+//   number  goes up when somebody met a type that a connection with this number did not know. A connection has the number that it read BEFORE
+//           it asked the server, so what comes meanwhile is not lost; one with another number learns again when it is lent
+//   due     the types met since, which the next take() looks at: only it has a clock at hand for all
+//   oids    the types that made it go up, each until its time in `till`. No place is taken before its time is over: when all are taken, what is met is dropped and raises nothing
+internal locked class Sought(var number: U64, var due: Array<U64, 64>, var dues: U64,
+  var oids: Array<U64, 64>, var till: Array<U64, 64>, var next: U64,
+  var keeps: U64, var gap: U64) {
+  // mine: the number of the connection that met it. With an older one it says nothing: a newer answer is there already
+  fun met(mine: U64, oid: U64) {
+    if (mine != number || dues >= 64u64) { return }
+    for (i in 0u64 until dues) { if (due[i] == oid) { return } }
+    due[dues] = oid
+    dues = dues + 1u64
+  }
+  fun current(now: U64): U64 {
+    if (dues == 0u64) { return number }
+    var n = 0u64
+    for (i in 0u64 until dues) {
+      var listed = false
+      for (k in 0u64 until 64u64) { if (oids[k] == due[i] && till[k] > now) { listed = true } }
+      if (!listed) {
+        due[n] = due[i]
+        n = n + 1u64
+      }
+    }
+    dues = n
+    if (n == 0u64 || now < next) { return number }
+    // the places whose time is over, one for each
+    var put = 0u64
+    for (k in 0u64 until 64u64) {
+      if (put < n && till[k] <= now) {
+        oids[k] = due[put]
+        till[k] = now + keeps
+        put = put + 1u64
+      }
+    }
+    dues = 0u64
+    if (put == 0u64) { return number }
+    next = now + gap
+    number = number + 1u64
+    number
+  }
+  fun times(k: U64, g: U64) {
+    keeps = k
+    gap = g
+  }
+}
+internal fun soughtNote(pool: &PgPool, c: &Core) {
+  val met = rowStrangers(c.row)
+  for (o in met) { pool.sought.met(c.learnedAt, o.toU64()) }
+}
+// An answer of the pool is read when its connection is back already, and it holds nothing of the pool: many tasks have the pool, and the count of a shared value is
+// for one task. So the pool looks at the answer's row itself, before the program has it
+internal fun poolMeets(pool: &PgPool, a: &mut Core) {
+  if (pool.learns) {
+    rowMeet(a.row)
+    soughtNote(pool, a)
+  }
+}
+internal fun soughtNow(pool: &PgPool, now: U64): U64 = pool.sought.current(now)
+// for the tests: other times than those two, and the number
+internal fun poolSought(pool: &PgPool, keeps: U64, gap: U64) { pool.sought.times(keeps, gap) }
+
 // ---- the pool --------------------------------------------------------------------------------
 
 // One value for the whole program: lend it to the tasks. high, low: the two ends of the pair whose
@@ -105,7 +178,8 @@ data PgPool(private val id: U64, private val book: Locked<PoolBook>,
   private val slots: Buf<Locked<Slot>>, private val vault: Locked<Vault>,
   private val last: Locked<LastLogin>, private val options: PgOptions, private val waitNs: U64,
   private val clean: Bool, private val learns: Bool, private val broken: Bool, private val high: Atomic<U64>,
-  private val low: Atomic<U64>, private val still: Atomic<U64>, private val numbers: Locked<Numbers>)
+  private val low: Atomic<U64>, private val still: Atomic<U64>, private val numbers: Locked<Numbers>,
+  private val sought: Locked<Sought>)
 
 // Makes a pool and opens nothing: the first take() logs in. Options that cannot be used, or a password
 // of more than 256 bytes, are the Fail.Config of every take().
@@ -151,7 +225,8 @@ fun pgPool(net: &mut Net, rng: &mut Rng, o: PgPoolOptions, password: &Bytes): Pg
     Atomic<U64>(pr >> 32u32),
     Atomic<U64>(pr & 0xFFFF_FFFFu64),
     Atomic<U64>(still),
-    numbers
+    numbers,
+    Sought(1u64, [0; 64], 0u64, [0; 64], [0; 64], 0u64, SOUGHT_NS, SOUGHT_GAP_NS).share()
   )
 }
 
@@ -400,6 +475,7 @@ internal fun poolReturn(pool: &PgPool, net: &mut Net, clock: &mut Clock, slot: U
 
 internal fun poolLend(pool: &PgPool, c0: Core, slot: U64, ticket: U64): Pg {
   var c = c0
+  rowPooled(c.row, pool.learns)
   c.leasePool = pool.id
   c.leaseSlot = slot
   c.leaseTicket = ticket
@@ -415,7 +491,7 @@ internal fun loginFinal(e: &PgError): Bool =
   e.sqlstate == "3D000" ||
   e.sqlstate == "42501"
 
-// The types, learned on a connection that was just made, until `until1` and not a grace time longer. It is
+// The types, learned on a connection that was just made or is to be lent again, until `until1` and not a grace time longer. It is
 // then as one that has rested, so nothing of that call is there for the first user; or it is closed and
 // the failure is in it. The user's own statement has not run, whatever happened here.
 internal fun poolLearn(
@@ -433,6 +509,8 @@ internal fun poolLearn(
   }
   c.once = until1 - now
   c.cancel.grace = 0u64
+  // the number first, then the question: a type that is met from now on is not lost
+  val number = soughtNow(pool, now)
   if (!c.learn(net, clock)) {
     val e = c.errNow()
     if (c.h != 0u64) { c.drop(net) }
@@ -443,11 +521,20 @@ internal fun poolLearn(
   var w: Array<U64, 48> = [0; 48]
   var x = heldNew()
   val notes = c.notes.share()
+  c.learnedAt = number
+  c.ownLearn = false
   c.toRest(w, x)
   var z = wakeCore(pool.options, w, x)
   z.notes = notes
   z
 }
+
+// Must it learn again before it is lent? What it knows was learned by its last user himself, or before somebody met a type that nobody knew
+internal fun poolAgain(pool: &PgPool, c: &Core, now: U64): Bool =
+  pool.learns && c.learnedAt != soughtNow(pool, now)
+// what came of it: failed, it is closed, and the taker keeps his place
+internal fun learnedWell(c: &Core): U64 =
+  if (c.look()) { RD_WELL } else if (c.failure.kind == Fail.Timeout) { RD_SILENT } else { RD_BAD }
 
 // the server refused the password (or what it stands for)
 internal fun loginWrong(e: &PgError): Bool = e.sqlstate == "28P01" || e.sqlstate == "28000"
@@ -529,8 +616,16 @@ internal fun poolTake(
     if (a == B_HAVE) {
       val what = to[TO_WHAT]
       var c = poolWake(pool, slot)
-      val r =
+      var r =
         if (what == K_OLD) { RD_BAD } else { poolReady(pool, net, clock, c, dl, what) }
+      if (r == RD_WELL && poolAgain(pool, c, clock.now())) {
+        val from = clock.now()
+        val limit = openLimit(from, dl, limitNs(optConnectMs(pool.options)))
+        if (limit < 2u64 * NS_PER_MS) { r = RD_LATE } else {
+          c = poolLearn(pool, net, clock, c, from + limit)
+          r = learnedWell(c)
+        }
+      }
       if (r == RD_WELL) { return poolLend(pool, c, slot, ticket) }
       if (r == RD_LATE) {
         val laid = poolLay(pool, net, c, slot, 0u64)
@@ -629,7 +724,7 @@ internal fun poolGive(pool: &PgPool, net: &mut Net, clock: &mut Clock, c: &mut C
   // a failure of a series that was not said yet is said here
   if (!c.serOpen()) { c.serOwes() }
   // learned types belong to the pool or to nobody, so that no text() depends on which connection one got
-  if (!pool.learns) { rowUnlearn(c.row) }
+  if (pool.learns) { soughtNote(pool, c) } else { c.unlearn() }
   var rests = c.mayRest() && rowLearnt(c.row) == pool.learns
   if (rests && v == G_OLD) {
     // its age is over: that is no failure, so what nobody has looked at is asked before it is closed
@@ -885,6 +980,8 @@ internal suspend fun poolLearnAsync(
   }
   c.once = until1 - now
   c.cancel.grace = 0u64
+  // the number first, then the question: a type that is met from now on is not lost
+  val number = soughtNow(pool, now)
   if (!c.learnAsync(net, clock)) {
     val e = c.errNow()
     if (c.h != 0u64) { c.drop(net) }
@@ -895,6 +992,8 @@ internal suspend fun poolLearnAsync(
   var w: Array<U64, 48> = [0; 48]
   var x = heldNew()
   val notes = c.notes.share()
+  c.learnedAt = number
+  c.ownLearn = false
   c.toRest(w, x)
   var z = wakeCore(pool.options, w, x)
   z.notes = notes
@@ -962,8 +1061,16 @@ internal suspend fun poolTakeAsync(
     if (a == B_HAVE) {
       val what = to[TO_WHAT]
       var c = poolWake(pool, slot)
-      val r =
+      var r =
         if (what == K_OLD) { RD_BAD } else { poolReadyAsync(pool, net, clock, c, dl, what) }
+      if (r == RD_WELL && poolAgain(pool, c, clock.now())) {
+        val from = clock.now()
+        val limit = openLimit(from, dl, limitNs(optConnectMs(pool.options)))
+        if (limit < 2u64 * NS_PER_MS) { r = RD_LATE } else {
+          c = poolLearnAsync(pool, net, clock, c, from + limit)
+          r = learnedWell(c)
+        }
+      }
       if (r == RD_WELL) { return poolLend(pool, c, slot, ticket) }
       if (r == RD_LATE) {
         val laid = poolLay(pool, net, c, slot, 0u64)

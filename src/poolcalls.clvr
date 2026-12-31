@@ -50,6 +50,7 @@ internal fun poolAnswer(pool: &PgPool, net: &mut Net, clock: &mut Clock, db0: Pg
   var a = coreOn(1024u64, 1000u64, Bytes(), Bytes(), Buf<U64>())
   insideOf(db) { c ->
       a = c.answer()
+    poolMeets(pool, a)
     val e = poolGive(pool, net, clock, c)
     // the statement's own failure stays, if there is one
     if (e.failed()) { a.fail(e) }
@@ -68,6 +69,7 @@ fun Core.answer(&mut this): Core {
   a.failure = this.failure.share()
   a.seen = this.seen
   a.affected = this.affected
+  a.learnedAt = this.learnedAt
   a.notes = this.notes.share()
   this.notes = notesNew()
   if (this.hold) {

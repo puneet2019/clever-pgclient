@@ -67,6 +67,9 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   outside         the statement is a COPY that can write a file or run a program on the server
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
 //   ask             the question for the types of the parameters (ask.clvr)
+//   fields          the fields of the composites that learnTypes() found: for each their number and the type's oid in pg_class, then for each field the oid of its type and its number in pg_attribute, 4 bytes each (fieldsOf, placesOf)
+//   learnedAt       the number of the pool under which its types were learned (pool.clvr Sought), 0 for none; ownLearn: the user has called learnTypes() himself
+
 internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
   val hold: Bool, val dead: Bool, val logging: Bool, val limit: U64, val dflt: U64, val spent: U64, val mark: U64,
@@ -78,7 +81,8 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
   val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots,
   val leasePool: U64, val leaseSlot: U64, val leaseTicket: U64, val resetAt: U64,
-  val who: Atomic<U64>, val stale: Bool, val cp: Cp, val outside: Bool, val ask: Ask)
+  val who: Atomic<U64>, val stale: Bool, val cp: Cp, val outside: Bool, val ask: Ask,
+  val fields: Bytes, val learnedAt: U64, val ownLearn: Bool)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -168,7 +172,10 @@ internal fun coreOn(maxMsg: U64, queryMs: U64, buf: Bytes, snd: Bytes, q: Buf<U6
     false,
     cpNew(),
     false,
-    askNew()
+    askNew(),
+    Bytes(),
+    0u64,
+    false
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -328,6 +335,7 @@ fun Core.errNow(&mut this): PgError {
     return this.failure.share()
   }
   if (all > this.seenTotal) {
+
     val why = if (m > this.seenMisses) {
       rowWhy(this.row)
     } else {
@@ -1013,6 +1021,7 @@ fun Core.parse0(&mut this, most: U64) {
           if (!this.checkOk(this.floats[j], t)) {
             // at once, before the first row is given out: the rows would be computed on text
             // the statement has run unless it was only prepared (Parse and Describe: nothing is run)
+            rowStrange(this.row, t)
             this.fail(failed(
               Fail.Untyped,
               untypedText(this.floats[j], t, j + 1u64, this.typeBase(t)),
@@ -1443,6 +1452,7 @@ fun Core.serParse(&mut this, most: U64) {
           if (fl[j] != CK_NONE) {
             val t = pgwire_param_type(buf, ev[EV_AT], ev[EV_LEN], j)
             if (!this.checkOk(fl[j], t) && this.pend.kind == Fail.None) {
+              rowStrange(this.row, t)
               this.pend =
                 failedQ(Fail.Untyped, untypedText(fl[j], t, j + 1u64, this.typeBase(t)), true, si)
             }

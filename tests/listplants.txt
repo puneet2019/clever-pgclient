@@ -21,7 +21,7 @@ the connection is not told of a misfit inside|row.clvr|lists|s/  r\.misses = r\.
 a list with a misfit is given out in part|row.clvr|lists|s/  if \(this\.misses != was\) \{ return Buf<PgT>\(\) \}\n//
 the walk goes on behind a misfit|row.clvr|lists|s/  if \(w\.i >= w\.count \|\| w\.e\.bad != 0u64\) \{ return false \}/  if (w.i >= w.count) { return false }/
 the place of a misfit is one too far|row.clvr|lists|s/if \(w\.i > 0u64\) \{ w\.i - 1u64 \} else \{ 0u64 \}/w.i/
-a misfit in what was kept is one of nobody|row.clvr|lists|s/    r\.total\.share\(\),\n    kinds,\n    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt\n/    Atomic<U64>(0u64),\n    kinds,\n    r.lt.share(),\n    r.lc.share(),\n    r.lr.share(),\n    r.learnt\n/
+a misfit in what was kept is one of nobody|row.clvr|lists|s/    r\.total\.share\(\),\n    kinds,\n    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt,\n/    Atomic<U64>(0u64),\n    kinds,\n    r.lt.share(),\n    r.lc.share(),\n    r.lr.share(),\n    r.learnt,\n/
 a built-in list has another element|arrays.clvr|listbytes|s/(private const LIST_PARTS[^\n]*\n[^\n]*?)\b142\b/${1}143/
 list() reads a record|row.clvr|lists|s/if \(has != HAS_ELEMENTS && has != HAS_RANGES\)/if (has != HAS_ELEMENTS \&\& has != HAS_RANGES \&\& has != HAS_FIELDS)/
 a range is taken for a scalar|row.clvr|lists|s/  if \(builtinBound\(t\) != 0u64\) \{ return HAS_BOUNDS \}\n//
@@ -59,8 +59,8 @@ a timestamp in a text place is not told of the zone|error.clvr|castloss|s/, and 
 an interval in a text place is not told of a time column|error.clvr|castloss|s/, but not to store it in a time column, which would keep a time of day only//
 the NULL that an infinity leaves in a time column is not told|error.clvr|castloss|s/, a time column a NULL for an infinity//
 numeric() names the cast that drops digits|row.clvr|lists|s/write ::text::numeric in/write ::numeric in/
-a NULL of another type is sent to the OrNull form|row.clvr|lists|s/  if \(h != k && h != k2\) \{ otherShape\(r, c, what\) \}\n  true/  h == k || h == k2/
-a part forgets that learnTypes() was called|row.clvr|lists|s/(private fun partRow.*?    r\.lr\.share\(\),\n)    r\.learnt\n/$1    false\n/s
+a NULL of another type is sent to the OrNull form|row.clvr|lists|s/  if \(h != k && h != k2\) \{ otherShape\(r, c, what\) \}\n  true/  h == k || h == k2/; s/return if \(k == 18u64\) \{ h == HAS_ELEMENTS \|\| h == HAS_RANGES \}/return if (k == 18u64) { true }/
+a part forgets that learnTypes() was called|row.clvr|lists|s/(private fun partRow.*?    r\.lr\.share\(\),\n)    r\.learnt,\n/$1    0u8,\n/s
 the answer of a pool forgets the learned types|row.clvr|lists|s/    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n/    Buf<U64>(),\n    Buf<U8>(),\n    Buf<U64>(),\n/
 columns() without a row is that of the last one|row.clvr|lists|s/if \(this\.base == NO_ROW\) \{ 0u64 \} else \{ this\.width \}/this.width/
 a literal without a type is refused|row.clvr|lists|s/ && t != OID_UNKNOWN//

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Every field of a connection is in tools/rest.list with what becomes of it in a pool: tests/restlist.sh [names]. No server, no compiler.
 #   Red when a type of the connection has a field that the list does not name (somebody added one and did not decide), when the list names one that is gone, or has a word that is not one of
-#     rests    it is in src/rest.clvr, as a word, as a moved value or packed
+#     rests    it is in src/rest.clvr (or in the two functions of row.clvr that it calls), as a word, as a moved value or packed
 #     new      it wakes with the value of a new connection
 #     forbids  a value other than the one of a new connection keeps the connection from resting: it is closed
 #     shared   an atomic that the copies and the handles of the last user keep; the next one has a new one
@@ -23,7 +23,7 @@ if [[ ${1:-} == names ]]; then fields src; exit 0; fi
 
 check() { # DIR LIST: prints what is wrong
   local f rest
-  rest=$(grep -hv '^ *//' "$1/rest.clvr"; sed -nE '/fun (rowPackLearnt|rowUnpackLearnt|rowTakeBuf)\(/,/^}/p' "$1/row.clvr"; grep "fun rowLearnt(" "$1/row.clvr")
+  rest=$(grep -hv '^ *//' "$1/rest.clvr"; sed -nE '/fun (rowTakeLearnt|rowPutLearnt|rowLearn|rowTakeBuf)\(/,/^}/p' "$1/row.clvr"; grep "fun rowLearnt(" "$1/row.clvr")
   diff <(fields "$1" | sort) <(grep -v '^#' "$2" | awk 'NF { print $1 }' | sort) | sed -nE 's/^< (.*)/\1 is a field and tools\/rest.list does not say what becomes of it/p; s/^> (.*)/\1 is in tools\/rest.list and is no field/p'
   grep -v '^#' "$2" | awk 'NF && $2 !~ /^(rests|new|forbids|shared)$/ { print $1 " has no known word: " $2 }'
   grep -v '^#' "$2" | awk 'NF && NF < 3 { print $1 " has no reason" }'

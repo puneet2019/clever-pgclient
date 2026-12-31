@@ -218,11 +218,11 @@ private fun rangeWhy(
   val span = rowSpanOf(r, place.toU64())
 
   if (el == 0u64 && span == 0u64 && rowBoundOf(r, place.toU64()) == 0u64) {
-    if (rowListKind(r, t.toU64()) == 2u64) {
-      val more =
-        if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again" } else { "which this connection does not know: call learnTypes() first" }
-      return "the place of \$$num, where $own is given, has a type of the database (oid $t), $more"
-    }
+    if (rowListKind(
+      r,
+      t.toU64()
+    ) ==
+        2u64) { return "the place of \$$num, where $own is given, has a type of the database (oid $t), ${rowLater(r)}" }
     return "the server took the range for \$$num as ${typeNameOf(place.toU64())}, which is no range: where the place does not say a type, write the cast of the column's own type behind it${rangeCast(sort, num)}"
   }
   val name =
@@ -250,11 +250,11 @@ private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): Strin
     return "the server took the list for \$$num as ${placeName(r, rowReadAs(r, t.toU64()))}, which is a range: give it with range()"
   }
   if (el == 0u32) {
-    if (rowListKind(r, t.toU64()) == 2u64) {
-      val more =
-        if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again" } else { "which this connection does not know: call learnTypes() first" }
-      return "the place of \$$num, where $own is given, has a type of the database (oid $t), $more"
-    }
+    if (rowListKind(
+      r,
+      t.toU64()
+    ) ==
+        2u64) { return "the place of \$$num, where $own is given, has a type of the database (oid $t), ${rowLater(r)}" }
     val found = typeNameOf(rowReadAs(r, t.toU64()).toU64())
     val way =
       if (sort == 0u32 || sort == PART_LIST) { "write the cast of the column's own type behind it" } else if (sort == PART_RANGE) { "write the cast of the column's own type behind it, \$$num::int4range[] or \$$num::int4multirange" } else { "for a column of ${sortName(sort)} write \$$num::${sortName(sort)}[]; for a column of another type give values of that type (this cast would convert them without an error)" }
@@ -274,7 +274,7 @@ private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): Strin
 // before the statement runs what it otherwise finds behind it.
 // A type of the database is declared (the server does not look at the head of its lists), and so is every range and multirange (their bytes do not name the type of the bounds); a built-in list stays open (there the
 // server compares its head). So a place that changes its type before the statement comes is an error and never another value.
-fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
+fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
   var w = params()
   val vals = parValues(p)
   var at = 0u64
@@ -288,7 +288,10 @@ fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
     if (ck == CK_LATE) {
       var b = Buf<U8>()
       val why = heldInto(this.row, t, vals, here, i + 1u64, b)
-      if (why != "") { return Written(w, Fail.Untyped, why) }
+      if (why != "") {
+        rowStrange(this.row, t.toU64())
+        return Written(w, Fail.Untyped, why)
+      }
       val declared = if (t < 16384u32 && !builtinRange(t.toU64())) { 0u32 } else { t }
       w =
         if (vals.loadBe32(here + 4u64) == 0xFFFF_FFFFu32) { addNull(
@@ -303,11 +306,14 @@ fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
           b
         ) }
     } else {
-      if (ck != CK_NONE && !this.checkOk(ck, t.toU64())) { return Written(
-        w,
-        Fail.Untyped,
-        untypedText(ck, t.toU64(), i + 1u64, this.typeBase(t.toU64()))
-      ) }
+      if (ck != CK_NONE && !this.checkOk(ck, t.toU64())) {
+        rowStrange(this.row, t.toU64())
+        return Written(
+          w,
+          Fail.Untyped,
+          untypedText(ck, t.toU64(), i + 1u64, this.typeBase(t.toU64()))
+        )
+      }
       w =
         if (l == 0xFFFF_FFFFu32) { addNull(w, parTypeAt(p, i), ck) } else { addValue(
           w,

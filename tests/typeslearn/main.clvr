@@ -2,7 +2,7 @@ package pgclient
 
 // 5b step 1: learnTypes(). `typeslearn real PORT`, against PostgreSQL 17 (tests/pg.sh), the server as the oracle: a database with an enum, citext (in a schema that is not on the
 // search path), domains over text, enum, timestamp, date, timestamptz, time, timetz and numeric, a domain over a domain, arrays of them, hstore, a composite and a range. What text() and the
-// list getters say before learnTypes() (they name it) and after (they read an enum, citext, a domain over text, a list of them; hstore, a composite and a range stay refused, with the
+// list getters say before learnTypes() (they name it) and after (they read an enum, citext, a domain over text, a list of them; hstore stays refused, and so do a composite and a range, which have calls of their own, with the
 // way out), the places for a list (refused for a learned scalar type in five ways of sending, a learned array accepted), the failure texts for a timestamp and a timestamptz at a type of the
 // database with what it is over, every advice followed as INSERT and SET in a New York session, a type dropped and made again, the call inside a block, the rows it reads in a
 // database of 300 tables, and a role that may not read the catalogue. `typeslearn bad PORT`: the scripted server tests/typesarr/srv.pl with a catalogue put in by hand: a zero byte in a
@@ -338,7 +338,7 @@ partial fun real(
       if (!has(r, b"ok:2024-02-29")) { bad2b = bad2b + 1u64 }
     } else if (!(has(r, b"err:") && has(
       r,
-      if (k == 2u64) { b"a range: read it with range()" } else { b"did not find" }
+      if (k == 2u64) { b"a range: read it with range()" } else if (k == 1u64) { b"a composite: read it with inside()" } else { b"did not find" }
     ) && has(r, b"::text"))) {
       bad2b = bad2b + 1u64
       say2b = "$say2b $col:$r"
@@ -717,6 +717,101 @@ partial fun real(
     msgi.share()
   )
   di.close(net)
+
+  // 6e. the fields of the composites: as the catalogue has them, in their order, without the dropped ones; the row types of tables are not learned, however many there are
+  var dk = open(net, rng, clock, port)
+  for (i in 0u64 until 30u64) {
+    val more =
+      if (i % 3u64 == 0u64) { "" } else if (i % 3u64 == 1u64) { ", z mood" } else { ", z int4[], a date" }
+    dk.exec(net, clock, "CREATE TYPE cf$i AS (k numeric, m text, b int8$more)".utf8, params())
+    if (i % 2u64 == 1u64) { dk.exec(
+      net,
+      clock,
+      "ALTER TYPE cf$i DROP ATTRIBUTE m, ADD ATTRIBUTE m cf${i - 1u64}, ADD ATTRIBUTE last uuid".utf8,
+      params()
+    ) }
+  }
+  dk.exec(net, clock, b"CREATE TYPE cfnone AS ()", params())
+  val learnedk = dk.learnTypes(net, clock)
+  val countk = pgLearned(dk)
+  var seenk = 0u64
+  var badk = 0u64
+  var sayk = ""
+  var badp = 0u64
+  var sayp = ""
+  var df = open(net, rng, clock, port)
+  if (df.query(
+    net,
+    clock,
+    b"SELECT t.oid::int8, coalesce((SELECT string_agg(a.atttypid::int8::text, ' ' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped), ''), c.relkind = 'c', t.typrelid::int8::text || coalesce((SELECT string_agg(' ' || a.attnum, '' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped), '') FROM pg_type t JOIN pg_class c ON c.oid = t.typrelid WHERE t.oid >= 16384",
+    params()
+  )) {
+    for (i in 0u64 until 100000u64) {
+      if (!df.next(net, clock)) { break }
+      val f = pgFields(dk, df.int8(0u64).truncU64())
+      var s = ""
+      for (j in 0u64 until f.len) {
+        val blank = if (j == 0u64) { "" } else { " " }
+        s = "$s$blank${f[j]}"
+      }
+      // the row type of a table has none here
+      val due = if (df.bool(2u64)) { df.text(1u64) } else { "" }
+      if (df.bool(2u64)) { seenk = seenk + 1u64 }
+      if (s != due) {
+        badk = badk + 1u64
+        sayk = "$s, due $due"
+      }
+      // and where they stand: the oid in pg_class and the numbers in pg_attribute, with a gap for a dropped one
+      val g = pgPlaces(dk, df.int8(0u64).truncU64())
+      var sp = ""
+      for (j in 0u64 until g.len) {
+        val blank = if (j == 0u64) { "" } else { " " }
+        sp = "$sp$blank${g[j]}"
+      }
+      val duep = if (df.bool(2u64)) { df.text(3u64) } else { "" }
+      if (sp != duep) {
+        badp = badp + 1u64
+        sayp = "$sp, due $duep"
+      }
+    }
+  }
+  t.want(
+    out,
+    "the fields of every composite of CREATE TYPE are those of the catalogue, in their order; the row type of a table has none",
+    learnedk && df.ok() && seenk >= 32u64 && badk == 0u64,
+    "$seenk composites, wrong $badk $sayk"
+  )
+  t.want(
+    out,
+    "with each composite its oid in pg_class and the numbers of its fields in pg_attribute, the gap of a dropped one among them",
+    learnedk && seenk >= 32u64 && badp == 0u64,
+    "$seenk composites, wrong $badp $sayp"
+  )
+  for (i in 0u64 until 20u64) { df.exec(net, clock, "CREATE TABLE cft$i (a int4)".utf8, params()) }
+  val oncemore = dk.learnTypes(net, clock)
+  t.want(
+    out,
+    "20 tables more, and as many types are learned as before",
+    oncemore && pgLearned(dk) == countk,
+    "$countk, then ${pgLearned(dk)}"
+  )
+  // a call that fails leaves no fields behind either
+  df.one(net, clock, b"SELECT 'cf1'::regtype::oid::int8", params())
+  val cf1 = df.int8(0u64).truncU64()
+  val hadk = pgFields(dk, cf1).len
+  dk.begin()
+  dk.exec(net, clock, b"SELECT 1 / 0", params())
+  dk.err()
+  val failk = dk.learnTypes(net, clock)
+  dk.err()
+  t.want(
+    out,
+    "a call that fails forgets the fields too",
+    hadk == 5u64 && !failk && pgFields(dk, cf1).len == 0u64,
+    "$hadk before, ${pgFields(dk, cf1).len} after"
+  )
+  dk.close(net)
+  df.close(net)
 
   // 7. a role that may not read the catalogue: the failure as it is, nothing learned
   var d8 = open(net, rng, clock, port)

@@ -337,14 +337,15 @@ fun Core.cpColumns(&mut this): Bool {
     val span = rowSpanOf(this.row, one.toU64()).truncU32()
     val k = placeKind(this.row, t, el)
     if (k == KC_NONE) {
+      rowStrange(this.row, t.toU64())
       val name = String.fromUtf8(copyOf(names[i])) ?: "?"
       val what =
         if (el != 0u32 && t != 143u32) { "a list of ${typeNameOf(el.toU64())}" } else { typeNameOf(t.toU64()) }
       val more =
-        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (t < 16384u32 || span != 0u32 || rowBoundOf(
+        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (rowMissing(
           this.row,
-          one.toU64()
-        ) !=
+          t.toU64()
+        ) ==
             0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else { "call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or " }
       this.fail(failed(
         Fail.Untyped,

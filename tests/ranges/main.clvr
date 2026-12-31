@@ -1435,7 +1435,7 @@ fun shapes(
         if (k <= 3u64) { k + 1u64 } else if (k == 4u64) { 5u64 } else if (k == 5u64) { 9u64 } else if (k == 6u64) { 99u64 } else { 6u64 }
       val r: PgRange<I64> = db.range(c) { e -> e.int8(0u64) }
       val words =
-        if (k == 0u64 || k == 5u64) { "range: column $c is a multirange: read it with list(), and range() in its block" } else if (k == 1u64) { "range: column 2 is a list: read it with list()" } else if (k == 2u64) { "range: column 3 is a record: read it with inside()" } else if (k == 3u64) { "which is no list, no record and no range: read it with the getter of its type" } else if (k == 6u64) { "range: column 99 is not there" } else { "range: column $c is NULL; use rangeOrNull" }
+        if (k == 0u64 || k == 5u64 || k == 7u64) { "range: column $c is a multirange: read it with list(), and range() in its block" } else if (k == 1u64) { "range: column 2 is a list: read it with list()" } else if (k == 2u64) { "range: column 3 is a record: read it with inside()" } else if (k == 3u64) { "which is no list, no record and no range: read it with the getter of its type" } else if (k == 6u64) { "range: column 99 is not there" } else { "range: column $c is NULL; use rangeOrNull" }
       check(out, t, "a misfit is empty, $k", r.empty && r.lower == null, "${r.empty}")
       miss(out, t, db, "range() of the column $c", words)
     } else if (k == 8u64) {
@@ -1582,7 +1582,7 @@ fun learnt(
     t,
     db,
     "a range of the database before learnTypes(), ${a.empty}",
-    "which this connection does not know: call learnTypes() once (it finds the ranges"
+    "which this connection does not know: call learnTypes() once (it finds the composites, the ranges"
   )
   val opened = db.copyRows(net, clock, pgTable(b"t_floatrange").column(b"r"))
   check(

@@ -56,8 +56,8 @@ a NULL range is compared with the place|ask.clvr|ranges|s/(  if \(none && \(span
 a NULL range does not go to a multirange|ask.clvr|ranges|s/  if \(none && \(span != 0u64 \|\| bound/  if (none \&\& ((span != 0u64 \&\& form == PART_LIST) || bound/
 a NULL list does not go to a range|ask.clvr|ranges|s/  if \(none && \(span != 0u64 \|\| bound != 0u64\)/  if (none \&\& (span != 0u64 || (bound != 0u64 \&\& form == PART_RANGE))/
 a bound of a jsonb has no version|ask.clvr|ranges|s/  if \(boundKind\(k\) != KC_JSONB\) \{/  if (true) {/
-the input function of the bounds is not looked at|row.clvr|ranges|s/ && c != 6u64 && c != 7u64\) \{ return 0u64 \}/ \&\& c != 7u64) { return 0u64 }/
-the input function of the ranges of a multirange is not looked at|row.clvr|ranges|s/ && c != 6u64 && c != 7u64\) \{ return 0u64 \}/ \&\& c != 6u64) { return 0u64 }/
+the input function of the bounds is not looked at|row.clvr|ranges|s/(fun rowOwnInput.*?) && c != 6u64 && c != 7u64\) \{ return 0u64 \}/$1 \&\& c != 7u64) { return 0u64 }/s
+the input function of the ranges of a multirange is not looked at|row.clvr|ranges|s/(fun rowOwnInput.*?) && c != 6u64 && c != 7u64\) \{ return 0u64 \}/$1 \&\& c != 6u64) { return 0u64 }/s
 a list of multiranges is one of ranges|rows.clvr|ranges|s/if \(one == KC_NONE \|\| listKind\(one\)\)/if (one == KC_NONE)/
 a bound has its own width in a row|rows.clvr|ranges|s/  val k = boundKind\(this\.kinds\[this\.col\]\)\n(  var e = partRowNew\()k, /  val k = boundKind(this.kinds[this.col])\n$1if (k == KC_INT4) { KC_INT8 } else { k }, /
 the row goes though a bound does not fit|rows.clvr|ranges|s/    rowRefuse\(r, k, "\$at\$why\$note"\)\n    return n/    return n/
@@ -72,4 +72,4 @@ a range goes into a column of a multirange|rules.clvr|ranges|s/ \{ k >= KC_RANGE
 a column of a multirange is named by its own oid|copy.clvr|ranges|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(one)/
 learnTypes() takes a range for a multirange|api.clvr|ranges|s/rngtypid AS oid, 6 AS c/rngtypid AS oid, 7 AS c/
 learnTypes() has no multirange|api.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid, 7, r\.rngtypid FROM pg_catalog\.pg_range r WHERE \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid >= 16384//
-learnTypes() has no list of ranges|api.clvr|ranges|s/ UNION ALL SELECT oid FROM rg\) ORDER/) ORDER/
+learnTypes() has no list of ranges|api.clvr|ranges|s/ UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp\) ORDER/ UNION ALL SELECT oid FROM cp) ORDER/

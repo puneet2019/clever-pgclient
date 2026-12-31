@@ -78,6 +78,9 @@ Core.nots new dropped at the take: they were not for the next one
 Core.leasePool new the lease: written by the pool at every take
 Core.leaseSlot new the lease: written by the pool at every take
 Core.leaseTicket new the lease: written by the pool at every take
+Core.fields rests the fields of the learned composites, moved with the learned types
+Core.learnedAt rests the number of the pool under which the types were learned: the next take learns again when the pool has another
+Core.ownLearn rests as the number 0: what a user learned himself is learned again at the next take
 Core.resetAt rests when the reset was sent whose answer is owed
 
 Row.buf rests the receive buffer, moved (a large one is not kept: rowTakeBuf)
@@ -92,10 +95,11 @@ Row.origin new the row, the columns and the misfits of the last result
 Row.misses new the row, the columns and the misfits of the last result
 Row.total new the row, the columns and the misfits of the last result
 Row.kinds new the row, the columns and the misfits of the last result
-Row.lt rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
-Row.lc rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
-Row.lr rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give
-Row.learnt rests the types learned from the server, packed: only in a pool with learnTypes(), else forgotten by give; a connection that has lost them in such a pool is closed
+Row.lt rests the types learned from the server, moved: only in a pool with learnTypes(), else forgotten by give
+Row.lc rests the types learned from the server, moved: only in a pool with learnTypes(), else forgotten by give
+Row.lr rests the types learned from the server, moved: only in a pool with learnTypes(), else forgotten by give
+Row.learnt rests whether types were learned: only in a pool with learnTypes(), else forgotten by give; a connection that has lost them in such a pool is closed. The bits of the pool are set at every take
+Row.strange new the types that this user met and nobody had learned: give has told the pool
 
 Cache.n new from the options and from what the pooler announced
 Cache.hmask new from the options and from what the pooler announced

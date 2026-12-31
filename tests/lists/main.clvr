@@ -799,24 +799,40 @@ fun own(
     db.ok() && r == "7 2026-01-02 w ok sad 2 8 1",
     "$r ${db.err().describe()}"
   )
-  // a domain over a composite: by its own reason, in a list and in a record
+  // a domain over a composite, in a list and in a record
   db.one(
     net,
     clock,
     b"SELECT ARRAY[ROW(1,2)::pt::dpt], ROW(ROW(1,2)::pt::dpt), ROW(ROW(1,2)::pt::dpt::text)",
     params()
   )
+  val d1: Buf<I64> = db.list(0u64) { e -> e.inside(0u64) { p -> p.int8(1u64) } }
+  check(
+    out,
+    t,
+    "a domain over a composite in a list",
+    db.ok() && d1.len == 1u64 && d1[0u64] == 2i64,
+    db.err().describe()
+  )
+  val d2: I64 = db.inside(1u64) { p -> p.inside(0u64) { q -> q.int8(1u64) } }
+  check(out, t, "a domain over a composite in a record", db.ok() && d2 == 2i64, "$d2")
+  // a domain over a type that nobody can read (the row of a table): by its own reason
   val over =
-    "a domain over a type that is not read yet (a composite of the database, or a type made after learnTypes()): write ::text in the SQL"
-  val d1: Buf<U64> = db.list(0u64) { e -> e.inside(0u64) { p -> p.columns() } }
-  fails(out, t, db, "a domain over a composite in a list: ${d1.len}", over)
-  val d2: Buf<U64> = db.inside(1u64) { p -> p.list(0u64) { e -> e.columns() } }
-  fails(out, t, db, "a domain over a composite in a record: ${d2.len}", over)
+    "a domain over a type that learnTypes() did not find: write ::text in the SQL (a type made later is found by calling it again)"
+  db.exec(net, clock, b"CREATE TABLE IF NOT EXISTS tiny (a int4)", params())
+  db.exec(net, clock, b"DROP DOMAIN IF EXISTS dtiny", params())
+  db.exec(net, clock, b"CREATE DOMAIN dtiny AS tiny", params())
+  check(out, t, "learnTypes() for the domain", db.learnTypes(net, clock), db.err().describe())
+  db.one(net, clock, b"SELECT ARRAY[ROW(1)::tiny::dtiny], ROW(ROW(1)::tiny::dtiny)", params())
+  val d4: Buf<U64> = db.list(0u64) { e -> e.inside(0u64) { p -> p.columns() } }
+  fails(out, t, db, "a domain over the row of a table in a list: ${d4.len}", over)
+  val d5: Buf<U64> = db.inside(1u64) { p -> p.list(0u64) { e -> e.columns() } }
+  fails(out, t, db, "a domain over the row of a table in a record: ${d5.len}", over)
   db.one(net, clock, b"SELECT 1, 2, ROW(ROW(1,2)::pt::dpt::text)", params())
   val d3: String = db.inside(2u64) { p -> p.text(0u64) }
   check(out, t, "a domain over a composite as text", db.ok() && d3 == "(1,2)", d3)
   // a part knows that learnTypes() was called, and what it found: in the text of a refusal, and when the part is kept
-  db.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[], ROW(ROW(1,2)::pt)", params())
+  db.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[], ROW(ROW(1)::tiny)", params())
   val inPart: U64 = db.inside(1u64) { p -> p.inside(0u64) { q -> q.columns() } }
   fails(out, t, db, "a part behind learnTypes(): $inPart", "which learnTypes() did not find")
   db.one(net, clock, b"SELECT ARRAY['ok','sad']::mood[]", params())
@@ -828,9 +844,9 @@ fun own(
     keep.len == 2u64 && keep[0u64].text(0u64) == "ok" && keep[1u64].text(0u64) == "sad" && db.ok(),
     db.err().describe()
   )
-  // what is not read yet is refused by its name
+  // what is not learned is refused by its name
   for (k in 0u64 until 2u64) {
-    val q = if (k == 0u64) { "SELECT ROW(1,2)::pt" } else { "SELECT ARRAY[ROW(1,2)::pt]" }
+    val q = if (k == 0u64) { "SELECT ROW(1)::tiny" } else { "SELECT ARRAY[ROW(1)::tiny]" }
     db.one(net, clock, q.utf8, params())
     val n: U64 = db.inside(0u64) { p -> p.columns() }
     fails(
@@ -838,7 +854,7 @@ fun own(
       t,
       db,
       "$q by inside(): $n",
-      "is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL"
+      "which learnTypes() did not find: a type made later is found by calling it again; the row of a table t is read as ROW(t.*); for any other type write ::text in the SQL"
     )
     db.one(net, clock, q.utf8, params())
     val l: Buf<U64> = db.list(0u64) { e -> e.columns() }
@@ -1353,8 +1369,8 @@ fun advice(
     db,
     t,
     "NULL::pt",
-    "is not read yet, nor a list of one",
-    "is not read yet, nor a list of one"
+    "is a composite: read it with inside()",
+    ""
   )
   db.close(net)
 }

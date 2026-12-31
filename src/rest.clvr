@@ -4,8 +4,8 @@ import pgwire.*
 
 // How a connection rests in a pool and wakes again (docs/DESIGN.md "The pool"). A Pg cannot lie in a
 // lock (it has counters that its copies share), so it is taken apart: the socket, the state of the
-// protocol and what the server and we know of each other become words, the buffers move, and the
-// statement cache and the learned types are packed into bytes. It wakes as a new Pg, in which
+// protocol and what the server and we know of each other become words, the buffers and the learned
+// types move, and the statement cache is packed into bytes. It wakes as a new Pg, in which
 // everything else has the value of a new connection. So a thing of the last user can only reach the
 // next one when it stands in this file, or when the server kept it: against that there is the reset.
 // tools/rest.list says of every field of the connection whether it rests (tests/restlist.sh).
@@ -24,6 +24,7 @@ internal const RW_NEED: U64 = 8u64
 internal const RW_PREFIX: U64 = 9u64    // two words, also when the cache is off
 internal const RW_POOLMAX: U64 = 11u64
 internal const RW_SENT: U64 = 12u64     // when the reset was sent whose answer is owed, 0 for none
+internal const RW_LEARNED: U64 = 13u64  // the number of the pool under which its types were learned (pool.clvr Sought), 0 for none
 internal const RW_HOST: U64 = 16u64     // six words
 internal const RW_ST: U64 = 24u64       // 24 words, the state of pgwire
 internal const RF_KNOWN: U64 = 1u64
@@ -189,6 +190,8 @@ fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
   w[RW_PREFIX + 1u64] = wordOf(this.cache.prefix, 8u64)
   w[RW_POOLMAX] = this.poolMax
   w[RW_SENT] = this.resetAt
+  // what the user learned himself, perhaps in a transaction that he rolled back, is not for the next one
+  w[RW_LEARNED] = if (this.ownLearn) { 0u64 } else { this.learnedAt }
   for (i in 0u64 until 48u64) {
     w[RW_HOST + i / 8u64] = (w[RW_HOST + i / 8u64] << 8u32) | this.cancel.host[i].toU64()
   }
@@ -198,7 +201,9 @@ fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
   if (snd.len > RECV_KEEP) { snd = Bytes.zeros(OUT_START) }
   val q = this.q.share()
   this.q = Buf<U64>()
-  x = Held(this.packed(), rowTakeBuf(this.row), snd, q)
+  val fields = this.fields.share()
+  this.fields = Bytes()
+  x = Held(this.packed(), rowTakeBuf(this.row), snd, q, rowTakeLearnt(this.row, fields))
   this.h = 0u64
   this.cpGone()
   this.poll = 0u64
@@ -209,17 +214,14 @@ fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
   this.turns.store(GIVEN)
 }
 
-// The statement cache and the learned types as bytes; nothing when there is neither. After a reset the
+// The statement cache as bytes; nothing when there is none. After a reset the
 // cache has no statement, only the numbers that keep its names apart. With PgReset.Never the server keeps
 // our statements, so all that we know of them rests: the entries, their pins, the Closes that are owed.
 fun Core.packed(&mut this): Bytes {
   if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
   var b = Bytes()
-  val learnt = rowLearnt(this.row)
-  if (this.cache.n == 0u64 && !learnt) { return b }
+  if (this.cache.n == 0u64) { return b }
   this.cache.packInto(b)
-  b.push(if (learnt) { 1u8 } else { 0u8 })
-  if (learnt) { rowPackLearnt(this.row, b) }
   b
 }
 
@@ -330,6 +332,10 @@ internal fun wakeCore(o: &PgOptions, w: &Array<U64, 48>, x: &mut Held): Core {
   c.poolKnown = (f & RF_POOLKNOWN) != 0u64
   c.poolMax = w[RW_POOLMAX]
   c.resetAt = w[RW_SENT]
+  c.learnedAt = w[RW_LEARNED]
+  rowPutLearnt(c.row, x.types)
+  c.fields = x.types.fields.share()
+  x.types = learnedNone()
   c.asked = optCache(o)
   c.cache.n = cacheAllowed(c.asked, c.poolTx, c.poolKnown, c.poolMax)
   c.cache.hmask = optHashMask(o)
@@ -340,7 +346,6 @@ internal fun wakeCore(o: &PgOptions, w: &Array<U64, 48>, x: &mut Held): Core {
   if (x.pack.len > 0u64) {
     var at = 0u64
     c.cache.unpackFrom(x.pack, at)
-    if (x.pack[at] == 1u8) { rowUnpackLearnt(c.row, x.pack, at + 1u64) }
     x.pack = Bytes()
   }
   c

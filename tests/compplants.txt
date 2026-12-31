@@ -1,0 +1,17 @@
+# One broken rule of the composites per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+a composite is a type like any other|row.clvr|composites|s/    if \(c == 8u64\) \{ return HAS_FIELDS \}\n//
+a domain over a composite leads nowhere|row.clvr|composites|s/c == 7u64 \|\| c == 8u64\) \{ return o \}/c == 7u64) { return o }/
+a getter of one value does not name inside()|row.clvr|composites|s/ \(a composite: read it with inside\(\)\)//
+a composite is called a record|row.clvr|composites|s/is a composite: read it with inside\(\)/is a record: read it with inside()/
+the way for the row of a table is not named|row.clvr|composites|s/; the row of a table t is read as ROW\(t\.\*\)//
+the text does not say that a type can be made later|row.clvr|composites|s/: a type made later is found by calling it again\$more//
+an unknown field is one of a known type|row.clvr|composites|s/\(a type of the database that learnTypes\(\) did not find\)/(a type of the database)/
+the text before learnTypes() does not name the composites|row.clvr|composites|s/it finds the composites, /it finds /
+the advice to learn stands beside a type that is known|copy.clvr|composites|s/rowMissing\(\s*this\.row,\s*t\.toU64\(\)\s*\) ==\s*0u64/false/
+a dropped field is learned|api.clvr|typeslearn|s/ AND NOT a\.attisdropped UNION ALL/ UNION ALL/
+the fields are learned in another order|api.clvr|typeslearn|s/\(15 \+ a\.attnum\)/(2000 - a.attnum)/
+the row types of tables are learned|api.clvr|typeslearn|s/ AND c\.relkind = 'c'\)/)/
+the fields are counted, not numbered as in pg_attribute|api.clvr|typeslearn|s/\(kd - LEARN_FIELD\)\.truncU64\(\)\.truncU32\(\)/fields.loadBe32(head) + 1u32/g
+a composite stands with its oid in pg_type|api.clvr|typeslearn|s/8::int8, typrelid::int8 FROM cp/8::int8, oid::int8 FROM cp/
+a list of composites is not learned|api.clvr|composites|s/ UNION ALL SELECT oid FROM cp\) ORDER/) ORDER/
+the fields of all composites are taken for one|api.clvr|typeslearn|s/          head = fields\.len\n/          if (fields.len == 0u64) { head = 0u64 }\n/g

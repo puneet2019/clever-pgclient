@@ -146,6 +146,10 @@ internal fun pgLearnSet(
   lc: Buf<U8>,
   lr: Buf<U64>
 ) { rowLearn(db.core.row, lt, lc, lr) }
+// the types of the fields of a composite, as learned
+internal fun pgFields(db: &Pg, oid: U64): Buf<U32> = db.core.fieldsOf(oid)
+// what a check at the server asks for (docs/DESIGN.md "learnTypes"): the oid in pg_class, then the number of each field in pg_attribute
+internal fun pgPlaces(db: &Pg, oid: U64): Buf<U32> = db.core.placesOf(oid)
 // uncached() said before a call is used up by it, also by a call that waits (for the tests)
 internal fun pgCallUnc(db: &Pg): Bool = db.core.callUnc || db.core.cache.noCache
 internal fun pgCallOnce(db: &Pg): U64 = db.core.callOnce
@@ -206,7 +210,8 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
   this.core.look()
 }
 // Reads the types that the database made (an oid from 16384 on) that matter to the client, once, in one unnamed statement that is not kept by the cache: the text types (citext and
-// the like), the enums, the domains with what they are over, the ranges with the type of their bounds, their multiranges, and the arrays of those. Afterwards text() and textArray() read an enum, citext or a domain over text, a list is refused for
+// the like), the enums, the domains with what they are over, the ranges with the type of their bounds, their multiranges, the composites of CREATE TYPE .. AS with their fields, and the arrays of those. Afterwards text() and textArray()
+// read an enum, citext or a domain over text, inside() a composite, a list is refused for
 // a place that is such a type, and the failure text of a parameter says what the type of its place is over. It is called by the program and by nothing else, and it replaces what was learned
 // before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It is no cost behind a pooler and works in a transaction. A type dropped and made again
 // has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
@@ -215,6 +220,9 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var lt = Buf<U64>()
   var lc = Buf<U8>()
   var lr = Buf<U64>()
+  var fields = Bytes()
+  // where the number of the fields of the last composite stands
+  var head = 0u64
   this.cache.noCache = true
   val started = this.cancel.calls.load()
   if (this.runQuery(net, clock, LEARN_SQL, params())) {
@@ -228,18 +236,54 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       val o = this.row.int8(0u64)
       val kd = this.row.int8(1u64)
       val r = this.row.int8(2u64)
-      lt.push(o.truncU64())
-      lc.push(kd.truncU8())
-      lr.push(r.truncU64())
+      if (kd > LEARN_FIELD) {
+        // a field of the composite whose row was the last one that is no field; they come in the order of their places
+        fields.pushBe32(r.truncU64().truncU32())
+        fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
+        fields.storeBe32(head, fields.loadBe32(head) + 1u32)
+      } else {
+        lt.push(o.truncU64())
+        lc.push(kd.truncU8())
+        lr.push(if (kd == 8i64) { fields.len } else { r.truncU64() })
+        if (kd == 8i64) {
+          head = fields.len
+          fields.pushBe32(0u32)
+          fields.pushBe32(r.truncU64().truncU32())
+        }
+      }
     }
   }
+  // the user's own, until a pool learns again (poolLearn takes it back). A call that was refused before it sent anything (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+  val sent = this.cancel.calls.load() != started
+  if (sent) { this.ownLearn = true }
   if (!this.look() || !this.row.ok()) {
-    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
-    if (this.cancel.calls.load() != started) { rowUnlearn(this.row) }
+    if (sent) { this.unlearn() }
     return false
   }
   rowLearn(this.row, lt, lc, lr)
+  this.fields = fields
   true
+}
+fun Core.unlearn(&mut this) {
+  rowUnlearn(this.row)
+  this.fields = Bytes()
+}
+// the types of the fields of a composite, in the order of their places; none for a type that is none, or not known
+fun Core.fieldsOf(&this, oid: U64): Buf<U32> {
+  var o = Buf<U32>()
+  val at = rowFieldsAt(this.row, oid)
+  if (at == NONE) { return o }
+  val n = this.fields.loadBe32(at).toU64()
+  for (i in 0u64 until n) { o.push(this.fields.loadBe32(at + 8u64 + 8u64 * i)) }
+  o
+}
+fun Core.placesOf(&this, oid: U64): Buf<U32> {
+  var o = Buf<U32>()
+  val at = rowFieldsAt(this.row, oid)
+  if (at == NONE) { return o }
+  val n = this.fields.loadBe32(at).toU64()
+  for (i in 0u64 until n + 1u64) { o.push(this.fields.loadBe32(at + 4u64 + 8u64 * i)) }
+  o
 }
 
 // exactly one row, there until the next call; else Fail.Count
@@ -560,9 +604,11 @@ fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNot
   this.core.waitNotification(net, clock, ms)
 
 // the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those.
-// 1 a text type, 5 one whose input function is another than those of the built-in text types (it may refuse a text that the receive function takes), 2 an enum, 3 a domain, 4 an array
+// 1 a text type, 5 one whose input function is another than those of the built-in text types (it may refuse a text that the receive function takes), 2 an enum, 3 a domain, 4 an array, 6 a range, 7 a multirange, 8 a composite of
+// CREATE TYPE .. AS. Behind the row of a composite come its fields, 15 + attnum each, without the dropped ones. The row types of tables are left out: a database has as many as tables, and ROW(t.*) reads them without any learning
+private const LEARN_FIELD: I64 = 15i64
 private const LEARN_SQL: Bytes =
-  b"WITH rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg) ORDER BY 1"
+  b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_class c ON c.oid = t.typrelid WHERE t.oid >= 16384 AND t.typtype = 'c' AND c.relkind = 'c'), rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT oid::int8, 8::int8, typrelid::int8 FROM cp UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, a.atttypid::int8 FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2"
 
 // ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
 
@@ -601,6 +647,9 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var lt = Buf<U64>()
   var lc = Buf<U8>()
   var lr = Buf<U64>()
+  var fields = Bytes()
+  // where the number of the fields of the last composite stands
+  var head = 0u64
   this.cache.noCache = true
   val started = this.cancel.calls.load()
   if (this.runQueryAsync(net, clock, LEARN_SQL, params())) {
@@ -614,17 +663,32 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       val o = this.row.int8(0u64)
       val kd = this.row.int8(1u64)
       val r = this.row.int8(2u64)
-      lt.push(o.truncU64())
-      lc.push(kd.truncU8())
-      lr.push(r.truncU64())
+      if (kd > LEARN_FIELD) {
+        // a field of the composite whose row was the last one that is no field; they come in the order of their places
+        fields.pushBe32(r.truncU64().truncU32())
+        fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
+        fields.storeBe32(head, fields.loadBe32(head) + 1u32)
+      } else {
+        lt.push(o.truncU64())
+        lc.push(kd.truncU8())
+        lr.push(if (kd == 8i64) { fields.len } else { r.truncU64() })
+        if (kd == 8i64) {
+          head = fields.len
+          fields.pushBe32(0u32)
+          fields.pushBe32(r.truncU64().truncU32())
+        }
+      }
     }
   }
+  // the user's own, until a pool learns again (poolLearn takes it back). A call that was refused before it sent anything (a result open, a failure not looked at, a closed connection) leaves what was known as it was
+  val sent = this.cancel.calls.load() != started
+  if (sent) { this.ownLearn = true }
   if (!this.look() || !this.row.ok()) {
-    // forgotten only when the query was sent and failed: a call that was refused before (a result open, a failure not looked at, a closed connection) leaves what was known as it was
-    if (this.cancel.calls.load() != started) { rowUnlearn(this.row) }
+    if (sent) { this.unlearn() }
     return false
   }
   rowLearn(this.row, lt, lc, lr)
+  this.fields = fields
   true
 }
 

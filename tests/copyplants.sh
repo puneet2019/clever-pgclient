@@ -38,13 +38,15 @@ while IFS='|' read -r name file suite change; do
   log=$out/plant$seen.log
   if cmp -s "src/$file" "$D/pkg/src/$file"; then echo "   WRONG: copy plant $name: its text is not in $file"; continue; fi
   watch=
-  # listbytes and listparts are built by their scripts, from a copy of src/
-  if [[ $suite != listbytes && $suite != listparts ]] && ! (cd "$D/pkg/tests/$suite" && ../../tools/clever.sh build --no-lock -o "$D/bin/$suite") > "$log" 2>&1; then
+  # listbytes, listparts and typeslearn are built by their scripts, from a copy of src/
+  own=0
+  case $suite in listbytes | listparts | typeslearn) own=1 ;; esac
+  if [[ $own == 0 ]] && ! (cd "$D/pkg/tests/$suite" && ../../tools/clever.sh build --no-lock -o "$D/bin/$suite") > "$log" 2>&1; then
     echo "   WRONG: copy plant $name: it does not build: $(tail -1 "$log")"; cp "src/$file" "$D/pkg/src/$file"; continue
   fi
-  [[ $whole == 1 || $suite == listbytes || $suite == listparts ]] || { first "$log" "$D/bin/$suite/$suite" & watch=$!; }
+  [[ $whole == 1 || $own == 1 ]] || { first "$log" "$D/bin/$suite/$suite" & watch=$!; }
   if [[ $suite == copyfake ]]; then "$D/pkg/tests/copyfake.sh" "$D/bin/copyfake/copyfake" > "$log" 2>&1 < /dev/null
-  elif [[ $suite == listbytes || $suite == listparts ]]; then (cd "$D/pkg" && tests/pg.sh "tests/$suite.sh") > "$log" 2>&1 < /dev/null
+  elif [[ $own == 1 ]]; then (cd "$D/pkg" && tests/pg.sh "tests/$suite.sh") > "$log" 2>&1 < /dev/null
   else (cd "$D/pkg" && tests/pg.sh "tests/$suite.sh" "$D/bin/$suite/$suite") > "$log" 2>&1 < /dev/null; fi
   s=$?
   [[ -z $watch ]] || { kill "$watch"; wait "$watch"; } 2> /dev/null

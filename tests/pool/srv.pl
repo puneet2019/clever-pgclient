@@ -17,7 +17,7 @@
 # The question (a simple query without a statement) is answered well, and each one of a scene ask-X as X says:
 #   well, never, error, block, cut as above             status   a ParameterStatus, a notice and a notification before and in the answer
 #   slow     after 300 ms
-# Database "deaf": the login is never answered; "mute": the first statement of all is not. LOG: "login N SCENE", "reset N SCENE", "end N".
+# Database "deaf": the login is never answered; "mute": the first statement of all is not; "relearn": the second one of all is not. LOG: "login N SCENE", "reset N SCENE", "end N".
 use strict; use warnings; use IO::Socket::INET; use IO::Select;
 $SIG{PIPE} = 'IGNORE';
 $SIG{CHLD} = 'IGNORE';
@@ -101,7 +101,7 @@ while (1) {
       my $body = substr($buf{$s}, 5, $len - 4);
       $buf{$s} = substr($buf{$s}, 1 + $len);
       if ($t eq 'P') { $o .= m1('1', '') } elsif ($t eq 'B') { $o .= m1('2', '') } elsif ($t eq 'D') { $o .= m1('t', pack('n', 0)) if $body =~ /^S/; $o .= $scene{$s} =~ /^(row|part)$/ ? $rowdesc : m1('n', '') } elsif ($t eq 'E') { $o .= $scene{$s} =~ /^(row|part)$/ ? $datarow . tag('SELECT 1') : tag('SET') } elsif ($t eq 'C') { $o .= m1('3', '') }
-      elsif ($t eq 'S') { if ($scene{$s} eq 'mute' && !$done{mute}++) { $o = ''; next } if ($scene{$s} eq 'gone') { drop($s); last } put($s, $o . ready() . ($scene{$s} eq 'row' ? $notif : $scene{$s} eq 'part' ? substr($notif, 0, 9) : '')); $rest{$s} = substr($notif, 9) if $scene{$s} eq 'part'; $o = '' }
+      elsif ($t eq 'S') { if ($scene{$s} eq 'mute' && !$done{mute}++) { $o = ''; next } if ($scene{$s} eq 'relearn' && ++$done{relearn} == 2) { $o = ''; next } if ($scene{$s} eq 'gone') { drop($s); last } put($s, $o . ready() . ($scene{$s} eq 'row' ? $notif : $scene{$s} eq 'part' ? substr($notif, 0, 9) : '')); $rest{$s} = substr($notif, 9) if $scene{$s} eq 'part'; $o = '' }
       elsif ($t eq 'Q') { $body eq "\0" ? ask1($s) : reset1($s); last if !exists $buf{$s} }
       elsif ($t eq 'X') { drop($s); last }
     }

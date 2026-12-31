@@ -1,0 +1,976 @@
+package pgclient
+
+// A pool that learns again (tests/pool.sh sought): PORT of PostgreSQL, PORT of tests/pool/srv.pl, FORM 0: take(), 1: takeAsync().
+// A type that somebody met and nobody had learned raises the number of the pool, and every connection learns once more before it is lent (class Sought in pool.clvr). Which statement a session ran last
+// is asked of the server, so a learning is seen by what the server got.
+
+data T(val good: U64, val bad: U64)
+fun T.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) { this.good = this.good + 1u64 } else {
+    this.bad = this.bad + 1u64
+    out.println("pool sought: $what: WRONG ($why)")
+  }
+}
+fun portOf(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun words(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+const MS: U64 = 1000000u64
+const HOUR: U64 = 3600000000000u64
+
+suspend fun took(p: &PgPool, net: &mut Net, clock: &mut Clock, hold: Bool): Pg =
+  if (hold) { p.take(net, clock) } else { p.takeAsync(net, clock) }
+suspend fun single(p: &PgPool, net: &mut Net, clock: &mut Clock, hold: Bool, sql: &String): Pg =
+  if (hold) { p.one(
+    net,
+    clock,
+    sql.utf8,
+    params()
+  ) } else { p.oneAsync(net, clock, sql.utf8, params()) }
+// the number under which it learned
+fun learnedUnder(db: &mut Pg): U64 {
+  var n = 0u64
+  insideOf(db) { c -> n = c.learnedAt }
+  n
+}
+// does it read a value of this enum? A failure is looked at
+fun reads(db: &mut Pg, net: &mut Net, clock: &mut Clock, name: &String): Bool {
+  if (!db.one(net, clock, "SELECT 'happy'::$name".utf8, params())) {
+    db.err()
+    return false
+  }
+  val s = db.text(0u64)
+  val e = db.err()
+  !e.failed() && s == "happy"
+}
+// was the learning the last thing that the server got from this session?
+fun learnedNow(w: &mut Pg, net: &mut Net, clock: &mut Clock, db: &Pg): Bool {
+  val ok = w.one(
+    net,
+    clock,
+    b"SELECT coalesce((SELECT query LIKE '%pg_type%' AND query LIKE '%typrelid%' FROM pg_stat_activity WHERE pid = $1), false)",
+    params().int8(pgProcess(db).truncI64())
+  )
+  ok && w.bool(0u64)
+}
+fun make(w: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &String) {
+  if (!w.exec(net, clock, sql.utf8, params())) { w.err() }
+}
+fun mood(w: &mut Pg, net: &mut Net, clock: &mut Clock, name: &String) {
+  make(w, net, clock, "DROP TYPE IF EXISTS $name CASCADE")
+  make(w, net, clock, "CREATE TYPE $name AS ENUM ('happy', 'sad')")
+}
+fun which(r: U64): PgReset = if (r == 0u64) { PgReset.Always } else { PgReset.Never }
+
+// ---- the look at the row of an answer (rowMeet), on rows made by hand ----
+
+// a composite that is learned, the array of it, and a type that nobody has learned
+const COMP: U64 = 20000u64
+const COMPS: U64 = 20001u64
+const NEW: U64 = 30001u64
+fun lone(v: &Bytes, type: U64): Row {
+  var b = Bytes()
+  for (i in 0u64 until 5u64) { b.push(0xEEu8) }
+  b.append(v)
+  for (i in 0u64 until 5u64) { b.push(0xEEu8) }
+  var types = Buf<U32>()
+  types.push(type.truncU32())
+  var spans = Buf<U32>()
+  spans.push(5u32)
+  spans.push(v.len.truncU32())
+  var r = rowOn(b)
+  rowShape(r, types, Buf<Bytes>())
+  rowPutSpans(r, spans)
+  rowAt(r, 0u64)
+  var lt = Buf<U64>()
+  lt.push(COMP)
+  lt.push(COMPS)
+  var lc = Buf<U8>()
+  lc.push(8u8)
+  lc.push(4u8)
+  var lr = Buf<U64>()
+  lr.push(0u64)
+  lr.push(COMP)
+  rowLearn(r, lt, lc, lr)
+  rowPooled(r, true)
+  r
+}
+fun record(n: U64): Bytes {
+  var b = Bytes()
+  b.pushBe32(n.truncU32())
+  b
+}
+fun field(b: &mut Buf<U8>, type: U64, v: &Bytes) {
+  b.pushBe32(type.truncU32())
+  b.pushBe32(v.len.truncU32())
+  b.append(v)
+}
+// a list of n records with one field: an int4, and in the record `at` a value of the new type
+fun many(n: U64, at: U64, type: U64): Bytes {
+  var b = Bytes()
+  b.pushBe32(1u32)
+  b.pushBe32(0u32)
+  b.pushBe32(type.truncU32())
+  b.pushBe32(n.truncU32())
+  b.pushBe32(1u32)
+  for (i in 0u64 until n) {
+    var x = record(1u64)
+    field(x, if (i == at) { NEW } else { 23u64 }, b"abcd")
+    b.pushBe32(x.len.truncU32())
+    b.append(x)
+  }
+  b
+}
+// what the look marks; "touched" when it left a mark that belongs to a getter
+fun looked(v: &Bytes, type: U64): String {
+  var r = lone(v, type)
+  rowMeet(r)
+  if (!r.ok() || rowMisses(r) != 0u64 || rowTotal(r) != 0u64 || rowWhy(r) != "") { return "touched" }
+  var s = ""
+  val met = rowStrangers(r)
+  for (o in met) { s = "$s$o " }
+  s
+}
+// each field of the parts, read as text
+fun asked(r: &mut Row, type: U64): String {
+  if (type == COMPS) {
+    val l: Buf<String> = r.list(0u64) { e -> e.inside(0u64) { q -> q.text(0u64) } }
+    return "${l.len}"
+  }
+  val s: String =
+    r.inside(0u64) { e -> e.inside(2u64) { q -> q.inside(1u64) { w -> w.text(1u64) } } }
+  s
+}
+// a getter says the same of a row, looked at or not
+fun sameSaid(v: &Bytes, type: U64): Bool {
+  var a = lone(v, type)
+  var b = lone(v, type)
+  rowMeet(a)
+  val x = asked(a, type)
+  val y = asked(b, type)
+  x == y && rowWhy(a) == rowWhy(b) && rowMisses(a) == rowMisses(b) && rowTotal(a) == rowTotal(b)
+}
+fun looks(t: &mut T, out: &mut Out) {
+  // the new type in the last field of the innermost of three records
+  var one = record(2u64)
+  field(one, 23u64, b"abcd")
+  field(one, NEW, b"happy")
+  var two = record(2u64)
+  field(two, 25u64, b"x")
+  field(two, 2249u64, one)
+  var all = record(3u64)
+  field(all, 23u64, b"abcd")
+  all.pushBe32(25u32)
+  all.pushBe32(0xFFFF_FFFFu32)
+  field(all, 2249u64, two)
+  val deepest = looked(all, 2249u64)
+  t.want(out, "the look: the last field of a nested record", deepest == "30001 ", deepest)
+  val comp = looked(one, COMP)
+  t.want(out, "the look: a field of a composite", comp == "30001 ", comp)
+  val plain = looked(all, 25u64)
+  t.want(out, "the look: a column of a built-in type is not looked into", plain == "", plain)
+  // cut at every length, and with every byte changed: no trap, no mark of a getter, and the getter says what it says without the look
+  var bad = 0u64
+  for (n in 0u64 until all.len) {
+    val cut = all.sub(0u64, n).toBuf()
+    val s = looked(cut, 2249u64)
+    if (s != "" || !sameSaid(cut, 2249u64)) { bad = bad + 1u64 }
+    var x = all.toBuf()
+    x[n] = x[n] ^ 0xFFu8
+    if (looked(x, 2249u64) == "touched" || !sameSaid(x, 2249u64)) { bad = bad + 1u64 }
+  }
+  t.want(out, "the look: a value that is cut or changed is left to the getter", bad == 0u64, "$bad")
+  // cut inside the very record that has the new type: its field is not whole, so nothing is marked
+  bad = 0u64
+  for (n in 0u64 until one.len) {
+    if (looked(one.sub(0u64, n).toBuf(), 2249u64) != "") { bad = bad + 1u64 }
+  }
+  t.want(out, "the look: a field that is cut marks nothing", bad == 0u64, "$bad")
+  val list = many(3u64, 2u64, COMP)
+  bad = 0u64
+  for (n in 0u64 until list.len) {
+    val cut = list.sub(0u64, n).toBuf()
+    if (looked(cut, COMPS) != "" || !sameSaid(cut, COMPS)) { bad = bad + 1u64 }
+    var x = list.toBuf()
+    x[n] = x[n] ^ 0xFFu8
+    if (looked(x, COMPS) == "touched" || !sameSaid(x, COMPS)) { bad = bad + 1u64 }
+  }
+  t.want(out, "the look: the same for a list", bad == 0u64, "$bad")
+  // the list is one of the 1,000 values, so the last record that is looked into has the number 998
+  val last = looked(many(1200u64, 998u64, COMP), COMPS)
+  val past = looked(many(1200u64, 999u64, COMP), COMPS)
+  t.want(out, "the look: its limit", last == "30001 " && past == "", "$last, $past")
+  t.want(
+    out,
+    "the look: past the limit the getter says it",
+    sameSaid(many(1200u64, 999u64, COMP), COMPS),
+    ""
+  )
+}
+
+// ---- a NULL ----
+
+const GETTERS: U64 = 19u64
+fun nameOf(g: U64): String {
+  val names =
+    "int4,int8,bool,float4,float8,text,uuid,int8Array,textArray,uuidArray,date,timestamp,timestamptz,numeric,time,interval,list,inside,range"
+  val list = names.utf8
+  var n = 0u64
+  var b = Bytes()
+  for (x in list) { if (x == 44u8) { n = n + 1u64 } else if (n == g) { b.push(x) } }
+  String.fromUtf8(b) ?: ""
+}
+// a type that the getter reads
+fun fitting(g: U64): U64 {
+  val all: Array<U64, 19> = [
+    23u64, 20u64, 16u64, 700u64, 701u64, 25u64, 2950u64, 1016u64, 1009u64, 2951u64, 1082u64, 1114u64, 1184u64, 1700u64, 1083u64, 1186u64, 1016u64, 2249u64, 3904u64
+  ]
+  all[g]
+}
+// the getter g of column c, in its form ..OrNull or in the plain one: did it give null?
+fun orNull(r: &mut Row, c: U64, g: U64): Bool {
+  if (g == 0u64) { return r.int4OrNull(c) == null }
+  if (g == 1u64) { return r.int8OrNull(c) == null }
+  if (g == 2u64) { return r.boolOrNull(c) == null }
+  if (g == 3u64) { return r.float4OrNull(c) == null }
+  if (g == 4u64) { return r.float8OrNull(c) == null }
+  if (g == 5u64) { return r.textOrNull(c) == null }
+  if (g == 6u64) { return r.uuidOrNull(c) == null }
+  if (g == 7u64) { return r.int8ArrayOrNull(c) == null }
+  if (g == 8u64) { return r.textArrayOrNull(c) == null }
+  if (g == 9u64) { return r.uuidArrayOrNull(c) == null }
+  if (g == 10u64) { return r.dateOrNull(c) == null }
+  if (g == 11u64) { return r.timestampOrNull(c) == null }
+  if (g == 12u64) { return r.timestamptzOrNull(c) == null }
+  if (g == 13u64) { return r.numericOrNull(c) == null }
+  if (g == 14u64) { return r.timeOrNull(c) == null }
+  if (g == 15u64) { return r.intervalOrNull(c) == null }
+  if (g == 16u64) {
+    val l: Buf<I64>? = r.listOrNull(c) { e -> 1i64 }
+    return l == null
+  }
+  if (g == 17u64) {
+    val l: I64? = r.insideOrNull(c) { e -> 1i64 }
+    return l == null
+  }
+  val l: PgRange<I64>? = r.rangeOrNull(c) { e -> 1i64 }
+  l == null
+}
+fun plain(r: &mut Row, c: U64, g: U64) {
+  if (g == 0u64) { r.int4(c) } else if (g == 1u64) { r.int8(c) } else if (g == 2u64) { r.bool(c) } else if (g == 3u64) { r.float4(c) } else if (g == 4u64) { r.float8(c) } else if (g == 5u64) { r.text(c) } else if (g == 6u64) { r.uuid(c) } else if (g == 7u64) { r.int8Array(c) } else if (g == 8u64) { r.textArray(c) } else if (g == 9u64) { r.uuidArray(c) } else if (g == 10u64) { r.date(c) } else if (g == 11u64) { r.timestamp(c) } else if (g == 12u64) { r.timestamptz(c) } else if (g == 13u64) { r.numeric(c) } else if (g == 14u64) { r.time(c) } else if (g == 15u64) { r.interval(c) } else if (g == 16u64) { val l: Buf<I64> = r.list(c) { e -> 1i64 } } else if (g == 17u64) { val l: I64 = r.inside(c) { e -> 1i64 } } else if (g == 18u64) { val l: PgRange<I64> = r.range(c) { e -> 1i64 } } else { r.dims(c) }
+}
+// a NULL of the type, read by the getter g: as the only column, or as the second field of a record there. The row afterwards, and whether null was given
+fun nullRead(type: U64, g: U64, inside: Bool, form: Bool): (Row, Bool) {
+  var given = false
+  if (inside) {
+    var b = record(2u64)
+    field(b, 23u64, b"abcd")
+    b.pushBe32(type.truncU32())
+    b.pushBe32(0xFFFF_FFFFu32)
+    var r = lone(b, 2249u64)
+    given =
+      r.inside(0u64) { q -> if (form) { orNull(q, 1u64, g) } else { plain(q, 1u64, g); false } }
+    return (r, given)
+  }
+  var r = lone(b"", type)
+  var spans = Buf<U32>()
+  spans.push(5u32)
+  spans.push(0xFFFF_FFFFu32)
+  rowPutSpans(r, spans)
+  if (form) { given = orNull(r, 0u64, g) } else { plain(r, 0u64, g) }
+  (r, given)
+}
+fun nulls(t: &mut T, out: &mut Out) {
+  var told = ""
+  var said = ""
+  var other = ""
+  var fits = ""
+  for (at in 0u64 until 2u64) {
+    for (g in 0u64 until GETTERS + 1u64) {
+      val name = if (g < GETTERS) { nameOf(g) } else { "dims" }
+      for (f in 0u64 until (if (g < GETTERS) { 2u64 } else { 1u64 })) {
+        val here = "$name/$at/$f "
+        // of a type that nobody has learned
+        val (r, _) = nullRead(NEW, g, at == 1u64, f == 1u64)
+        val met = rowStrangers(r)
+        if (met.len != 1u64 || met[0u64] != NEW.truncU32()) { told = "$told$here" }
+        val w = rowWhy(r)
+        if (r.ok() || !words(
+          w,
+          "did not find: a type made later is found by calling it again, and by the pool at a later take()"
+        ) || words(w, "OrNull") || words(w, "use ")) { said = "$said$here($w) " }
+        // of a type that is known, and another one
+        val (o, _) = nullRead(if (g == 2u64) { 23u64 } else { 16u64 }, g, at == 1u64, f == 1u64)
+        val wo = rowWhy(o)
+        if (o.ok() || rowStrangers(o).len != 0u64 || words(
+          wo,
+          "OrNull"
+        ) || words(wo, "use ")) { other = "$other$here($wo) " }
+        // of its own
+        val (m, given) =
+          nullRead(if (g < GETTERS) { fitting(g) } else { 1016u64 }, g, at == 1u64, f == 1u64)
+        val wm = rowWhy(m)
+        val right =
+          if (f == 1u64) { m.ok() && given } else if (g < GETTERS) { words(
+            wm,
+            "is NULL; use ${name}OrNull for"
+          ) } else { words(wm, "read it with listOrNull() or insideOrNull()") }
+        if (!right || rowStrangers(m).len != 0u64) { fits = "$fits$here($wm) " }
+      }
+    }
+  }
+  t.want(
+    out,
+    "a NULL of a type that nobody has learned: each getter tells the pool",
+    told == "",
+    told
+  )
+  t.want(out, "and says how the type is learned, not to use the other form", said == "", said)
+  t.want(out, "a NULL of another type is refused for its type", other == "", other)
+  t.want(out, "a NULL of a type that the getter reads", fits == "", fits)
+}
+
+// a type made later: one failure, and all connections know it at their next take; then nobody learns again
+suspend fun later(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool,
+  r: U64
+) {
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o.share()).max(3u64).reset(which(r)).learnTypes(), b"")
+  poolSought(p, HOUR, 0u64)
+  var a: Pg = took(p, net, clock, hold)
+  var b: Pg = took(p, net, clock, hold)
+  var c: Pg = took(p, net, clock, hold)
+  val name = "sq_later$r"
+  mood(w, net, clock, name)
+  mood(w, net, clock, "sq_beside$r")
+  val first = learnedUnder(a)
+  val none = reads(a, net, clock, name)
+  // no matter who has met it: b has not, and knows it as well next time
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  var a2: Pg = took(p, net, clock, hold)
+  var b2: Pg = took(p, net, clock, hold)
+  val la = learnedNow(w, net, clock, a2)
+  val lb = learnedNow(w, net, clock, b2)
+  val ra = reads(a2, net, clock, name)
+  val rb = reads(b2, net, clock, name)
+  t.want(out, "reset $r: a type made later is known to every connection after one failure", first == 1u64 && !none && la && lb && ra && rb && learnedUnder(a2) == 2u64 && learnedUnder(b2) == 2u64,
+    "$first $none, learned $la $lb, read $ra $rb, ${learnedUnder(a2)} ${learnedUnder(b2)}")
+  // c learned under the older number: that it does not know another one of that time says nothing, but it learns
+  val old = reads(c, net, clock, "sq_beside$r")
+  p.give(net, clock, c)
+  var c2: Pg = took(p, net, clock, hold)
+  val lc = learnedNow(w, net, clock, c2)
+  val rc = reads(c2, net, clock, "sq_beside$r")
+  val now2 = soughtNow(p, clock.now())
+  t.want(
+    out,
+    "reset $r: a failure on an older map raises nothing",
+    !old && lc && rc && now2 == 2u64,
+    "$old $lc $rc, the number $now2"
+  )
+  p.give(net, clock, a2)
+  p.give(net, clock, b2)
+  p.give(net, clock, c2)
+  var quiet = true
+  for (i in 0u64 until 6u64) {
+    var d: Pg = took(p, net, clock, hold)
+    if (learnedNow(w, net, clock, d) || !reads(d, net, clock, name)) { quiet = false }
+    p.give(net, clock, d)
+  }
+  val now3 = soughtNow(p, clock.now())
+  t.want(out, "reset $r: then nobody learns again", quiet && now3 == 2u64, "$quiet $now3")
+  p.shut(net, clock, 1000u64)
+}
+
+// a type that nobody can learn: the row of a table
+suspend fun vain(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool
+) {
+  make(w, net, clock, "CREATE TABLE IF NOT EXISTS sq_tab (a int4)")
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  poolSought(p, 1500u64 * MS, 0u64)
+  val q = b"SELECT ROW(1)::sq_tab"
+  var says = ""
+  var ran = ""
+  val t0 = clock.now()
+  var slow = false
+  for (i in 0u64 until 7u64) {
+    // behind the fourth one the entry has run out: its failure is news again
+    if (i == 4u64) {
+      if (clock.now() - t0 > 1200u64 * MS) { slow = true }
+      clock.sleepMs(1700u64)
+    }
+    var a: Pg = took(p, net, clock, hold)
+    val l = if (learnedNow(w, net, clock, a)) { "L" } else { "-" }
+    ran = "$ran$l"
+    a.one(net, clock, q, params())
+    a.text(0u64)
+    val e = a.err()
+    if (!words(e.message, "did not find")) { says = e.describe() }
+    p.give(net, clock, a)
+  }
+  val n = soughtNow(p, clock.now())
+  // the first take learned at its login, the second because of the first failure, and the fifth because of the last failure before the pause
+  t.want(
+    out,
+    "a type sought in vain is sought once in a time, and again when that is over",
+    slow || (ran == "LL--L--" && n == 3u64 && says == ""),
+    "$ran, the number $n $says"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+// A makes a type in a transaction and uses it before the commit
+suspend fun uncommitted(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool,
+  r: U64
+) {
+  // as a program does it: B is lent before the commit and after it
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o.share()).max(2u64).reset(which(r)).learnTypes(), b"")
+  poolSought(p, 1500u64 * MS, 0u64)
+  make(w, net, clock, "DROP TYPE IF EXISTS sq_open$r, sq_prep$r CASCADE")
+  var a: Pg = took(p, net, clock, hold)
+  var b: Pg = took(p, net, clock, hold)
+  a.begin()
+  a.exec(net, clock, "CREATE TYPE sq_open$r AS ENUM ('happy')".utf8, params())
+  val own = reads(a, net, clock, "sq_open$r")
+  p.give(net, clock, b)
+  b = took(p, net, clock, hold)
+  val early = reads(b, net, clock, "sq_open$r")
+  val done = a.commit(net, clock)
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  a = took(p, net, clock, hold)
+  b = took(p, net, clock, hold)
+  val ra = reads(a, net, clock, "sq_open$r")
+  val rb = reads(b, net, clock, "sq_open$r")
+  t.want(
+    out,
+    "reset $r: a type used before the commit of its making is known afterwards",
+    !own && !early && done && ra && rb,
+    "$own $early $done $ra $rb"
+  )
+  // the same with B learning in vain in between: the transaction is prepared, so A gives back before the commit
+  val at = learnedUnder(a)
+  a.exec(net, clock, b"BEGIN", params())
+  a.exec(net, clock, "CREATE TYPE sq_prep$r AS ENUM ('happy')".utf8, params())
+  val own2 = reads(a, net, clock, "sq_prep$r")
+  val prepared = a.exec(net, clock, "PREPARE TRANSACTION 'sq$r'".utf8, params())
+  val said = a.err().describe()
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  b = took(p, net, clock, hold)
+  val lb = learnedNow(w, net, clock, b)
+  val nb = learnedUnder(b)
+  val commits = w.exec(net, clock, "COMMIT PREPARED 'sq$r'".utf8, params())
+  // from now on the type exists, B learned under the newest number, and the oid is listed
+  val missed = reads(b, net, clock, "sq_prep$r")
+  p.give(net, clock, b)
+  b = took(p, net, clock, hold)
+  val still = learnedNow(w, net, clock, b)
+  clock.sleepMs(1700u64)
+  val missed2 = reads(b, net, clock, "sq_prep$r")
+  p.give(net, clock, b)
+  a = took(p, net, clock, hold)
+  b = took(p, net, clock, hold)
+  val fa = reads(a, net, clock, "sq_prep$r")
+  val fb = reads(b, net, clock, "sq_prep$r")
+  t.want(
+    out,
+    "reset $r: a type that was sought in vain before its commit is found when the entry has run out",
+    !own2 && prepared && lb && nb == at + 1u64 && commits && !missed && !still && !missed2 && fa &&
+      fb,
+    "$own2 $prepared $said $lb $nb $commits $missed $still $missed2 $fa $fb"
+  )
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+}
+
+// 70 types that nobody can learn, met in turn, three rounds: 64 have a place and are sought once each, the others not until a place is free
+suspend fun crowded(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  hold: Bool
+) {
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  poolSought(p, HOUR, 0u64)
+  var ends = Buf<U64>()
+  for (r in 0u64 until 3u64) {
+    for (i in 0u64 until 70u64) {
+      var a: Pg = took(p, net, clock, hold)
+      mark(a, 4000000000u64 + i)
+      p.give(net, clock, a)
+    }
+    ends.push(soughtNow(p, clock.now()))
+  }
+  t.want(
+    out,
+    "of 70 types that nobody can learn 64 are sought, once each",
+    ends[0u64] == 65u64 && ends[1u64] == 65u64 && ends[2u64] == 65u64,
+    "the number after each round ${ends[0u64]} ${ends[1u64]} ${ends[2u64]}, 65 is right"
+  )
+  // the times are over: the next one that is met has a place again
+  var a: Pg = took(p, net, clock, hold)
+  mark(a, 4000000069u64)
+  p.give(net, clock, a)
+  val later = soughtNow(p, clock.now() + 2u64 * HOUR)
+  t.want(
+    out,
+    "and the 70th when a place is free again",
+    later == 66u64,
+    "the number $later, 66 is right"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+// types that come one behind the other do not make every take() learn, and none is forgotten
+suspend fun pause(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool
+) {
+  mood(w, net, clock, "sq_p0")
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  poolSought(p, HOUR, HOUR)
+  var a: Pg = took(p, net, clock, hold)
+  mood(w, net, clock, "sq_p1")
+  reads(a, net, clock, "sq_p1")
+  p.give(net, clock, a)
+  a = took(p, net, clock, hold)
+  val one = learnedUnder(a)
+  mood(w, net, clock, "sq_p2")
+  val two = reads(a, net, clock, "sq_p2")
+  p.give(net, clock, a)
+  a = took(p, net, clock, hold)
+  val waits = learnedUnder(a)
+  t.want(
+    out,
+    "the second number waits for the pause",
+    one == 2u64 && !two && waits == 2u64,
+    "$one $two $waits"
+  )
+  p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+  val q: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  poolSought(q, HOUR, 1500u64 * MS)
+  a = took(q, net, clock, hold)
+  mood(w, net, clock, "sq_p1")
+  reads(a, net, clock, "sq_p1")
+  q.give(net, clock, a)
+  a = took(q, net, clock, hold)
+  mood(w, net, clock, "sq_p2")
+  reads(a, net, clock, "sq_p2")
+  q.give(net, clock, a)
+  // a take in the pause looks at what was met, and does not lose it
+  a = took(q, net, clock, hold)
+  val early = learnedUnder(a)
+  q.give(net, clock, a)
+  clock.sleepMs(1700u64)
+  a = took(q, net, clock, hold)
+  val both = reads(a, net, clock, "sq_p1") && reads(a, net, clock, "sq_p2")
+  t.want(
+    out,
+    "and comes behind it, without another failure",
+    both && learnedUnder(a) == 3u64,
+    "$both $early ${learnedUnder(a)}"
+  )
+  q.give(net, clock, a)
+  q.shut(net, clock, 1000u64)
+}
+
+fun fieldText(db: &Pg, oid: U64): String {
+  val f = pgFields(db, oid)
+  var s = ""
+  for (i in 0u64 until f.len) { s = "$s ${f[i]}" }
+  s
+}
+// what a user learned himself is his: in a transaction that was rolled back it was never true
+suspend fun own(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool,
+  r: U64
+) {
+  mood(w, net, clock, "sq_own$r")
+  make(w, net, clock, "DROP TYPE IF EXISTS sq_comp$r CASCADE")
+  make(w, net, clock, "CREATE TYPE sq_comp$r AS (a int8, b text)")
+  w.one(net, clock, "SELECT 'sq_comp$r'::regtype::oid::int8".utf8, params())
+  val oid = w.int8(0u64).truncU64()
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o.share()).max(1u64).reset(which(r)).learnTypes(), b"")
+  for (k in 0u64 until 4u64) {
+    var a: Pg = took(p, net, clock, hold)
+    val pid = pgProcess(a)
+    val before = fieldText(a, oid)
+    // 0: the types are dropped, learned, and there again. 1: altered. 2: made anew under another oid. 3: he learns, and nothing changed
+    if (k < 3u64) {
+      a.begin()
+      a.exec(
+        net,
+        clock,
+        (if (k == 0u64) { "DROP TYPE sq_own$r, sq_comp$r" } else if (k == 1u64) { "ALTER TYPE sq_comp$r DROP ATTRIBUTE a, ADD ATTRIBUTE z uuid" } else { "DROP TYPE sq_own$r" }).utf8,
+        params()
+      )
+      if (k == 2u64) { a.exec(net, clock, "CREATE TYPE sq_own$r AS ENUM ('happy')".utf8, params()) }
+    }
+    val learned = a.learnTypes(net, clock)
+    val inside = fieldText(a, oid)
+    val back = k == 3u64 || a.rollback(net, clock)
+    val gone = p.give(net, clock, a).describe()
+    a = took(p, net, clock, hold)
+    val same = pgProcess(a) == pid
+    val l = learnedNow(w, net, clock, a)
+    val enumRead = reads(a, net, clock, "sq_own$r")
+    a.one(net, clock, "SELECT ROW(7, 'x')::sq_comp$r".utf8, params())
+    val value: I64 = a.inside(0u64) { q -> q.int8(0u64) }
+    val e = a.err()
+    val after = fieldText(a, oid)
+    val moved = k >= 2u64 || inside != before
+    t.want(
+      out,
+      "reset $r: learnTypes() of a user, way $k, is not the next one's",
+      learned && back && same && l && enumRead && value == 7i64 && !e.failed() && moved &&
+        after == before && before == " 20 25",
+      "$learned $back $same $l $enumRead $value ${e.describe()},$before,$inside,$after, $gone"
+    )
+    p.give(net, clock, a)
+  }
+  t.want(out, "reset $r: and raises no number", soughtNow(p, clock.now()) == 1u64, "")
+  // who met a type and helped himself has told the others all the same
+  var a: Pg = took(p, net, clock, hold)
+  mood(w, net, clock, "sq_self$r")
+  val none = reads(a, net, clock, "sq_self$r")
+  val self = a.learnTypes(net, clock) && reads(a, net, clock, "sq_self$r")
+  p.give(net, clock, a)
+  t.want(
+    out,
+    "reset $r: who met a type and learned it himself tells the others",
+    !none && self && soughtNow(p, clock.now()) == 2u64,
+    "$none $self"
+  )
+  p.shut(net, clock, 1000u64)
+}
+
+// every way to meet a type: a value read, a list to be sent, a column of COPY, and an answer of the pool itself
+suspend fun ways(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool
+) {
+  make(w, net, clock, "DROP TABLE IF EXISTS sq_t")
+  for (k in 0u64 until 12u64) {
+    val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+    var a: Pg = took(p, net, clock, hold)
+    mood(w, net, clock, "sq_way$k")
+    make(w, net, clock, "DROP TYPE IF EXISTS sq_wc$k CASCADE")
+    make(w, net, clock, "CREATE TYPE sq_wc$k AS (a int8)")
+    make(w, net, clock, "DROP TABLE IF EXISTS sq_t")
+    make(w, net, clock, "CREATE TABLE sq_t (c sq_way$k, l sq_way$k[])")
+    var refused = false
+    if (k == 0u64) {
+      a.one(net, clock, "SELECT ROW(1)::sq_wc$k".utf8, params())
+      val x: I64 = a.inside(0u64) { q -> q.int8(0u64) }
+      refused = a.err().kind == Fail.Decode && x == 0i64
+    } else if (k == 1u64) {
+      // in a part, where the block has a row of its own
+      a.one(net, clock, "SELECT ROW(1, ARRAY['happy'::sq_way$k])".utf8, params())
+      val x: Buf<String> = a.inside(0u64) { q -> q.list(1u64) { e -> e.text(0u64) } }
+      refused = a.err().kind == Fail.Decode && x.len == 0u64
+    } else if (k == 2u64) {
+      var l = Buf<String>()
+      l.push("happy")
+      refused = !a.exec(
+        net,
+        clock,
+        b"INSERT INTO sq_t (l) VALUES ($1)",
+        params().list(l) { q, x -> q.textOrNull(x) }
+      )
+      refused = refused && a.err().kind == Fail.Untyped
+    } else if (k == 3u64) {
+      refused = !a.copyRows(net, clock, pgTable(b"sq_t").column(b"c"))
+      refused = refused && a.err().kind == Fail.Untyped
+    }
+    if (k == 10u64) {
+      // only a NULL of it has been seen
+      a.one(net, clock, "SELECT NULL::sq_way$k".utf8, params())
+      val x = a.textOrNull(0u64)
+      refused = a.err().kind == Fail.Decode && x == null
+    }
+    p.give(net, clock, a)
+    if (k >= 4u64 && k != 10u64) {
+      // 4: read and refused. 5: nobody looks at the answer. 6 to 8: inside a record, in the second element of a list of records, in a composite in a record (the
+      // types of all three nobody has learned), each behind a field that is NULL. 9: no type is unknown. 10 (above) and 11: a NULL
+      val x0 = "'happy'::sq_way$k"
+      val q =
+        if (k < 6u64) { "SELECT $x0" } else if (k == 6u64) { "SELECT 1, ROW(NULL::int4, $x0)" } else if (k == 7u64) { "SELECT ARRAY[ROW(NULL::int4, 1), ROW(NULL::int4, $x0)]" } else if (k == 8u64) { "SELECT ROW(NULL::int4, ROW(1)::sq_wc$k)" } else if (k == 11u64) { "SELECT NULL::sq_way$k" } else { "SELECT ROW(1, ARRAY[ROW(2, 'x'::text)])" }
+      var x: Pg = single(p, net, clock, hold, q)
+      if (k == 4u64) {
+        x.text(0u64)
+        refused = x.err().kind == Fail.Decode
+      } else { refused = x.ok() }
+    }
+    val n = soughtNow(p, clock.now())
+    val due = if (k == 9u64) { 1u64 } else { 2u64 }
+    var y: Pg = single(p, net, clock, hold, "SELECT 'happy'::sq_way$k, ROW(5)::sq_wc$k")
+    val s = y.text(0u64)
+    val v: I64 = y.inside(1u64) { q -> q.int8(0u64) }
+    val e = y.err()
+    t.want(
+      out,
+      "way $k to meet a type",
+      refused && n == due && (k == 9u64 || (s == "happy" && v == 5i64 && !e.failed())),
+      "$refused, the number $n, $s $v ${e.describe()}"
+    )
+    p.shut(net, clock, 1000u64)
+  }
+  // a pool that does not learn has nothing to do with it
+  val p: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  var a: Pg = took(p, net, clock, hold)
+  a.one(net, clock, b"SELECT 'happy'::sq_way0", params())
+  a.text(0u64)
+  val e = a.err()
+  p.give(net, clock, a)
+  a = took(p, net, clock, hold)
+  t.want(
+    out,
+    "a pool without learnTypes() learns nothing, and its text names the option",
+    words(e.message, "or give the pool the option learnTypes()") && !learnedNow(w, net, clock, a) &&
+      pgLearned(a) == 0u64,
+    e.describe()
+  )
+  p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+}
+
+suspend fun taker(p: &PgPool, net0: Net, clock0: Clock, hold: Bool, seen: &Atomic<U64>) {
+  var net = net0
+  var clock = clock0
+  var a: Pg = took(p, net, clock, hold)
+  seen.store(if (a.ok()) { learnedUnder(a) + 100u64 } else { 1u64 })
+  p.give(net, clock, a)
+}
+// a type that is met while another connection learns: that one has the number from before its question
+suspend fun meanwhile(
+  t: &mut T,
+  out: &mut Out,
+  net0: Net,
+  rng: &mut Rng,
+  clock0: Clock,
+  o: &PgOptions,
+  w: &mut Pg,
+  hold: Bool
+) {
+  var net = net0
+  var clock = clock0
+  val p: PgPool =
+    pgPool(net, rng, poolOptions(o.share()).max(2u64).reset(PgReset.Never).learnTypes(), b"")
+  poolSought(p, HOUR, 0u64)
+  var a: Pg = took(p, net, clock, hold)
+  var b: Pg = took(p, net, clock, hold)
+  // a has to learn again, without a new number
+  a.learnTypes(net, clock)
+  p.give(net, clock, a)
+  mood(w, net, clock, "sq_mean")
+  val none = reads(b, net, clock, "sq_mean")
+  w.exec(net, clock, b"BEGIN", params())
+  val locked =
+    w.exec(net, clock, b"LOCK TABLE pg_catalog.pg_type IN ACCESS EXCLUSIVE MODE", params())
+  val seen = Atomic<U64>(0u64)
+  var early = 9u64
+  var n = 0u64
+  scope {
+    val (n1, r1) = net.split()
+    val (c1, q1) = clock.split()
+    net = r1
+    clock = q1
+    spawn { taker(p, n1, c1, hold, seen) }
+    clock.sleepMs(500u64)
+    early = seen.load()
+    p.give(net, clock, b)
+    n = soughtNow(p, clock.now())
+    w.exec(net, clock, b"ROLLBACK", params())
+  }
+  t.want(out, "a connection that learns while a type is met keeps the number from before", !none && locked && early == 0u64 && n == 2u64 && seen.load() == 101u64,
+    "$none $locked $early $n ${seen.load()} ${w.err().describe()}")
+  a = took(p, net, clock, hold)
+  b = took(p, net, clock, hold)
+  t.want(
+    out,
+    "and learns once more",
+    learnedUnder(a) == 2u64 && learnedUnder(b) == 2u64 && reads(a, net, clock, "sq_mean") &&
+      reads(b, net, clock, "sq_mean"),
+    "${learnedUnder(a)} ${learnedUnder(b)}"
+  )
+  p.give(net, clock, a)
+  p.give(net, clock, b)
+  p.shut(net, clock, 1000u64)
+}
+
+// marks a connection of the scripted server, which has no types
+fun mark(db: &mut Pg, oid: U64) { insideOf(db) { c -> rowStrange(c.row, oid) } }
+suspend fun fails(
+  t: &mut T,
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  srv: U64,
+  w: &mut Pg,
+  hold: Bool
+) {
+  // the server is silent while the types are learned again: that one is closed, and the taker logs in, all in his time
+  val so = pgOptions(
+    b"127.0.0.1",
+    b"u"
+  ).port(srv).database(b"relearn").plaintext().trust().cancelGrace(20000u64).connectTimeout(1000u64)
+  val q: PgPool = pgPool(net, rng, poolOptions(so).max(1u64).wait(20000u64).learnTypes(), b"")
+  var a: Pg = took(q, net, clock, hold)
+  val pid = pgProcess(a)
+  mark(a, 99999u64)
+  q.give(net, clock, a)
+  // less than 2 ms are left: nothing is asked, and the connection is laid back as it was
+  var short: Pg = if (hold) { poolTake(
+    q,
+    net,
+    clock,
+    1800000u64,
+    true
+  ) } else { poolTakeAsync(q, net, clock, 1800000u64, false) }
+  val es = short.err()
+  q.give(net, clock, short)
+  val idle = q.figures(clock).resting
+  t.want(
+    out,
+    "too little time to learn again: a timeout, and the connection rests on",
+    es.kind == Fail.Timeout && !es.mayHaveRun && idle == 1u64,
+    "${es.describe()} $idle"
+  )
+  val t0 = clock.now()
+  a = took(q, net, clock, hold)
+  val ms = (clock.now() - t0) / MS
+  t.want(
+    out,
+    "a server that is silent while it learns again: closed, and the taker has another",
+    a.ok() && pgProcess(a) != pid && ms >= 900u64 && ms < 15000u64 && learnedUnder(a) == 2u64,
+    "${a.err().describe()} $ms ms ${learnedUnder(a)}"
+  )
+  q.give(net, clock, a)
+  q.shut(net, clock, 1000u64)
+  // the right to read the catalogue is taken away meanwhile: the failure says so, and with the right it goes on
+  make(w, net, clock, "DROP ROLE IF EXISTS sq_role")
+  make(w, net, clock, "CREATE ROLE sq_role LOGIN")
+  mood(w, net, clock, "sq_right")
+  val lo = pgOptions(b"127.0.0.1", b"sq_role").port(port).database(b"shop").plaintext().trust()
+  val p: PgPool = pgPool(net, rng, poolOptions(lo).max(1u64).wait(20000u64).learnTypes(), b"")
+  a = took(p, net, clock, hold)
+  val good = a.ok()
+  mark(a, 99999u64)
+  p.give(net, clock, a)
+  make(w, net, clock, "REVOKE SELECT ON pg_catalog.pg_type FROM PUBLIC")
+  a = took(p, net, clock, hold)
+  val e = a.err()
+  p.give(net, clock, a)
+  make(w, net, clock, "GRANT SELECT ON pg_catalog.pg_type TO PUBLIC")
+  // behind the pause that follows a refused login
+  clock.sleepMs(REFUSED_NS / MS + 200u64)
+  a = took(p, net, clock, hold)
+  val back = reads(a, net, clock, "sq_right")
+  t.want(
+    out,
+    "a right that is gone while it learns again: the failure, and later all is well",
+    good && e.sqlstate == "42501" && !e.mayHaveRun && back,
+    "$good ${e.describe()} $back ${a.err().describe()}"
+  )
+  p.give(net, clock, a)
+  p.shut(net, clock, 1000u64)
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock0, rng, net0, args) = io
+  var net = net0
+  var clock = clock0
+  val port = portOf(args.bytes(0u64))
+  val srv = portOf(args.bytes(1u64))
+  val hold = portOf(args.bytes(2u64)) == 0u64
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).database(b"shop").plaintext().trust()
+  var w: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  var t = T(0u64, 0u64)
+  looks(t, out)
+  nulls(t, out)
+  for (r in 0u64 until 2u64) {
+    later(t, out, net, rng, clock, o, w, hold, r)
+    uncommitted(t, out, net, rng, clock, o, w, hold, r)
+    own(t, out, net, rng, clock, o, w, hold, r)
+  }
+  vain(t, out, net, rng, clock, o, w, hold)
+  crowded(t, out, net, rng, clock, o, hold)
+  pause(t, out, net, rng, clock, o, w, hold)
+  ways(t, out, net, rng, clock, o, w, hold)
+  fails(t, out, net, rng, clock, port, srv, w, hold)
+  val (n1, n2) = net.split()
+  val (c1, c2) = clock.split()
+  net = n2
+  clock = c2
+  meanwhile(t, out, n1, rng, c1, o, w, hold)
+  w.close(net)
+  val form = if (hold) { "blocking" } else { "suspended" }
+  out.println("pool sought $form: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64) { 0u8 } else { 1u8 }
+}
