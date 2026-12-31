@@ -44,8 +44,6 @@ a domain over a date is not told what it keeps|error.clvr|lists|s/  if \(base ==
 a timestamptz in a timetz place is not told of the zone|error.clvr|lists|s/if \(oid == 1266u64\) \{ " \(stored there/if (false) { " (stored there/
 a float beside a real column is told the cast to double precision only|error.clvr|castloss|s/, beside real \\\$\$\{num\}::float4//
 a float beside a numeric column is told the cast to double precision only|error.clvr|castloss|s/, beside numeric \\\$\$\{num\}::numeric//
-a list of floats is told the cast to double precision only|lists.clvr|castloss|s/::float8\[\], ::numeric\[\] or ::float4\[\]/::float8[]/
-a list of floats is not told that another cast converts|lists.clvr|castloss|s/ \(another one converts without an error\)//
 a domain over a float that is known is told every cast|error.clvr|castloss|s/  if \(base == 700u64 \|\| base == 701u64 \|\| base == 1700u64\) \{/  if (false) {/
 a domain over a real is told the cast to double precision|error.clvr|castloss|s/if \(base == 700u64\) \{ "float4" \}/if (false) { "float4" }/
 a domain over a numeric is told the cast to double precision|error.clvr|castloss|s/if \(base == 1700u64\) \{ "numeric" \}/if (false) { "numeric" }/
@@ -56,8 +54,6 @@ a NULL float beside a list of dates is told a cast that the server has not|error
 a comparison with a bigint is not told|error.clvr|castloss|s/if \(oid == 20u64 \|\| base == 20u64\) \{ "\. A comparison/if (false) { ". A comparison/
 a NULL float beside a list of numeric is told the cast to double precision|error.clvr|castloss|s/  if \(oid == 1231u64\) \{ "write \\\$\$\{num\}::numeric" \}/  if (false) { "write \\\$\${num}::numeric" }/
 a NULL float beside a list of whole numbers is not told of the second cast|error.clvr|castloss|s/ and behind it the cast to the type of the elements, such as/, such as/
-a list of timestamps is told its cast for every column|lists.clvr|castloss|s/(with ::timestamp\[\] behind the parameter); for a column of another type give values of that type/$1/
-a list of intervals is told its cast for every column|lists.clvr|castloss|s/(with ::interval\[\] behind the parameter); for a column of another type give values of that type/$1/
 a timestamp for a timetz is told a cast that the server has not|error.clvr|castloss|s/    if \(oid == 1266u64 \|\| base == 1266u64\) \{/    if (false) {/
 a timestamp in a text place is not told of the zone|error.clvr|castloss|s/, and beside a timestamptz column \\\$\$\{num\}::timestamp AT TIME ZONE 'UTC'//
 an interval in a text place is not told of a time column|error.clvr|castloss|s/, but not to store it in a time column, which would keep a time of day only//
@@ -103,10 +99,10 @@ a held element and a declared one make one list|lists.clvr|listparts|s/ else if 
 a part has its length before its sort|lists.clvr|listparts|s/  b\.pushBe32\(sort\)\n  b\.pushBe32\(v\.len\.truncU32\(\)\)/  b.pushBe32(v.len.truncU32())\n  b.pushBe32(sort)/
 only the first dimension of the lines is compared|lists.clvr|listsend|s/for \(i in 0u64 until 2u64 \* nd\)/for (i in 0u64 until if (nd == 0u64) { 0u64 } else { 2u64 })/
 the last bad statement is told|params.clvr|listsend|s/  for \(i in 0u64 until this\.n\) \{\n    val p = this\.paramsOf\(i\)/  for (z in 0u64 until this.n) {\n    val i = this.n - 1u64 - z\n    val p = this.paramsOf(i)/
-the last bad parameter is told|params.clvr|listsend|s/(internal fun parBadText.*?)  for \(i in 0u64 until p\.checks\.len\) \{/$1  for (z in 0u64 until p.checks.len) {\n    val i = p.checks.len - 1u64 - z/s
+the last bad parameter is told|params.clvr|listsend|s/(internal fun parBadText.*?)  for \(i in 0u64 until p\.types\.len\) \{/$1  for (z in 0u64 until p.types.len) {\n    val i = p.types.len - 1u64 - z/s
 a held value in a series is sent|params.clvr|listparts|s/(fun Qa\.hasBad.*?)k >= CK_BAD/$1k == CK_BAD/s
 the place of a bad number is one too large|lists.clvr|listsend|s/    val place = d\.n\n/    val place = d.n + 1u64\n/
 the line of a bad number is not told|lists.clvr|listsend|s/if \(asked\) \{ why \} else \{ "\$why, in the line \$place" \}/why/
-a list that cannot be sent is sent (a series)|series.clvr|listsend|s/  if \(q\.hasBad\(\)\) \{/  if (false) {/
+a list that cannot be sent is sent (a series)|series.clvr|listsend|s/  if \(asks && !q\.held\(\)\) \{/  if (false) {/
 the block is called with null for an empty list only|lists.clvr|listsend|s/  e = f\(e, null\)\n  draftAdd\(d, e, true\)\n/  if (v.len == 0u64) {\n    e = f(e, null)\n    draftAdd(d, e, true)\n  }\n/
 the first line does not say what a NULL list left open|lists.clvr|listparts|s/ \|\| \(d\.elem == PART_LIST && late && line && d\.n == 0u64\)//

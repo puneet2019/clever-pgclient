@@ -25,13 +25,15 @@ internal data Cancel(
   val begun: Atomic<U64>,
   val ended: Atomic<U64>,
   val gave: Atomic<U64>,
+  val hit: Atomic<U64>,
   val host: Array<U8, 48>,
   val hostLen: U64,
   val port: U64
 )
 
 // The atomics are shared by the connection, its copies and every PgCancel made from it: `live` 1 from the login to the end of the session, `running` 1 while a flight is out, `begun`, `ended` and `gave` count the requests of
-// PgCancel.cancel (begun at the start; ended when the cancel connection ended cleanly or nothing was sent; gave when the outcome is not known).
+// PgCancel.cancel (begun at the start; ended when the cancel connection ended cleanly or nothing was sent; gave when the outcome is not known); `hit` is the number of the call that the last request was sent to: a call that goes in two flights
+// asks it between them (ask.clvr).
 internal fun cancelNew(): Cancel = Cancel(
   0u64,
   0u64,
@@ -46,6 +48,7 @@ internal fun cancelNew(): Cancel = Cancel(
   0u64,
   Atomic<U64>(0u64),
   0u64,
+  Atomic<U64>(0u64),
   Atomic<U64>(0u64),
   Atomic<U64>(0u64),
   Atomic<U64>(0u64),
@@ -180,7 +183,8 @@ data PgCancel(
   private val running: Atomic<U64>,
   private val begun: Atomic<U64>,
   private val ended: Atomic<U64>,
-  private val gave: Atomic<U64>
+  private val gave: Atomic<U64>,
+  private val hit: Atomic<U64>
 )
 
 // the host as bytes
@@ -201,7 +205,8 @@ internal fun cancelHandle(c: &Cancel): PgCancel = PgCancel(
   c.running.share(),
   c.begun.share(),
   c.ended.share(),
-  c.gave.share()
+  c.gave.share(),
+  c.hit.share()
 )
 
 // One line for a log: the process, never the key.
@@ -250,6 +255,7 @@ internal fun cancelWithNo(
     pc.key,
     t0 + cancelWaitMs(ms) * NS_PER_MS
   )
+  if (c != CR_NONE) { pc.hit.store(r0) }
   if (cancelGivenUp(c)) {
     pc.gave.fetchAdd(1u64)
     return false
@@ -305,6 +311,7 @@ internal suspend fun cancelWithNoAsync(
     pc.key,
     t0 + cancelWaitMs(ms) * NS_PER_MS
   )
+  if (c != CR_NONE) { pc.hit.store(r0) }
   if (cancelGivenUp(c)) {
     pc.gave.fetchAdd(1u64)
     return false

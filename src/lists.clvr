@@ -4,7 +4,7 @@ package pgclient
 //
 // ---- the inner form of a value with parts ----
 //
-// A value that is held until its place is known (CK_LATE: in this version no public call makes one) is one PART: its sort (4 bytes), its length (4 bytes, -1 for NULL), its bytes. The sort is the oid of the type
+// A value that is held until its place is known (CK_LATE; ask.clvr writes it then) is one PART: its sort (4 bytes), its length (4 bytes, -1 for NULL), its bytes. The sort is the oid of the type
 // that the PROGRAM gave, and the bytes are the server's own binary form of that type. The sorts with parts inside:
 //   PART_LIST    the form of an array: dimensions, flags, the sort of the elements, count and first index of each dimension, then length and bytes of each element
 //   PART_RECORD  the form of a record: how many fields, then each field as a part
@@ -15,7 +15,7 @@ internal const PART_LIST: U32 = 2277u32       // anyarray
 internal const PART_RECORD: U32 = 2249u32     // record
 internal const PART_RANGE: U32 = 3831u32      // anyrange
 
-private const LIST_MAX: U64 = 0x3FFF_FFFFu64  // the server takes no value of 1 GiB
+internal const LIST_MAX: U64 = 0x3FFF_FFFFu64  // the server takes no value of 1 GiB
 
 // a list while it is written
 //   b     head and elements, as the server reads them; the head has its final size with the first element
@@ -45,13 +45,10 @@ private fun draftBad(d: &mut Draft, why: &String) {
   d.why = why.share()
 }
 internal fun sortName(o: U32): String =
-  if (o == OID_INT8) { "int8" } else if (o == OID_INT4) { "int4" } else if (o == OID_BOOL) { "bool" } else if (o == OID_DATE) { "date" } else if (o == OID_TIME) { "time" } else if (o == OID_UUID) { "uuid" } else if (o == OID_BYTEA) { "bytea" } else if (o == OID_NUMERIC) { "numeric" } else if (o == PART_RECORD) { "record" } else if (o == PART_RANGE) { "range" } else { "the type with oid $o" }
+  if (o == OID_INT8) { "int8" } else if (o == OID_INT4) { "int4" } else if (o == OID_BOOL) { "bool" } else if (o == OID_DATE) { "date" } else if (o == OID_TIME) { "time" } else if (o == OID_UUID) { "uuid" } else if (o == OID_BYTEA) { "bytea" } else if (o == OID_NUMERIC) { "numeric" } else if (o == OID_FLOAT4) { "float4" } else if (o == OID_FLOAT8) { "float8" } else if (o == OID_TEXT) { "text" } else if (o == OID_TIMESTAMP) { "timestamp" } else if (o == OID_TIMESTAMPTZ) { "timestamptz" } else if (o == OID_INTERVAL) { "interval" } else if (o == PART_RECORD) { "record" } else if (o == PART_RANGE) { "range" } else { "the type with oid $o" }
 // the list of `o`, for the types that a list declares; 0 for another
 internal fun listOf(o: U32): U32 =
   if (o == OID_INT8) { 1016u32 } else if (o == OID_INT4) { 1007u32 } else if (o == OID_BOOL) { 1000u32 } else if (o == OID_DATE) { 1182u32 } else if (o == OID_TIME) { 1183u32 } else if (o == OID_UUID) { 2951u32 } else if (o == OID_BYTEA) { 1001u32 } else if (o == OID_NUMERIC) { 1231u32 } else { 0u32 }
-// why a value whose type goes open cannot be an element yet, with the way out
-private fun openWhy(check: U8): String =
-  if (check == CK_FLOAT || check == CK_FLOATNULL) { "list() sends no floats yet: give their text to textArray(), with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[] (another one converts without an error)" } else if (check == CK_TIMESTAMP) { "list() sends no timestamps yet: for a timestamp column give their text() to textArray(), with ::timestamp[] behind the parameter; for a column of another type give values of that type" } else if (check == CK_TIMESTAMPTZ) { "list() sends no timestamptz yet: for a timestamptz column give their text() to textArray(), with ::timestamptz[] behind the parameter; for a column of another type give values of that type" } else if (check == CK_INTERVAL) { "list() sends no intervals yet: for an interval column give their text() to textArray(), with ::interval[] behind the parameter; for a column of another type give values of that type" } else { "list() sends no text yet: use textArray(), and for more dimensions text() with ::text[] behind the parameter" }
 
 // what the lambda returned for one element. asked: for null, with which it is called first, so only the type counts
 internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
@@ -65,6 +62,7 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
   }
   val check = parCheckAt(e, 0u64)
   if (check == CK_BAD) {
+    // (of an element: a value of its own type that a list does not send)
     val why = parWhy(e, 0u64)
     val place = d.n + 1u64
     draftBad(d, if (asked) { why } else { "$why, in the line $place" })
@@ -73,7 +71,10 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
   val late = check == CK_LATE
   val t = parTypeAt(e, 0u64)
   if (t == 0u32 && !late) {
-    draftBad(d, openWhy(check))
+    draftBad(
+      d,
+      if (check == CK_LIST) { "textArray() is no line of a list: write list() in the block, with text() in its own" } else { "the block of a list must put the element into the Params that it is given, not into another one" }
+    )
     return
   }
   val v = parValues(e)
@@ -228,13 +229,13 @@ internal fun addPart(p: Params, sort: U32, v: &Bytes): Params {
   b.pushBe32(sort)
   b.pushBe32(v.len.truncU32())
   b.append(v)
-  addValue(p, 0u32, 1u16, CK_LATE, b)
+  addValue(p, TYPE_HELD, 1u16, CK_LATE, b)
 }
 internal fun addPartNull(p: Params, sort: U32): Params {
   var b = Bytes()
   b.pushBe32(sort)
   b.pushBe32(0xFFFF_FFFFu32)
-  addValue(p, 0u32, 1u16, CK_LATE, b)
+  addValue(p, TYPE_HELD, 1u16, CK_LATE, b)
 }
 
 // A list: f is given an empty Params and one element, and returns the Params with exactly one value, `{ p, x -> p.date(x) }`; list() in it makes one more dimension. f is called
@@ -246,7 +247,7 @@ fun <PgT: Share> Params.listOrNull(this, v: &Buf<PgT>?, f: (Params, PgT?) -> Par
   val o = v.share()
   if (o == null) {
     var d = draftNew(1i64, 0u64)
-    val e = f(params(), null)
+    val e = f(blockParams(), null)
     draftAdd(d, e, true)
     return draftNull(this, d)
   }
@@ -261,7 +262,7 @@ fun <PgT: Share> Params.listFrom(
   f: (Params, PgT?) -> Params
 ): Params {
   var d = draftNew(first, v.len)
-  var e = params()
+  var e = blockParams()
   e = f(e, null)
   draftAdd(d, e, true)
   for (i in 0u64 until v.len) {

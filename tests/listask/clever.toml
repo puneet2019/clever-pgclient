@@ -1,0 +1,9 @@
+[package]
+name = "listask"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "listask"
+entry = "main.clvr"

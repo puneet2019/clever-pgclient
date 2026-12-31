@@ -66,6 +66,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   cp              the COPY that is open (copy.clvr)
 //   outside         the statement is a COPY that can write a file or run a program on the server
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
+//   ask             the question for the types of the parameters (ask.clvr)
 internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val failure: PgError, val pend: PgError, val seen: Bool, val inside: Bool, val open: Bool,
   val hold: Bool, val dead: Bool, val logging: Bool, val limit: U64, val dflt: U64, val spent: U64, val mark: U64,
@@ -77,7 +78,7 @@ internal data Core(val h: U64, val poll: U64, val row: Row, val affected: U64,
   val cache: Cache, val asked: U64, val poolTx: Bool, val poolMax: U64, val poolKnown: Bool, val ser: Ser,
   val callOnce: U64, val callUnc: Bool, val beginFailed: Bool, val flightBegin: Bool, val ticks: U64, val seenTicks: U64, val idle: U64, val srvErr: Bool, val pendLoss: Bool, val lossEnded: Bool, val cancel: Cancel, val notes: Notes, val nots: Nots,
   val leasePool: U64, val leaseSlot: U64, val leaseTicket: U64, val resetAt: U64,
-  val who: Atomic<U64>, val stale: Bool, val cp: Cp, val outside: Bool)
+  val who: Atomic<U64>, val stale: Bool, val cp: Cp, val outside: Bool, val ask: Ask)
 
 // the reply queue of pgwire: QUEUE words (a power of two), one for each request in flight; a series keeps WINDOW statements in flight (series.clvr)
 internal fun queueNew(): Buf<U64> {
@@ -166,7 +167,8 @@ internal fun coreOn(maxMsg: U64, queryMs: U64, buf: Bytes, snd: Bytes, q: Buf<U6
     Atomic<U64>(0u64),
     false,
     cpNew(),
-    false
+    false,
+    askNew()
   )
 
 // ---- failures --------------------------------------------------------------------------------
@@ -243,7 +245,8 @@ fun Core.endForGood(&mut this, reported: Bool, ran: Bool) {
 // The flight ended by a way that the server reported: did it perhaps keep something? Only the flight's own words count: a
 // statement outside a transaction that ran or may have (ran), a COMMIT of any spelling that was taken or may have been.
 fun Core.noteEnd(&mut this, ran: Bool) {
-  if (!ran) { return }
+  // (a question for types runs nothing)
+  if (!ran || this.ask.on) { return }
   // a series: the error was folded when it was read
   if (this.serOpen()) { return }
   if (!this.block) {
@@ -377,7 +380,8 @@ fun Core.land(&mut this) {
 }
 // may the flight's statement have run? Its Execute was sent when all but the Sync (5 bytes) left.
 fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
-  if (!this.open) { return false }
+  // (a question runs nothing)
+  if (!this.open || this.ask.on) { return false }
   if (this.serOpen()) { return this.serLossKept() }
   // a COPY whose text has TO or PROGRAM can have done something outside the database that no loss undoes: until the server asks for data the rule is that of every other statement;
   // and for copyTo() always: a DELETE .. RETURNING in it is kept without a byte more from us
@@ -549,8 +553,12 @@ fun Core.typeBase(&this, oid: U64): U64 =
 
 // The messages of one statement as one flight into this.out: Parse, Bind (every result in the
 // binary format), Describe of the statement (for the types of the columns and of the
-// parameters), Execute, Sync; announced to pgwire. Its length, or 0 with the failure set.
-fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
+// parameters), Execute, Sync; announced to pgwire. Its length, or 0 with the failure set, or 0 with
+// `ask.due`: a value is held until the type of its place is known, or does not fit the types that the
+// cache remembers (ask.clvr). given: the parameters as
+// the program gave them, which are others than p where askGo() has written the held ones: they are for
+// the key of the cache, and for the repeat, which asks again.
+fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
   if (parCount(p) > 65535u64) {
     this.failWith(
       Fail.Config,
@@ -560,7 +568,11 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
     return 0u64
   }
   if (parHasBad(p)) {
-    this.failWith(Fail.Config, parBadText(p), false)
+    if (parHeld(p)) { this.ask.due = true } else { this.failWith(
+      Fail.Config,
+      parBadText(p),
+      false
+    ) }
     return 0u64
   }
   val need = 700u64 + sql.len + parSize(p) + 8u64 * parCount(p)
@@ -583,22 +595,18 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
   this.callUnc = false
   if (!this.cache.repeating) { this.cache.repeated = false }
   if (this.cache.n > 0u64 && !uncached && sql.len <= CACHE_TEXT_MAX && !txControl(sql)) {
-    key = cacheKey(sql, types)
+    key = cacheKey(sql, parTypes(given))
     h = cacheHash(key, this.cache.hmask)
     val ix = this.cache.find(h, key)
     if (ix != NONE) {
-      // a hit: no Parse. A float whose parameter the server took for text is refused before anything is sent
+      // a hit: no Parse. A float whose parameter the server took for text does not go to the statement of this entry; the table can be another one by now, so askGo() asks before it is refused
       val pts = this.cache.ptypes[ix].share()
       val fl = parChecks(p)
       for (j in 0u64 until fl.len) {
         if (fl[j] != CK_NONE && (j + 1u64) * 4u64 <= pts.len) {
           val t = pts.loadBe32(j * 4u64).toU64()
           if (!this.checkOk(fl[j], t)) {
-            this.fail(failed(
-              Fail.Untyped,
-              untypedText(fl[j], t, j + 1u64, this.typeBase(t)),
-              false
-            ))
+            this.ask.due = true
             return 0u64
           }
         }
@@ -732,7 +740,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params): U64 {
   this.cache.rOk = (mode == 1u64 || mode == 2u64 || mode == 3u64) && !this.block
   if (this.cache.rOk) {
     this.cache.rsql = copyOf(sql)
-    this.cache.rpar = p.share()
+    this.cache.rpar = given.share()
   } else {
     this.cache.rsql = Bytes()
     this.cache.rpar = params()
@@ -983,8 +991,10 @@ fun Core.parse0(&mut this, most: U64) {
       lim = if (most < cap) { most } else { cap }
       rowNone(this.row)
     } else if (kind == MSG_PARAMS) {
-      if (this.cache.mode == 2u64 || this.cache.mode == 3u64 || this.cache.learn) {
-        // the types the server gave the parameters, kept with the entry: a float for a text parameter is refused beforehand
+      if (this.cache.learn && this.ask.on) {
+        this.askNote(buf, ev)
+      } else if (this.cache.mode == 2u64 || this.cache.mode == 3u64 || this.cache.learn) {
+        // the types the server gave the parameters, kept with the entry: a float for a text parameter is found before the statement goes
         val ix = this.cache.findName(this.cache.fname)
         if (ix != NONE) {
           var pt = Bytes()
@@ -1158,6 +1168,8 @@ fun Core.parse0(&mut this, most: U64) {
     } else if (kind == MSG_NOTIFY) {
       // a notification is no result and no failure and changes nothing of the series: it is kept for notification() (notify.clvr), wherever it arrives: between rows, between results, in the grace time, behind a 57014
       this.noteNotification(buf, ev)
+    } else if (kind == MSG_READY && this.ask.left > 0u64) {
+      this.askReady()
     } else if (kind == MSG_READY) {
       this.noFlight()
       // a hit that the server refused at Bind with 0A000 or 26000 may still be repeated (tryRepeat): nothing else keeps its values
@@ -1302,7 +1314,8 @@ fun Core.serLossKept(&this): Bool {
   if (p && this.ser.errAt == i) { i = i + 1u64 }
   for (k in i until c) {
     val sq = this.ser.q.sqlOf(k)
-    val cls = stmtClass(sq)
+    // (of a refused statement only its Sync left: its class is that of a BEGIN, which keeps nothing)
+    val cls = if (this.serRefused(k) != NONE) { 4u64 } else { stmtClass(sq) }
     kept = keptAfter(p, inside, kept, cls, 2u64)
     work = workAfter(work, cls, 2u64)
     // after a COMMIT or ROLLBACK that left without an answer it is not known whether a transaction was chained (it may have failed): outside is the side that says true
@@ -1502,6 +1515,11 @@ fun Core.serParse(&mut this, most: U64) {
       // mayHaveRun is worked out here, not by errorOf: a FATAL keeps what is computed now (the fold of the statements that left is serSetOver's), and every other error has it set by one of the two
       // branches below (a pipeline statement by its own class, anything else by `keptNow`), nothing reads it before. mayRunNow() of a series walks every statement that is out, and it would be done
       // for each failed statement of a pipeline of thousands.
+      // in the place of a statement that was refused only its Sync went: nothing can fail there
+      if (ev[EV_C] != 1u64 && this.serRefused(si) != NONE) {
+        this.badMessage(E_UNEXPECTED, buf, at, this.end)
+        break
+      }
       val earlyS = ev[EV_STEP] == 80u64 || ev[EV_STEP] == 66u64 || ev[EV_STEP] == 68u64
       val ranS =
         if (ev[EV_C] == 1u64) { this.mayRunNow(false, earlyS) || this.committed } else { false }
@@ -1631,12 +1649,18 @@ fun Core.serParse(&mut this, most: U64) {
       // server did not fail, is a Timeout, mayHaveRun true (a COMMIT whose wait for a standby our cancel cut looks like a success: the same at the Sync of a batch and at the ReadyForQuery of a statement)
       if (this.cancel.serSent) {
         if (this.ser.kind == 2u64) {
-          if (this.ser.ends >= this.cancel.firstAt && !this.cancel.seen57 && this.ser.errAt != this.ser.ends) { this.serFinishedAfterCancel(this.ser.ends) }
+          if (this.ser.ends >= this.cancel.firstAt && !this.cancel.seen57 && this.ser.errAt != this.ser.ends && this.serRefused(this.ser.ends) == NONE) { this.serFinishedAfterCancel(this.ser.ends) }
         } else if (!this.ser.srv) {
           this.serFinishedAfterCancel(if (this.ser.kind == 1u64 && this.ser.total > 0u64) { this.ser.total - 1u64 } else if (this.ser.ends > 0u64) { this.ser.ends - 1u64 } else { 0u64 })
         }
       }
       if (this.ser.kind == 2u64) {
+        // the reason of a statement that was refused: nothing of it was sent but its Sync
+        val ref = if (this.ser.refAt.len == 0u64) { NONE } else { this.serRefused(this.ser.ends) }
+        if (ref != NONE && this.pend.kind == Fail.None) {
+          val why = this.ser.refs[ref].share()
+          this.pend = why
+        }
         // a pipeline's statement is over; the last one ends the series; inside or outside comes from the status byte
         if (blockEnded(this.ser.inTx, now, false)) { this.ended = this.ended + 1u64 }
         this.ser.inTx = now

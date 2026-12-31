@@ -1033,7 +1033,7 @@ partial fun live7(
     hk == 2i64 && nulls && hk2 == 3i64,
     "$hk $hk2"
   )
-  // a float whose parameter the server took for text: refused beforehand once the entry knows it
+  // a float whose parameter the server took for text: refused before it runs once the entry knows it
   var fl = 0u64
   var third = false
   var thirdRan = true
@@ -1049,7 +1049,7 @@ partial fun live7(
   val rowsTf = rowsOf(net, rng, clock, port, b"SELECT count(*) FROM tf")
   t.want(
     out,
-    "5 a float with its type open: Untyped each time; the third is a hit and is refused before it is sent (mayHaveRun false, 2 rows inserted, not 3)",
+    "5 a float with its type open: Untyped each time; the third is a hit and is refused before it runs (mayHaveRun false, 2 rows inserted, not 3)",
     fl == 3u64 && third && !thirdRan && rowsTf == 2i64,
     "rows $rowsTf"
   )

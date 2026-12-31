@@ -100,11 +100,19 @@ internal fun colKind(t: U32): U8 {
   if (t == OID_INTERVAL) { return KC_INTERVAL }
   KC_NONE
 }
+// The kind of the type t of a place, with what learnTypes() found; el: the oid of its elements (rowPartOf), 0 for a type that is no list. A list has KC_LIST and the kind of its elements. KC_NONE: its binary
+// form is not written here. COPY asks it for its columns, and ask.clvr for the place of a list that is a parameter: one rule for both.
+internal fun placeKind(r: &Row, t: U32, el: U32): U8 {
+  val one = if (el != 0u32) { el } else { t }
+  if (rowOwnInput(r, t) != 0u64) { return KC_NONE }
+  val single = if (rowTextOf(r, one)) { KC_TEXT } else { colKind(rowScalarOf(r, one)) }
+  if (el != 0u32 && single != KC_NONE) { KC_LIST | single } else { single }
+}
 // a built-in type of that kind, for the texts
 private fun kindOid(k: U8): U32 =
   if (k == KC_INT2) { OID_INT2 } else if (k == KC_INT4) { OID_INT4 } else if (k == KC_INT8) { OID_INT8 } else if (k == KC_OID) { OID_OID } else if (k == KC_NUMERIC) { OID_NUMERIC } else if (k == KC_FLOAT4) { OID_FLOAT4 } else if (k == KC_FLOAT8) { OID_FLOAT8 } else if (k == KC_BOOL) { OID_BOOL } else if (k == KC_TEXT) { OID_TEXT } else if (k == KC_JSONB) { OID_JSONB } else if (k == KC_BYTEA) { OID_BYTEA } else if (k == KC_UUID) { OID_UUID } else if (k == KC_DATE) { OID_DATE } else if (k == KC_TIME) { OID_TIME } else if (k == KC_TIMESTAMP) { OID_TIMESTAMP } else if (k == KC_TIMESTAMPTZ) { OID_TIMESTAMPTZ } else { OID_INTERVAL }
 // the function of the row for a value of that kind, for the texts
-private fun kindCall(k: U8): String =
+internal fun kindCall(k: U8): String =
   if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
 
 private fun givenName(g: U8): String {
@@ -274,7 +282,7 @@ private fun misfit(r: &mut PgCopyRow, g: U8) {
     if (k >= KC_LIST) { "; give list() a block with ${kindCall(k & 63u8)}" } else if (g < GV_WHOLES) { "" } else { "; give one value with ${kindCall(k)}" }
   rowRefuse(r, Fail.Untyped, "$at $ty: $what does not go there$way")
 }
-private fun kindName2(k: U8, t: U32): String {
+internal fun kindName2(k: U8, t: U32): String {
   val e = singleName(k & 63u8, t)
   if (k >= KC_LIST) { "a list of $e" } else { e }
 }

@@ -33,7 +33,9 @@ internal const PIECE: U64 = 32768u64
 // series uses an entry (DISCARD or DEALLOCATE is in it).
 internal data Ser(val kind: U64, val q: Qa, val total: U64, val sent: U64, val ends: U64, val pre: U64,
   val rend: Bool, val synced: Bool, val base: U64, val syncAt: U64, val execEnd: Buf<U64>, val names: Buf<Bytes>,
-  val inTx: Bool, val startTx: Bool, val noHit: Bool, val kept0: U64, val nres: U64, val lostErr: PgError, val lost: Bool, val said: Bool, val hasErr: Bool, val firstErr: PgError, val ready: Bool, val srv: Bool, val refusedErr: PgError, val overRan: Bool, val restN: U64, val work: Bool, val keptNow: Bool, val unsure: Bool, val phase: U64, val errAt: U64, val lateErr: PgError, val claim: Bool, val lateGiven: Bool, val ring: U64)
+  val inTx: Bool, val startTx: Bool, val noHit: Bool, val kept0: U64, val nres: U64, val lostErr: PgError, val lost: Bool, val said: Bool, val hasErr: Bool, val firstErr: PgError, val ready: Bool, val srv: Bool, val refusedErr: PgError, val overRan: Bool, val restN: U64, val work: Bool, val keptNow: Bool, val unsure: Bool, val phase: U64, val errAt: U64, val lateErr: PgError, val claim: Bool, val lateGiven: Bool, val ring: U64,
+  // keys: the types as the program gave them, for the key of the cache, when held values were written (else empty: those of q); refAt, refs: the statements of a pipeline that were refused before it, and why (ask.clvr)
+  val keys: Buf<U32>, val refAt: Buf<U64>, val refs: Buf<PgError>)
 
 // The course of a series is ONE phase, so that a combination that means nothing cannot be written. NONE: no series. RUN: the series goes on (the statements
 // are built, sent and read). LOSS: the connection was lost and the loss is not placed yet (the bytes that came are still to be parsed; nothing is sent; the series is not over). OVER: nothing is left to read, or the
@@ -57,7 +59,7 @@ fun Core.aliveNow(&this): Bool = this.h != 0u64 && !this.dead
 
 internal fun serNew(): Ser =
   Ser(0u64, qaNew(), 0u64, 0u64, 0u64, 0u64, false, false, 0u64, 0u64, Buf<U64>(), Buf<Bytes>(), false, false, false, 0u64, 0u64, noError(), false, false, false, noError(), false, false, noError(), false, 0u64, false,
-    false, false, PH_NONE, ERR_NONE, noError(), false, false, 1u64)
+    false, false, PH_NONE, ERR_NONE, noError(), false, false, 1u64, Buf<U32>(), Buf<U64>(), Buf<PgError>())
 
 internal fun serMake(kind: U64, q: Qa, block: Bool, noHit: Bool, pre: U64, kept0: U64): Ser {
   var e = Buf<U64>()
@@ -70,7 +72,7 @@ internal fun serMake(kind: U64, q: Qa, block: Bool, noHit: Bool, pre: U64, kept0
     nm.push(Bytes())
   }
   Ser(kind, q, total, 0u64, 0u64, pre, false, false, 0u64, 0u64, e, nm, block, block, noHit, kept0, 0u64, noError(), false, false, false, noError(), false, false, noError(), false, 0u64, false, false, false, PH_RUN,
-    ERR_NONE, noError(), false, false, ring)
+    ERR_NONE, noError(), false, false, ring, Buf<U32>(), Buf<U64>(), Buf<PgError>())
 }
 
 // a loss that has no place yet
@@ -222,7 +224,8 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     this.failWith(Fail.Config, "a zero byte in a statement", false)
     return false
   }
-  if (q.hasBad()) {
+  val asks = q.hasBad()
+  if (asks && !q.held()) {
     this.failWith(Fail.Config, q.badText(), false)
     return false
   }
@@ -275,6 +278,15 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
   this.begin(clock)
   if (!this.idleLook(net)) { return false }
   if (!this.cancelsQuiet(net, clock)) { return false }
+  var todo = q
+  var had: SerAsked? = null
+  if (asks) {
+    // the types of the held values are asked for before everything, also before the BEGIN of begin(): a refusal leaves the block as it was
+    val g = this.serAsk(net, clock, kind, todo, noHit || unc)
+    if (!g.ok) { return false }
+    todo = g.q.share()
+    had = g
+  }
   if (this.begun && kind != 1u64) {
     // a script cannot carry the BEGIN of begin() in its own flight, and in front of a pipeline a failed BEGIN would not skip the statements behind it (each has a Sync of its own): BEGIN goes first, alone, and is answered;
     // `inside` is true by that evidence, the status of the ReadyForQuery. A batch keeps the BEGIN in its flight: one Sync covers both
@@ -301,7 +313,13 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
   val s = pgwire_status(this.st)
   val block = s == 84u64 || s == 69u64 || this.begun
   val pre = if (this.begun && kind == 1u64) { 1u64 } else { 0u64 }
-  this.ser = serMake(kind, q.share(), block, noHit || unc, pre, this.kept)
+  this.ser = serMake(kind, todo.share(), block, noHit || unc, pre, this.kept)
+  val g2 = had.share()
+  if (g2 != null) {
+    this.ser.keys = g2.keys.share()
+    this.ser.refAt = g2.refAt.share()
+    this.ser.refs = g2.refs.share()
+  }
   this.cache.dropRepeat()
   this.cache.mode = 0u64
   this.block = block
@@ -323,7 +341,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     // the simple protocol: one Query message
     var out = this.out.share()
     this.out = Bytes()
-    val sq1 = q.sqlOf(0u64)
+    val sq1 = todo.sqlOf(0u64)
     val need = 64u64 + sq1.len
     if (out.len < need) { out.resize(need, 0u8) }
     val n = pgwire_put_query(out, 0u64, sq1)
@@ -607,7 +625,11 @@ fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U6
     sa,
     sn
   ))) {
-    val key = cacheKey(this.ser.q.sql.sub(sa, sn), this.ser.q.types.sub(ta, tn))
+    val key =
+      if (this.ser.keys.len == 0u64) { cacheKey(
+        this.ser.q.sql.sub(sa, sn),
+        this.ser.q.types.sub(ta, tn)
+      ) } else { cacheKey(this.ser.q.sql.sub(sa, sn), this.ser.keys.sub(ta, tn)) }
     val h = cacheHash(key, this.cache.hmask)
     val ix = this.cache.find(h, key)
     if (ix != NONE) {
@@ -658,7 +680,11 @@ fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U6
     n = pgwire_put_describe(out, n, OF_STATEMENT, b"")
   }
   n = pgwire_put_execute(out, n, b"", 0u64)
-  if (this.ser.kind == 2u64) { n = pgwire_put_sync(out, n) }
+  if (this.ser.kind == 2u64) {
+    // of a statement that was refused only the Sync goes: the server answers it with one ReadyForQuery, and the places of the others stay
+    if (this.ser.refAt.len > 0u64 && this.serRefused(idx) != NONE) { n = at0 }
+    n = pgwire_put_sync(out, n)
+  }
   n
 }
 

@@ -864,7 +864,7 @@ partial fun ivReal(
   }
   t.want(
     out,
-    "timestamp, timestamptz, date and time minus a bare \$1: Untyped from the second use on (nothing sent), and \$1::interval subtracts the interval",
+    "timestamp, timestamptz, date and time minus a bare \$1: Untyped, at a hit before it runs, and \$1::interval subtracts the interval",
     bad11 == 0u64,
     "$bad11 wrong$say11"
   )

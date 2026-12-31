@@ -508,11 +508,13 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val st = this.pend.step
   val is0A = this.pend.sqlstate == "0A000"
   val is26 = this.pend.sqlstate == "26000"
+  // 42804 at the Bind of a new entry: the statement that answers has other types than the text has now. Only a pooler that kept an old one by its text does that, or a table that has just changed
+  val isOld = m == 2u64 && st == 66u64 && this.pend.sqlstate == "42804"
   // a cancelled statement (57014: our cancel, or the server's own) says nothing of the entry, as the failed transaction (25P02) does
   val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
-  // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe)
+  // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe), and 42804 as above
   val ours = this.srvErr && this.n == 0u64 &&
-    ((m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
+    (isOld || (m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
   if (!ours) {
     this.cache.dropRepeat()
     return false
@@ -523,11 +525,12 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val ix = this.cache.findName(this.cache.fname)
   if (ix != NONE && says) { this.cache.forget(ix) }
   this.cache.mode = 0u64
-  // the repeat stays for 0A000 and 26000 only, outside a transaction, once
+  // the repeat stays for 0A000 and 26000, and for 42804 when the server was asked for the types in this very call (they are right then, and the statement is old), outside a transaction, once
   // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
   this.charge(clock)
   val timeLeft = this.timeLeft(this.mark) != 0u64
-  val canRepeat = (is0A || is26) && this.cache.rOk && !this.cache.repeated && timeLeft
+  val canRepeat = (is0A || is26 || (isOld && this.ask.fit == this.cache.counter)) &&
+    this.cache.rOk && !this.cache.repeated && timeLeft
   // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
   // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
   if (m == 1u64 && st == 66u64 && !is0A && !is26 && says) {
@@ -535,7 +538,7 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cache.cur = this.cache.last
   }
   // where no repeat is allowed the next text is a new one at once (a repeat that meets 0A000 again leaves the current text: the entry was not at fault)
-  if (is0A && !canRepeat && !this.cache.repeated) {
+  if ((is0A || isOld) && !canRepeat && !this.cache.repeated) {
     this.cache.last = this.cache.last + 1u64
     this.cache.cur = this.cache.last
   }
@@ -554,7 +557,7 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.cache.noCache = false
   this.cache.repeating = true
   this.cache.force = true
-  this.cache.healNew = is0A
+  this.cache.healNew = is0A || isOld
   this.flight(net, clock, sql, p)
   this.cache.healNew = false
   this.cache.force = false
@@ -603,8 +606,8 @@ fun Core.trim(&mut this) {
 // the failure set; true: the replies are to be read.
 fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool {
   if (!this.flightStart(net, clock, sql)) { return false }
-  val n = this.build(sql, p)
-  if (n == 0u64) { return false }
+  val n = this.build(sql, p, p)
+  if (n == 0u64) { return this.askGo(net, clock, sql, p) }
   this.cancel.running.store(this.cancel.callNo)
   this.leaving(clock)
   val ok = this.sendOut(net, clock, n)
@@ -1008,11 +1011,13 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   val st = this.pend.step
   val is0A = this.pend.sqlstate == "0A000"
   val is26 = this.pend.sqlstate == "26000"
+  // 42804 at the Bind of a new entry: the statement that answers has other types than the text has now. Only a pooler that kept an old one by its text does that, or a table that has just changed
+  val isOld = m == 2u64 && st == 66u64 && this.pend.sqlstate == "42804"
   // a cancelled statement (57014: our cancel, or the server's own) says nothing of the entry, as the failed transaction (25P02) does
   val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
-  // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe)
+  // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe), and 42804 as above
   val ours = this.srvErr && this.n == 0u64 &&
-    ((m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
+    (isOld || (m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
   if (!ours) {
     this.cache.dropRepeat()
     return false
@@ -1023,11 +1028,12 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   val ix = this.cache.findName(this.cache.fname)
   if (ix != NONE && says) { this.cache.forget(ix) }
   this.cache.mode = 0u64
-  // the repeat stays for 0A000 and 26000 only, outside a transaction, once
+  // the repeat stays for 0A000 and 26000, and for 42804 when the server was asked for the types in this very call (they are right then, and the statement is old), outside a transaction, once
   // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
   this.charge(clock)
   val timeLeft = this.timeLeft(this.mark) != 0u64
-  val canRepeat = (is0A || is26) && this.cache.rOk && !this.cache.repeated && timeLeft
+  val canRepeat = (is0A || is26 || (isOld && this.ask.fit == this.cache.counter)) &&
+    this.cache.rOk && !this.cache.repeated && timeLeft
   // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
   // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
   if (m == 1u64 && st == 66u64 && !is0A && !is26 && says) {
@@ -1035,7 +1041,7 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
     this.cache.cur = this.cache.last
   }
   // where no repeat is allowed the next text is a new one at once (a repeat that meets 0A000 again leaves the current text: the entry was not at fault)
-  if (is0A && !canRepeat && !this.cache.repeated) {
+  if ((is0A || isOld) && !canRepeat && !this.cache.repeated) {
     this.cache.last = this.cache.last + 1u64
     this.cache.cur = this.cache.last
   }
@@ -1054,7 +1060,7 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   this.cache.noCache = false
   this.cache.repeating = true
   this.cache.force = true
-  this.cache.healNew = is0A
+  this.cache.healNew = is0A || isOld
   this.flightAsync(net, clock, sql, p)
   this.cache.healNew = false
   this.cache.force = false
@@ -1073,8 +1079,8 @@ suspend fun Core.flightAsync(
   p: &Params
 ): Bool {
   if (!this.flightStartAsync(net, clock, sql)) { return false }
-  val n = this.build(sql, p)
-  if (n == 0u64) { return false }
+  val n = this.build(sql, p, p)
+  if (n == 0u64) { return this.askGoAsync(net, clock, sql, p) }
   this.cancel.running.store(this.cancel.callNo)
   this.leaving(clock)
   val ok = this.sendOutAsync(net, clock, n)

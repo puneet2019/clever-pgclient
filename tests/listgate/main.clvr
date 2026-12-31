@@ -1,0 +1,816 @@
+package listgate
+
+// What happens between the question for the types of a list and the statement (docs/DESIGN.md "Asked for its place"), forced by tests/listgate/gate.pl, which stands between the client and PostgreSQL
+// and holds the server's answer back until the thing has happened: listgate WHAT KIND. KIND: one (a statement of its own), begin (behind a BEGIN), batch, pipeline.
+//   wire        every form of a call, once; tests/listgate.sh compares the messages with tests/listgate/wire.expect
+//   sleep       the time limit of the client strikes while the server is silent
+//   server      statement_timeout strikes between the flights
+//   run N       another session has done something in between (runN.sh)
+//   cancel      another task cancels in between, and the request has reached the server and ended
+//   late        such a request is still under way at the time limit
+//   before      a cancel that found nothing, and one that hit the call before: this call goes
+//   cut         the connection ends after every byte of the client, and after every byte of the server: mayHaveRun against the table
+//   lies        answers that cannot be true, whole and cut at every byte: nothing is bound, nothing is stored
+// GATE: the port of the gate; PGPORT: the server itself, for a second connection that looks.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun same(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+fun floats(p: Params): Params {
+  var v = Buf<F64>()
+  v.push(1f64)
+  v.push(2.5f64)
+  p.list(v) { q, x -> q.float8(x) }
+}
+fun texts(p: Params): Params {
+  var v = Buf<String>()
+  v.push("glad")
+  p.list(v) { q, x -> q.textOrNull(x ?: null) }
+}
+fun code(e: PgError): String = e.sqlstate.share()
+fun put(gate: &String): String = "INSERT INTO g (k, f) VALUES (\$1, \$2) /*gate:$gate*/"
+fun row(k: I64): Params = floats(params().int8(k))
+fun opts(port: U64, ms: U64, cache: U64): PgOptions =
+  pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(ms).statementCache(cache)
+fun rows(net: &mut Net, clock: &mut Clock, look: &mut Pg, k: I64): I64 {
+  if (!look.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM g WHERE k = $1",
+    params().int8(k)
+  )) { return -1i64 }
+  look.int8(0u64)
+}
+// the statement with that gate, the way that KIND says; true: the call and all of its results are right. In a batch and a pipeline it is the second of two, the other one stores 1000 + k
+fun go(net: &mut Net, clock: &mut Clock, db: &mut Pg, kind: &Bytes, sql: &String, k: I64): Bool {
+  if (same(kind, b"old")) { return db.exec(net, clock, sql.utf8, params().int8(k).float8(1.5f64)) }
+  if (same(kind, b"one") || same(kind, b"begin") || same(kind, b"oldlist")) {
+    if (same(kind, b"begin")) { db.begin() }
+    return db.exec(net, clock, sql.utf8, row(k))
+  }
+  var q = queries()
+  q.add(b"INSERT INTO g (k) VALUES ($1)", params().int8(1000i64 + k))
+  q.add(sql.utf8, row(k))
+  val sent =
+    if (same(kind, b"batch") || same(kind, b"oldbatch")) { db.batch(
+      net,
+      clock,
+      q
+    ) } else { db.pipeline(net, clock, q) }
+  sent && db.finish(net, clock)
+}
+// The kinds old (a single value), oldlist, oldbatch, oldpipe (a list): the cache has an entry of the time when the column was a text, so its types do not fit and the server is asked. The gate acts at that
+// question: the first of a single value, the third of a list (its first two uses ask as well)
+fun isOld(kind: &Bytes): Bool = kind.len >= 3u64 && kind[0u64] == 111u8 && kind[1u64] == 108u8
+fun entries(kind: &Bytes): U64 = if (isOld(kind)) { 8u64 } else { 0u64 }
+fun putFor(kind: &Bytes, gate: &String): String =
+  if (same(
+    kind,
+    b"old"
+  )) { "INSERT INTO g (k, s) VALUES (\$1, \$2) /*gate1:$gate*/" } else if (isOld(kind)) { "INSERT INTO g (k, f) VALUES (\$1, \$2) /*gate3:$gate*/" } else { put(gate) }
+fun prepare(
+  net: &mut Net,
+  clock: &mut Clock,
+  look: &mut Pg,
+  db: &mut Pg,
+  kind: &Bytes,
+  sql: &String
+): Bool {
+  if (!isOld(kind)) { return true }
+  val one = same(kind, b"old")
+  var ok = look.exec(
+    net,
+    clock,
+    if (one) { b"ALTER TABLE g ALTER s TYPE text USING NULL" } else { b"ALTER TABLE g ALTER f TYPE text[] USING NULL" },
+    params()
+  )
+  for (i in 0u64 until 2u64) {
+    val p = if (one) { params().int8(9000i64).text("a") } else { texts(params().int8(9000i64)) }
+    ok = db.exec(net, clock, sql.utf8, p) && ok
+  }
+  look.exec(
+    net,
+    clock,
+    if (one) { b"ALTER TABLE g ALTER s TYPE float8 USING NULL" } else { b"ALTER TABLE g ALTER f TYPE float8[] USING NULL" },
+    params()
+  ) && ok
+}
+// the connection takes the next call, in a transaction too, and the row k + 500 is stored
+fun goesOn(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: I64, block: Bool): Bool {
+  db.timeoutOnce(10000u64)
+  val put1 = db.exec(net, clock, b"INSERT INTO g (k) VALUES ($1)", params().int8(k + 500i64))
+  if (block) { db.commit(net, clock) && put1 } else { put1 }
+}
+
+// ---- the messages ----------------------------------------------------------------------------
+
+fun add(q: &mut Queries, gate: &String, good: Bool) {
+  if (good) { q.add(put(gate).utf8, row(1i64)) } else { q.add(
+    put(gate).utf8,
+    texts(params().int8(1i64))
+  ) }
+}
+fun wire(out: &mut Out, net: &mut Net, rng: &mut Rng, clock: &mut Clock, port: U64, t: &mut Tally) {
+  for (i in 0u64 until 31u64) {
+    val g = "log:$i"
+    val sql = put(g)
+    var db = pgConnect(
+      net,
+      rng,
+      clock,
+      opts(port, 10000u64, if (i == 0u64 || i == 13u64) { 0u64 } else { 8u64 }),
+      b""
+    )
+    if (i >= 6u64 && i <= 8u64) { db.learnTypes(net, clock) }
+    var ok = true
+    if (i <= 1u64) {
+      // four times: without the cache, and with it
+      for (k in 0u64 until 4u64) { ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok }
+    } else if (i == 2u64) {
+      // a value that does not fit, and a good one
+      ok = !db.exec(net, clock, sql.utf8, texts(params().int8(1i64))) && db.err().failed()
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok
+    } else if (i == 3u64) {
+      db.begin()
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && db.exec(net, clock, sql.utf8, row(1i64)) &&
+        db.commit(net, clock)
+    } else if (i == 4u64) {
+      // the BEGIN has gone with the question of the refused one
+      db.begin()
+      ok = !db.exec(net, clock, sql.utf8, texts(params().int8(1i64))) && db.err().failed()
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && db.commit(net, clock) && ok
+    } else if (i == 5u64) {
+      val st = db.prepare(net, clock, sql.utf8, row(1i64))
+      if (st == null) { ok = false } else { for (k in 0u64 until 2u64) { ok = db.queryPrepared(
+        net,
+        clock,
+        st,
+        row(1i64)
+      ) && !db.next(net, clock) && db.ok() && ok } }
+    } else if (i == 6u64) {
+      // a list of an enum is declared in the second flight
+      ok = db.exec(
+        net,
+        clock,
+        "INSERT INTO g (k, m) VALUES (\$1, \$2) /*gate:$g*/".utf8,
+        texts(params().int8(1i64))
+      )
+    } else if (i == 7u64) {
+      ok = db.exec(
+        net,
+        clock,
+        "INSERT INTO g (k, m, f) VALUES (\$1, \$3, \$2) /*gate:$g*/".utf8,
+        texts(row(1i64))
+      )
+    } else if (i == 8u64) {
+      // the uses of the other one's enum in a pipeline
+      var q = queries()
+      q.add("INSERT INTO g (k, m) VALUES (\$1, \$2) /*gate:$g*/".utf8, texts(params().int8(1i64)))
+      q.add("INSERT INTO g (k, m) VALUES (\$1, \$2) /*gate:$g*/".utf8, texts(params().int8(2i64)))
+      ok = db.pipeline(net, clock, q) && db.finish(net, clock)
+    } else if (i <= 12u64) {
+      // two and one other, twice: the second time out of the cache
+      for (k in 0u64 until 2u64) {
+        var q = queries()
+        add(q, g, true)
+        q.add(b"SELECT 1", params())
+        add(q, g, i <= 10u64)
+        val batch = i % 2u64 == 1u64
+        val sent = if (batch) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+        val fin = sent && db.finish(net, clock)
+        ok = (if (i <= 10u64) { fin } else { sent != batch && !fin && db.err().failed() }) && ok
+      }
+    } else if (i == 13u64) {
+      // the first and the last of a pipeline are refused; without the cache
+      var q = queries()
+      add(q, g, false)
+      add(q, g, true)
+      add(q, g, false)
+      ok = db.pipeline(net, clock, q) && !db.finish(net, clock) && db.err().failed()
+    } else if (i == 14u64) {
+      // an error of the question
+      ok = !db.exec(net, clock, "SELECT \$1 = f, \$2 FROM nowhere /*gate:$g*/".utf8, row(1i64)) &&
+        code(db.err()) == "42P01"
+    } else if (i <= 16u64) {
+      // the batch of a transaction that is about to begin: refused before the BEGIN goes
+      db.begin()
+      for (k in 0u64 until 2u64) {
+        var q = queries()
+        add(q, g, k == 1u64)
+        val sent = if (i == 15u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+        ok = (if (k == 0u64) { !sent && db.err().failed() } else { sent && db.finish(
+          net,
+          clock
+        ) }) && ok
+      }
+      ok = db.commit(net, clock) && ok
+    } else if (i == 17u64) {
+      // begins a transaction itself
+      var q = queries()
+      q.add(b"/* */ BEGIN", params())
+      add(q, g, false)
+      q.add(b"COMMIT", params())
+      ok = !db.pipeline(net, clock, q) && db.err().failed()
+    } else if (i == 18u64) {
+      db.uncached()
+      ok = db.exec(net, clock, sql.utf8, row(1i64))
+    } else if (i == 19u64) {
+      // the entry is made, then the server forgets it: the repeat asks again
+      for (k in 0u64 until 2u64) { ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok }
+      ok = db.exec(net, clock, b"DEALLOCATE ALL", params()) && ok
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok
+    } else if (i == 20u64) {
+      // more parameters than values
+      ok = !db.exec(net, clock, sql.utf8, floats(params())) && db.err().kind == Fail.Config
+    } else if (i == 21u64) {
+      // an entry of the same text with an open text() is another statement
+      for (k in 0u64 until 2u64) { ok = db.exec(
+        net,
+        clock,
+        "INSERT INTO g (k, f) VALUES (\$1, \$2::text::float8[]) /*gate:$g*/".utf8,
+        params().int8(1i64).text("{1}")
+      ) && ok }
+      ok = !db.exec(
+        net,
+        clock,
+        "INSERT INTO g (k, f) VALUES (\$1, \$2::text::float8[]) /*gate:$g*/".utf8,
+        row(1i64)
+      ) && db.err().kind == Fail.Untyped && ok
+    } else if (i == 22u64) {
+      // the server answers the Sync of a refused statement with an error
+      var q = queries()
+      q.add(put("odd:22").utf8, row(1i64))
+      q.add(put("odd:22").utf8, texts(params().int8(1i64)))
+      ok = db.pipeline(net, clock, q) && !db.finish(net, clock)
+      val e = db.err()
+      ok = ok && !db.alive() && (e.kind == Fail.Protocol || e.kind == Fail.Untyped)
+      check(out, t, "an error in the place of a refused statement", !db.alive(), e.describe())
+    } else if (i == 24u64) {
+      // the entry of a single call serves a batch: nothing is asked, nothing parsed
+      for (k in 0u64 until 2u64) { ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok }
+      var q = queries()
+      add(q, g, true)
+      ok = db.batch(net, clock, q) && db.finish(net, clock) && ok
+    } else if (i == 25u64) {
+      // the question of the first fails, and does not hide that of the second
+      var q = queries()
+      q.add("INSERT INTO nowhere (k, f) VALUES (\$1, \$2) /*gate:$g*/".utf8, row(1i64))
+      add(q, g, true)
+      ok = db.pipeline(net, clock, q) && !db.finish(net, clock) && code(db.err()) == "42P01" &&
+        db.err().query == 0u64
+    } else if (i == 26u64) {
+      // the server has lost the statement of the entry, and the client does not know it: the repeat asks again
+      for (k in 0u64 until 2u64) { ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok }
+      ok = db.exec(net, clock, b"DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$", params()) && ok
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && db.cacheRepeats() == 1u64 && ok
+    } else if (i == 27u64) {
+      // a single value and an entry of the time when the column was a text: asked for once, the entry is made anew; a value that does not fit then is asked for too, refused, and the entry stays
+      val s = "INSERT INTO g (k, s) VALUES (\$1, \$2) /*gate:$g*/"
+      for (k in 0u64 until 2u64) { ok = db.exec(
+        net,
+        clock,
+        s.utf8,
+        params().int8(1i64).text("a")
+      ) && ok }
+      ok = db.exec(net, clock, b"ALTER TABLE g ALTER s TYPE float8 USING NULL", params()) && ok
+      for (k in 0u64 until 2u64) { ok = db.exec(
+        net,
+        clock,
+        s.utf8,
+        params().int8(1i64).float8(1.5f64)
+      ) && ok }
+      ok = !db.exec(net, clock, s.utf8, params().int8(1i64).timestamptz(PgTimestamptz(0i64))) &&
+        db.err().kind == Fail.Untyped && ok
+      ok = db.exec(net, clock, s.utf8, params().int8(1i64).float8(1.5f64)) && ok
+      ok = db.exec(net, clock, b"ALTER TABLE g ALTER s TYPE text", params()) && ok
+    } else if (i == 30u64) {
+      // an entry of the same text with an open text() for the list is another statement: the list is asked for
+      for (k in 0u64 until 2u64) { ok = db.exec(
+        net,
+        clock,
+        sql.utf8,
+        params().int8(1i64).text("{1}")
+      ) && ok }
+      ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok
+    } else if (i == 28u64 || i == 29u64) {
+      // the same with a list, in a batch and in a pipeline: no hit binds it to the old statement
+      for (k in 0u64 until 2u64) { ok = db.exec(net, clock, sql.utf8, row(1i64)) && ok }
+      ok = db.exec(net, clock, b"ALTER TABLE g ALTER f TYPE text[] USING NULL", params()) && ok
+      for (k in 0u64 until 2u64) {
+        var q = queries()
+        q.add(sql.utf8, texts(params().int8(1i64)))
+        q.add(sql.utf8, texts(params().int8(1i64)))
+        ok = (if (i == 28u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }) &&
+          db.finish(net, clock) && ok
+        if (k == 0u64) { ok = db.exec(net, clock, sql.utf8, texts(params().int8(1i64))) && ok }
+      }
+      ok = db.exec(net, clock, b"ALTER TABLE g ALTER f TYPE float8[] USING NULL", params()) && ok
+    } else {
+      // nothing is asked for: as before
+      ok = db.exec(
+        net,
+        clock,
+        "INSERT INTO g (k, z) VALUES (\$1, \$2) /*gate:$g*/".utf8,
+        params().int8(1i64).timestamptz(PgTimestamptz(0i64))
+      )
+    }
+    check(out, t, "wire $i", ok, db.err().describe())
+    db.close(net)
+  }
+}
+
+// ---- between the flights ---------------------------------------------------------------------
+
+fun between(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  real: U64,
+  what: &Bytes,
+  kind: &Bytes,
+  n: U64,
+  t: &mut Tally
+) {
+  var look = pgConnect(net, rng, clock, opts(real, 10000u64, 0u64), b"")
+  var db = pgConnect(net, rng, clock, opts(port, 10000u64, entries(kind)), b"")
+  val block = same(kind, b"begin")
+  val w = String.fromUtf8(what.toBuf()) ?: ""
+  val y = String.fromUtf8(kind.toBuf()) ?: ""
+  val name = "$w $n $y"
+  look.exec(net, clock, b"TRUNCATE g", params())
+  if (same(what, b"sleep")) {
+    val sql = putFor(kind, "sleep:900")
+    check(out, t, "$name: the entry", prepare(net, clock, look, db, kind, sql), db.err().describe())
+    db.setTimeout(300u64)
+    val ok = go(net, clock, db, kind, sql, 1i64)
+    val e = db.err()
+    check(out, t, "$name", !ok && e.kind == Fail.Timeout && !e.mayHaveRun, e.describe())
+    check(
+      out,
+      t,
+      "$name: nothing is stored",
+      rows(net, clock, look, 1i64) == 0i64 && rows(net, clock, look, 1001i64) == 0i64,
+      "a row"
+    )
+    // the Sync went before the cancel, so the server says that it is ready and the connection stays
+    if (block) { check(
+      out,
+      t,
+      "$name: the transaction ends",
+      db.rollback(net, clock),
+      db.err().describe()
+    ) }
+    check(
+      out,
+      t,
+      "$name: the connection goes on",
+      goesOn(net, clock, db, 1i64, false) && rows(net, clock, look, 501i64) == 1i64,
+      db.err().describe()
+    )
+  } else if (same(what, b"stop")) {
+    // the client is stopped while it waits, and the limit is over when it finds the answer: the statement does not go
+    db.setTimeout(300u64)
+    val ok = go(net, clock, db, kind, put("stop:600"), 1i64)
+    val e = db.err()
+    check(
+      out,
+      t,
+      "$name",
+      !ok && e.kind == Fail.Timeout && !e.mayHaveRun && e.message ==
+        "the time limit struck while the types of the parameters were asked for: nothing has run",
+      e.describe()
+    )
+    check(
+      out,
+      t,
+      "$name: nothing is stored",
+      rows(net, clock, look, 1i64) == 0i64 && rows(net, clock, look, 1001i64) == 0i64,
+      "a row"
+    )
+    check(
+      out,
+      t,
+      "$name: the block",
+      db.status() == (if (block) { Tx.Open } else { Tx.None }),
+      "another state"
+    )
+    check(
+      out,
+      t,
+      "$name: the connection goes on",
+      goesOn(net, clock, db, 1i64, block) && rows(net, clock, look, 501i64) == 1i64,
+      db.err().describe()
+    )
+  } else if (same(what, b"slow")) {
+    // the limit strikes while the Sync of the last statement, which was refused, is on its way, and our cancel finds the server idle: the statement is no one that the server has finished after a cancel, and its reason is told
+    db.setTimeout(300u64)
+    var q = queries()
+    q.add(put("slow:600").utf8, row(1i64))
+    q.add(put("slow:600").utf8, texts(params().int8(1i64)))
+    val sent = db.pipeline(net, clock, q)
+    var seen = ""
+    var right = 0u64
+    for (i in 0u64 until 2u64) {
+      val r = db.nextResult(net, clock) && db.endResult(net, clock)
+      val e = db.err()
+      seen = "$seen $i ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+      if (if (i == 0u64) { r } else { !r && e.query == 1u64 && e.kind == Fail.Untyped }) { right = right + 1u64 }
+    }
+    check(out, t, "$name", sent && right == 2u64, seen)
+    db.finish(net, clock)
+    db.err()
+    check(
+      out,
+      t,
+      "$name: the connection goes on",
+      goesOn(net, clock, db, 1i64, false),
+      db.err().describe()
+    )
+  } else if (same(what, b"server")) {
+    val sql = putFor(kind, "sleep:600")
+    check(out, t, "$name: the entry", prepare(net, clock, look, db, kind, sql), db.err().describe())
+    db.exec(net, clock, b"SET statement_timeout = 200", params())
+    val ok = go(net, clock, db, kind, sql, 1i64)
+    val e = db.err()
+    // a series asks with its own Sync, so the server's limit does not run between the flights
+    val alone = block || same(kind, b"one") || same(kind, b"old") || same(kind, b"oldlist")
+    check(
+      out,
+      t,
+      "$name",
+      if (alone) { !ok && e.sqlstate == "57014" && !e.mayHaveRun } else { ok },
+      e.describe()
+    )
+    check(
+      out,
+      t,
+      "$name: the table",
+      rows(net, clock, look, 1i64) == (if (alone) { 0i64 } else { 1i64 }),
+      "rows"
+    )
+    if (block) { check(
+      out,
+      t,
+      "$name: the transaction has failed",
+      db.status() == Tx.Failed && db.rollback(net, clock),
+      "another state"
+    ) }
+    check(
+      out,
+      t,
+      "$name: the connection goes on",
+      goesOn(net, clock, db, 1i64, false) && rows(net, clock, look, 501i64) == 1i64,
+      db.err().describe()
+    )
+  } else {
+    // run: 1 an ALTER of the column waits for our transaction (a statement of its own) or is done (a series, whose question has ended); 2 a function takes another list now; 3 the same with another enum
+    val sql =
+      if (n == 1u64) { put("run:1") } else if (n == 2u64) { "INSERT INTO g (k, t) VALUES (\$1, h(\$2)) /*gate:run:2*/" } else { "INSERT INTO g (k, t) VALUES (\$1, h(\$2)) /*gate:run:3*/" }
+    if (n == 3u64) { db.learnTypes(net, clock) }
+    val alone = block || same(kind, b"one")
+    val ok = if (n == 3u64) {
+      if (block) { db.begin() }
+      db.exec(net, clock, sql.utf8, texts(params().int8(1i64)))
+    } else { go(net, clock, db, kind, sql, 1i64) }
+    val e = db.err()
+    if (n == 1u64 && alone) {
+      check(
+        out,
+        t,
+        "$name: the lock of the question held the type",
+        ok && (!block || db.commit(net, clock)),
+        e.describe()
+      )
+      check(out, t, "$name: the row", rows(net, clock, look, 1i64) == 1i64, "no row")
+    } else {
+      // (in the pipeline it is the last one, whose failure speaks for the whole: the first has stored its row)
+      val pipe = same(kind, b"pipeline")
+      check(
+        out,
+        t,
+        "$name: an error, not another value",
+        !ok && e.kind == Fail.Server && e.mayHaveRun == pipe,
+        e.describe()
+      )
+      check(out, t, "$name: nothing is stored", rows(net, clock, look, 1i64) == 0i64, "a row")
+      if (block) { db.rollback(net, clock) }
+    }
+    check(
+      out,
+      t,
+      "$name: the connection goes on",
+      goesOn(net, clock, db, 1i64, false),
+      db.err().describe()
+    )
+  }
+  db.close(net)
+  look.close(net)
+}
+
+// ---- the cut ---------------------------------------------------------------------------------
+
+fun cuts(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  real: U64,
+  kind: &Bytes,
+  t: &mut Tally
+) {
+  var look = pgConnect(net, rng, clock, opts(real, 10000u64, 0u64), b"")
+  look.exec(net, clock, b"TRUNCATE g", params())
+  val block = same(kind, b"begin")
+  var k = 0i64
+  for (way in 0u64 until 2u64) {
+    var whole = 0u64
+    var ran = 0u64
+    var free = 0u64
+    for (n in 1u64 until 3000u64) {
+      if (whole > 0u64) { break }
+      k = k + 1i64
+      var db = pgConnect(net, rng, clock, opts(port, 10000u64, entries(kind)), b"")
+      val sql = putFor(kind, if (way == 0u64) { "up:$n" } else { "down:$n" })
+      if (!prepare(
+        net,
+        clock,
+        look,
+        db,
+        kind,
+        sql
+      )) { check(
+        out,
+        t,
+        "cut: the entry",
+        false,
+        "${db.err().describe()} ${look.err().describe()}"
+      ) }
+      val ok = go(net, clock, db, kind, sql, k)
+      val e = db.err()
+      if (ok) { whole = n }
+      if (block && ok) { db.rollback(net, clock) }
+      db.close(net)
+      // the server has read the end of the stream when the session is gone
+      for (z in 0u64 until 2000u64) {
+        look.one(
+          net,
+          clock,
+          b"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+          params()
+        )
+        if (look.int8(0u64) == 0i64) { break }
+      }
+      val there = rows(net, clock, look, k) + rows(net, clock, look, 1000i64 + k)
+      if (!ok) {
+        if (e.mayHaveRun) { ran = ran + 1u64 } else { free = free + 1u64 }
+        check(
+          out,
+          t,
+          "cut $sql",
+          e.failed() && (there == 0i64 || e.mayHaveRun) && !(block && there > 0i64),
+          "$there rows, mayHaveRun ${e.mayHaveRun} ${e.describe()}"
+        )
+      }
+    }
+    // the longest part is the question, and of it none may have run
+    // (in a transaction nothing counts before its COMMIT)
+    check(
+      out,
+      t,
+      "cut $way: there are both kinds",
+      whole > 60u64 && (ran > 0u64) != block && free > 20u64,
+      "whole $whole, may have run $ran, not $free"
+    )
+  }
+  look.close(net)
+}
+
+// ---- the lies --------------------------------------------------------------------------------
+
+const LIES: U64 = 19u64
+fun lies(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  port: U64,
+  real: U64,
+  kind: &Bytes,
+  t: &mut Tally
+) {
+  var look = pgConnect(net, rng, clock, opts(real, 10000u64, 0u64), b"")
+  look.exec(net, clock, b"TRUNCATE g", params())
+  for (l in 0u64 until LIES) {
+    var db = pgConnect(net, rng, clock, opts(port, 1500u64, 0u64), b"")
+    val ok = go(net, clock, db, kind, put("lie:$l"), 1i64)
+    val e = db.err()
+    // 2: a statement with more parameters than values is a mistake of the program, and the connection goes on; 13, 14: the server ends the session. In a series the Sync of the question stands behind it: 12 is an error of
+    // the server then, and 8 has a ReadyForQuery too many, which the next flight reads
+    val series = same(kind, b"batch") || same(kind, b"pipeline")
+    val soft = l == 2u64 || series && l == 12u64
+    val due = if (soft && same(
+      kind,
+      b"pipeline"
+    )) { e.kind == Fail.Protocol } else if (l == 2u64) { e.kind == Fail.Config } else if (l == 13u64) { e.kind != Fail.Protocol && e.sqlstate == "57P01" } else if (l == 14u64) { e.kind != Fail.Protocol && e.sqlstate == "57P01" } else if (soft) { e.sqlstate == "22012" } else { e.kind == Fail.Protocol }
+    // (a refused statement does not keep the others of a pipeline, and the gate answers them no more)
+    val sent = series && l == 8u64 || same(kind, b"pipeline") && soft
+    check(
+      out,
+      t,
+      "lie $l",
+      !ok && due && (sent || !e.mayHaveRun) && (soft || !db.alive()),
+      "$ok alive ${db.alive()} mayHaveRun ${e.mayHaveRun} ${e.describe()}"
+    )
+    db.close(net)
+    for (m in 0u64 until 400u64) {
+      var d2 = pgConnect(net, rng, clock, opts(port, 1500u64, 0u64), b"")
+      val ok2 = go(net, clock, d2, kind, put("cut:$l-$m"), 1i64)
+      val f = d2.err()
+      // (25 bytes of these are a good answer: the statement went)
+      val good = m >= 25u64 && (l == 8u64 || l == 10u64 || l == 12u64 || l == 14u64) ||
+        m >= 29u64 && l == 2u64 && series
+      check(out, t, "lie $l cut at $m", !ok2 && f.failed() && (good || !f.mayHaveRun), f.describe())
+      d2.close(net)
+      // (from its length on the answer comes whole)
+      if (m >= lieLen(l)) { break }
+    }
+  }
+  check(
+    out,
+    t,
+    "nothing is stored",
+    look.one(net, clock, b"SELECT count(*) FROM g", params()) && look.int8(0u64) == 0i64,
+    "rows"
+  )
+  look.close(net)
+}
+// enough bytes for each of them (the gate sends what there is)
+fun lieLen(l: U64): U64 =
+  if (l == 13u64) { 45u64 } else if (l == 12u64 || l == 14u64) { 80u64 } else { 45u64 }
+
+@limits(heap = 64 MiB)
+suspend fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"GATE") ?: b"5433")
+  val real = num(args.env(b"PGPORT") ?: b"5432")
+  val what = args.bytes(0u64)
+  val kind = args.bytes(1u64)
+  val n = num(args.bytes(2u64))
+  var t = Tally(0u64, 0u64)
+  var cur = net
+  var curC = clock
+  val (mn, r1) = cur.split()
+  val (mc, r2) = curC.split()
+  var mnet = mn
+  var mclock = mc
+  if (same(what, b"wire")) { wire(out, mnet, rng, mclock, port, t) } else if (same(what, b"cut")) {
+    cuts(out, mnet, rng, mclock, port, real, kind, t)
+  } else if (same(what, b"lies")) { lies(
+    out,
+    mnet,
+    rng,
+    mclock,
+    port,
+    real,
+    kind,
+    t
+  ) } else if (same(
+    what,
+    b"sleep"
+  ) || same(what, b"stop") || same(what, b"slow") || same(what, b"server") || same(what, b"run")) {
+    between(out, mnet, rng, mclock, port, real, what, kind, n, t)
+  } else {
+    val block = same(kind, b"begin")
+    var look = pgConnect(mnet, rng, mclock, opts(real, 10000u64, 0u64), b"")
+    look.exec(mnet, mclock, b"TRUNCATE g", params())
+    var db = pgConnect(mnet, rng, mclock, opts(port, 10000u64, entries(kind)), b"")
+    val gated = putFor(kind, if (same(what, b"late")) { "late:1" } else { "cancel" })
+    check(out, t, "the entry", prepare(mnet, mclock, look, db, kind, gated), db.err().describe())
+    val pc = db.canceller()
+    val before = same(what, b"before")
+    val late = same(what, b"late")
+    var ok = false
+    var said = false
+    if (before) {
+      // nothing is running
+      said = pc.cancel(mnet, mclock, 1000u64)
+      check(out, t, "a cancel that finds nothing", !said, "it said true")
+    }
+    if (late) { db.timeoutOnce(700u64) }
+    scope {
+      var n1 = r1
+      var c1 = r2
+      val task = spawn {
+        // until the call is running
+        var r = false
+        val t0 = c1.now()
+        for (i in 0u64 until 100000000u64) {
+          r = pc.cancel(n1, c1, 5000u64)
+          if (r || c1.now() - t0 > 3000000000u64) { break }
+        }
+        r
+      }
+      if (before) { ok = !db.exec(
+        mnet,
+        mclock,
+        b"SELECT pg_sleep(5)",
+        params()
+      ) && code(db.err()) == "57014" } else { ok = go(
+        mnet,
+        mclock,
+        db,
+        kind,
+        gated,
+        1i64
+      ) }
+      said = task.await()
+    }
+    if (before) {
+      check(out, t, "the call before is cancelled", ok && said, db.err().describe())
+      check(
+        out,
+        t,
+        "the next call goes",
+        go(mnet, mclock, db, kind, put("log:99"), 1i64) && (!block || db.commit(mnet, mclock)) &&
+          rows(mnet, mclock, look, 1i64) == 1i64,
+        db.err().describe()
+      )
+    } else {
+      val e = db.err()
+      if (late) { check(
+        out,
+        t,
+        "a cancel under way at the time limit",
+        !ok && !e.mayHaveRun && !db.alive() && (e.kind == Fail.Timeout || e.kind == Fail.Closed),
+        e.describe()
+      ) } else {
+        check(
+          out,
+          t,
+          "a cancel between the flights",
+          !ok && said && e.sqlstate == "57014" && e.isCanceled() && !e.mayHaveRun,
+          "$ok, cancel() said $said, ${e.describe()}"
+        )
+        check(
+          out,
+          t,
+          "the block",
+          db.status() == (if (block) { Tx.Open } else { Tx.None }),
+          "another state"
+        )
+        check(
+          out,
+          t,
+          "the connection goes on",
+          goesOn(mnet, mclock, db, 1i64, block) && rows(mnet, mclock, look, 501i64) == 1i64,
+          db.err().describe()
+        )
+      }
+      check(
+        out,
+        t,
+        "nothing is stored",
+        rows(mnet, mclock, look, 1i64) == 0i64 && rows(mnet, mclock, look, 1001i64) == 0i64,
+        "a row"
+      )
+    }
+    db.close(mnet)
+    look.close(mnet)
+  }
+  val w = String.fromUtf8(what.toBuf()) ?: ""
+  val k = String.fromUtf8(kind.toBuf()) ?: ""
+  out.println("listgate: $w $k $n: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

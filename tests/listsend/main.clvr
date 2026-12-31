@@ -642,7 +642,7 @@ fun refusals(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &m
       db,
       t,
       "an open type for null, $z",
-      "use textArray()",
+      "the lambda of a list gives text for null, with which it is called first, and int8 for an element: it must be one type",
       params().list(w) { p, x -> if (x == null) { p.textOrNull(null) } else { p.int8(x) } }
     )
     refused(
@@ -708,80 +708,10 @@ fun refusals(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &m
     gapped == "true true {0.1,NULL} true true true",
     gapped
   )
-  // types that go open, with the way out: a full list, an empty one, a NULL one
+  // textArray() goes open as a text and is no line: a full list, an empty one, a NULL one (the types that are asked for: tests/listask)
   for (z in 0u64 until 3u64) {
     val w: Buf<I64>? =
       if (z == 0u64) { v.share() } else if (z == 1u64) { none.share() } else { null }
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "float8, $z",
-      "with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[]",
-      params().listOrNull(w) { p, x -> if (x == null) { p.float8(null) } else { p.float8(1.5f64) } }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "float4, $z",
-      "with the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[]",
-      params().listOrNull(w) { p, x -> p.float4(1.5f32) }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "timestamp, $z",
-      "for a timestamp column give their text() to textArray(), with ::timestamp[] behind the parameter; for a column of another type",
-      params().listOrNull(w) { p, x -> p.timestamp(null) }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "timestamptz, $z",
-      "for a timestamptz column give their text() to textArray(), with ::timestamptz[] behind the parameter; for a column of another type",
-      params().listOrNull(w) { p, x -> p.timestamptz(null) }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "interval, $z",
-      "for an interval column give their text() to textArray(), with ::interval[] behind the parameter; for a column of another type",
-      params().listOrNull(w) { p, x -> p.interval(null) }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "text, $z",
-      "use textArray()",
-      params().listOrNull(w) { p, x -> p.text("a") }
-    )
-    refused(
-      out,
-      net,
-      clock,
-      db,
-      t,
-      "a NULL text, $z",
-      "use textArray()",
-      params().listOrNull(w) { p, x -> p.textOrNull(null) }
-    )
     val words = Buf<String>()
     refused(
       out,
@@ -790,10 +720,66 @@ fun refusals(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &m
       db,
       t,
       "lists of text, $z",
-      "use textArray()",
+      "textArray() is no line of a list: write list() in the block, with text() in its own",
       params().listOrNull(w) { p, x -> p.textArray(words) }
     )
   }
+  // values of the types that are asked for, in Params that the block was not given
+  val OTHER =
+    "the block of a list must put the element into the Params that it is given, not into another one"
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a text in other Params",
+    OTHER,
+    params().list(v) { p, x -> params().text("a") }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a NULL text in other Params",
+    OTHER,
+    params().list(v) { p, x -> params().textOrNull(null) }
+  )
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "a float in other Params",
+    OTHER,
+    params().list(v) { p, x -> params().float8(1f64) }
+  )
+  // of several that cannot be sent the first is told
+  refused(
+    out,
+    net,
+    clock,
+    db,
+    t,
+    "two bad lists",
+    "${ONE}0",
+    params().list(v) { p, x -> p }.list(v) { p, x -> p.int8(1i64).int8(2i64) }
+  )
+  var several = queries()
+  several.add(b"SELECT 1", params())
+  several.add(b"SELECT $1", params().list(v) { p, x -> p })
+  several.add(b"SELECT $1", params().list(v) { p, x -> p.int8(1i64).int8(2i64) })
+  check(
+    out,
+    t,
+    "the first of two bad statements",
+    !db.batch(net, clock, several) && has(db.err().message, "the statement 2, the parameter 1: ") &&
+      has(db.err().message, "${ONE}0"),
+    db.err().describe()
+  )
   // lines
   var lines = Buf<Buf<I64>>()
   lines.push(three())

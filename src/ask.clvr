@@ -1,0 +1,952 @@
+package pgclient
+
+import pgwire.*
+
+// The question for the types of the parameters (docs/DESIGN.md "Asked for its place").
+//
+// A list of floats, timestamps, intervals or text has a binary form that depends on its place, and the server says only of one flight what the next one can use. So a statement with a value that is
+// held (CK_LATE) goes in two: Parse with that type open, Describe, Flush; then the values are written for the types that were described, and Parse, Bind, Execute, Sync. No Sync lies between them:
+// it is one transaction, and the locks of the first Parse hold the types.
+// `build` finds the held value in the walk that it makes anyway and gives 0; `flight` comes here then, and no other statement does.
+// The types can also come from the entry of the cache. They are those of the time when it was made, so a value that does not fit them (a single one too) is not refused by them: the server is asked,
+// and only its answer refuses. An entry goes when the answer has shown that it is old: not before, for while it is there a wrong value is found before anything runs.
+//
+// Between the flights nothing has run and a Sync is owed. Every way out goes through askStop(), or through strike.clvr, which sends the Sync first.
+
+//   on      a question is out, or answered and its Sync not sent. mayRunNow() is false meanwhile, and the call counts as running (`open`)
+//   due     `build` found a held value, or one that does not fit the types of its entry: askGo() has to go on
+//   synced  its Sync has been sent
+//   struck  the time limit has struck while it was out: what comes is the outcome of the call and of no single question
+//   began   the BEGIN of begin() went in front of it: the statement behind it is in a transaction
+//   left    of several questions with a Sync each (a pipeline): the ReadyForQuery to come before the last one; readys: those read
+//   types   what was described, one question behind the other; ends: where each one's end
+//   errs    the questions that the server refused, errAt: which
+//   trips   how many times the server was asked (Pg.typeQuestions)
+//   fit     the number of the last name that the cache gave when an answer had fitted: a new entry with that number was made for the types of this very call (tryRepeat)
+internal data Ask(val on: Bool, val due: Bool, val synced: Bool, val struck: Bool, val began: Bool, val left: U64, val readys: U64,
+  val types: Buf<U32>, val ends: Buf<U64>, val errs: Buf<PgError>, val errAt: Buf<U64>, val trips: U64, val fit: U64)
+internal fun askNew(): Ask =
+  Ask(
+    false,
+    false,
+    false,
+    false,
+    false,
+    0u64,
+    0u64,
+    Buf<U32>(),
+    Buf<U64>(),
+    Buf<PgError>(),
+    Buf<U64>(),
+    0u64,
+    0u64
+  )
+
+// ---- writing a held value for its place -------------------------------------------------------
+
+// the parameters as they go, or why not (kind None: they go)
+internal data Written(val p: Params, val kind: Fail, val why: String)
+
+// the function of a row that gives a value of this sort, for colTakes(): the rule for the element is that of the typed rows of COPY. 0: no list holds it
+private fun sortGives(sort: U32): U8 =
+  if (sort == OID_FLOAT4) { GV_FLOAT4 } else if (sort == OID_FLOAT8) { GV_FLOAT8 } else if (sort == OID_TEXT) { GV_TEXT } else if (sort == OID_TIMESTAMP) { GV_TIMESTAMP } else if (sort == OID_TIMESTAMPTZ) { GV_TIMESTAMPTZ } else if (sort == OID_INTERVAL) { GV_INTERVAL } else { 0u8 }
+
+// Writes the part at v[at ..) (lists.clvr, the inner form) for a place of the type t behind `out`; nothing for a NULL. The text is why it does not go there, "" when it does.
+private fun heldInto(r: &Row, t: U32, v: &Bytes, at: U64, num: U64, out: &mut Buf<U8>): String {
+  if (v.loadBe32(at) != PART_LIST) { return "\$$num is no list: this version sends no other value with parts" }
+  val none = v.loadBe32(at + 4u64) == 0xFFFF_FFFFu32
+  val from = at + 8u64
+  val sort = if (none) { 0u32 } else { v.loadBe32(from + 8u64) }
+  // a parameter for a column whose type is a domain is described as the domain, where a column of a result is described as what it is over
+  val place = rowReadAs(r, t.toU64())
+  val el = rowPartOf(r, place.toU64()).truncU32()
+  val k = if (el == 0u32) { KC_NONE } else { placeKind(r, place, el) }
+  // (a list of no lines says that its elements are lists, and not of what: it has none that could be misread)
+  if (el == 0u32 || (!none && sort != PART_LIST && !colTakes(
+    k & 63u8,
+    sortGives(sort)
+  ))) { return heldWhy(
+    r,
+    t,
+    el,
+    k,
+    sort,
+    num
+  ) }
+  if (none) { return "" }
+  val n = v.loadBe32(at + 4u64).toU64()
+  val to = out.len
+  if ((k & 63u8) != KC_JSONB) {
+    out.append(v.sub(from, n))
+  } else {
+    // each element has the version of the form in front
+    val nd = v.loadBe32(from).toU64()
+    var p = from + 12u64 + 8u64 * nd
+    out.append(v.sub(from, p - from))
+    for (i in 0u64 until n) {
+      if (p >= from + n) { break }
+      val l = v.loadBe32(p)
+      if (l == 0xFFFF_FFFFu32) {
+        out.pushBe32(l)
+        p = p + 4u64
+      } else {
+        out.pushBe32(l + 1u32)
+        out.push(1u8)
+        out.append(v.sub(p + 4u64, l.toU64()))
+        p = p + 4u64 + l.toU64()
+      }
+    }
+    if (out.len - to >= LIST_MAX) { return "the list for \$$num has 1 GiB or more, which is longer than the server takes" }
+  }
+  out.storeBe32(to + 8u64, el)
+  ""
+}
+private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): String {
+  val own =
+    if (sort == 0u32) { "a NULL list" } else if (sort == PART_LIST) { "an empty list" } else { "a list of ${sortName(sort)}" }
+  if (el == 0u32) {
+    if (rowListKind(r, t.toU64()) == 2u64) {
+      val more =
+        if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again" } else { "which this connection does not know: call learnTypes() first" }
+      return "the place of \$$num, where $own is given, has a type of the database (oid $t), $more"
+    }
+    val found = typeNameOf(rowReadAs(r, t.toU64()).toU64())
+    val way =
+      if (sort == 0u32 || sort == PART_LIST) { "write the cast of the column's own type behind it" } else { "for a column of ${sortName(sort)} write \$$num::${sortName(sort)}[]; for a column of another type give values of that type (this cast would convert them without an error)" }
+    return "the server took the list for \$$num as $found, which is no list: use it as = ANY(\$$num); where the place does not say a type, $way"
+  }
+  val place = if (k == KC_NONE) { "a list of ${typeNameOf(el.toU64())}" } else { kindName2(k, el) }
+  if (rowOwnInput(r, t) != 0u64) {
+    return "the server took the list for \$$num as $place, whose input function is its own, and a list passes it by, so $own does not go there: give the texts of the values to textArray(), with the cast of the column's own type behind the parameter"
+  }
+  if (k == KC_NONE) {
+    return "the server took the list for \$$num as $place, and $own does not go there: give the texts of the values to textArray(), with the cast of the column's own type behind the parameter"
+  }
+  "the server took the list for \$$num as $place, and $own does not go there: give list() a block with ${kindCall(k & 63u8)}"
+}
+
+// The parameters with every held value written for its type; types[from ..) is what the server described. The other values that go open are looked at here too: beside a held value the client knows
+// before the statement runs what it otherwise finds behind it.
+// A type of the database is declared (the server does not look at the head of its lists), a built-in one stays open (there it does): so a place that changes its type before the statement comes is an
+// error and never another value.
+fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
+  var w = params()
+  val vals = parValues(p)
+  var at = 0u64
+  for (i in 0u64 until parCount(p)) {
+    val l = vals.loadBe32(at)
+    val here = at + 4u64
+    val size = if (l == 0xFFFF_FFFFu32) { 0u64 } else { l.toU64() }
+    at = here + size
+    val ck = parCheckAt(p, i)
+    val t = types[from + i]
+    if (ck == CK_LATE) {
+      var b = Buf<U8>()
+      val why = heldInto(this.row, t, vals, here, i + 1u64, b)
+      if (why != "") { return Written(w, Fail.Untyped, why) }
+      val declared = if (t < 16384u32) { 0u32 } else { t }
+      w =
+        if (vals.loadBe32(here + 4u64) == 0xFFFF_FFFFu32) { addNull(
+          w,
+          declared,
+          CK_NONE
+        ) } else { addValue(
+          w,
+          declared,
+          1u16,
+          CK_NONE,
+          b
+        ) }
+    } else {
+      if (ck != CK_NONE && !this.checkOk(ck, t.toU64())) { return Written(
+        w,
+        Fail.Untyped,
+        untypedText(ck, t.toU64(), i + 1u64, this.typeBase(t.toU64()))
+      ) }
+      w =
+        if (l == 0xFFFF_FFFFu32) { addNull(w, parTypeAt(p, i), ck) } else { addValue(
+          w,
+          parTypeAt(p, i),
+          parFormatAt(p, i),
+          ck,
+          vals.sub(here, size)
+        ) }
+    }
+  }
+  Written(w, Fail.None, "")
+}
+// a description must have a type for each value: more is a mistake of the program (a \$2 without a value), fewer cannot be true, for the Parse had as many
+private fun moreText(have: U64, values: U64): String =
+  "the statement has $have parameters and $values were given"
+private const FEWER: String =
+  "the server described fewer parameters than the statement was given"
+
+// ---- the flight of a question -----------------------------------------------------------------
+
+// Parse with the held types open, and Describe, at out[at ..): the new end, or an error code
+private fun askPut(out: &mut Bytes, at: U64, sql: &Bytes, types: &Slice<U32>): U64 {
+  var open = Buf<U32>()
+  for (t in types) { open.push(if (t == TYPE_HELD) { 0u32 } else { t }) }
+  val n = pgwire_put_parse(out, at, b"", sql, open)
+  if (isErr(n)) { return n }
+  pgwire_put_describe(out, n, OF_STATEMENT, b"")
+}
+private fun putWhy(n: U64): String =
+  if (n == E_NUL) { "a zero byte in the statement" } else { "the statement is longer than the server reads" }
+
+// the state of a flight of n bytes that asks and runs nothing
+fun Core.askBegins(&mut this, n: U64, left: U64, begin: Bool, synced: Bool) {
+  // the cache makes no entry of it; `learn` leads the ParameterDescription to askNote()
+  this.cache.mode = 0u64
+  this.cache.learn = true
+  this.cache.fprom = false
+  this.cache.ftext = 0u64
+  this.cache.parsed = 0u64
+  this.cache.parseAt = 0u64
+  this.cache.closedN = 0u64
+  this.cache.closeSent = 0u64
+  this.cache.dropRepeat()
+  val s = pgwire_status(this.st)
+  this.block = s == 84u64 || s == 69u64 || begin
+  this.flightBegin = begin
+  this.srvErr = false
+  this.endsText = false
+  this.committed = false
+  this.plain = false
+  this.outside = false
+  this.keeps = true
+  this.floats = Buf<U8>()
+  this.flight = n
+  this.pushed = 0u64
+  this.done = 0u64
+  this.open = true
+  val trips = this.ask.trips + 1u64
+  this.ask = askNew()
+  this.ask.on = true
+  this.ask.synced = synced
+  this.ask.began = begin
+  this.ask.left = left
+  this.ask.trips = trips
+}
+
+// BEGIN when it is due, the question, Flush. Its length, or 0 with the failure set
+fun Core.askBuild(&mut this, sql: &Bytes, p: &Params): U64 {
+  var out = this.out.share()
+  this.out = Bytes()
+  val need = 700u64 + sql.len + 4u64 * parCount(p)
+  if (out.len < need) { out.resize(need, 0u8) }
+  var n = 0u64
+  if (this.begun) {
+    val bin: Array<U16, 1> = [1u16]
+    val none = params()
+    n = pgwire_put_parse(out, n, b"", b"BEGIN", parTypes(none))
+    n = pgwire_put_bind(out, n, b"", b"", parFormats(none), parValues(none), 0u64, bin)
+    n = pgwire_put_execute(out, n, b"", 0u64)
+  }
+  n = askPut(out, n, sql, parTypes(p))
+  if (!isErr(n)) { n = pgwire_put_flush(out, n) }
+  this.out = out
+  if (isErr(n)) {
+    this.failWith(Fail.Config, putWhy(n), false)
+    return 0u64
+  }
+  if (!this.cpTrack(0u64, n, false)) { return 0u64 }
+  val begin = this.begun
+  this.begun = false
+  this.askBegins(n, 0u64, begin, false)
+  n
+}
+
+// a ParameterDescription of a question
+fun Core.askNote(&mut this, buf: &Bytes, ev: &Array<U64, 12>) {
+  for (j in 0u64 until ev[EV_A]) { this.ask.types.push(pgwire_param_type(
+    buf,
+    ev[EV_AT],
+    ev[EV_LEN],
+    j
+  ).truncU32()) }
+  val end = this.ask.types.len
+  this.ask.ends.push(end)
+}
+// The ReadyForQuery of a question of a pipeline that is not the last one: an error before it was that question's and no other's. Once the limit has struck the failure is the call's
+fun Core.askReady(&mut this) {
+  this.ask.left = this.ask.left - 1u64
+  this.askEnds()
+}
+fun Core.askEnds(&mut this) {
+  val at = this.ask.readys
+  this.ask.readys = at + 1u64
+  val end = this.ask.types.len
+  if (this.ask.ends.len == at) { this.ask.ends.push(end) }
+  if (this.pend.kind != Fail.None && !this.ask.struck) {
+    val e = this.pend.share()
+    this.ask.errs.push(e)
+    this.ask.errAt.push(at)
+    this.pend = noError()
+    this.srvErr = false
+  }
+}
+// has the server said all that was asked, with no Sync sent yet?
+fun Core.askAnswered(&this): Bool =
+  this.open && !this.dead && !this.ask.synced && pgwire_wait(this.st) == WAIT_NOTHING
+
+// sends the Sync that is owed
+fun Core.askSync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.ask.synced = true
+  val n = this.syncBuild()
+  if (n == 0u64) {
+    this.lose(net, Fail.Protocol, "internal: no Sync could be sent after a question")
+    return false
+  }
+  this.cpSend(net, clock, n)
+}
+// The same for strike.clvr, where nothing may wait: the question was a small flight that the server has read, so five bytes find room
+fun Core.askSyncNow(&mut this, net: &mut Net): Bool {
+  if (!this.ask.on) { return true }
+  this.ask.struck = true
+  if (this.ask.synced) { return true }
+  this.ask.synced = true
+  this.syncNow(net)
+}
+
+// reads on: to the answer, or, once a Sync is out, to the ReadyForQuery. The server says nothing after an error before it has the Sync
+fun Core.askRead(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    if (!this.open || this.dead || this.askAnswered()) { break }
+    this.n = 0u64
+    this.i = 0u64
+    this.parse(ROWS_MAX)
+    if (!this.open || this.dead || this.askAnswered()) { break }
+    if (!this.ask.synced && pgwire_wait(this.st) == WAIT_SYNC && !this.askSync(
+      net,
+      clock
+    )) { break }
+    if (this.need > 0u64 && !this.fill(net, clock)) { break }
+  }
+}
+// the question is over and no statement follows: its failure lands
+fun Core.askOver(&mut this, net: &mut Net) {
+  this.ask.on = false
+  this.cache.learn = false
+  this.land()
+  this.inside = false
+  rowNone(this.row)
+  this.settle(net)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  this.trim()
+}
+// The one way out behind an answered question: the failure (none: the one that is set already), the Sync, on to the ReadyForQuery. A BEGIN in front of the question has worked: its transaction stays
+// open and good. False, for the caller to return.
+fun Core.askStop(&mut this, net: &mut Net, clock: &mut Clock, e: PgError): Bool {
+  if (!this.ask.on) {
+    if (e.kind != Fail.None) { this.fail(e) }
+    return false
+  }
+  this.leaving(clock)
+  if (e.kind != Fail.None) {
+    this.pend = e
+  } else {
+    val was = this.failure.share()
+    this.pend = was
+    this.failure = noError()
+    this.seen = false
+  }
+  if (this.askSync(net, clock)) { this.askRead(net, clock) }
+  this.askOver(net)
+  false
+}
+// Between the flights: is there a cancel for this call, or is its time up? The server ignores a cancel while it waits for our next message, though PgCancel.cancel() has said true. A request that is
+// still under way is waited for, as before every flight. True: go on.
+fun Core.askMay(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cancelsQuiet(net, clock)) {
+    this.noFlight()
+    this.askOver(net)
+    return false
+  }
+  if (this.cancel.hit.load() == this.cancel.callNo) {
+    return this.askStop(
+      net,
+      clock,
+      PgError(
+        Fail.Server,
+        "57014",
+        "canceling statement due to user request: the cancel came while the types of the parameters were asked for, nothing has run",
+        "",
+        "",
+        "",
+        0u64,
+        0u64,
+        0u64,
+        false,
+        ""
+      )
+    )
+  }
+  this.charge(clock)
+  if (this.timeLeft(this.mark) == 0u64) { return this.askStop(
+    net,
+    clock,
+    failed(Fail.Timeout, ASK_LATE, false)
+  ) }
+  // what it takes to write the values and to build the message is not counted, as at the begin of a call: the count goes on when bytes leave (`leaving`: the statement, or the Sync of askStop)
+  this.mark = 0u64
+  true
+}
+internal const ASK_LATE: String =
+  "the time limit struck while the types of the parameters were asked for: nothing has run"
+
+// a description that cannot be true: the connection is over, and nothing was bound
+fun Core.askLied(&mut this, net: &mut Net) {
+  this.pend = failed(Fail.Protocol, FEWER, false)
+  this.endForGood(false, false)
+  this.askOver(net)
+}
+
+// ---- a single statement -----------------------------------------------------------------------
+
+// The entry of this statement, or NONE: there is none, or the call passes the cache by
+fun Core.askEntry(&this, sql: &Bytes, p: &Params): U64 {
+  if (this.cache.n == 0u64 || this.callUnc || sql.len > CACHE_TEXT_MAX || txControl(sql)) { return NONE }
+  val key = cacheKey(sql, parTypes(p))
+  this.cache.find(cacheHash(key, this.cache.hmask), key)
+}
+// The entry's statement has other types than the server would give it now, or nobody knows which: it goes (a pinned one leaves its mark), and the next named Parse has a new text, as after a failed Bind
+// (tryRepeat): a pooler that keeps its statements by the text would answer with the old one
+fun Core.askForget(&mut this, ix: U64) {
+  this.cache.forget(ix)
+  this.cache.last = this.cache.last + 1u64
+  this.cache.cur = this.cache.last
+}
+
+// `build` gave 0. False when it has failed; else a value needs the types of the statement, and this sends it: by those of its entry when all values fit them, or after the question.
+// One question at most: `build` cannot come back with another misfit, for the entry is gone when the values were written for the answer
+fun Core.askGo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params): Bool {
+  if (!this.ask.due) { return false }
+  this.ask.due = false
+  val ix = this.askEntry(sql, p)
+  var types = Buf<U32>()
+  if (ix != NONE) { typesInto(this.cache.ptypes[ix], types) }
+  val known = types.len > 0u64
+  var w = Written(params(), Fail.None, "")
+  if (known) { w = this.askWrite(p, types, 0u64) }
+  if (!known || w.kind != Fail.None) {
+    val m = this.askBuild(sql, p)
+    if (m == 0u64) { return false }
+    this.cancel.running.store(this.cancel.callNo)
+    this.leaving(clock)
+    if (this.sendOut(net, clock, m)) { this.askRead(net, clock) }
+    if (!this.askAnswered()) {
+      this.askOver(net)
+      return false
+    }
+    rowNone(this.row)
+    types = this.ask.types.share()
+    val have = types.len
+    val want = parCount(p)
+    if (have < want) {
+      this.askLied(net)
+      return false
+    }
+    if (!this.askMay(net, clock)) { return false }
+    if (have > want) { return this.askStop(
+      net,
+      clock,
+      failed(Fail.Config, "${moreText(have, want)}: nothing has run", false)
+    ) }
+    w = this.askWrite(p, types, 0u64)
+    if (w.kind != Fail.None) { return this.askStop(net, clock, failed(w.kind, w.why, false)) }
+    val old = this.askEntry(sql, p)
+    if (old != NONE) { this.askForget(old) }
+  }
+  val n = this.build(sql, w.p, p)
+  if (n == 0u64) { return this.askStop(net, clock, noError()) }
+  if (this.ask.on) {
+    this.ask.on = false
+    this.ask.fit = this.cache.counter
+    if (this.ask.began) {
+      // the BEGIN went with the question, and the server has said nothing of a transaction yet: its ReadyForQuery is still to come
+      this.block = true
+      this.cache.dropRepeat()
+    }
+    // a flight of its own has a last look of its own at the limit
+    this.cancel.looked = false
+  }
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  val ok = this.sendOut(net, clock, n)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  ok
+}
+
+// ---- a batch or a pipeline --------------------------------------------------------------------
+
+// how many questions go in one flight, and among how many the same one is looked for
+private const ASK_ROUND: U64 = 64u64
+
+// What a series sends in place of what the program gave: the statements with their values written; keys: the types as the program gave them, for the key of the cache; refAt and refs: the statements of
+// a pipeline that were refused, and why. ok false: the series does not start, the failure is set. again: only a question can tell whether a value goes.
+internal data SerAsked(
+  val ok: Bool,
+  val again: Bool,
+  val q: Qa,
+  val keys: Buf<U32>,
+  val refAt: Buf<U64>,
+  val refs: Buf<PgError>
+)
+private fun serNot(): SerAsked =
+  SerAsked(false, false, qaNew(), Buf<U32>(), Buf<U64>(), Buf<PgError>())
+
+// The questions of a series: of: for each statement which one is its, NONE when it holds nothing. For each question the first statement that needs it, and what came of it: where its types begin, how many
+// (NONE: not asked yet), and its error (kind None: none). entry: ENTRY_NONE: the cache has none; ENTRY_USED: the types are those of its entry; ENTRY_ASKED: it has one, whose types (was, none when it
+// never heard them) do not fit a value; goes: a statement with the types of the answer will be sent
+private data AskList(
+  val of: Buf<U64>,
+  val first: Buf<U64>,
+  val from: Buf<U64>,
+  val count: Buf<U64>,
+  val err: Buf<PgError>,
+  val types: Buf<U32>,
+  val entry: Buf<U8>,
+  val was: Buf<Bytes>,
+  val goes: Buf<Bool>
+)
+private const ENTRY_NONE: U8 = 0u8
+private const ENTRY_USED: U8 = 1u8
+private const ENTRY_ASKED: U8 = 2u8
+// the types of an entry, as numbers, behind `out`
+private fun typesInto(pts: &Bytes, out: &mut Buf<U32>) {
+  for (j in 0u64 until pts.len / 4u64) { out.push(pts.loadBe32(j * 4u64)) }
+}
+
+private fun qaKey(q: &Qa, i: U64): Bytes {
+  val sa = q.sqlAt[i].toU64()
+  val ta = q.parAt[i].toU64()
+  cacheKey(q.sql.sub(sa, q.sqlSize(i)), q.types.sub(ta, q.count(i)))
+}
+fun Core.askList(&mut this, q: &Qa, noHit: Bool): AskList {
+  var a = AskList(
+    Buf<U64>(),
+    Buf<U64>(),
+    Buf<U64>(),
+    Buf<U64>(),
+    Buf<PgError>(),
+    Buf<U32>(),
+    Buf<U8>(),
+    Buf<Bytes>(),
+    Buf<Bool>()
+  )
+  // the last questions, by the hash of statement and types: the same statement a thousand times is one question
+  var hs = Buf<U64>()
+  for (i in 0u64 until q.n) {
+    var held = false
+    for (k in q.parAt[i].toU64() until q.parAt[i + 1u64].toU64()) {
+      if (q.checks[k] == CK_LATE) { held = true }
+    }
+    if (!held) {
+      a.of.push(NONE)
+    } else {
+      val key = qaKey(q, i)
+      val h = cacheHash(key, 0xFFFF_FFFF_FFFF_FFFFu64)
+      var which = NONE
+      val lo = if (hs.len > ASK_ROUND) { hs.len - ASK_ROUND } else { 0u64 }
+      for (j in lo until hs.len) {
+        if (hs[j] == h && qaKey(q, a.first[j]) == key) { which = j }
+      }
+      if (which == NONE) {
+        which = hs.len
+        hs.push(h)
+        a.first.push(i)
+        a.err.push(noError())
+        val start = a.types.len
+        a.from.push(start)
+        var known = NONE
+        var entry = ENTRY_NONE
+        var was = Bytes()
+        if (this.cache.n > 0u64 && !noHit && q.sqlSize(i) <= CACHE_TEXT_MAX && !txControl(q.sqlOf(i))) {
+          val ix = this.cache.find(h & this.cache.hmask, key)
+          if (ix != NONE) {
+            entry = ENTRY_ASKED
+            was = this.cache.ptypes[ix].share()
+            if (was.len > 0u64) {
+              typesInto(was, a.types)
+              known = was.len / 4u64
+              entry = ENTRY_USED
+            }
+          }
+        }
+        a.count.push(known)
+        a.entry.push(entry)
+        a.was.push(was)
+        a.goes.push(false)
+      }
+      a.of.push(which)
+    }
+  }
+  a
+}
+
+// Sends the questions a.first[lo .. hi) that are not answered yet and reads what the server says. single: each has a Sync of its own (a pipeline: its statements fail alone), else one Sync behind all.
+// False: the connection, or the time, is over, or a statement cannot be sent.
+fun Core.askRound(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  q: &Qa,
+  a: &mut AskList,
+  lo: U64,
+  hi: U64,
+  single: Bool
+): Bool {
+  var mine = Buf<U64>()
+  var need = 64u64
+  for (j in lo until hi) {
+    if (a.count[j] == NONE && a.err[j].kind == Fail.None) {
+      mine.push(j)
+      need = need + 64u64 + q.sqlSize(a.first[j]) + 4u64 * q.count(a.first[j])
+    }
+  }
+  if (mine.len == 0u64) { return true }
+  var out = this.out.share()
+  this.out = Bytes()
+  if (out.len < need) { out.resize(need, 0u8) }
+  var ends = Buf<U64>()
+  var n = 0u64
+  for (j in mine) {
+    val i = a.first[j]
+    n = askPut(out, n, q.sqlOf(i), q.types.sub(q.parAt[i].toU64(), q.count(i)))
+    if (isErr(n)) {
+      this.out = out
+      this.fail(failedQ(Fail.Config, "${putWhy(n)}: nothing was sent", false, i))
+      return false
+    }
+    if (single) { n = pgwire_put_sync(out, n) }
+    ends.push(n)
+  }
+  if (!single) {
+    n = pgwire_put_sync(out, n)
+    ends.push(n)
+  }
+  this.out = out
+  var at = 0u64
+  for (e in ends) {
+    if (!this.cpTrack(at, e, false)) { return false }
+    at = e
+  }
+  this.askBegins(n, if (single) { mine.len - 1u64 } else { 0u64 }, false, true)
+  this.cancel.looked = false
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  if (this.sendOut(net, clock, n)) { this.askRead(net, clock) }
+  if (this.open || this.dead || this.ask.struck || this.blocked()) {
+    this.askOver(net)
+    return false
+  }
+  // one Sync behind all: the first that failed has ended the round, and the parser counted the ParseComplete
+  val parsed = this.cache.parsed
+  val broken =
+    if (single || this.pend.kind == Fail.None) { NONE } else if (this.pend.step == 80u64) { parsed } else { parsed - 1u64 }
+  if (single) {
+    this.askEnds()
+  } else if (broken != NONE) {
+    val e = this.pend.share()
+    this.ask.errs.push(e)
+    this.ask.errAt.push(broken)
+    this.pend = noError()
+    this.srvErr = false
+  }
+  var b = 0u64
+  for (k in 0u64 until mine.len) {
+    if (k < this.ask.ends.len) {
+      val start = a.types.len
+      a.from[mine[k]] = start
+      a.count[mine[k]] = this.ask.ends[k] - b
+      for (z in b until this.ask.ends[k]) { a.types.push(this.ask.types[z]) }
+      b = this.ask.ends[k]
+    }
+  }
+  for (k in 0u64 until this.ask.errs.len) { a.err[mine[this.ask.errAt[k]]] = this.ask.errs[k].share() }
+  this.askOver(net)
+  broken == NONE
+}
+
+// Must a pipeline be refused whole when one of its statements is? Its Sync alone goes in the place of a refused statement, which changes no transaction, where an error of the server would have failed
+// the one that is open: a COMMIT behind it would then keep the rest. So: in a transaction, and when a statement begins one (mayBegin), wherever it stands.
+fun Core.askWhole(&this, kind: U64, q: &Qa): Bool {
+  if (kind == 1u64 || this.begun || this.txLive()) { return true }
+  for (i in 0u64 until q.n) {
+    if (mayBegin(q.sqlOf(i))) { return true }
+  }
+  false
+}
+// The held values of a series are written for their places, before anything of the series is sent.
+fun Core.serAsk(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  kind: U64,
+  q: &Qa,
+  noHit: Bool
+): SerAsked {
+  var a = this.askList(q, noHit)
+  if (!this.askRounds(net, clock, kind, q, a)) { return serNot() }
+  var r = this.askFill(net, kind, q, a, true)
+  if (r.again) {
+    // a value does not fit what the cache remembers: those statements are asked for once, and the answers decide
+    if (!this.askRounds(net, clock, kind, q, a)) { return serNot() }
+    r = this.askFill(net, kind, q, a, false)
+  }
+  if (!r.ok) { return r }
+  // before the series is built, or a hit would bind the new values to the old statement
+  for (j in 0u64 until a.first.len) {
+    if (a.entry[j] == ENTRY_ASKED && a.goes[j]) {
+      var now = Bytes()
+      for (z in 0u64 until a.count[j]) { now.pushBe32(a.types[a.from[j] + z]) }
+      if (now != a.was[j]) {
+        val key = qaKey(q, a.first[j])
+        val ix = this.cache.find(cacheHash(key, this.cache.hmask), key)
+        if (ix != NONE) { this.askForget(ix) }
+      }
+    }
+  }
+  r
+}
+// asks what is not known yet, and looks for a cancel and the time. False: the series does not start, the failure is set
+fun Core.askRounds(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  kind: U64,
+  q: &Qa,
+  a: &mut AskList
+): Bool {
+  var lo = 0u64
+  for (k in 0u64 until a.first.len) {
+    if (lo >= a.first.len) { break }
+    val hi = if (a.first.len - lo > ASK_ROUND) { lo + ASK_ROUND } else { a.first.len }
+    // (a batch ends its questions at the first that fails: the failure is found below)
+    if (!this.askRound(net, clock, q, a, lo, hi, kind == 2u64)) {
+      if (this.blocked() || !this.aliveNow()) { return false }
+      break
+    }
+    lo = hi
+  }
+  this.askMay(net, clock)
+}
+// The series with every held value written. first: a value that does not fit the types of an entry refuses nothing yet: its statement is noted as not asked for, and `again` says so
+fun Core.askFill(
+  &mut this,
+  net: &mut Net,
+  kind: U64,
+  q: &Qa,
+  a: &mut AskList,
+  first: Bool
+): SerAsked {
+  var r = SerAsked(true, false, qaNew(), Buf<U32>(), Buf<U64>(), Buf<PgError>())
+  for (i in 0u64 until q.n) {
+    val p = q.paramsOf(i)
+    val j = a.of[i]
+    var w = Written(p.share(), Fail.None, "")
+    var e = noError()
+    if (j != NONE) {
+      e = a.err[j].share()
+      if (e.kind == Fail.None && a.count[j] != NONE) {
+        if (a.count[j] < q.count(i)) {
+          this.askLied(net)
+          return serNot()
+        }
+        if (a.count[j] > q.count(i)) {
+          e = failed(Fail.Config, moreText(a.count[j], q.count(i)), false)
+        } else {
+          w = this.askWrite(p, a.types, a.from[j])
+          if (w.kind == Fail.None) {
+            a.goes[j] = true
+          } else if (first && a.entry[j] == ENTRY_USED) {
+            a.entry[j] = ENTRY_ASKED
+            a.count[j] = NONE
+            a.goes[j] = false
+            r.again = true
+          } else { e = failed(w.kind, w.why, false) }
+        }
+      }
+    }
+    if (r.again) {
+      // the list is made anew behind the question
+    } else if (e.kind != Fail.None) {
+      e.query = i
+      if (this.askWhole(kind, q)) {
+        val num = i + 1u64
+        val what = if (kind == 1u64) { "batch" } else { "pipeline" }
+        val m = "${e.message} (the statement $num; nothing of the $what was sent)"
+        e.message = m
+        this.fail(e)
+        return serNot()
+      }
+      r.refAt.push(i)
+      r.refs.push(e)
+      r.q.addOne(b"", params())
+    } else {
+      r.q.addOne(q.sqlOf(i), w.p)
+      for (k in q.parAt[i].toU64() until q.parAt[i + 1u64].toU64()) { r.keys.push(q.types[k]) }
+    }
+  }
+  r
+}
+// The statement i of a series was refused: only its Sync goes, and its ReadyForQuery brings the reason. Where it is in the list, or NONE
+fun Core.serRefused(&this, i: U64): U64 {
+  var lo = 0u64
+  var hi = this.ser.refAt.len
+  for (k in 0u64 until 64u64) {
+    if (lo >= hi) { break }
+    val mid = (lo + hi) / 2u64
+    val v = this.ser.refAt[mid]
+    if (v == i) { return mid }
+    if (v < i) { lo = mid + 1u64 } else { hi = mid }
+  }
+  NONE
+}
+
+// ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
+
+suspend fun Core.askSyncAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.ask.synced = true
+  val n = this.syncBuild()
+  if (n == 0u64) {
+    this.lose(net, Fail.Protocol, "internal: no Sync could be sent after a question")
+    return false
+  }
+  this.cpSendAsync(net, clock, n)
+}
+
+suspend fun Core.askReadAsync(&mut this, net: &mut Net, clock: &mut Clock) {
+  for (k in 0u64 until FOREVER) {
+    if (!this.open || this.dead || this.askAnswered()) { break }
+    this.n = 0u64
+    this.i = 0u64
+    this.parse(ROWS_MAX)
+    if (!this.open || this.dead || this.askAnswered()) { break }
+    if (!this.ask.synced && pgwire_wait(this.st) == WAIT_SYNC && !this.askSyncAsync(
+      net,
+      clock
+    )) { break }
+    if (this.need > 0u64 && !this.fillAsync(net, clock)) { break }
+  }
+}
+
+suspend fun Core.askStopAsync(&mut this, net: &mut Net, clock: &mut Clock, e: PgError): Bool {
+  if (!this.ask.on) {
+    if (e.kind != Fail.None) { this.fail(e) }
+    return false
+  }
+  this.leaving(clock)
+  if (e.kind != Fail.None) {
+    this.pend = e
+  } else {
+    val was = this.failure.share()
+    this.pend = was
+    this.failure = noError()
+    this.seen = false
+  }
+  if (this.askSyncAsync(net, clock)) { this.askReadAsync(net, clock) }
+  this.askOver(net)
+  false
+}
+
+suspend fun Core.askMayAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  if (!this.cancelsQuietAsync(net, clock)) {
+    this.noFlight()
+    this.askOver(net)
+    return false
+  }
+  if (this.cancel.hit.load() == this.cancel.callNo) {
+    return this.askStopAsync(
+      net,
+      clock,
+      PgError(
+        Fail.Server,
+        "57014",
+        "canceling statement due to user request: the cancel came while the types of the parameters were asked for, nothing has run",
+        "",
+        "",
+        "",
+        0u64,
+        0u64,
+        0u64,
+        false,
+        ""
+      )
+    )
+  }
+  this.charge(clock)
+  if (this.timeLeft(this.mark) == 0u64) { return this.askStopAsync(
+    net,
+    clock,
+    failed(Fail.Timeout, ASK_LATE, false)
+  ) }
+  // what it takes to write the values and to build the message is not counted, as at the begin of a call: the count goes on when bytes leave (`leaving`: the statement, or the Sync of askStop)
+  this.mark = 0u64
+  true
+}
+
+suspend fun Core.askGoAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  if (!this.ask.due) { return false }
+  this.ask.due = false
+  val ix = this.askEntry(sql, p)
+  var types = Buf<U32>()
+  if (ix != NONE) { typesInto(this.cache.ptypes[ix], types) }
+  val known = types.len > 0u64
+  var w = Written(params(), Fail.None, "")
+  if (known) { w = this.askWrite(p, types, 0u64) }
+  if (!known || w.kind != Fail.None) {
+    val m = this.askBuild(sql, p)
+    if (m == 0u64) { return false }
+    this.cancel.running.store(this.cancel.callNo)
+    this.leaving(clock)
+    if (this.sendOutAsync(net, clock, m)) { this.askReadAsync(net, clock) }
+    if (!this.askAnswered()) {
+      this.askOver(net)
+      return false
+    }
+    rowNone(this.row)
+    types = this.ask.types.share()
+    val have = types.len
+    val want = parCount(p)
+    if (have < want) {
+      this.askLied(net)
+      return false
+    }
+    if (!this.askMayAsync(net, clock)) { return false }
+    if (have > want) { return this.askStopAsync(
+      net,
+      clock,
+      failed(Fail.Config, "${moreText(have, want)}: nothing has run", false)
+    ) }
+    w = this.askWrite(p, types, 0u64)
+    if (w.kind != Fail.None) { return this.askStopAsync(net, clock, failed(w.kind, w.why, false)) }
+    val old = this.askEntry(sql, p)
+    if (old != NONE) { this.askForget(old) }
+  }
+  val n = this.build(sql, w.p, p)
+  if (n == 0u64) { return this.askStopAsync(net, clock, noError()) }
+  if (this.ask.on) {
+    this.ask.on = false
+    this.ask.fit = this.cache.counter
+    if (this.ask.began) {
+      // the BEGIN went with the question, and the server has said nothing of a transaction yet: its ReadyForQuery is still to come
+      this.block = true
+      this.cache.dropRepeat()
+    }
+    // a flight of its own has a last look of its own at the limit
+    this.cancel.looked = false
+  }
+  this.cancel.running.store(this.cancel.callNo)
+  this.leaving(clock)
+  val ok = this.sendOutAsync(net, clock, n)
+  if (this.out.len > RECV_KEEP) { this.out = Bytes.zeros(OUT_START) }
+  ok
+}

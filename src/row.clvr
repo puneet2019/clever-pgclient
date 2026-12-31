@@ -1154,7 +1154,7 @@ private fun partOf(r: &Row, t: U64): U64 =
   if (t < 16384u64) { builtinPart(t) } else { learnedRef(r, t) }
 // The type that a part is read as. The server describes a column whose type is a domain by what the domain is over; inside a value it names the domain, so the client does the same
 // here when it has learned it. A domain over text or an enum stays what it is, since text() knows it.
-private fun readAs(r: &Row, o: U64): U32 {
+internal fun rowReadAs(r: &Row, o: U64): U32 {
   if (o >= 16384u64 && rowClassOf(r, o) == 3u64 && learnedText(r, o.truncU32()) == 0u8) {
     val b = rowBaseOf(r, o)
     if (b != 0u64) { return b.truncU32() }
@@ -1248,7 +1248,7 @@ internal fun listOpen(r: &mut Row, c: U64): Walk {
     return noWalk(r)
   }
   var types = Buf<U32>()
-  types.push(if (h.nd > 1u64) { r.types[c] } else { readAs(r, part) })
+  types.push(if (h.nd > 1u64) { r.types[c] } else { rowReadAs(r, part) })
   var spans = Buf<U32>()
   spans.push(0u32)
   spans.push(0u32)
@@ -1383,7 +1383,7 @@ private fun recordParts(r: &mut Row, c: U64, at: U64, n: U64): Parts {
   var off = at + 4u64
   for (i in 0u64 until count) {
     if (end - off < 8u64) { return badParts(r, c, "is cut inside its field $i") }
-    types.push(readAs(r, r.buf.loadBe32(off).toU64()))
+    types.push(rowReadAs(r, r.buf.loadBe32(off).toU64()))
     val x = arrEl(r.buf, off + 4u64, end)
     if (x.len == -2i64) { return badParts(
       r,
@@ -1404,7 +1404,7 @@ private fun listParts(r: &mut Row, c: U64, at: U64, n: U64): Parts {
   val h = listHead(r.buf, at, n, part)
   if (h.why != "") { return badParts(r, c, h.why) }
   val lines = h.nd > 1u64
-  val type = if (lines) { t } else { readAs(r, part) }
+  val type = if (lines) { t } else { rowReadAs(r, part) }
   val end = at + n
   var types = Buf<U32>()
   var spans = Buf<U32>()

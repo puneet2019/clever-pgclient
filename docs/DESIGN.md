@@ -270,7 +270,7 @@ used once; the list of names owed a Close; the flight's state). `Core.build` dec
 (second use, or forced: Close*, Parse(name), Bind, Describe S(name), Execute, Sync, after evicting for room by number and by bytes), **prepare** (Parse, Describe S, Sync), or **as before**
 (unnamed). `parse` reads the events: ParseComplete number `parseAt` of the flight inserts the entry (so BEGIN's own Parse is not it); ParameterDescription gives the entry its parameter types;
 CloseComplete counts, and at ReadyForQuery that many names leave the list; the tags `DISCARD ALL` and `DEALLOCATE ALL` clear the table. `tryRepeat` (pump.clvr) runs when a flight is over and the error is Server at Bind (66) of a hit or of a new entry, or at the Describe (68) of a new entry or a prepare(), with no row given out. **Any** such error
-forgets the entry (its Close is owed; a pinned entry leaves its *mark*, see below); 25P02 (the transaction had failed already) and 57014 (a cancelled statement: ours, or the server's own) say nothing of the entry and leave it, in a single flight and in a series alike; and after the time limit has struck, nothing is sent again (no repeat for 0A000 or 26000: the grace time sends cancels only). The repeat of a cached statement is sent only while the call has time left (its total, not the time since the last byte: a client that was stopped and finds the answer at its last look starts nothing); the entry is forgotten all the same, and the server's failure is the call's, `mayHaveRun` false. A statement that begins with DISCARD or DEALLOCATE makes the client forget all its entries before the next call, whatever came of it (it can fail half way: the server drops the prepared statements first, the temporary tables later); the Closes that were owed stay owed. The repeat is for 0A000 and 26000 only, when
+forgets the entry (its Close is owed; a pinned entry leaves its *mark*, see below); 25P02 (the transaction had failed already) and 57014 (a cancelled statement: ours, or the server's own) say nothing of the entry and leave it, in a single flight and in a series alike; and after the time limit has struck, nothing is sent again (no repeat for 0A000 or 26000: the grace time sends cancels only). The repeat of a cached statement is sent only while the call has time left (its total, not the time since the last byte: a client that was stopped and finds the answer at its last look starts nothing); the entry is forgotten all the same, and the server's failure is the call's, `mayHaveRun` false. A statement that begins with DISCARD or DEALLOCATE makes the client forget all its entries before the next call, whatever came of it (it can fail half way: the server drops the prepared statements first, the temporary tables later); the Closes that were owed stay owed. The repeat is for 0A000 and 26000 only (and for a 42804 of a new entry whose types were asked for in the same call: "Asked for its place"), when
 the flight was alone and no transaction was open or begun (`rOk`), once for the call (`repeated`): the statement is sent again as a new entry (a pinned one comes back pinned through its mark). It does not use up an
 `uncached()` that the program said after `query()`. The loops that read a flight (`drain`, `step`, `singleRead`) call `tryRepeat` for it. `prepare()` never sends an Execute (`build` refuses a prepare flight that is not Parse
 and Describe); a hit is pinned and nothing is sent; with no room, or after `uncached()`, or for transaction control, it fails with Config; a prepare() that fails leaves no pin and no mark. **Marks**: the pin belongs to the key; forgetting
@@ -593,8 +593,8 @@ checked: `Params` keeps a kind for each parameter (`CK_*` in params.clvr; `check
 a float (a number type: float4, float8, numeric and the whole numbers; the bytes sent are those of the first build, `tests/bytes` compares them with a reference
 build), a timestamp (only `timestamp`), a timestamptz (only `timestamptz`; never the other, never a date, a time or text) and a list of text (an array type: a
 built-in one by its number, `builtinArray`, whose list `tests/typespar` compares with `pg_type`; a type made in the database, oid 16384 on, is let through, as the
-client does not know it). Anything else is `Fail.Untyped`, naming the type found and the cast. The check is made where the description arrives: before anything is
-sent on a hit of the statement cache (`mayHaveRun` false), at the ParameterDescription on a miss (the statement has run when the program hears of it:
+client does not know it). Anything else is `Fail.Untyped`, naming the type found and the cast. The check is made where the description arrives: before the statement is
+sent on a hit of the statement cache (`mayHaveRun` false; what does not fit the entry is first asked of the server, "Asked for its place"), at the ParameterDescription on a miss (the statement has run when the program hears of it:
 `mayHaveRun` true; in a block nothing is committed), and in a batch or pipeline at the statement's own place. `tests/typespar` runs each case in all those ways in a
 session whose time zone is not UTC (under UTC the mistakes of a timestamp parameter are invisible) and looks at what the table holds.
 
@@ -659,8 +659,7 @@ So the block is called with null first, once for each list and at each depth, an
 type for an empty list than for a full one, and a block that gives nothing for null would fail with the first empty list only, in production and not in the test. Each element must have the type that the block gave for null. A block that returns no value, two values or a value whose type goes open is refused
 there with the same words as with an element. A NULL list of held elements does not say what they are; the first line does then, and an empty list of such lines has the sort 2277 for its elements, whose types come from the place. `tests/listsend` runs these and seven more statements with NULL and with 0, 1, 2 and 3 elements, against the same list written in the SQL.
 
-**Declared types only.** A list is sent in one flight with the type of the list declared, so it means what the single value means. For values that go open (text, floats, timestamps, intervals) the type of the place has to be asked for first; that is not in this version, and
-the refusal names the way round.
+**Declared, or asked for.** A list of the eight types that are declared goes in one flight with the type of the list declared, so it means what the single value means. For values that go open (text, floats, timestamps, intervals) the type of the place is asked for first: "Asked for its place", below.
 
 **The rules** (`draftAdd`, one call for each element, and `draftValue` for what the rows of COPY share): exactly one value; one type for all; an element or a line, not both; each line with the dimensions, counts and first indexes of the first line; no line that is NULL; six dimensions; a first index that the server takes
 with its count (`boundFits`, the rule of the reader); less than 1 GiB. The first reason is kept, with the line it came from, and the block is not called again after it; a number that is refused is named by its place, never by its text. A line comes as a finished list (from `list`, `int8Array` or `uuidArray`), and its elements are appended as they are, so more dimensions
@@ -677,8 +676,50 @@ oid of the type that the program gave, and the bytes are the server's own binary
 | 2249, a composite | the form of a record: the number of fields, then each field as a part |
 | 3831, a range | the sort of the bounds, one byte of flags as in the server's form, then length and bytes of each bound that is there |
 
-So `listHead`, `arrEl` and `fieldsFit` read it, and a list whose elements have a declared type is the same bytes as the parameter that is sent. Whoever puts the oids of the place in stops at 64 levels. A held value has the kind `CK_LATE` (`addPart`), which no public call makes in this version, and which `build` refuses
-like `CK_BAD`. `tests/listparts` makes such values with stand-ins for the calls to come (a list of composites with ranges, lists, and a composite inside), puts in the types with a stand-in for the question, and lets the server compare them with its own.
+So `listHead`, `arrEl` and `fieldsFit` read it, and a list whose elements have a declared type is the same bytes as the parameter that is sent. Whoever puts the oids of the place in stops at 64 levels. A held value has the kind `CK_LATE` (`addPart`) and, among the types, the number 1 (`TYPE_HELD`), which is no type of a parameter: it tells the
+statement from the same one with an open `text()` in the key of the cache. `tests/listparts` makes such values with stand-ins for the calls to come (a list of composites with ranges, lists, and a composite inside), puts in the types with a stand-in for the question, and lets the server compare them with its own.
+
+## Asked for its place (ask.clvr)
+
+The binary form of a list has the type of the elements in its head. So a list of a type that goes open needs the type of its place before it is written.
+
+```
+C: [BEGIN] Parse "" (the list open), Describe, Flush
+S: ParseComplete, ParameterDescription, RowDescription or NoData
+   the client looks: an answer that fits, a cancel, the time; writes the values
+C: Parse "" (the list open again, or declared when it is a type of the database), Bind, Describe, Execute, Sync
+```
+
+- **No Sync between them.** So both are one transaction, and the lock that the first Parse took on a table holds the types of its columns: an ALTER of another session waits. A function is not held. There the list stays open in the second Parse, and the server compares the oid in its head with the type that it finds then: another built-in type is 42804. It makes no such
+  comparison for a type of the database, so those are declared, and a place that has changed is an error of the Parse. Never another value.
+- **Who pays.** `build` finds the held value in the walk over the checks that it makes for every statement and gives back 0; `flight` goes to `askGo` then. An entry of the cache has the types from its first ParameterDescription, and a statement that hits one is written from them. The key has the types as the program gave them; a statement that is
+  repeated after 0A000 or 26000 begins again with the program's values, so it asks again.
+- **The types of an entry refuse nothing.** They are those of the time when it was made. A value that does not fit them, a single one too, sets `ask.due` in `build`, and the server is asked as if there were no entry. Its answer refuses too: the entry stays, for while it is there the next wrong value is found before anything runs; a miss would send a single one. Its answer fits: the entry goes
+  (`askForget`; a pinned one leaves its mark, so the new one is pinned and `closePrepared()` ends it), the number of the text goes up as after 0A000, and the statement goes as a miss. `build` compares nothing for a miss, so no second question can come. After `uncached()` the entry is neither read nor touched. A call that fits its entry does nothing more than before.
+- **In a series** the lists are first written from the types that are known. Those that do not fit an entry are asked for in a second round of questions, and the list is made anew from the answers; the entry goes before `serBuild` looks for it, or the hit would bind the new values to the old statement. A series that is refused whole leaves its entries. A single value alone is no hit there when it does not fit
+  (`serBuild`) and goes with its own Parse.
+- **How often.** A call has at most two flights, the second being the one repeat of `tryRepeat`, and each asks at most once: two questions at the very most. A series is not repeated and asks in two passes at most: first for the statements whose types are not known, then for those whose entry did not fit.
+- **42804 at the Bind of a new entry** (`isOld`): a pooler has answered the Parse with the statement that it kept for this text, from before the table was changed. The entry goes and the number of the text goes up at once. The call is repeated when the server was asked in this very call (`ask.fit` is the number of the entry's name), for then the types are known to be right; the rules of the repeat
+  for 0A000 hold: nothing has run, no transaction, once, time left. Other errors there (22P02, 22003) can be a wrong value of the program, which would make a new statement in the pooler each time: they change nothing, the entry stays, and the next error is one of a hit.
+- **The rule for an element** is that of a row of COPY (`placeKind`, `colTakes`), and the bytes are those of the inner form with the oid of the place in the head; an element for a `jsonb[]` gets its byte of version. A NULL list goes to every list. So does an empty list of lines, which does not say what its elements are. An infinite interval is refused as in a row of COPY.
+- **The other values** that go open are checked at the answer too. Alone they are checked when their statement is described, which is behind its Bind; beside a list that is asked for a misfit is found earlier, before the statement has run.
+- **What the limit counts.** One count for both flights, without the time that it takes to write the values and to build the second message: `askMay` ends the count (`mark` 0) behind its look, and `leaving` begins it again when the statement goes, or the Sync of `askStop`. A flight that only asks is no statement that was kept (`noteEnd`), so a block (`pgWith`, `pool.use`) in which all was refused says `mayHaveRun` false.
+- **Between the flights nothing has run and a Sync is owed.** Every way out sends it (`askStop`; `askSyncNow` for the time limit, which then cancels as always) and reads to the ReadyForQuery. A value that does not fit, a list too few or too many: the failure has `mayHaveRun` false. If the BEGIN of `begin()` went in front of the question, the transaction is open and good, and the
+  next statement sends no BEGIN.
+- **A cancel** that reaches the server while it waits for the second flight does nothing there, though `PgCancel.cancel()` has said true. So the client waits for a request that is under way, as before every flight, and looks whether the last one was sent to this call (`Cancel.hit`, the number of the call): then it is 57014, with the Sync alone. The number keeps a cancel for the call before
+  from ending this one.
+- **`statement_timeout`** runs from the first Parse to the Sync, so it can strike between the flights: the server answers the second flight with 57014 and runs none of it.
+- **An answer that cannot be true** (fewer types than values, rows, an end that nobody asked for, anything behind the answer) is `Fail.Protocol`: the connection is closed and nothing was bound. (A FATAL there is no lie: the server may end a session at any time, and its SQLSTATE is told.) More types than values is a mistake of the program, `Fail.Config`.
+
+**A batch and a pipeline** ask before anything else, also before the BEGIN of `begin()`: Parse and Describe of each different statement that needs it (compared with the last 64), 64 in a flight. Here a Sync stands behind the questions, one for all in a batch, one for each in a pipeline, so that one that fails does not hide the others. No lock lasts from the question to the
+statement then; what changes a type in between, a statement of the same batch included, is found by the server as above.
+
+- A batch is refused whole, with no statement of it sent, at the first value that does not fit or question that fails.
+- In a pipeline such a statement fails alone. In its place goes its Sync and nothing else: the server answers a lone Sync with one ReadyForQuery, and so do PgBouncer 1.24.1 and 1.26.2 in transaction mode. The count of what is owed stays as it is, and at that ReadyForQuery the client gives the reason (`Ser.refAt`, `Ser.refs`), with the SQLSTATE when the question failed; an error at that place is `Fail.Protocol`.
+- In a transaction that would hide the refusal: an error of the server fails the transaction, a statement that was left out does not, and a COMMIT would keep the rest. So a pipeline in a transaction, or behind `begin()`, or with a statement that begins one, is refused whole with no statement of it sent, wherever the misfit stands. The first word decides (`mayBegin`, the reading that `begin()` and `commit()` use, over blanks and comments);
+  a text whose first word cannot be read counts as one that begins.
+
+**What it costs**: one round trip and one parse more for a statement that is not in the cache. `tests/listask` has the server as the oracle for the values, `tests/listgate` a gate between client and server that holds the answer of a question back until something has happened (a time limit, an ALTER, a cancel), cuts the connection at every byte, and answers with lies.
 
 ## Dates (times.clvr)
 
@@ -720,7 +761,8 @@ One line each: what was planted, which suite is red.
 | the NULL of a float checked as a float, or declared; a float taken for an integer; the NULL of a float for an array place not refused (hit, miss, batch, pipeline) | `nullpar` |
 | numeric: a zero digit first or last accepted, NaN or an infinity with a digit, the scale limit moved, the infinity refused for its scale 32, the I64 minimum refused, a digit lost in `units()`, a zero with a sign or a weight, the text of NaN, the weight of the fraction off by one, a getter that takes any type | `typesnum` |
 | uuid halves swapped, width not checked, upper case digits, declared as text, any type taken, `uuidOrNull` null for any NULL, length 37 accepted | `typesuuid`, `getters` |
-| a list, a record or an advised SQL: 69 rules, each in `tests/listplants.txt` | `lists`, `listbytes`, `castloss` |
+| a list, a record or an advised SQL: 65 rules, each in `tests/listplants.txt` | `lists`, `listbytes`, `castloss` |
+| a list whose type is asked for, and an entry of the cache whose types do not fit: 51 rules, each in `tests/askplants.txt` | `listask`, `listgate` |
 | a list as a parameter: 41 rules, each in `tests/listplants.txt` | `listsend`, `listparts` |
 | a list in a typed row: 22 rules, each in `tests/copyplants.txt` | `copylists` |
 | a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |

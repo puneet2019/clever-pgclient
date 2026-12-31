@@ -159,7 +159,7 @@ fun Core.cpTrack(&mut this, at: U64, end: U64, start: Bool): Bool {
   this.st = st
   this.q = q
   if (isErr(r)) {
-    this.failWith(Fail.Protocol, "internal: pgwire refused a message of a COPY", false)
+    this.failWith(Fail.Protocol, "internal: pgwire refused a message", false)
     return false
   }
   true
@@ -176,7 +176,8 @@ fun Core.cpSend(&mut this, net: &mut Net, clock: &mut Clock, n: U64): Bool {
 // The Sync that is owed after an error, when none is out. True: go on reading.
 fun Core.cpSync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.cpOwes()) { return true }
-  val n = this.cpSyncBuild()
+  this.cp.synced = true
+  val n = this.syncBuild()
   if (n == 0u64) {
     this.lose(net, Fail.Protocol, "internal: no Sync could be sent after an error")
     return false
@@ -187,13 +188,12 @@ fun Core.cpOwes(&this): Bool =
   this.cp.phase != CP_NONE && this.open && !this.dead &&
   (pgwire_wait(this.st) == WAIT_SYNC || (this.cp.phase == CP_OUT && !this.cp.synced))
 // writes and announces a Sync: its length, 0 when pgwire refuses it
-fun Core.cpSyncBuild(&mut this): U64 {
+fun Core.syncBuild(&mut this): U64 {
   var out = this.out.share()
   this.out = Bytes()
   if (out.len < 16u64) { out.resize(16u64, 0u8) }
   val n = pgwire_put_sync(out, 0u64)
   this.out = out
-  this.cp.synced = true
   if (this.cpTrack(0u64, n, false)) { n } else { 0u64 }
 }
 
@@ -201,7 +201,11 @@ fun Core.cpSyncBuild(&mut this): U64 {
 // so five bytes find room. Should they not, the connection is given up.
 fun Core.cpSyncNow(&mut this, net: &mut Net): Bool {
   if (!this.cpOwes()) { return true }
-  val n = this.cpSyncBuild()
+  this.cp.synced = true
+  this.syncNow(net)
+}
+fun Core.syncNow(&mut this, net: &mut Net): Bool {
+  val n = this.syncBuild()
   if (n > 0u64) {
     this.flight = n
     this.pushed = 0u64
@@ -212,7 +216,7 @@ fun Core.cpSyncNow(&mut this, net: &mut Net): Bool {
       return true
     }
   }
-  this.lose(net, Fail.Closed, "no Sync could be sent after an error")
+  this.lose(net, Fail.Closed, "no Sync could be sent")
   false
 }
 
@@ -329,10 +333,7 @@ fun Core.cpColumns(&mut this): Bool {
     val el = rowPartOf(this.row, t.toU64()).truncU32()
     val own = rowOwnInput(this.row, t)
     val one = if (el != 0u32) { el } else { t }
-    val single =
-      if (rowTextOf(this.row, one)) { KC_TEXT } else { colKind(rowScalarOf(this.row, one)) }
-    val k =
-      if (own != 0u64 || single == KC_NONE) { KC_NONE } else if (el != 0u32) { KC_LIST | single } else { single }
+    val k = placeKind(this.row, t, el)
     if (k == KC_NONE) {
       val name = String.fromUtf8(copyOf(names[i])) ?: "?"
       val what =
@@ -719,7 +720,8 @@ suspend fun Core.cpSendAsync(&mut this, net: &mut Net, clock: &mut Clock, n: U64
 
 suspend fun Core.cpSyncAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (!this.cpOwes()) { return true }
-  val n = this.cpSyncBuild()
+  this.cp.synced = true
+  val n = this.syncBuild()
   if (n == 0u64) {
     this.lose(net, Fail.Protocol, "internal: no Sync could be sent after an error")
     return false

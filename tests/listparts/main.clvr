@@ -5,6 +5,18 @@ package pgclient
 // PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
 
 data Tally(val right: U64, val wrong: U64)
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+
 fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
   if (ok) { t.right = t.right + 1u64 } else {
     t.wrong = t.wrong + 1u64
@@ -260,7 +272,7 @@ partial fun same(
     out,
     y,
     "$what: not sent as it is",
-    !sent && e.kind == Fail.Config && !e.mayHaveRun,
+    !sent && e.kind == Fail.Untyped && !e.mayHaveRun && has(e.message, "\$1"),
     e.describe()
   )
   var series = queries()
@@ -272,9 +284,8 @@ partial fun same(
     out,
     y,
     "$what: nor in a series",
-    !ran && f.kind == Fail.Config && !f.mayHaveRun &&
-      f.message ==
-      "the statement 2, the parameter 1: its type has to be asked for, which this version does not do: nothing was sent",
+    !ran && f.kind == Fail.Untyped && !f.mayHaveRun && f.query == 1u64 &&
+      has(f.message, "(the statement 2; nothing of the batch was sent)"),
     f.describe()
   )
 }
@@ -638,6 +649,31 @@ partial fun main(io: Io): U8 {
       parWhy(huge, 0u64) == "a list of 1 GiB or more is longer than the server takes",
     parWhy(huge, 0u64)
   )
+  // what it takes to write a list for its place is not counted by the limit: the call takes that much longer than the limit has counted. (4,000,000 floats take well over 5 ms anywhere; what is not counted
+  // when the limit counts the writing are some microseconds)
+  var many = Buf<F64>()
+  for (i in 0u64 until 4000000u64) { many.push(0.5f64) }
+  val big = params().list(many) { p, x -> p.float8(x) }
+  for (kind in 0u64 until 3u64) {
+    val t0 = clock.now()
+    val sent = if (kind == 0u64) {
+      db.one(net, clock, b"SELECT $1::float8[] IS NULL", big)
+    } else {
+      var q = queries()
+      q.add(b"SELECT $1::float8[] IS NULL", big)
+      (if (kind == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }) &&
+        db.finish(net, clock)
+    }
+    val all = clock.now() - t0
+    val counted = pgSpent(db)
+    check(
+      out,
+      y,
+      "the time to write a list $kind",
+      sent && counted > 0u64 && all > counted + 5000000u64,
+      "$all ns in all, $counted counted, ${db.err().describe()}"
+    )
+  }
   // 70 composites in one another: the walk of the question stops, it does not run away
   var deep = params().int8(1i64)
   for (i in 0u64 until 70u64) {

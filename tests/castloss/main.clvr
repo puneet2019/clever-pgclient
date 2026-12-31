@@ -280,10 +280,7 @@ fun advised(k: U64, c: U64, ty: &String, list: Bool): Bool {
 }
 // the words that tell a loss of the pair (the column, or what is lost)
 fun words(k: U64, c: U64, ty: &String, list: Bool, inComparison: Bool): String {
-  val own = kindName(k)
-  if (list) {
-    return if (isFloat(k)) { "the cast of the column's own type behind the parameter: ::float8[], ::numeric[] or ::float4[] (another one converts without an error)" } else { "column give their text() to textArray(), with ::$own[] behind the parameter; for a column of another type give values of that type" }
-  }
+  if (list) { return "for a column of another type give values of that type (this cast would convert them without an error)" }
   if (isFloat(k)) {
     if (ty == "money" && c == CENTS) { return "rounds to the smallest unit of money without an error" }
     if (advised(

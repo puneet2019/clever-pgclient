@@ -152,6 +152,7 @@ internal fun pgCallOnce(db: &Pg): U64 = db.core.callOnce
 // the counters of what may have been kept and of the transactions that a flight ended (for the tests of what a closed connection says)
 internal fun pgKept(db: &Pg): U64 = db.core.kept
 internal fun pgEnded(db: &Pg): U64 = db.core.ended
+
 // The oldest notice that the server sent and the program has not read, null when there is none. Notices are kept (the newest 64, each message cut at 8 KiB) wherever they came (between rows, in a series, while logging in); this call
 // starts nothing: it takes no claim, uses up nothing and says nothing of failures.
 fun Pg.notice(&mut this): PgNotice? = this.core.takeNotice()
@@ -484,6 +485,9 @@ fun Pg.closePrepared(&mut this, st: &Prepared) {
 // how many times this connection repeated a statement because the server said 0A000 or 26000 at Bind (the cache hides such errors: this
 // is the way to see how often they came; a pooler that does not track prepared statements makes many)
 fun Pg.cacheRepeats(&this): U64 = this.core.cache.repeats
+// How many times this connection asked the server for the types of parameters, one round trip each: a list of floats, timestamps, intervals or text is written for its place. An entry of the cache
+// knows the types, so a cached statement asks no more; a batch or a pipeline asks once for all its statements (for more than 64 different ones once for each 64).
+fun Pg.typeQuestions(&this): U64 = this.core.ask.trips
 
 // ---- batches, pipelines, scripts -----------------------------------------------------------------
 

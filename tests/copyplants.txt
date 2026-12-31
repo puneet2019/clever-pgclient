@@ -141,8 +141,8 @@ lines that do not match are sent|rows.clvr|copylists|s{  if \(!d\.bad\) \{ retur
 a line that is NULL is left out|lists.clvr|copylists|s/(  val from = at \+ 4u64\n)  if \(l == -1i32 && line\) \{\n    draftBad\(d, NULL_LINE\)\n/$1  if (l == -1i32 \&\& line) {\n/
 a line of a list is one element|rows.clvr|copylists|s/  if \(r\.part != 0u8\) \{ r\.col = 2u64 \}\n//
 the element that does not fit has another number|rows.clvr|copylists|s/partNext\(e, i \+ 1u64\)/partNext(e, i)/
-a list of a domain is refused|copy.clvr|copylists|s/colKind\(rowScalarOf\(this\.row, one\)\)/colKind(one)/
-a list of a type that no row writes is taken|copy.clvr|copylists|s/if \(own != 0u64 \|\| single == KC_NONE\)/if (own != 0u64 || single == KC_NONE \&\& el == 0u32)/
+a list of a domain is refused|rows.clvr|copylists|s/colKind\(rowScalarOf\(r, one\)\)/colKind(one)/
+a list of a type that no row writes is taken|rows.clvr|copylists|s/if \(el != 0u32 && single != KC_NONE\)/if (el != 0u32)/
 a NULL list is sent as an empty value|rows.clvr|copylists|s/0xFFFF_FFFFu32\)\n    wroteList/0u32)\n    wroteList/
 the first index of a list is lost|rows.clvr|copylists|s/draftNew\(first, v\.len\)/draftNew(1i64, v.len)/
 err() in the block counts the columns|rows.clvr|copylists|s/  if \(this\.part != 0u8\) \{\n    return if/  if (this.part > 7u8) {\n    return if/

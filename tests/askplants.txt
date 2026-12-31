@@ -1,0 +1,52 @@
+# One broken rule of the lists that are asked for (src/ask.clvr) per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+the statement goes without a question|ask.clvr|listask|s/(  val known = types\.len > 0u64\n)/  for (i in types.len until parCount(p)) { types.push(1022u32) }\n$1/
+the list of an enum stays open in the second flight|ask.clvr|listgate|s/val declared = if \(t < 16384u32\) \{ 0u32 \} else \{ t \}/val declared = 0u32/
+the head of the list keeps the type that was given|ask.clvr|listask|s/  out\.storeBe32\(to \+ 8u64, el\)\n//
+an element of a jsonb has no version|ask.clvr|listask|s/if \(\(k & 63u8\) != KC_JSONB\)/if (true)/
+a sort goes to every list|ask.clvr|listask|s/ && !colTakes\(\s*k & 63u8,\s*sortGives\(sort\)\s*\)/ \&\& false/
+an empty list of lines goes to no list|ask.clvr|listask|s/ && sort != PART_LIST && !colTakes/ \&\& !colTakes/
+the values beside the list are not looked at|ask.clvr|listask|s/if \(ck != CK_NONE && !this\.checkOk\(/if (false \&\& !this.checkOk(/
+a cancel between the flights is not looked at|ask.clvr|listgate|s/if \(this\.cancel\.hit\.load\(\) == this\.cancel\.callNo\)/if (false)/
+a cancel for the call before ends this one|ask.clvr|listgate|s/if \(this\.cancel\.hit\.load\(\) == this\.cancel\.callNo\)/if (this.cancel.hit.load() != 0u64)/
+a request under way is not waited for|ask.clvr|listgate|s/  if \(!this\.cancelsQuiet\(net, clock\)\) \{\n    this\.noFlight\(\)/  if (false) {\n    this.noFlight()/
+no Sync goes after a refusal|ask.clvr|listgate|s/  if \(this\.askSync\(net, clock\)\) \{ this\.askRead\(net, clock\) \}\n//
+no Sync goes at the time limit|strike.clvr|listgate|s/  if \(!this\.askSyncNow\(net\)\) \{ return STRIKE_ENDED \}\n//
+the time limit says that the statement may have run|core.clvr|listgate|s/if \(!this\.open \|\| this\.ask\.on\) \{ return false \}/if (!this.open) { return false }/
+a second BEGIN goes out|ask.clvr|listask|s/(  val begin = this\.begun\n)  this\.begun = false\n/$1/
+the types in the cache are not used|ask.clvr|listask|s/  val known = types\.len > 0u64\n/  val known = types.len > 999999u64\n/
+the types in the cache refuse a value|ask.clvr|listask|s/  if \(!known \|\| w\.kind != Fail\.None\) \{/  if (known \&\& w.kind != Fail.None) { return this.askStop(net, clock, failed(w.kind, w.why, false)) }\n  if (!known) {/
+the types in the cache refuse a value of a series|ask.clvr|listask|s/ else if \(first && a\.entry\[j\] == ENTRY_USED\)/ else if (first \&\& a.entry[j] == 77u8)/
+a single value on a hit is not looked at|core.clvr|listask|s/            this\.ask\.due = true\n            return 0u64\n          \}/          }/
+an old entry stays|ask.clvr|listask|s/    if \(old != NONE\) \{ this\.askForget\(old\) \}\n//
+an entry goes before the answer|ask.clvr|listask|s/(  if \(known\) \{ w = this\.askWrite\(p, types, 0u64\) \}\n)/$1  if (w.kind != Fail.None) { this.askForget(ix) }\n/
+an old entry stays behind a series|ask.clvr|listask|s/        if \(ix != NONE\) \{ this\.askForget\(ix\) \}\n//
+an entry goes though its series is refused|ask.clvr|listask|s/a\.entry\[j\] = ENTRY_ASKED\n(\s*)a\.count/a.entry[j] = ENTRY_ASKED\n$1val gone = this.cache.find(cacheHash(qaKey(q, i), this.cache.hmask), qaKey(q, i))\n$1if (gone != NONE) { this.askForget(gone) }\n$1a.count/
+the text of an old entry comes again|ask.clvr|listask:pooled|s/(  this\.cache\.forget\(ix\)\n)  this\.cache\.last = this\.cache\.last \+ 1u64\n  this\.cache\.cur = this\.cache\.last\n/$1/
+the ReadyForQuery of a question is a statement that was kept|core.clvr|listask|s/if \(!ran \|\| this\.ask\.on\)/if (!ran)/
+the writing of the values counts against the limit|ask.clvr|listparts|s/(\(`leaving`: the statement, or the Sync of askStop\)\n)  this\.mark = 0u64\n/$1/
+the time is not looked at between the flights|ask.clvr|listgate|s/if \(this\.timeLeft\(this\.mark\) == 0u64\)/if (false)/
+uncached() takes the types of the entry|ask.clvr|listask|s/\Q || this.callUnc || sql.len\E/ || sql.len/
+uncached() takes the types of the entry in a series|ask.clvr|listask|s/this\.cache\.n > 0u64 && !noHit && /this.cache.n > 0u64 \&\& /
+the Params of a block may leave it|params.clvr|listask|s/if \(k == CK_BAD \|\| k == CK_BLOCK\)/if (k == CK_BAD)/g
+a refused statement counts as finished after a cancel|core.clvr|listgate|s/ && this\.serRefused\(this\.ser\.ends\) == NONE\)/)/
+an input function of its own is not told|ask.clvr|listask|s/if \(rowOwnInput\(r, t\) != 0u64\)/if (false)/
+an old statement of a pooler is not repeated|pump.clvr|listask:pooled|s/ \|\| \(isOld && this\.ask\.fit == this\.cache\.counter\)//
+an old statement of a pooler stays|pump.clvr|listask:pooled|s/    \(isOld \|\| /    (/
+a statement that was not asked for is repeated|pump.clvr|listask:pooled|s/isOld && this\.ask\.fit == this\.cache\.counter/isOld/
+the key has the types as they are sent|core.clvr|listask|s/cacheKey\(sql, parTypes\(given\)\)/cacheKey(sql, parTypes(p))/
+a held list is an open text in the key|params.clvr|listgate|s/(TYPE_HELD: U32 = )1u32/${1}0u32/
+the repeat sends the values of before|core.clvr|listgate|s/this\.cache\.rpar = given\.share\(\)/this.cache.rpar = p.share()/
+more parameters than values are not told|ask.clvr|listask|s/  if \(have > want\) \{/  if (false) {/
+a batch with a misfit is a pipeline|ask.clvr|listask|s/if \(kind == 1u64 \|\| this\.begun/if (this.begun/
+a pipeline in a transaction goes without the refused one|ask.clvr|listask|s/if \(kind == 1u64 \|\| this\.begun \|\| this\.txLive\(\)\)/if (kind == 1u64)/
+a pipeline that begins a transaction goes without the refused one|ask.clvr|listask|s/if \(mayBegin\(q\.sqlOf\(i\)\)\) \{ return true \}//
+a first word that cannot be read begins nothing|rules.clvr|listask|s/  i >= s\.len \|\| !wordChar\(s\[i\]\) \|\| beginWord\(s\)/  beginWord(s)/
+the place of a refused statement is not marked|core.clvr|listask|s/val ref = if \(this\.ser\.refAt\.len == 0u64\)/val ref = if (this.ser.refAt.len < 999999u64)/
+the reason goes to the place before|ask.clvr|listask|s/      r\.refAt\.push\(i\)/      r.refAt.push(if (i > 0u64) { i - 1u64 } else { 1u64 })/
+the reason has not its place|ask.clvr|listask|s/      e\.query = i\n//
+an error in the place of a refused statement is its answer|core.clvr|listgate|s/if \(ev\[EV_C\] != 1u64 && this\.serRefused\(si\) != NONE\)/if (false)/
+a refused statement is sent empty|series.clvr|listgate|s/ && this\.serRefused\(idx\) != NONE\) \{ n = at0 \}/ \&\& this.serRefused(idx) == 77777u64) { n = at0 }/
+the keys of a series are those that are sent|series.clvr|listgate|s/if \(this\.ser\.keys\.len == 0u64\)/if (this.ser.keys.len < 99999999u64)/
+the same statement is asked for twice in a series|ask.clvr|listgate|s/if \(hs\[j\] == h && /if (false \&\& /
+the questions of a pipeline have one Sync|ask.clvr|listgate|s/this\.askRound\(net, clock, q, a, lo, hi, kind == 2u64\)/this.askRound(net, clock, q, a, lo, hi, false)/
+the round trips are not counted|ask.clvr|listask|s/this\.ask\.trips \+ 1u64/this.ask.trips/

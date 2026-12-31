@@ -45,6 +45,7 @@ Core.seenMisses new the rows and values of the last result
 Core.keeps new the flight of one statement
 Core.outside new the flight of one statement
 Core.cp new a COPY that is open forbids resting (open)
+Core.ask new a question that is out forbids resting (open); the counter is the next user's own
 Core.seenTotal new the rows and values of the last result
 Core.begun forbids a transaction is about to begin or its BEGIN failed (begin() alone, with nothing sent, is taken back by give)
 Core.ended new counters that transaction() compares before and after
@@ -160,6 +161,7 @@ Cancel.running shared the running call of the last user; nothing runs when it re
 Cancel.begun forbids when it differs from ended: a cancel is under way; equal counts are dropped, the next user has new ones
 Cancel.ended forbids when it differs from begun: a cancel is under way; equal counts are dropped, the next user has new ones
 Cancel.gave forbids when it is not 0: nobody knows whether that cancel struck
+Cancel.hit shared the call of the last user that a cancel was sent to: the next one has a new one
 Cancel.host rests the address that a cancel goes to: words
 Cancel.hostLen rests the address that a cancel goes to: words
 Cancel.port rests the address that a cancel goes to: words
@@ -200,6 +202,9 @@ Ser.lateErr new the series of the last user, which is over
 Ser.claim new the series of the last user, which is over
 Ser.lateGiven new the series of the last user, which is over
 Ser.ring new the series of the last user, which is over
+Ser.keys new the series of the last user, which is over
+Ser.refAt new the series of the last user, which is over
+Ser.refs new the series of the last user, which is over
 
 Notes.items new notices of the last user
 Notes.head new notices of the last user

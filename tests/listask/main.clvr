@@ -1,0 +1,1429 @@
+package listask
+
+// Lists whose binary form depends on their place (docs/DESIGN.md "Asked for its place"): floats, timestamps, intervals and texts in list(), against PostgreSQL 17. listask PART:
+//   fits     every such sort into a column of every type: stored as the server stores the literal, or refused with a text that names the place and the way, and nothing has run
+//   back     lists of 17 types from the server and back to it, 0 to 600 elements, five patterns of NULL, 1 to 6 dimensions with other first indexes; the server compares
+//   cases    the calls: the cache, begin(), other values beside, prepare(), uncached(), batch and pipeline, how often the server is asked
+//   plain N  back alone, N rounds, for a connection through PgBouncer (PGPORT is its port)
+// LISTASK_CACHE: the size of the statement cache (32). Needs PGPORT; the tables come from tests/listask.sh.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun check(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 60u64) { out.println("WRONG $what: $seen") }
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun orNull(o: String?): String {
+  if (o == null) { return "NULL" }
+  val v = o
+  v
+}
+fun words(a: &String, b: &String): Buf<String?> {
+  var v = Buf<String?>()
+  v.push(a.share())
+  v.push(null)
+  v.push(b.share())
+  v
+}
+
+// ---- which goes where ------------------------------------------------------------------------
+
+const SORTS: U64 = 6u64
+fun sortName(s: U64): String =
+  if (s == 0u64) { "float4" } else if (s == 1u64) { "float8" } else if (s == 2u64) { "timestamp" } else if (s == 3u64) { "timestamptz" } else if (s == 4u64) { "interval" } else { "text" }
+// a list of two values and a NULL of the sort s
+fun three(p: Params, s: U64, a: &String, b: &String): Params {
+  var at = Buf<U64?>()
+  at.push(0u64)
+  at.push(null)
+  at.push(1u64)
+  if (s == 0u64) { return p.list(at) { q, x -> val i = x ?: null
+    if (i == null) { q.float4(null) } else { q.float4(if (i == 0u64) { 1.5f32 } else { -0.1f32 }) } } }
+  if (s == 1u64) { return p.list(at) { q, x -> val i = x ?: null
+    if (i == null) { q.float8(null) } else { q.float8(if (i == 0u64) { 1.5f64 } else { -0.1f64 }) } } }
+  if (s == 2u64) { return p.list(at) { q, x -> val i = x ?: null
+    if (i == null) { q.timestamp(null) } else { q.timestamp(PgTimestamp(if (i == 0u64) { 0i64 } else { 820584000123456i64 })) } } }
+  if (s == 3u64) { return p.list(at) { q, x -> val i = x ?: null
+    if (i == null) { q.timestamptz(null) } else { q.timestamptz(PgTimestamptz(if (i == 0u64) { 0i64 } else { 820584000123456i64 })) } } }
+  if (s == 4u64) { return p.list(at) { q, x -> val i = x ?: null
+    if (i == null) { q.interval(null) } else { q.interval(PgInterval(
+      if (i == 0u64) { 1i32 } else { -14i32 },
+      3i32,
+      5000001i64
+    )) } } }
+  val v = words(a, b)
+  p.list(v) { q, x -> q.textOrNull(x ?: null) }
+}
+// the same list, written by the server
+fun literal(s: U64, a: &String, b: &String): String =
+  if (s < 2u64) { "ARRAY[1.5,NULL,-0.1]" }
+else if (s == 2u64) { "ARRAY['2000-01-01 00:00:00',NULL,'2026-01-01 12:00:00.123456']::timestamp[]" }
+else if (s == 3u64) { "ARRAY['2000-01-01 00:00:00+00',NULL,'2026-01-01 12:00:00.123456+00']::timestamptz[]" }
+else if (s == 4u64) { "ARRAY['1 mon 3 days 5.000001 s',NULL,'-14 mons 3 days 5.000001 s']::interval[]" }
+else { "ARRAY['$a',NULL,'$b']" }
+
+// a column of the table `a`, the sort that goes there (6: none of them), two texts that it takes, and words of the refusal
+data Col(val name: String, val takes: U64, val a: String, val b: String, val way: String)
+const COLS: U64 = 34u64
+fun colAt(c: U64): Col {
+  val x = "a \"q\" \\ é"
+  val y = "NULL"
+  if (c == 0u64) { return Col("f4", 0u64, x, y, "float4()") }
+  if (c == 1u64) { return Col("f8", 1u64, x, y, "float8()") }
+  if (c == 2u64) { return Col("ts", 2u64, x, y, "timestamp()") }
+  if (c == 3u64) { return Col("tz", 3u64, x, y, "timestamptz()") }
+  if (c == 4u64) { return Col("iv", 4u64, x, y, "interval()") }
+  if (c == 5u64) { return Col("tx", 5u64, x, y, "text()") }
+  if (c == 6u64) { return Col("vc", 5u64, x, y, "text()") }
+  if (c == 7u64) { return Col("bp", 5u64, "ab ", "", "text()") }
+  if (c == 8u64) { return Col("nm", 5u64, x, y, "text()") }
+  if (c == 9u64) { return Col("js", 5u64, "{\"a\": 1}", "null", "text()") }
+  if (c == 10u64) { return Col("jb", 5u64, "{\"a\": [1, \"x\"]}", "null", "text()") }
+  if (c == 11u64) { return Col("en", 5u64, "glad", "sad", "text()") }
+  if (c == 12u64) { return Col("ci", 5u64, x, y, "text()") }
+  if (c == 13u64) { return Col("wd", 5u64, x, y, "text()") }
+  if (c == 14u64) { return Col("wds", 5u64, x, y, "text()") }
+  if (c == 15u64) { return Col("dts", 2u64, x, y, "timestamp()") }
+  if (c == 16u64) { return Col("dtss", 2u64, x, y, "timestamp()") }
+  if (c == 17u64) { return Col("df", 1u64, x, y, "float8()") }
+  if (c == 18u64) { return Col("djb", 5u64, "[1]", "2", "text()") }
+  if (c == 19u64) { return Col("i2", 6u64, x, y, "int8()") }
+  if (c == 20u64) { return Col("i4", 6u64, x, y, "int8()") }
+  if (c == 21u64) { return Col("i8", 6u64, x, y, "int8()") }
+  if (c == 22u64) { return Col("nu", 6u64, x, y, "numeric()") }
+  if (c == 23u64) { return Col("bo", 6u64, x, y, "bool()") }
+  if (c == 24u64) { return Col("by", 6u64, x, y, "bytea()") }
+  if (c == 25u64) { return Col("uu", 6u64, x, y, "uuid()") }
+  if (c == 26u64) { return Col("da", 6u64, x, y, "date()") }
+  if (c == 27u64) { return Col("ti", 6u64, x, y, "time()") }
+  if (c == 28u64) { return Col("xm", 6u64, x, y, "textArray()") }
+  if (c == 29u64) { return Col("pt", 6u64, x, y, "textArray()") }
+  if (c == 30u64) { return Col("mo", 6u64, x, y, "textArray()") }
+  if (c == 31u64) { return Col(
+    "own",
+    6u64,
+    x,
+    y,
+    "whose input function is its own, and a list passes it by"
+  ) }
+  if (c == 32u64) { return Col("one", 6u64, x, y, "= ANY(\$1)") }
+  Col("t1", 6u64, x, y, "= ANY(\$1)")
+}
+fun runs(net: &mut Net, clock: &mut Clock, db: &mut Pg): I64 {
+  if (!db.one(net, clock, b"SELECT runs()", params())) { return -1i64 }
+  db.int8(0u64)
+}
+fun fits(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  learnt: Bool
+) {
+  for (c in 0u64 until COLS) {
+    val y = colAt(c)
+    val own = c >= 11u64 && c <= 18u64 || c == 31u64
+    for (s in 0u64 until SORTS) {
+      db.exec(net, clock, b"TRUNCATE a", params())
+      val was = runs(net, clock, db)
+      val asked = db.typeQuestions()
+      val sql = "INSERT INTO a (k, ${y.name}) SELECT nextval('ran') * 0 + 1, \$1"
+      val ok = db.exec(net, clock, sql.utf8, three(params(), s, y.a, y.b))
+      val e = db.err()
+      val now = runs(net, clock, db)
+      val what = "a list of ${sortName(s)} into ${y.name}"
+      // (0: the cache has the statement from a list that it took)
+      check(
+        out,
+        t,
+        "$what: asked",
+        db.typeQuestions() <= asked + 1u64,
+        "${db.typeQuestions() - asked} times"
+      )
+      if (s == y.takes && (learnt || !own)) {
+        db.exec(
+          net,
+          clock,
+          "INSERT INTO a (k, ${y.name}) VALUES (2, ${literal(s, y.a, y.b)}::${castOf(y.name)})".utf8,
+          params()
+        )
+        val same = db.one(
+          net,
+          clock,
+          "SELECT count(*), count(DISTINCT ${y.name}::text), string_agg(k || ' ' || ${y.name}::text, ' | ') FROM a".utf8,
+          params()
+        )
+        check(
+          out,
+          t,
+          what,
+          ok && now == was + 1i64 && same && db.int8(0u64) == 2i64 && db.int8(1u64) == 1i64,
+          "${e.describe()} ${orNull(db.textOrNull(2u64))}"
+        )
+      } else {
+        val way = if (own && !learnt) { "learnTypes()" } else { y.way.share() }
+        check(
+          out,
+          t,
+          what,
+          !ok && now == was && e.kind == Fail.Untyped && !e.mayHaveRun && has(e.message, way) &&
+            has(e.message, "\$1") &&
+            has(e.message, "a list of ${sortName(s)}") == (c < 32u64),
+          "$ok, ran ${now - was}, ${e.describe()} (due: $way)"
+        )
+      }
+    }
+    // a NULL list goes wherever a list goes
+    val none: Buf<String>? = null
+    val asked = db.typeQuestions()
+    val ok = db.exec(
+      net,
+      clock,
+      "INSERT INTO a (k, ${y.name}) VALUES (3, \$1)".utf8,
+      params().listOrNull(none) { q, x -> q.text(x ?: "") }
+    )
+    val e = db.err()
+    val due = c < 32u64 && (learnt || !own) || c == 31u64 && learnt
+    db.one(net, clock, "SELECT count(*) FROM a WHERE k = 3 AND ${y.name} IS NULL".utf8, params())
+    check(
+      out,
+      t,
+      "a NULL list into ${y.name}",
+      ok == due && db.int8(0u64) == (if (due) { 1i64 } else { 0i64 }) &&
+        (due || e.kind == Fail.Untyped && !e.mayHaveRun),
+      "$ok ${e.describe()}, asked ${db.typeQuestions() - asked}"
+    )
+  }
+}
+fun castOf(name: &String): String =
+  if (name == "f4") { "float4[]" } else if (name == "f8") { "float8[]" } else if (name == "bp") { "char(5)[]" } else if (name == "nm") { "name[]" } else if (name == "js") { "json[]" } else if (name == "jb") { "jsonb[]" } else if (name == "en") { "mood[]" } else if (name == "ci") { "citext[]" } else if (name == "wd") { "word[]" } else if (name == "wds") { "words" } else if (name == "dts") { "ts[]" } else if (name == "dtss") { "tss" } else if (name == "df") { "fl[]" } else if (name == "djb") { "jd[]" } else if (name == "ts") { "timestamp[]" } else if (name == "tz") { "timestamptz[]" } else if (name == "iv") { "interval[]" } else { "text[]" }
+
+// ---- there and back --------------------------------------------------------------------------
+
+data Kind(val type: String, val sort: U64, val sql: String)
+const KINDS: U64 = 17u64
+const TEXTS: String =
+  "(ARRAY['', 'NULL', 'null', ' a ', 'a,b', '{x}', '\"', '\\\\', 'é🐘', E'a\\nb', E'\\t', '1', repeat('x', 300), 'a\"b\\\\c', '''', '%s', '\$1'])[1 + (g * 7 + 3) % 17]"
+const STAMP: String =
+  "(CASE g % 11 WHEN 1 THEN 'infinity' WHEN 2 THEN '-infinity' WHEN 3 THEN '4713-01-01 00:00:00 BC' WHEN 4 THEN '294276-12-31 23:59:59.999999' ELSE ('2000-01-01'::timestamp + ((g * 7919 % 90000 - 45000) || ' days')::interval + ((g::int8 * 1234567) || ' microseconds')::interval)::text END)"
+fun kindAt(k: U64): Kind {
+  val real =
+    "(CASE g % 13 WHEN 1 THEN 'NaN' WHEN 2 THEN 'Infinity' WHEN 3 THEN '-Infinity' WHEN 4 THEN '-0' WHEN 5 THEN '1e-37' WHEN 6 THEN '3.4e38' ELSE ((g * 7919 - 3000) / 7.0)::text END)"
+  if (k == 0u64) { return Kind("float4", 0u64, real) }
+  if (k == 1u64) { return Kind("float8", 1u64, real) }
+  if (k == 2u64) { return Kind("timestamp", 2u64, STAMP) }
+  if (k == 3u64) { return Kind("timestamptz", 3u64, STAMP) }
+  if (k == 4u64) { return Kind(
+    "interval",
+    4u64,
+    "((g * 13 - 200) || ' mons ' || (100 - g * 7) || ' days ' || (g::int8 * 1234567 - 900000000) || ' microseconds')"
+  ) }
+  if (k == 10u64) { return Kind("mood", 5u64, "(ARRAY['sad', 'ok', 'glad'])[1 + g % 3]") }
+  if (k == 13u64) { return Kind(
+    "jsonb",
+    5u64,
+    "(ARRAY['null', '1.50', '{\"b\": [1, null], \"a\": \"\\\"\"}', '[]', '\"NULL\"'])[1 + g % 5]"
+  ) }
+  if (k == 14u64) { return Kind(
+    "json",
+    5u64,
+    "(ARRAY['null', ' 1.50 ', '{\"b\":1,\"b\":2}', '[]', '\"NULL\"'])[1 + g % 5]"
+  ) }
+  if (k == 15u64) { return Kind("ts", 2u64, STAMP) }
+  if (k == 16u64) { return Kind("fl", 1u64, real) }
+  if (k == 9u64) { return Kind("name", 5u64, "left($TEXTS, 20)") }
+  Kind(
+    if (k == 5u64) { "text" } else if (k == 6u64) { "varchar" } else if (k == 7u64) { "word" } else if (k == 8u64) { "citext" } else if (k == 11u64) { "bpchar" } else { "text" },
+    5u64,
+    TEXTS
+  )
+}
+// column 0 of the rows that are open, as a list with NULL
+fun kindList(net: &mut Net, clock: &mut Clock, db: &mut Pg, s: U64, n: U64, p: Params): Params {
+  if (s == 0u64) {
+    var v = Buf<F32?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.float4OrNull(0u64)) } }
+    return p.list(v) { q, x -> q.float4(x ?: null) }
+  }
+  if (s == 1u64) {
+    var v = Buf<F64?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.float8OrNull(0u64)) } }
+    return p.list(v) { q, x -> q.float8(x ?: null) }
+  }
+  if (s == 2u64) {
+    var v = Buf<PgTimestamp?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.timestampOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.timestamp(x ?: null) }
+  }
+  if (s == 3u64) {
+    var v = Buf<PgTimestamptz?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.timestamptzOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.timestamptz(x ?: null) }
+  }
+  if (s == 4u64) {
+    var v = Buf<PgInterval?>()
+    for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.intervalOrNull(0u64)) } }
+    return p.list(v) { q, x -> q.interval(x ?: null) }
+  }
+  var v = Buf<String?>()
+  for (i in 0u64 until n) { if (db.next(net, clock)) { v.push(db.textOrNull(0u64)) } }
+  p.list(v) { q, x -> q.textOrNull(x ?: null) }
+}
+fun nullAt(pattern: U64, n: U64): String =
+  if (pattern == 0u64) { "false" } else if (pattern == 1u64) { "g = 1" } else if (pattern == 2u64) { "g = $n" } else if (pattern == 3u64) { "g % 3 = 0" } else { "true" }
+fun back(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally, seed: U64) {
+  for (k in 0u64 until KINDS) {
+    val y = kindAt(k)
+    for (size in 0u64 until 5u64) {
+      val n = if (size == 4u64) { 600u64 } else { size * size }
+      for (pattern in 0u64 until 5u64) {
+        val from = "generate_series(1, $n) h, LATERAL (SELECT h + $seed AS g) z"
+        val e = "CASE WHEN ${nullAt(pattern, n + seed)} THEN NULL ELSE ${y.sql}::${y.type} END"
+        db.query(net, clock, "SELECT $e FROM $from ORDER BY g".utf8, params())
+        val p = kindList(net, clock, db, y.sort, n, params())
+        db.next(net, clock)
+        val sql =
+          "WITH s AS (SELECT coalesce(array_agg($e ORDER BY g), '{}')::${y.type}[] a FROM $from), p AS (SELECT \$1::${y.type}[] b) SELECT b::text = a::text AND array_send(b) = array_send(a), left(b::text, 80), left(a::text, 80) FROM s, p"
+        val ok = db.one(net, clock, sql.utf8, p)
+        val same = ok && db.bool(0u64)
+        val seen = if (ok) { "${db.text(1u64)}, due ${db.text(2u64)}" } else { db.err().describe() }
+        check(out, t, "${y.type} $n, NULLs $pattern", same, seen)
+      }
+    }
+  }
+}
+
+// ---- one to six dimensions -------------------------------------------------------------------
+
+data Shape(val count: Buf<U64>, val first: Buf<I64>, val nulls: Bool)
+fun places(o: U64, n: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until n) { b.push(o * n + i) }
+  b
+}
+fun leafText(x: U64?, nulls: Bool): String? {
+  if (x == null) { return null }
+  val n = x
+  if (nulls && n % 5u64 == 2u64) { null } else { "n$n" }
+}
+// the lines of the level l and below: the innermost one is l = 5
+fun line5(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> q.textOrNull(null) } }
+  val v = places(o, s.count[5u64])
+  p.listFrom(s.first[5u64], v) { q, x -> q.textOrNull(leafText(x, s.nulls)) }
+}
+fun line4(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> line5(q, x, s) } }
+  val v = places(o, s.count[4u64])
+  p.listFrom(s.first[4u64], v) { q, x -> line5(q, x, s) }
+}
+fun line3(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> line4(q, x, s) } }
+  val v = places(o, s.count[3u64])
+  p.listFrom(s.first[3u64], v) { q, x -> line4(q, x, s) }
+}
+fun line2(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> line3(q, x, s) } }
+  val v = places(o, s.count[2u64])
+  p.listFrom(s.first[2u64], v) { q, x -> line3(q, x, s) }
+}
+fun line1(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> line2(q, x, s) } }
+  val v = places(o, s.count[1u64])
+  p.listFrom(s.first[1u64], v) { q, x -> line2(q, x, s) }
+}
+fun line0(p: Params, o: U64?, s: &Shape): Params {
+  val none: Buf<U64>? = null
+  if (o == null) { return p.listOrNull(none) { q, x -> line1(q, x, s) } }
+  val v = places(o, s.count[0u64])
+  p.listFrom(s.first[0u64], v) { q, x -> line1(q, x, s) }
+}
+fun shaped(nd: U64, s: &Shape): Params {
+  if (nd == 1u64) { return line5(params(), 0u64, s) }
+  if (nd == 2u64) { return line4(params(), 0u64, s) }
+  if (nd == 3u64) { return line3(params(), 0u64, s) }
+  if (nd == 4u64) { return line2(params(), 0u64, s) }
+  if (nd == 5u64) { return line1(params(), 0u64, s) }
+  line0(params(), 0u64, s)
+}
+fun shapedSql(nd: U64, s: &Shape): String {
+  var place = "0::int8"
+  var bounds = ""
+  var none = false
+  for (l in 6u64 - nd until 6u64) {
+    val c = s.count[l]
+    place = "($place * $c + i$l)"
+    if (c == 0u64) { none = true }
+    bounds = "$bounds[${s.first[l]}:${s.first[l] + c.truncI64() - 1i64}]"
+  }
+  if (none) { return "'{}'::text[]" }
+  var e =
+    if (s.nulls) { "CASE WHEN $place % 5 = 2 THEN NULL ELSE 'n' || $place END" } else { "'n' || $place" }
+  for (k in 0u64 until nd) {
+    val l = 5u64 - k
+    e = "(SELECT array_agg($e ORDER BY i$l) FROM generate_series(0, ${s.count[l] - 1u64}) i$l)"
+  }
+  "('$bounds=' || $e::text)::text[]"
+}
+fun shapes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally, seed: U64) {
+  var x = 54321u64 + seed
+  for (round in 0u64 until 120u64) {
+    val nd = round % 6u64 + 1u64
+    var count = Buf<U64>()
+    var first = Buf<I64>()
+    for (l in 0u64 until 6u64) {
+      x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+      val r = x / 65536u64
+      count.push(if (r % 23u64 == 0u64) { 0u64 } else { r % 3u64 + 1u64 })
+      first.push(if (round % 4u64 < 2u64) { 1i64 } else { (r / 7u64 % 9u64).truncI64() - 4i64 })
+    }
+    val s = Shape(count, first, round % 3u64 == 0u64)
+    // text, or citext, which is a type of the database
+    val sql =
+      if (round % 2u64 == 0u64) { "SELECT \$1 = a, \$1::text, a::text FROM (SELECT ${shapedSql(nd, s)} a) z" } else { "SELECT b = a, b::text, a::text FROM (SELECT ${shapedSql(nd, s)}::citext[] a) z, (SELECT \$1::citext[] b) y" }
+    val ok = db.one(net, clock, sql.utf8, shaped(nd, s))
+    val same = ok && db.text(1u64) == db.text(2u64) && db.bool(0u64)
+    val seen = if (ok) { "${db.text(1u64)}, due ${db.text(2u64)}" } else { db.err().describe() }
+    check(out, t, "shape $round of $nd dimensions", same, seen)
+  }
+}
+
+// ---- the calls -------------------------------------------------------------------------------
+
+fun twoF(a: F64, b: F64): Buf<F64> {
+  var v = Buf<F64>()
+  v.push(a)
+  v.push(b)
+  v
+}
+fun floats(p: Params, a: F64): Params {
+  val v = twoF(a, 2.5f64)
+  p.list(v) { q, x -> q.float8(x) }
+}
+fun texts(p: Params, a: &String): Params {
+  var v = Buf<String>()
+  v.push(a.share())
+  p.list(v) { q, x -> q.textOrNull(x ?: null) }
+}
+// how many rows `m` has with k = n
+fun rowsOf(net: &mut Net, clock: &mut Clock, db: &mut Pg, n: I64): I64 {
+  if (!db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM m WHERE k = $1",
+    params().int8(n)
+  )) { return -1i64 }
+  db.int8(0u64)
+}
+const PUT: Bytes = b"INSERT INTO m (k, f) SELECT nextval('ran') * 0 + $1, $2"
+partial fun cases(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  cache: U64,
+  pooled: Bool
+) {
+  val on = cache > 0u64
+  db.exec(net, clock, b"TRUNCATE m", params())
+  // how often the server is asked: once for a statement that is an entry, each time without the cache or after uncached()
+  val a0 = db.typeQuestions()
+  for (i in 0u64 until 5u64) { check(
+    out,
+    t,
+    "put $i",
+    db.exec(net, clock, PUT, floats(params().int8(1i64), 1.5f64)),
+    db.err().describe()
+  ) }
+  val a1 = db.typeQuestions() - a0
+  // (the cache makes an entry of a text that comes a second time)
+  check(
+    out,
+    t,
+    "a statement five times",
+    a1 == (if (on) { 2u64 } else { 5u64 }) && rowsOf(net, clock, db, 1i64) == 5i64,
+    "asked $a1"
+  )
+  db.uncached()
+  val un = db.exec(net, clock, PUT, floats(params().int8(1i64), 1.5f64))
+  var far = Buf<PgInterval>()
+  far.push(PgInterval(0x7FFF_FFFFi32, 0x7FFF_FFFFi32, 0x7FFF_FFFF_FFFF_FFFFi64))
+  val inf = db.one(
+    net,
+    clock,
+    b"SELECT $1 = '{infinity}'::interval[]",
+    params().list(far) { q, x -> q.interval(x) }
+  )
+  val ie = db.err()
+  check(
+    out,
+    t,
+    "an infinite interval in a list",
+    !inf && ie.kind == Fail.Config && !ie.mayHaveRun && has(ie.message, "infinite"),
+    ie.describe()
+  )
+  check(out, t, "uncached()", un && db.typeQuestions() - a0 == a1 + 1u64, db.err().describe())
+  // another sort in the list is another value for the same entry: the server is asked, and it refuses
+  val w0 = runs(net, clock, db)
+  val bad = db.exec(net, clock, PUT, texts(params().int8(1i64), "x"))
+  val be = db.err()
+  check(
+    out,
+    t,
+    "another sort of list",
+    !bad && be.kind == Fail.Untyped && !be.mayHaveRun && runs(net, clock, db) == w0,
+    be.describe()
+  )
+  // the declared lists and all else ask nothing
+  val a2 = db.typeQuestions()
+  val ids = words("1", "2")
+  db.one(
+    net,
+    clock,
+    b"SELECT $1::int8[], $2::text, $3::float8",
+    params().list(ids) { q, x -> q.numericOrNull(x ?: null) }.text("x").float8(1.5f64)
+  )
+  db.err()
+  var iv = Buf<I64>()
+  iv.push(7i64)
+  val decl = db.one(
+    net,
+    clock,
+    b"SELECT cardinality($1), $2, $3 + 1.0::float8",
+    params().list(iv) { q, x -> q.int8(x) }.text("x").float8(1.5f64)
+  )
+  check(
+    out,
+    t,
+    "others ask nothing",
+    decl && db.typeQuestions() == a2,
+    "${db.err().describe()}, asked ${db.typeQuestions() - a2}"
+  )
+  // values beside it: each is checked before the statement runs
+  val w1 = runs(net, clock, db)
+  val beside = db.exec(
+    net,
+    clock,
+    b"INSERT INTO m (k, f, t) SELECT nextval('ran'), $1, $2",
+    floats(params(), 1f64).float8(1.5f64)
+  )
+  val se = db.err()
+  check(
+    out,
+    t,
+    "a float beside it for a text",
+    !beside && se.kind == Fail.Untyped && !se.mayHaveRun && has(se.message, "\$2") &&
+      runs(net, clock, db) == w1,
+    se.describe()
+  )
+  val many =
+    db.one(net, clock, b"SELECT $1 = '{1,2.5}'::float8[], $2::text, $3 = 'x', $4 = 1.5::float8, $5 = '{a}'::text[], $6 = '{1}'::int8[], $7 IS NULL AND 1 = $7",
+      texts(
+        floats(params(), 1f64).text("t").text("x").float8(1.5f64),
+        "a"
+      ).list(iv) { q, x -> q.int8(1i64) }.int4(null))
+  check(
+    out,
+    t,
+    "seven values, two of them asked for",
+    many && db.bool(0u64) && db.text(1u64) == "t" && db.bool(2u64) && db.bool(3u64) &&
+      db.bool(4u64) && db.bool(5u64),
+    db.err().describe()
+  )
+  // more parameters than values, and fewer
+  val more = db.one(
+    net,
+    clock,
+    b"SELECT nextval('ran'), $1 = '{1}'::float8[], $2::int4",
+    floats(params(), 1f64)
+  )
+  val me = db.err()
+  check(
+    out,
+    t,
+    "a \$2 without a value",
+    !more && me.kind == Fail.Config && !me.mayHaveRun && has(me.message, "2 parameters and 1") &&
+      runs(net, clock, db) == w1,
+    me.describe()
+  )
+  val less = db.one(net, clock, b"SELECT 1", floats(params(), 1f64))
+  val le = db.err()
+  check(out, t, "a value without a \$1", !less && !le.mayHaveRun, le.describe())
+  // errors of the server at the question
+  for (i in 0u64 until 3u64) {
+    val sql =
+      if (i == 0u64) { "SELEC \$1" } else if (i == 1u64) { "SELECT \$1 = f FROM nowhere" } else { "SELECT \$1" }
+    val r = db.one(net, clock, sql.utf8, floats(params(), 1f64))
+    val e = db.err()
+    val code = if (i == 0u64) { "42601" } else { "42P01" }
+    check(
+      out,
+      t,
+      sql,
+      !r && !e.mayHaveRun && (if (i == 2u64) { e.kind == Fail.Untyped && has(
+        e.message,
+        "text"
+      ) } else { e.sqlstate == code }),
+      e.describe()
+    )
+  }
+  transactions(out, net, clock, db, t)
+  if (!pooled) { changed(out, net, clock, db, t) }
+  if (on) { prepared(out, net, clock, db, t) }
+  series(out, net, clock, db, t, on)
+  strays(out, net, clock, db, t)
+  if (on) {
+    stale(out, net, clock, db, t)
+    wrong(out, net, clock, db, t)
+  }
+}
+
+// ---- the entry is of an older table --------------------------------------------------------------
+
+// a value for a column: 0 a list of text, 1 a list of floats, 2 a text, 3 a float, 4 a timestamptz
+fun valueOf(sort: U64): Params {
+  if (sort == 0u64) { return texts(params(), "a") }
+  if (sort == 1u64) { return floats(params(), 1.5f64) }
+  if (sort == 2u64) { return params().text("a") }
+  if (sort == 3u64) { return params().float8(1.5f64) }
+  params().timestamptz(PgTimestamptz(5i64))
+}
+fun columnOf(sort: U64): String =
+  if (sort == 0u64) { "text[]" } else if (sort == 1u64) { "float8[]" } else if (sort == 2u64) { "text" } else if (sort == 3u64) { "float8" } else { "timestamptz" }
+fun remade(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  name: &String,
+  sort: U64,
+  alter: Bool
+): Bool {
+  val c = columnOf(sort)
+  if (alter) { return db.exec(
+    net,
+    clock,
+    "ALTER TABLE $name ALTER a TYPE $c USING NULL".utf8,
+    params()
+  ) }
+  db.exec(net, clock, "DROP TABLE IF EXISTS $name".utf8, params()) &&
+    db.exec(net, clock, "CREATE TABLE $name (a $c)".utf8, params())
+}
+fun stored(net: &mut Net, clock: &mut Clock, db: &mut Pg, name: &String): I64 {
+  if (!db.one(net, clock, "SELECT count(a) FROM $name".utf8, params())) { return -1i64 }
+  db.int8(0u64)
+}
+// The cache knows the types of a table that has been made anew, or changed: the call asks once and goes
+partial fun stale(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val from: Array<U64, 5> = [0u64, 1u64, 2u64, 4u64, 3u64]
+  val to: Array<U64, 5> = [1u64, 0u64, 3u64, 3u64, 4u64]
+  // behind uncached() a series does not take the types of the entry, not even when the value fits them: a text goes into a text[] and into a jsonb[], but not in the same form
+  for (way in 0u64 until 3u64) {
+    val name = "un$way"
+    val sql = "INSERT INTO $name (a) VALUES (\$1)"
+    var one = Buf<String>()
+    one.push("7")
+    val seven = params().list(one) { q, x -> q.textOrNull(x) }
+    var good = remade(net, clock, db, name, 0u64, false)
+    for (i in 0u64 until 3u64) { good = db.exec(net, clock, sql.utf8, seven) && good }
+    good = db.exec(
+      net,
+      clock,
+      "ALTER TABLE $name ALTER a TYPE jsonb[] USING NULL".utf8,
+      params()
+    ) && good
+    val q0 = db.typeQuestions()
+    db.uncached()
+    if (way == 0u64) { good = db.exec(net, clock, sql.utf8, seven) && good } else {
+      var q = queries()
+      q.add(sql.utf8, seven)
+      good = (if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }) &&
+        db.finish(net, clock) && good
+    }
+    val e = db.err()
+    check(
+      out,
+      t,
+      "uncached() and an old entry $way",
+      good && db.typeQuestions() == q0 + 1u64 && stored(net, clock, db, name) == 1i64,
+      "asked ${db.typeQuestions() - q0}, ${e.describe()}"
+    )
+    db.exec(net, clock, "DROP TABLE $name".utf8, params())
+  }
+  // the way: 0 a call, 1 a batch, 2 a pipeline, 3 prepared, 4 in a transaction, 5 first of a transaction, 6 behind uncached(), 7 in a transaction that has failed
+  for (k in 0u64 until 5u64) {
+    for (way in 0u64 until 8u64) {
+      for (z in 0u64 until 2u64) {
+        val alter = z == 1u64
+        val name = "st${k}_${way}_$z"
+        val sql = "INSERT INTO $name (a) VALUES (\$1)"
+        val what = "${columnOf(from[k])} to ${columnOf(to[k])}, way $way, alter $alter"
+        val list = to[k] < 2u64
+        var good = remade(net, clock, db, name, from[k], false)
+        val st =
+          if (way == 3u64) { db.prepare(net, clock, sql.utf8, valueOf(from[k])) } else { null }
+        for (i in 0u64 until 3u64) { good = db.exec(
+          net,
+          clock,
+          sql.utf8,
+          valueOf(from[k])
+        ) && good }
+        good = remade(net, clock, db, name, to[k], alter) && good
+        check(out, t, "$what: the table", good, db.err().describe())
+        if (way == 4u64 || way == 5u64 || way == 7u64) { db.begin() }
+        if (way == 4u64) { db.one(net, clock, b"SELECT 1", params()) }
+        if (way == 7u64) {
+          db.exec(net, clock, b"SELECT 1 / $1::int4", params().int4(0i32))
+          db.err()
+          val no = db.exec(net, clock, sql.utf8, valueOf(to[k]))
+          val e = db.err()
+          check(
+            out,
+            t,
+            "$what: the server says why",
+            !no && e.sqlstate == "25P02" && !e.mayHaveRun && db.rollback(net, clock),
+            e.describe()
+          )
+        }
+        val q0 = db.typeQuestions()
+        val r0 = db.cacheRepeats()
+        var rows = 1i64
+        var ok = true
+        if (way == 1u64 || way == 2u64) {
+          rows = 3i64
+          var q = queries()
+          for (i in 0u64 until 3u64) { q.add(sql.utf8, valueOf(to[k])) }
+          ok = if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+          ok = db.finish(net, clock) && ok
+        } else if (st != null) {
+          ok = db.queryPrepared(net, clock, st, valueOf(to[k])) && !db.next(net, clock) && db.ok()
+        } else {
+          if (way == 6u64) { db.uncached() }
+          ok = db.exec(net, clock, sql.utf8, valueOf(to[k]))
+        }
+        val e = db.err()
+        val asked = db.typeQuestions() - q0
+        // (a single value alone in a series asks nothing: it goes with its own Parse; behind uncached() as well)
+        val due = if (!list && (way == 1u64 || way == 2u64 || way == 6u64)) { 0u64 } else { 1u64 }
+        check(
+          out,
+          t,
+          "$what: the first call",
+          ok && asked == due && db.cacheRepeats() == r0,
+          "asked $asked, repeats ${db.cacheRepeats() - r0}, ${e.describe()}"
+        )
+        if (way == 4u64 || way == 5u64) { check(
+          out,
+          t,
+          "$what: the transaction",
+          db.status() == Tx.Open && db.commit(net, clock),
+          db.err().describe()
+        ) }
+        // the entry is made anew: the next calls ask no more
+        if (way == 6u64) { db.exec(net, clock, sql.utf8, valueOf(to[k])) } else if (st != null) {
+          db.queryPrepared(net, clock, st, valueOf(to[k]))
+          db.next(net, clock)
+        } else { db.exec(net, clock, sql.utf8, valueOf(to[k])) }
+        val e1 = db.err()
+        val q1 = db.typeQuestions()
+        var more = !e1.failed()
+        for (i in 0u64 until 3u64) { more = db.exec(net, clock, sql.utf8, valueOf(to[k])) && more }
+        check(
+          out,
+          t,
+          "$what: the calls after it",
+          more && db.typeQuestions() == q1,
+          "asked ${db.typeQuestions() - q1}, ${e1.describe()} ${db.err().describe()}"
+        )
+        if (st != null) { db.closePrepared(st) }
+        val n = stored(net, clock, db, name)
+        check(out, t, "$what: the rows", n == rows + 4i64, "$n rows")
+        db.exec(net, clock, "DROP TABLE $name".utf8, params())
+      }
+    }
+  }
+}
+// A value that does not fit, ten times on a hit: the server is asked each time and refuses it, nothing runs, and the entry stays
+partial fun wrong(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val good: Array<U64, 4> = [1u64, 0u64, 3u64, 4u64]
+  val bad: Array<U64, 4> = [0u64, 1u64, 4u64, 3u64]
+  for (k in 0u64 until 4u64) {
+    for (way in 0u64 until 5u64) {
+      // (a single value alone in a series is refused by the server at its own Parse)
+      if (k < 2u64 || way == 0u64 || way > 2u64) {
+        val name = "wr${k}_$way"
+        val what = "a wrong value for ${columnOf(good[k])}, way $way"
+        val sql = "INSERT INTO $name (a) SELECT \$1 FROM nextval('ran')"
+        var ready = remade(net, clock, db, name, good[k], false)
+        val st =
+          if (way == 3u64) { db.prepare(net, clock, sql.utf8, valueOf(good[k])) } else { null }
+        for (i in 0u64 until 3u64) { ready = db.exec(
+          net,
+          clock,
+          sql.utf8,
+          valueOf(good[k])
+        ) && ready }
+        check(out, t, "$what: the entry", ready, db.err().describe())
+        if (way == 4u64) { db.begin() }
+        val w = runs(net, clock, db)
+        val q0 = db.typeQuestions()
+        var refused = 0u64
+        var seen = ""
+        for (i in 0u64 until 10u64) {
+          if (way == 1u64 || way == 2u64) {
+            var q = queries()
+            q.add(sql.utf8, valueOf(bad[k]))
+            val sent =
+              if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+            if (sent) { db.finish(net, clock) }
+          } else if (st != null) { db.queryPrepared(net, clock, st, valueOf(bad[k])) } else {
+            db.exec(net, clock, sql.utf8, valueOf(bad[k]))
+          }
+          val e = db.err()
+          // (the last place of a pipeline speaks for the whole of it)
+          if (e.kind == Fail.Untyped && (way == 2u64 || !e.mayHaveRun)) { refused = refused + 1u64 } else { seen = e.describe() }
+        }
+        val asked = db.typeQuestions() - q0
+        check(
+          out,
+          t,
+          "$what: ten times",
+          refused == 10u64 && asked == 10u64 && runs(net, clock, db) == w,
+          "refused $refused, asked $asked, $seen"
+        )
+        if (way == 4u64) { check(
+          out,
+          t,
+          "$what: the transaction is good",
+          db.status() == Tx.Open,
+          "another state"
+        ) }
+        val q1 = db.typeQuestions()
+        val then = db.exec(net, clock, sql.utf8, valueOf(good[k]))
+        check(
+          out,
+          t,
+          "$what: the entry stays",
+          then && db.typeQuestions() == q1 && runs(net, clock, db) == w + 1i64,
+          "asked ${db.typeQuestions() - q1}, ${db.err().describe()}"
+        )
+        if (way == 4u64) { db.commit(net, clock) }
+        if (st != null) { db.closePrepared(st) }
+        db.exec(net, clock, "DROP TABLE $name".utf8, params())
+      }
+    }
+  }
+}
+// The table is made again and a client whose cache is empty comes: a pooler that keeps its statements by the text has the one of before. A list goes at the first try (its types were asked for in the
+// same call, so the call is repeated with a new text). A single value fails once with 42804, and twice with 22P02 (an open text of the program can bring that each time, so the first one changes no text)
+partial fun twoClients(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  pooled: Bool,
+  t: &mut Tally
+) {
+  val from: Array<U64, 5> = [0u64, 1u64, 2u64, 3u64, 0u64]
+  val to: Array<U64, 5> = [1u64, 0u64, 3u64, 4u64, 1u64]
+  for (k in 0u64 until 5u64) {
+    val name = "two$k"
+    val what = "two clients, ${columnOf(from[k])} to ${columnOf(to[k])} $k"
+    val sql = "INSERT INTO $name (a) VALUES (\$1)"
+    val list = to[k] < 2u64
+    val block = k == 4u64
+    var a = pgConnect(net, rng, clock, o.share(), b"")
+    var ready = remade(net, clock, a, name, from[k], false)
+    for (i in 0u64 until 4u64) { ready = a.exec(net, clock, sql.utf8, valueOf(from[k])) && ready }
+    ready = remade(net, clock, a, name, to[k], false) && ready
+    check(out, t, "$what: the first", ready, a.err().describe())
+    var b = pgConnect(net, rng, clock, o.share(), b"")
+    var failed = 0u64
+    var seen = ""
+    for (i in 0u64 until 8u64) {
+      if (block) { b.begin() }
+      if (!b.exec(net, clock, sql.utf8, valueOf(to[k]))) {
+        failed = failed + 1u64
+        val e = b.err()
+        seen = "$seen ${e.describe()}"
+        if (e.mayHaveRun) { seen = "$seen (may have run)" }
+        val code = if (k == 3u64) { "22P02" } else { "42804" }
+        if (e.sqlstate != code || e.mayHaveRun) { failed = failed + 10u64 }
+        if (block) { b.rollback(net, clock) }
+      } else if (block) { b.commit(net, clock) }
+    }
+    // (in a transaction nothing is repeated: the error of the server has ended it)
+    val due =
+      if (pooled && k == 3u64) { 2u64 } else if (pooled && (block || !list)) { 1u64 } else { 0u64 }
+    val again = if (pooled && list && !block) { 1u64 } else { 0u64 }
+    check(
+      out,
+      t,
+      "$what: the second",
+      failed == due && b.cacheRepeats() == again && b.typeQuestions() <= 4u64 &&
+        stored(net, clock, b, name) == 8i64 - due.truncI64(),
+      "failed $failed, repeats ${b.cacheRepeats()}, questions ${b.typeQuestions()}$seen"
+    )
+    a.exec(net, clock, "DROP TABLE $name".utf8, params())
+    a.close(net)
+    b.close(net)
+  }
+}
+// The place has another type when the statement comes than when it was asked about, by a statement of the same batch or pipeline: an error, and never another value (a timestamp has the width of a float8)
+partial fun changed(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (kind in 0u64 until 2u64) {
+    for (i in 0u64 until 4u64) {
+      db.exec(net, clock, b"DROP TABLE IF EXISTS pg_temp.ch", params())
+      db.exec(net, clock, b"DROP TABLE IF EXISTS public.ch", params())
+      db.exec(net, clock, b"CREATE TABLE public.ch (f float8[], m mood[])", params())
+      val change =
+        if (i == 0u64) { "ALTER TABLE ch ALTER f TYPE timestamp[] USING NULL" } else if (i == 1u64) { "CREATE TEMP TABLE ch (f timestamp[], m mood2[])" } else if (i == 2u64) { "ALTER TABLE ch ALTER m TYPE mood2[] USING NULL" } else { "CREATE TEMP TABLE ch (f timestamp[], m mood2[])" }
+      var q = queries()
+      q.add(change.utf8, params())
+      if (i < 2u64) { q.add(
+        b"INSERT INTO ch (f) VALUES ($1)",
+        floats(params(), 1f64)
+      ) } else { q.add(b"INSERT INTO ch (m) VALUES ($1)", texts(params(), "glad")) }
+      val sent = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      val r = readAll(net, clock, db)
+      val one = r.marks == "+-" && r.errs.len == 1u64 && r.errs[0u64].kind == Fail.Server
+      val seen = if (r.errs.len == 0u64) { "no error" } else { r.errs[0u64].describe() }
+      check(out, t, "$change, kind $kind", sent && one, "${r.marks} $seen")
+      val none = db.one(net, clock, b"SELECT count(*) FROM ch", params())
+      check(
+        out,
+        t,
+        "$change, kind $kind: the table",
+        none && db.int8(0u64) == 0i64,
+        db.err().describe()
+      )
+    }
+  }
+  db.exec(net, clock, b"DROP TABLE IF EXISTS pg_temp.ch", params())
+  while (db.notice() != null) {}
+}
+partial fun transactions(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally
+) {
+  // the BEGIN goes with the question: a refusal behind it leaves the transaction open and good, and no second BEGIN goes out (the server would notice it)
+  while (db.notice() != null) {}
+  for (i in 0u64 until 4u64) {
+    val good = i % 2u64 == 0u64
+    val key = 10i64 + i.truncI64()
+    db.begin()
+    val first = if (good) { db.exec(
+      net,
+      clock,
+      PUT,
+      floats(params().int8(key), 1f64)
+    ) } else { db.exec(net, clock, PUT, texts(params().int8(key), "x")) }
+    val e = db.err()
+    check(
+      out,
+      t,
+      "the first of a transaction $i",
+      first == good && (good || e.kind == Fail.Untyped && !e.mayHaveRun),
+      e.describe()
+    )
+    check(out, t, "the transaction is open $i", db.status() == Tx.Open, e.describe())
+    val then = db.exec(net, clock, PUT, floats(params().int8(key), 2f64))
+    check(out, t, "the second $i", then, db.err().describe())
+    val end = if (i < 2u64) { db.commit(net, clock) } else { db.rollback(net, clock) }
+    val n = rowsOf(net, clock, db, key)
+    check(
+      out,
+      t,
+      "the rows $i",
+      end && n == (if (i >= 2u64) { 0i64 } else if (good) { 2i64 } else { 1i64 }),
+      "$n ${db.err().describe()}"
+    )
+  }
+  check(out, t, "no second BEGIN", db.notice() == null, "a notice came")
+  // an error of the server at the question fails the transaction, as at the statement
+  db.begin()
+  db.exec(net, clock, b"SELECT $1 = f FROM nowhere", floats(params(), 1f64))
+  db.err()
+  check(
+    out,
+    t,
+    "a question that fails, fails the transaction",
+    db.status() == Tx.Failed && db.rollback(net, clock) && db.status() == Tx.None,
+    db.err().describe()
+  )
+  val r = db.transaction(net, clock) { d, n, c -> d.exec(
+    n,
+    c,
+    PUT,
+    floats(params().int8(20i64), 1f64)
+  ) && d.exec(n, c, PUT, floats(params().int8(20i64), 2f64)) }
+  check(out, t, "transaction()", r && rowsOf(net, clock, db, 20i64) == 2i64, db.err().describe())
+}
+fun prepared(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  val a0 = db.typeQuestions()
+  val w0 = runs(net, clock, db)
+  val sql: Bytes = b"INSERT INTO m (k, f) SELECT 30 + nextval('ran') * 0, $1"
+  val st = db.prepare(net, clock, sql, floats(params(), 1f64))
+  check(
+    out,
+    t,
+    "prepare()",
+    st != null && runs(net, clock, db) == w0 && db.typeQuestions() == a0 + 1u64,
+    db.err().describe()
+  )
+  if (st != null) {
+    for (i in 0u64 until 3u64) { check(
+      out,
+      t,
+      "queryPrepared() $i",
+      db.queryPrepared(net, clock, st, floats(params(), 1f64)) && !db.next(net, clock) && db.ok(),
+      db.err().describe()
+    ) }
+    check(
+      out,
+      t,
+      "a prepared statement asks no more",
+      db.typeQuestions() == a0 + 1u64 && rowsOf(net, clock, db, 30i64) == 3i64,
+      "asked ${db.typeQuestions() - a0}"
+    )
+    db.closePrepared(st)
+  }
+  val no = db.prepare(net, clock, b"SELECT $1 = '{a}'::text[]", floats(params(), 1f64))
+  val e = db.err()
+  check(out, t, "prepare() of a misfit", no == null && e.kind == Fail.Untyped, e.describe())
+}
+fun put(q: &mut Queries, n: I64) { q.add(PUT, floats(params().int8(n), 1f64)) }
+fun misfit(q: &mut Queries) { q.add(PUT, texts(params().int8(99i64), "x")) }
+// reads a series to its end: a letter for each result (+ or -) and the failures
+data Read(val marks: String, val errs: Buf<PgError>)
+partial fun readAll(net: &mut Net, clock: &mut Clock, db: &mut Pg): Read {
+  var marks = ""
+  var errs = Buf<PgError>()
+  for (k in 0u64 until 100000u64) {
+    if (db.nextResult(net, clock)) {
+      while (db.next(net, clock)) {}
+      if (db.endResult(net, clock)) { marks = "$marks+" } else {
+        marks = "$marks-"
+        errs.push(db.err())
+      }
+    } else {
+      if (db.ok()) { break }
+      marks = "$marks-"
+      errs.push(db.err())
+      if (!db.alive()) { break }
+    }
+  }
+  Read(marks, errs)
+}
+// does the failure of the last statement of a pipeline of three say mayHaveRun? By an error of the server
+partial fun lastRan(net: &mut Net, clock: &mut Clock, db: &mut Pg): Bool {
+  var q = queries()
+  put(q, 98i64)
+  put(q, 98i64)
+  q.add(b"SELECT 1 / $1::int4", params().int4(0i32))
+  db.pipeline(net, clock, q)
+  val r = readAll(net, clock, db)
+  r.errs.len == 1u64 && r.errs[0u64].mayHaveRun
+}
+partial fun series(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  on: Bool
+) {
+  for (kind in 0u64 until 2u64) {
+    val name = if (kind == 0u64) { "batch" } else { "pipeline" }
+    // ten of the same: one question, none when the cache has it
+    for (again in 0u64 until 2u64) {
+      val a0 = db.typeQuestions()
+      var q = queries()
+      for (i in 0u64 until 10u64) { put(q, 40i64) }
+      val ok = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      val r = readAll(net, clock, db)
+      val n = db.typeQuestions() - a0
+      check(
+        out,
+        t,
+        "$name of ten $again",
+        ok && r.marks == "++++++++++" && n == (if (on) { 0u64 } else { 1u64 }),
+        "${r.marks} asked $n, ${db.err().describe()}"
+      )
+    }
+    // 200 different statements: 64 in a round
+    val a1 = db.typeQuestions()
+    var q = queries()
+    for (i in 0u64 until 200u64) { q.add(
+      "INSERT INTO m (k, f) VALUES (${50u64 + kind}, \$1) /* $i */".utf8,
+      floats(params(), 1f64)
+    ) }
+    val ok = if (kind == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    val fin = db.finish(net, clock)
+    check(
+      out,
+      t,
+      "$name of 200 texts",
+      ok && fin && db.typeQuestions() - a1 == 4u64 &&
+        rowsOf(net, clock, db, 50i64 + kind.truncI64()) == 200i64,
+      "asked ${db.typeQuestions() - a1}, ${db.err().describe()}"
+    )
+    // a misfit at each place of three; an error of the question at the place 1
+    for (at in 0u64 until 4u64) {
+      val key = 60i64 + kind.truncI64() * 10i64 + at.truncI64()
+      var m = queries()
+      for (i in 0u64 until 3u64) { if (i == at) { misfit(m) } else if (at == 3u64 && i == 1u64) { m.add(
+        b"SELECT $1 = f FROM nowhere",
+        floats(params(), 1f64)
+      ) } else { put(m, key) } }
+      val w = runs(net, clock, db)
+      val sent = if (kind == 0u64) { db.batch(net, clock, m) } else { db.pipeline(net, clock, m) }
+      val place = if (at == 3u64) { 1u64 } else { at }
+      if (kind == 0u64) {
+        val e = db.err()
+        check(
+          out,
+          t,
+          "a batch with a misfit at $at",
+          !sent && !e.mayHaveRun && e.query == place &&
+            has(e.message, "the statement ${place + 1u64}") && runs(net, clock, db) == w && rowsOf(
+              net,
+              clock,
+              db,
+              key
+            ) == 0i64,
+          "query ${e.query} ${e.describe()}"
+        )
+        check(
+          out,
+          t,
+          "its kind",
+          if (at == 3u64) { e.sqlstate == "42P01" } else { e.kind == Fail.Untyped },
+          e.describe()
+        )
+      } else {
+        val r = readAll(net, clock, db)
+        val due = if (place == 0u64) { "-++" } else if (place == 1u64) { "+-+" } else { "++-" }
+        check(
+          out,
+          t,
+          "a pipeline with a misfit at $at",
+          sent && r.marks == due && r.errs.len == 1u64 && rowsOf(net, clock, db, key) == 2i64 &&
+            runs(net, clock, db) == w + 2i64,
+          "$sent ${r.marks} ${db.err().describe()}"
+        )
+        if (r.errs.len == 1u64) {
+          val e = r.errs[0u64].share()
+          // (the failure of the last one speaks for the whole pipeline, as an error of the server does there)
+          check(
+            out,
+            t,
+            "its reason",
+            e.mayHaveRun == (place == 2u64) && lastRan(net, clock, db) && e.query == place &&
+              (if (at == 3u64) { e.sqlstate == "42P01" } else { e.kind == Fail.Untyped }),
+            "at $at, query ${e.query} mayHaveRun ${e.mayHaveRun} ${e.describe()}"
+          )
+        }
+      }
+    }
+    // in a transaction, or one that is about to begin: refused whole, the block stays as it was
+    for (live in 0u64 until 2u64) {
+      val key = 80i64 + kind.truncI64() * 2i64 + live.truncI64()
+      db.begin()
+      if (live == 1u64) { db.exec(net, clock, PUT, floats(params().int8(key), 1f64)) }
+      var m = queries()
+      put(m, key)
+      misfit(m)
+      val sent = if (kind == 0u64) { db.batch(net, clock, m) } else { db.pipeline(net, clock, m) }
+      val e = db.err()
+      check(
+        out,
+        t,
+        "a $name in a transaction $live",
+        !sent && !e.mayHaveRun && e.query == 1u64 &&
+          has(e.message, "nothing of the $name was sent") && db.status() == Tx.Open,
+        e.describe()
+      )
+      var g = queries()
+      put(g, key)
+      put(g, key)
+      if (kind == 0u64) { db.batch(net, clock, g) } else { db.pipeline(net, clock, g) }
+      val f = db.finish(net, clock)
+      val c = db.commit(net, clock)
+      check(
+        out,
+        t,
+        "the $name after it $live",
+        f && c && rowsOf(net, clock, db, key) == 2i64 + live.truncI64(),
+        "$f $c ${db.err().describe()}"
+      )
+    }
+  }
+  check(out, t, "no second BEGIN by a series", db.notice() == null, "a notice came")
+  // a pipeline that begins a transaction itself is refused whole, wherever the misfit is
+  val begins: Array<String, 5> =
+    ["BEGIN", "/* a /* b */ */ -- c\n begin", "START TRANSACTION", ";;\t start transaction", "\\"]
+  for (b in 0u64 until 5u64) {
+    for (at in 0u64 until 3u64) {
+      var m = queries()
+      if (at == 0u64) { misfit(m) }
+      m.add(begins[b].utf8, params())
+      put(m, 90i64)
+      if (at == 1u64) { misfit(m) }
+      m.add(b"COMMIT", params())
+      if (at == 2u64) { misfit(m) }
+      val w = runs(net, clock, db)
+      val sent = db.pipeline(net, clock, m)
+      val e = db.err()
+      val place = if (at == 0u64) { 0u64 } else if (at == 1u64) { 2u64 } else { 3u64 }
+      check(
+        out,
+        t,
+        "a pipeline with ${begins[b]}, the misfit at $place",
+        !sent && !e.mayHaveRun && e.query == place && e.kind == Fail.Untyped && has(
+          e.message,
+          "nothing of the pipeline was sent"
+        ) && has(e.message, "the statement ${place + 1u64}") && runs(net, clock, db) == w &&
+          db.status() == Tx.None,
+        "$sent query ${e.query} ${e.describe()}"
+      )
+      db.finish(net, clock)
+      db.err()
+    }
+  }
+}
+
+// 0 a call, 1 a batch, 2 a pipeline, 3 a pipeline whose first statement has run; from 4 on the batch has a statement in front that fits
+fun inBlock(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64) {
+  val way = k % 4u64
+  var q = queries()
+  if (way == 3u64 || way == 1u64 && k > 3u64) { put(q, 300i64) }
+  misfit(q)
+  if (way == 0u64) { db.exec(net, clock, PUT, texts(params().int8(99i64), "x")) }
+  if (way == 1u64) { db.batch(net, clock, q) }
+  if (way > 1u64) { if (db.pipeline(net, clock, q)) { db.finish(net, clock) } }
+}
+// What a block says when nothing has run: the answer to a question is no statement that was kept
+partial fun blocks(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  t: &mut Tally
+) {
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64), b"")
+  for (k in 0u64 until 12u64) {
+    val e =
+      if (k < 8u64) { pgWith(net, rng, clock, o, b"") { db, n, c -> inBlock(n, c, db, k) } } else {
+        pool.use(net, clock) { db, n, c -> inBlock(n, c, db, k) }
+      }
+    check(
+      out,
+      t,
+      "a block with a misfit $k",
+      e.kind == Fail.Untyped && e.mayHaveRun == (k % 4u64 == 3u64),
+      "mayHaveRun ${e.mayHaveRun} ${e.describe()}"
+    )
+  }
+  pool.shut(net, clock, 1000u64)
+}
+// Params that leave the block of a list are no parameters of a statement, not even after clear()
+partial fun strays(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  var kept = params()
+  val f = twoF(1f64, 2f64)
+  params().list(f) { p, x ->
+      kept = p.share()
+    p.float8(x)
+  }
+  val w = runs(net, clock, db)
+  val sql: Bytes = b"INSERT INTO m (k, f) SELECT 400 + nextval('ran') * 0, ARRAY[$1::float8]"
+  for (way in 0u64 until 4u64) {
+    var ok = false
+    if (way == 0u64) { ok = db.exec(
+      net,
+      clock,
+      sql,
+      kept.share().float8(1f64)
+    ) } else if (way == 3u64) {
+      ok = db.exec(net, clock, sql, kept.share().clear().float8(1f64))
+    } else {
+      var q = queries()
+      q.add(sql, params().float8(1f64))
+      q.add(sql, kept.share().float8(1f64))
+      ok = if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    }
+    val e = db.err()
+    check(
+      out,
+      t,
+      "Params that have left their block $way",
+      !ok && e.kind == Fail.Config && !e.mayHaveRun && has(e.message, "block") &&
+        runs(net, clock, db) == w,
+      e.describe()
+    )
+  }
+
+}
+
+// two users of a pool whose connections learn the types: what one asked for does no harm to the next, and the figures of a connection begin again
+fun ofPool(
+  out: &mut Out,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  o: &PgOptions,
+  t: &mut Tally
+) {
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  for (i in 0u64 until 6u64) {
+    var db: Pg = pool.take(net, clock)
+    db.begin()
+    val good = db.exec(net, clock, b"INSERT INTO m (k, f) VALUES (200, $1)", floats(params(), 1f64))
+    val bad = !db.exec(
+      net,
+      clock,
+      b"INSERT INTO m (k, f) VALUES (200, $1)",
+      texts(params(), "x")
+    ) && !db.err().mayHaveRun
+    val open = db.status() == Tx.Open
+    val asked = db.typeQuestions()
+    val done = if (i % 2u64 == 0u64) { db.commit(net, clock) } else { true }
+    // the odd ones are given back with their transaction open, or with a pipeline in which a statement was refused
+    if (i == 3u64) {
+      db.rollback(net, clock)
+      var q = queries()
+      put(q, 201i64)
+      misfit(q)
+      db.pipeline(net, clock, q)
+    }
+    val e = pool.give(net, clock, db)
+    check(
+      out,
+      t,
+      "user $i of the pool",
+      good && bad && open && done && asked <= 2u64,
+      "$good $bad $open $done asked $asked ${e.describe()}"
+    )
+  }
+  var r: Pg = pool.one(
+    net,
+    clock,
+    b"SELECT count(*), $1 = '{glad}'::mood[] FROM m WHERE k = 200",
+    texts(params(), "glad")
+  )
+  check(
+    out,
+    t,
+    "the rows of the pool, and an enum",
+    r.ok() && r.int8(0u64) == 3i64 && r.bool(1u64),
+    r.err().describe()
+  )
+  pool.shut(net, clock, 1000u64)
+}
+
+@limits(heap = 128 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val cache = num(args.env(b"LISTASK_CACHE") ?: b"32")
+  val pooled = args.env(b"LISTASK_POOLED") != null
+  val arg = args.bytes(0u64)
+  val part = String.fromUtf8(arg.toBuf()) ?: ""
+  var db = pgConnect(
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache),
+    b""
+  )
+  if (!db.ok()) {
+    out.println("no server ${db.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  if (part == "fits") {
+    fits(out, net, clock, db, t, false)
+    check(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+    fits(out, net, clock, db, t, true)
+  } else {
+    check(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+    if (part == "cases") { cases(out, net, clock, db, t, cache, pooled) } else {
+      val rounds = if (part == "plain") { num(args.bytes(1u64)) } else { 1u64 }
+      for (r in 0u64 until rounds) {
+        back(out, net, clock, db, t, r * 1000u64)
+        shapes(out, net, clock, db, t, r)
+      }
+    }
+  }
+  db.close(net)
+  if (part == "cases" && cache > 0u64) { twoClients(
+    out,
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache),
+    pooled,
+    t
+  ) }
+  if (part == "cases") { blocks(
+    out,
+    net,
+    rng,
+    clock,
+    pgOptions(
+      b"127.0.0.1",
+      b"postgres"
+    ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache),
+    t
+  ) }
+  if (part == "cases" && !pooled) {
+    ofPool(
+      out,
+      net,
+      rng,
+      clock,
+      pgOptions(
+        b"127.0.0.1",
+        b"postgres"
+      ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache),
+      t
+    )
+  }
+  out.println("listask: $part, cache $cache: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

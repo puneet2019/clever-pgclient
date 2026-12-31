@@ -346,6 +346,8 @@ fun Core.strike0(&mut this, net: &mut Net, clock: &mut Clock): U64 {
     this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
+  // a question for types owes its Sync: without one the server never says that it is ready
+  if (!this.askSyncNow(net)) { return STRIKE_ENDED }
   // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
   this.cache.rOk = false
   this.hold = false
@@ -400,11 +402,11 @@ fun Core.strike0(&mut this, net: &mut Net, clock: &mut Clock): U64 {
     this.held57014()
   )
   if (out == OUT_FINISHED) {
-    this.pend = failed(
+    this.pend = if (this.ask.on) { failed(Fail.Timeout, ASK_LATE, false) } else { failed(
       Fail.Timeout,
       "the time limit struck, but the server had finished the statement: it may have taken effect",
       outcomeMayRun(out, false)
-    )
+    ) }
   }
   if (!staysOpen(out, usableAfter(0u64, true, 0u64, 0u64, 0u64, clean, ready))) {
     // the cancel connection did not end cleanly: the connection is not trusted
@@ -584,6 +586,8 @@ suspend fun Core.strike0Async(&mut this, net: &mut Net, clock: &mut Clock): U64 
     this.lose(net, Fail.Timeout, "the server did not answer in time${this.limitHint()}")
     return STRIKE_ENDED
   }
+  // a question for types owes its Sync: without one the server never says that it is ready
+  if (!this.askSyncNow(net)) { return STRIKE_ENDED }
   // the statement is not sent again after this strike (a 0A000 or 26000 read now must not send it twice), and a row that the program held is let go so that a large answer is no TooLarge
   this.cache.rOk = false
   this.hold = false
@@ -638,11 +642,11 @@ suspend fun Core.strike0Async(&mut this, net: &mut Net, clock: &mut Clock): U64 
     this.held57014()
   )
   if (out == OUT_FINISHED) {
-    this.pend = failed(
+    this.pend = if (this.ask.on) { failed(Fail.Timeout, ASK_LATE, false) } else { failed(
       Fail.Timeout,
       "the time limit struck, but the server had finished the statement: it may have taken effect",
       outcomeMayRun(out, false)
-    )
+    ) }
   }
   if (!staysOpen(out, usableAfter(0u64, true, 0u64, 0u64, 0u64, clean, ready))) {
     // the cancel connection did not end cleanly: the connection is not trusted

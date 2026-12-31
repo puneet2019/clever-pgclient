@@ -487,6 +487,11 @@ internal fun cacheAllowed(n: U64, poolTx: Bool, known: Bool, max: U64): U64 =
 
 // ---- series: where a transaction begins and ends ---------------------------------------------------------------------------------------
 internal fun beginWord(s: &Bytes): Bool = firstWord(s, b"BEGIN") || firstWord(s, b"START")
+// can the statement begin a transaction? Also where its first word cannot be read: what is not known counts as one
+internal fun mayBegin(s: &Bytes): Bool {
+  val i = statementAt(s)
+  i >= s.len || !wordChar(s[i]) || beginWord(s)
+}
 // COMMIT, END, PREPARE TRANSACTION: ends a transaction and keeps what it did
 internal fun commitWord(s: &Bytes): Bool = endsTx(s) && !rollbackWord(s)
 // ROLLBACK or ABORT without TO: ends a transaction and undoes it
