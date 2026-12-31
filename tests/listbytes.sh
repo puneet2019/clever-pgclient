@@ -2,6 +2,7 @@
 # Hostile values for list(), inside() and dims() (tests/listbytes/main.clvr, which reads what is internal, so it is built into a throwaway copy of the package, as tests/typesarr.sh does):
 # tests/listbytes.sh [BUILD OPTIONS], inside tests/pg.sh. The server judges each value too. Exits 1 on a wrong case.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 source tests/limit.sh
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi

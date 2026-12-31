@@ -5,6 +5,7 @@
 # result. With `gap`: the copy has a delay of 4 ms planted in PgCancel.cancel between the first look at the running call and the count of `begun` (the gap in which a request that was entered while A ran can be held up until A has ended and B has passed
 # the gate), 4 clients side by side direct: with the numbers of the calls 0 hits, without them about one round in four.
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 mode=${1:-all}
 cd "$(dirname "$0")/.."
 here=$PWD

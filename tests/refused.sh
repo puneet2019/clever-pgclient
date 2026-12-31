@@ -4,6 +4,7 @@
 # prints `refused NAME: <first line>` for each, and exits 1 if one is accepted or refused for
 # another reason.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/refused"
 bad=0
 while read -r name why; do

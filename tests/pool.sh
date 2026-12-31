@@ -27,6 +27,7 @@
 # POOL_SRC: other sources than src/ (the plants)
 #   crowd  48 tasks over 4 connections, blocking and suspended (its main is suspended by hand, ASYNC does nothing to it)
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 source tests/limit.sh
 out=$1

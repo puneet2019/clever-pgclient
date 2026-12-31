@@ -4,6 +4,7 @@
 # seeds and rounds that run.sh passes; every SLOW round is printed (not the first few).
 # tests/serieswall.sh ROUNDS SEEDS..: run in the package directory (inside the container). Exits 1 when the replacement did not match, or when the walker or f1 finds anything.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 rounds=$1; shift
 seeds="$*"
 here=$(pwd)

@@ -3,6 +3,7 @@
 # package, because it calls internal functions, and that copy builds and runs it. Run from the
 # package root: tests/parts.sh [OUTDIR]. The dependencies are in ../deps (or /deps).
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 D=$(mktemp -d)

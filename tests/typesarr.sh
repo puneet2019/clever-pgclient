@@ -3,6 +3,7 @@
 # tests/typespar.sh does): tests/typesarr.sh, inside tests/pg.sh. `real` runs against the PostgreSQL 17 server (the oracle both ways), `bad` against the scripted server
 # tests/typesarr/srv.pl (malformed values). Exits 1 if any check fails.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 source tests/limit.sh
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi

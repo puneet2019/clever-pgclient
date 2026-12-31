@@ -3,6 +3,7 @@
 # tests/pg.sh. `real` runs against the PostgreSQL 17 server (the oracle), `bad` against the scripted server tests/typesarr/srv.pl with a catalogue put in by hand. Then the static
 # check that learnTypes() is never run in secret: the query of the catalogue is in one place, and nothing in src calls the function. Exits 1 if any check fails.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 source tests/limit.sh
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi

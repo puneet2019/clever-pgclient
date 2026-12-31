@@ -8,6 +8,7 @@
 # value), and the caller's own password buffer, which holds the password (so the password is not counted outside the stack). The debug build with --no-zeroize-secrets leaves nothing whole in
 # these frames, which is why the plant is the release build. Linux only: where /proc cannot be read the suite is refused, not green.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 bad=0
 if ! [[ -r /proc/self/maps && -r /proc/self/mem && -r /proc/self/syscall ]] || ! command -v perl > /dev/null 2>&1 || ! perl -MDigest::SHA -MMIME::Base64 -e 1 > /dev/null 2>&1; then

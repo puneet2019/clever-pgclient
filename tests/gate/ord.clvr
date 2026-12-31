@@ -1,0 +1,54 @@
+package gatelaws
+
+// Ord.leTransitive of the eleven built-in types, over the standard library's own `compare`: proven here because the gate's budget for `simp` leaves these laws of the
+// library open (tests/gate.sh). For Bool the search of CleverLang 0.5.0 does not end; with the eight values taken apart first it is proven at once.
+
+private fun greater(o: Ordering): Bool = orderingIs(o, 2u8)
+
+law leTransitiveBool(a: Bool, b: Bool, c: Bool): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by
+    cases a
+    cases b
+    cases c
+    simp
+
+law leTransitiveU8(a: U8, b: U8, c: U8): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveU16(a: U16, b: U16, c: U16): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveU32(a: U32, b: U32, c: U32): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveU64(a: U64, b: U64, c: U64): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveU128(a: U128, b: U128, c: U128): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveI8(a: I8, b: I8, c: I8): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveI16(a: I16, b: I16, c: I16): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveI32(a: I32, b: I32, c: I32): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveI64(a: I64, b: I64, c: I64): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp
+
+law leTransitiveI128(a: I128, b: I128, c: I128): greater(a.compare(b)) || greater(b.compare(c)) ||
+  !greater(a.compare(c))
+  proof by simp

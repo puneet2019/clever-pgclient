@@ -7,15 +7,18 @@
 # own; none given: all of them but bench; --full adds bench and samples more):
 #   obligations  `clever check` and `clever fmt --check` of every source and test program;
 #                `clever prove` of src/laws.clvr (each law proven, or listed in
-#                tests/tested_laws.txt and passing `clever test`; the list names no other law);
+#                tests/tested_laws.txt and passing `clever test`; the list names no other law;
+#                tests/prover.sh: a prover that dies or reports too little is a failure);
 #                `clever laws --vacuity`, its log decided by tools/vacuity.sh; no `unsafe`, no
 #                export, no @noabort in src/
 #   secrets      `clever secrets` of every file; the password and the SCRAM keys appear in
 #                src/login.clvr only, and nothing declassifies in src/; `clever lock` of
 #                tests/unit (the trust surface of the public API) is current
 #   gate         `clever gate src/api.clvr`: the declassify sites, clever-sasl's and clever-kdf's
-#                included, are exactly tests/declassify.expect; no unsafe, sorry or axiom
-#                (about 3 minutes: the gate proves the dependencies' laws again)
+#                included, are exactly tests/declassify.expect; no unsafe, sorry or axiom; the laws not
+#                proven there are exactly those of tests/gate.expect (tests/gate.sh judges the whole
+#                report), and tests/gate/ord.clvr has the proofs its budget leaves out (about 2
+#                minutes: the gate proves the dependencies' laws again)
 #   parts        what needs no server (tests/parts/parts.clvr, run from a copy of the package)
 #   refused      programs the compiler must refuse, each for the reason in tests/refused/WHY
 #   live         against PostgreSQL 17 (tests/pg.sh): the README's programs, SCRAM and trust
@@ -109,7 +112,7 @@
 # No option: the short run. Five lanes run side by side (the first: obligations, secrets, cachekill, pooler, series, seriesx, serieskill, seriestx ..; see the list `lanes` below:
 # suites without tight time bounds, each with its own server on its own port and data directory, its own build
 # directory and its own log), then live, tx, rows, faults and cachebench one after the other (rows and faults have time bounds, live
-# and tx time cases). --full adds, at the end and each alone, `gate` (it proves the dependencies' laws again: 2 minutes and about 5.5 GB) and
+# and tx time cases). --full adds, at the end and each alone, `gate` (it proves the dependencies' laws again: 2 minutes, 5.8 GB seen, 7 GB recommended) and
 # bench, which needs the machine to itself. `--lane "a b"` (repeated) runs those lanes side by side and nothing else:
 # a lane that fails turns the run red, whatever the other does (its log is in out/test/lane.N.log).
 #
@@ -119,6 +122,7 @@
 # executable unless it was given --cgu 1 ("use of undefined value '@clv.stack.scrub'"), 0.4.3 does not. Expected values never come from the code under test: they are the
 # documentation's, the SQL's and the scripted server's own bytes.
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 C=tools/clever.sh
@@ -169,7 +173,7 @@ if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side, before the suites of the pool had two lanes of their own: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
   if [[ $full == 1 ]]; then lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copyrules copylists copyask loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1" "copyplants3 rangeplants" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copylists loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1 rangeplants" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
-  # gate has the machine to itself: Lean needs about 5.5 GB for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
+  # gate has the machine to itself: Lean was seen to take 5.8 GB (limit 6 GB; give it 7) for the model of the whole program, and beside other lanes it was killed in a container of 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
 fi
 SRCS=$(ls src/*.clvr)
@@ -206,7 +210,9 @@ suite_obligations() {
   : > "$OUT/proven.txt"
   lap
   local f=src/laws.clvr log=$OUT/laws.prove.log tested=0 law nlaws nproven vs=0
-  tools/heavy.sh tools/prove.sh "$f" "$OUT/laws.proofs.json" 2>&1 | grep -v 'pgrep: command not found' > "$log" || true
+  tests/prover.sh "$f" "$OUT/prover" || fail "tests/prover.sh: tools/prove.sh takes a broken report for a proof"
+  tools/heavy.sh tools/prove.sh "$f" "$OUT/laws.proofs.json" > "$log" 2>&1 \
+    || { grep -vE '^proven|pgrep: command not found' "$log"; fail "clever prove $f"; }
   if grep -Eq '^(FAILED|failed)|^prove: killed' "$log"; then cat "$log"; fail "a proof of $f fails"; fi
   for law in $(grep -E '^unproven' "$log" | awk '{print $2}'); do
     grep -q "^$f $law\( \|$\)" tests/tested_laws.txt || fail "$f: law $law is neither proven nor in tests/tested_laws.txt"
@@ -270,19 +276,17 @@ suite_secrets() {
   echo "   tests/unit/clever.lock's pgclient surface matches"
 }
 
-# the declassify sites of the whole program, dependencies included (about 3 minutes: the gate proves
-# their laws again, and says `prove fail` for what it shows unproven from outside: two ensures of
-# clever-pgwire, and the Eq and Ord laws of DateTime, Utf8Char and the value types of this package;
-# docs/AGENT_NOTES.md. The laws of this package are proven by the suites obligations and book)
+# the declassify sites of the whole program, dependencies included (about 2 minutes, 5.8 GB seen with
+# a limit of 6 GB, 7 GB recommended: the gate proves their laws again, and says `prove fail` for what
+# it shows unproven from outside: two ensures of clever-pgwire, the Eq and Ord laws of DateTime,
+# Utf8Char and the value types of this package, and the 14 laws that its budget leaves open;
+# docs/DESIGN.md, "The gate". The laws of this package are proven by the suites obligations and book)
 suite_gate() {
   step "gate: the declassify sites"
-  $C gate src/api.clvr --declassify tests/declassify.expect -o "$OUT/receipt.json" > "$OUT/gate.log" 2>&1 || true
-  grep -qE '^declassify +pass ' "$OUT/gate.log" \
-    || { cat "$OUT/gate.log"; fail "the declassify sites differ from tests/declassify.expect"; }
-  for w in unsafe sorry axiom axioms; do
-    grep -qE "^$w +pass " "$OUT/gate.log" || { cat "$OUT/gate.log"; fail "clever gate: $w (\"the prover did not run\" and \"unknown module prefix 'Model'\": Lean was killed, most often for want of memory)"; }
-  done
-  echo "   $(wc -l < tests/declassify.expect | tr -d ' ') audited declassify sites: the random numbers of a pool (src/vault.clvr), the others in clever-sasl and clever-kdf; no unsafe, sorry or axiom"
+  tools/prove.sh tests/gate/ord.clvr "$OUT/ord.proofs.json" > "$OUT/ord.prove.log" 2>&1 || { cat "$OUT/ord.prove.log"; fail "clever prove tests/gate/ord.clvr"; }
+  tests/gate.sh "$OUT" > "$OUT/gate.judged" 2>&1 || { cat "$OUT/gate.log" "$OUT/gate.judged"; fail "clever gate"; }
+  tests/gate.sh "$OUT" fakes || fail "tests/gate.sh takes a broken report for a pass"
+  echo "   $(wc -l < tests/declassify.expect | tr -d ' ') audited declassify sites: the random numbers of a pool (src/vault.clvr), the others in clever-sasl and clever-kdf; no unsafe, sorry or axiom; $(head -1 tests/gate.expect) laws not proven there, as listed"
 }
 
 suite_parts() {

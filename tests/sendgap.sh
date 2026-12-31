@@ -5,6 +5,7 @@
 # not 6); each in both forms (the calls, and the suspended calls made by tools/twins.pl --program). With `nofix`: the same copy with the lines that start the count at the send taken out (`this.leaving(clock)`): every one of
 # the checks must be red.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 mode=${1:-fix}
 source "$(dirname "$0")/limit.sh"
 cd "$(dirname "$0")/.."

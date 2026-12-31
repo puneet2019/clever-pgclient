@@ -4,6 +4,7 @@
 # `old SRCDIR`: the same cases on the sources in SRCDIR (a package from before the check), where the program gives its parameters as plain text, which is
 # what a program could do then: the cases that must be refused are then WRONG, the table shows what was stored, and the controls are ok.
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
 src=src

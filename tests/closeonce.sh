@@ -3,6 +3,7 @@
 # end of each session once. With `nofix` the repair is taken out of a copy of the package in two halves, each through C, blocking and suspended: `settle` does not tell the copies that the socket is closed (and
 # transaction() closes what it finds), and transaction() does not tell them. Then the other connections die; the script fails when they do not.
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 here=$(cd "$(dirname "$0")/.." && pwd)
 source "$here/tests/limit.sh"
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f "$here/../deps"); fi

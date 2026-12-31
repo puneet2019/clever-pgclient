@@ -13,6 +13,7 @@
 # the window): the group must then be red.
 # tests/seriessmall.sh GROUP [full]
 set -uo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 group=$1
 full=${2:-}
 here=$(pwd)

@@ -198,6 +198,23 @@ it grows for) and `rowsCap` (1 to 64 rows, at most 4,096 values). One law is tes
 (`tests/tested_laws.txt`): that a wait of a time that is left is never 0 ms; the solver times out on
 64-bit division by a million.
 
+## The gate
+
+The suite `gate` runs `clever gate src/api.clvr` over the whole program, the dependencies included. Five checks must pass: `declassify` (the sites are those of
+`tests/declassify.expect`), `unsafe`, `sorry`, `axiom` and `axioms`. `prove` refuses, as it always did: from outside, the gate shows laws as unproven that nobody claims to have
+proven (two `ensures` of clever-pgwire, the `Eq` and `Ord` laws of `DateTime`, `Utf8Char` and our value types). `tests/gate.sh` judges the whole report: the exit code, each check once,
+`prove` as the only refusal, and the laws not proven, which must be exactly those of `tests/gate.expect`. A gate that was killed, stopped early or lost a proof is a failure; eight broken reports show that.
+
+The gate runs with `CLEVER_SIMP_BUDGET=15` (steps of `simp` for each law; the default is 1500). In CleverLang 0.5.0 the search for a proof of the standard library's `Ord.leTransitive<Bool>` does
+not end and takes all memory, in every program with a derived trait or a `DateTime`. 15 steps end it, 16 do not. The budget leaves 14 more laws open than the 41 that were open before; each is proven elsewhere:
+
+| Laws | Proven in |
+|---|---|
+| `Ord.leTransitive` of Bool, U8, U16, U32, U64, U128, I8, I16, I32, I64 and I128 (standard library) | `tests/gate/ord.clvr`, by the suite `gate`: the same statement over the library's own `compare`; for Bool the eight values are taken apart first |
+| the loop invariants of `stringEnd`, `checkStrings` and `syncAhead` (clever-pgwire) | clever-pgwire's own suite, `clever prove src/api.clvr` without a budget |
+
+When the library's law is mended, the budget, `tests/gate/` and these 14 lines of `tests/gate.expect` go.
+
 ## What is only tested
 
 Everything that touches a socket, the clock or the server: the loop, the parse of the replies, the
@@ -260,8 +277,8 @@ src/tx.clvr has the work on `Core`; src/api.clvr has `begin`, `commit`, `rollbac
 - **close()** in a transaction is `State` (the server rolls it back at the Terminate).
 
 **The test run.** `tests/run.sh` runs five lanes side by side (suites without tight time bounds, each with its own server, port, build
-directory and log, and an exit code that turns the run red), then `live`, `tx`, `rows`, `faults` and the other suites that run alone, one at a time; `--full` adds `gate` to the
-first lane and the benchmark, which repeats only when a limit lies between the quartiles of its ratio.
+directory and log, and an exit code that turns the run red), then `live`, `tx`, `rows`, `faults` and the other suites that run alone, one at a time; `--full` adds, at the end and each alone, `gate`
+(see "The gate") and the benchmark, which repeats only when a limit lies between the quartiles of its ratio.
 
 ## The statement cache
 

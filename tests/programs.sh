@@ -6,6 +6,7 @@
 # under it says (tests/programs.sh run OUTDIR [PASSWORD]; a wrong PASSWORD is the test that the
 # programs then fail). Run from the package root.
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 cmd=${1:?build or run}
 out=${2:-out/test}/programs

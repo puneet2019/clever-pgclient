@@ -1,11 +1,32 @@
 # clever-pgclient
 
-A PostgreSQL client for CleverLang 0.4.3 or later (package `pgclient`) on [clever-pgwire](https://github.com/puneet2019/clever-pgwire)
+A PostgreSQL client for CleverLang 0.5.0 or later (package `pgclient`) on [clever-pgwire](https://github.com/puneet2019/clever-pgwire)
 (the protocol) and [clever-sasl](https://github.com/puneet2019/clever-sasl) (SCRAM-SHA-256, with
 [clever-kdf](https://github.com/puneet2019/clever-kdf) under it). It opens the socket, keeps the time and decides
 the policy: one flight for each query, rows read where they were received, a failure that stays until the program
 has looked at it, a time limit on every wait for the server (the look-up of a host name is the system's and has none), a statement
 that the limit strikes is cancelled and the connection stays, a handle that another task cancels with, notices, LISTEN/NOTIFY, and a pool.
+
+**On CleverLang 0.5.0, always build with `CLEVER_ENGINE=lean`.** This holds for every program that uses this package:
+
+```sh
+CLEVER_ENGINE=lean clever build -o out
+```
+
+The default engine of 0.5.0 is another one, `native`, and `clever build` and `clever run` take it without saying so. This package does not work with it. What we saw:
+
+- A program built with `--release` cannot connect: "this version cannot encrypt: say plaintext()", although it says `plaintext()`.
+- After a suspended connect (`pgConnectAsync`, `takeAsync`) the first statement fails: "pgwire refused to queue the statement".
+
+That is only what we saw. Do not trust any result of such a build. All tests of this package ran with `lean`, and its own scripts (`tools/clever.sh`) choose it unless you set `CLEVER_ENGINE` yourself.
+
+**`clever gate` of a program that uses this package needs a budget on 0.5.0.** Without it, the search for a proof of a law of the standard library takes all memory (this package uses `DateTime`, which asks for that law):
+
+```sh
+CLEVER_ENGINE=lean CLEVER_SIMP_BUDGET=15 clever gate main.clvr
+```
+
+For the first program below, the gate without the budget was killed after a minute with a limit of 6 GB. With the budget it ended after 90 seconds, took 6.0 GB (give it 7) and exited with 4: `prove` says that 55 of 127 laws are not proven, among other refusals. 14 of the 55 are open only because of the budget. They are proven elsewhere: [docs/DESIGN.md](docs/DESIGN.md), "The gate".
 
 **What it cannot do yet**
 
@@ -33,7 +54,7 @@ git clone https://github.com/puneet2019/clever-kdf deps/kdf
 ln -s . deps/deps
 ```
 
-Then a program of your own lists this package in its `clever.toml`; here, a directory `p1/` in the checkout `clever-pgclient`, with the first program below as `p1/main.clvr` (the package name in both files must be the same). In `p1/`, `clever lock --accept` records the surface of the program and its dependencies (read it first with `clever lock`), and `clever build -o out` makes `out/p1`:
+Then a program of your own lists this package in its `clever.toml`; here, a directory `p1/` in the checkout `clever-pgclient`, with the first program below as `p1/main.clvr` (the package name in both files must be the same). In `p1/`, `clever lock --accept` records the surface of the program and its dependencies (read it first with `clever lock`), and `CLEVER_ENGINE=lean clever build -o out` makes `out/p1`. **Do not leave `CLEVER_ENGINE=lean` out** (why: at the top of this file). Here the build without it stops, for the default engine finds no dependency outside the working directory (`..`). Where your program lies above this package it does not stop, and the program it makes does not work.
 
 ```toml
 [package]
@@ -47,7 +68,7 @@ name = "p1"
 entry = "main.clvr"
 ```
 
-Programs that handle a password build with `clever build` on CleverLang 0.4.3 or later (0.4.2 needed `--cgu 1` for them, and miscompiles some loops without a word). The programs below are compiled and run
+The programs below are compiled and run
 by `tests/programs.sh` against PostgreSQL 17, and what they print is what is written under them. They need a server with the role `app`
 (password in `PGPASSWORD`) and the database `shop`.
 
@@ -1623,7 +1644,7 @@ tests/run.sh --full
 tests/run.sh --suite NAME
 ```
 
-`--full` needs much memory: the gate, which proves the dependencies' laws again, peaks at about 5.5 GB and runs alone at the end; the compiler takes about 4 GB for the suspended form of `cache`, which runs beside three other lanes. This version did not run `--full` in one piece: its lanes ran one by one with 4 GB, and `gate` and `a-cache` with 7 GB.
+`--full` needs much memory: the gate, which proves the dependencies' laws again, was seen to take 5.8 GB with a limit of 6 GB and runs alone at the end (give it 7 GB); the compiler takes about 4 GB for the suspended form of `cache`, which runs beside three other lanes. This version did not run `--full` in one piece: its lanes ran one by one with 4 GB, `gate` with 6 GB and `a-cache` with 7 GB.
 
 `tests/run.sh` runs lanes side by side and ends with the list of the suites that were red. It checks the sources (`clever check`, `clever fmt --check`), proves the laws of `src/laws.clvr` and checks them for vacuity, runs the programs of this README (`tests/programs.sh`), and runs the suites below. `--full` adds the `gate` and samples more (more cut points and seeds for `cancelkill` and `cancelmodel`). `tests/unit/clever.lock` pins the public surface and must be current.
 

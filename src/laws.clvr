@@ -145,13 +145,16 @@ law a_column_of_an_unknown_type_takes_nothing(g: U8): !colTakes(KC_NONE, g)
   proof by bv
 
 // a range goes only where a range is, and a range takes nothing else: no list, no single value, only NULL
+// (a == b is written as (!a || b) && (a || !b) here and in the next law: with == CleverLang 0.5.0 needs more than 4 GB to prove them)
 law a_range_and_another_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
-  (k >= KC_RANGE && !listKind(k)) == (g == GV_RANGE)
+  ((!(k >= KC_RANGE && !listKind(k)) || g == GV_RANGE) &&
+      ((k >= KC_RANGE && !listKind(k)) || g != GV_RANGE))
   proof by bv
 
 // a list goes only where a list is, and a list takes no single value: only lists and NULL
 law a_list_and_a_single_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
-  listKind(k) == (g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)
+  ((!listKind(k) || g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS) &&
+      (listKind(k) || !(g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)))
   proof by bv
 
 // what is written into two or four bytes reads back as the number itself: the bytes, with the sign put in front again, are its 64 bits

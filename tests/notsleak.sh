@@ -2,6 +2,7 @@
 # The queue of notifications does not grow for good while one is always left behind (tests/notsleak/main.clvr), inside tests/pg.sh: tests/notsleak.sh. The program reads the length of the queue, which is internal, so it is
 # built into a copy of the package, as tests/cancelrace.sh builds its program.
 set -euo pipefail
+export CLEVER_ENGINE=${CLEVER_ENGINE:-lean}
 cd "$(dirname "$0")/.."
 here=$PWD
 if [[ -e /deps ]]; then deps=/deps; else deps=$(readlink -f ../deps); fi
