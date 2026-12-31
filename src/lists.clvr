@@ -22,11 +22,13 @@ internal const LIST_MAX: U64 = 0x3FFF_FFFFu64  // the server takes no value of 1
 //   elem  the sort of the elements, 0 until one is there
 //   nd    the dimensions of the whole, 0 until an element is there
 //   why   the first reason why it cannot be sent
+//   spans it is a multirange (rows.clvr): how many ranges, then the length and the bytes of each
 internal data Draft(private val b: Bytes, private val elem: U32, private val nd: U64, private val n: U64, private val first: I64,
-  private val nulls: Bool, private val late: Bool, private val none: Bool, val bad: Bool, private val why: String)
+  private val nulls: Bool, private val late: Bool, private val none: Bool, val bad: Bool, private val why: String,
+  private val spans: Bool)
 
 internal fun draftNew(first: I64, count: U64): Draft {
-  var d = Draft(Bytes(), 0u32, 0u64, 0u64, first, false, false, false, false, "")
+  var d = Draft(Bytes(), 0u32, 0u64, 0u64, first, false, false, false, false, "", false)
   // the server counts the index behind the last one too
   if (first < -0x8000_0000i64 || first > 0x7FFF_FFFFi64 || count > 0x7FFF_FFFFu64 ||
       !boundFits(first.truncU64() & 0xFFFF_FFFFu64, count)) {
@@ -39,6 +41,27 @@ internal fun draftLarge(d: &Draft): Bool = d.b.len >= LIST_MAX
 // for a list whose place is known (rows.clvr): the type of its elements
 internal fun draftSort(d: &mut Draft, elem: U32) {
   d.elem = elem
+}
+// for a list whose place is a multirange
+internal fun draftSpans(d: &mut Draft) {
+  d.spans = true
+  d.b.pushBe32(0u32)
+  if (d.first != 1i64) { draftBad(d, SPAN_FIRST) }
+}
+internal const SPAN_FIRST: String =
+  "the ranges of a multirange have no index: write list(), not listFrom()"
+internal const SPAN_NULL: String = "a range of a multirange cannot be NULL"
+internal const SPAN_LINE: String = "a multirange holds ranges, and no lists of them"
+private fun draftSpan(d: &mut Draft, v: &Bytes, at: U64, end: U64, line: Bool) {
+  if (line || v.loadBe32(at) == 0xFFFF_FFFFu32) {
+    draftBad(d, if (line) { SPAN_LINE } else { SPAN_NULL })
+    return
+  }
+  d.n = d.n + 1u64
+  d.b.append(v.sub(at, end - at))
+  if (d.b.len >= LIST_MAX) {
+    draftBad(d, "a multirange of 1 GiB or more is longer than the server takes")
+  }
 }
 private fun draftBad(d: &mut Draft, why: &String) {
   d.bad = true
@@ -125,6 +148,10 @@ internal inline fun draftValue(
   digits: Bool
 ) {
   if (d.bad) { return }
+  if (d.spans) {
+    draftSpan(d, v, at, end, line)
+    return
+  }
   val l = v.loadBe32(at).truncI32()
   val from = at + 4u64
   if (l == -1i32 && line) {
@@ -202,6 +229,10 @@ private fun sameLine(d: &mut Draft, v: &Bytes, from: U64, nd: U64) {
 
 // the head with what is known now, and the whole
 internal fun draftSeal(d: &mut Draft): Bytes {
+  if (d.spans) {
+    d.b.storeBe32(0u64, d.n.truncU32())
+    return d.b.share()
+  }
   if (d.n == 0u64 || d.none) { d.b.resize(12u64, 0u8) } else {
     d.b.storeBe32(0u64, d.nd.truncU32())
     d.b.storeBe32(4u64, if (d.nulls) { 1u32 } else { 0u32 })

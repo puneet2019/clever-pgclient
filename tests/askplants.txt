@@ -1,10 +1,10 @@
 # One broken rule of the lists that are asked for (src/ask.clvr) per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
 the statement goes without a question|ask.clvr|listask|s/(  val known = types\.len > 0u64\n)/  for (i in types.len until parCount(p)) { types.push(1022u32) }\n$1/
-the list of an enum stays open in the second flight|ask.clvr|listgate|s/val declared = if \(t < 16384u32\) \{ 0u32 \} else \{ t \}/val declared = 0u32/
+the list of an enum stays open in the second flight|ask.clvr|listgate|s/val declared = if \(t < 16384u32 && !builtinRange\(t\.toU64\(\)\)\) \{ 0u32 \} else \{ t \}/val declared = 0u32/
 the head of the list keeps the type that was given|ask.clvr|listask|s/  out\.storeBe32\(to \+ 8u64, el\)\n//
-an element of a jsonb has no version|ask.clvr|listask|s/if \(\(k & 63u8\) != KC_JSONB\)/if (true)/
-a sort goes to every list|ask.clvr|listask|s/ && !colTakes\(\s*k & 63u8,\s*sortGives\(sort\)\s*\)/ \&\& false/
-an empty list of lines goes to no list|ask.clvr|listask|s/ && sort != PART_LIST && !colTakes/ \&\& !colTakes/
+an element of a jsonb has no version|ask.clvr|listask|s/else if \(partKind\(k\) != KC_JSONB\)/else if (true)/
+a sort goes to every list|ask.clvr|listask|s/ && !sortFits\(partKind\(k\), sort\)/ \&\& false/
+an empty list of lines goes to no list|ask.clvr|listask|s/ && sort != PART_LIST && !sortFits/ \&\& !sortFits/
 the values beside the list are not looked at|ask.clvr|listask|s/if \(ck != CK_NONE && !this\.checkOk\(/if (false \&\& !this.checkOk(/
 a cancel between the flights is not looked at|ask.clvr|listgate|s/if \(this\.cancel\.hit\.load\(\) == this\.cancel\.callNo\)/if (false)/
 a cancel for the call before ends this one|ask.clvr|listgate|s/if \(this\.cancel\.hit\.load\(\) == this\.cancel\.callNo\)/if (this.cancel.hit.load() != 0u64)/

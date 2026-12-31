@@ -14,8 +14,8 @@ that the limit strikes is cancelled and the connection stays, a handle that anot
   a loopback interface or a network you trust. There is no `prefer` mode and no fallback; passwords in clear and MD5 are not offered at all.
 - **COPY** into a table, with rows of typed values or with the program's own text, CSV or binary ("Load many rows with COPY"), and out of one, as the bytes that the server sends ("Write a table or a query out with COPY").
 - **A small set of types.** Whole numbers, floats, booleans, text, bytea, `uuid`, `date`, `time`, `timestamp`, `timestamptz` and `interval` go in and out as values, and `numeric` is
-  read as an exact value and sent as its text. Lists of any of these, and records (`ROW(..)`), are read ("Lists of any type, and records"); as parameters go lists of whole numbers, text and uuids.
-  No ranges and no composite types of the database yet (write `::text`).
+  read as an exact value and sent as its text. Lists of any of these go both ways, and so do ranges and multiranges ("Lists of any type, and records", "Ranges and multiranges"); records (`ROW(..)`) are read.
+  No composite types of the database yet (write `::text`).
 
 Version 0.1.0 is new code. Its tests and proofs are described in [docs/DESIGN.md](docs/DESIGN.md); nobody outside the project has audited it yet.
 
@@ -250,7 +250,7 @@ order 2
 - **Dimensions.** PostgreSQL does not keep the first index of a list at 1: `'[0:2]={1,2,3}'` begins at 0. `list` refuses such a list; `c[:]` in the SQL gives all its elements counted from 1. `inside` takes it as it is, with the first element as column 0, and `dims(c)` says for each dimension
   its `count` and the index of its `first` element.
 - **What it reads.** Lists of the built-in types and records with any fields, down to the getters above; `text()` also reads a literal without a type, which has none in a record: `ROW('a', 1)`. For lists of enums, of domains and of text types like `citext`, and for a domain inside a record, call `learnTypes()` once.
-  Every other shape is refused and the message names the way: a range, a composite type of the database (`c::pt`) and a list of one, `anyarray` (`pg_stats`): `::text`; an `int2vector` (`pg_index.indkey`): `(c::int2[])[:]`, a list.
+  Every other shape is refused and the message names the way: a range is read with `range`, below; a composite type of the database (`c::pt`) and a list of one, `anyarray` (`pg_stats`): `::text`; an `int2vector` (`pg_index.indkey`): `(c::int2[])[:]`, a list.
 - **Cost.** The block reads the element where it was received. Only `list` over more than one dimension, and `inside` over lines, copy. A million ids fit a heap of 64 MiB, as with `int8Array`.
 
 **Lists of any type as parameters.** `list` sends a `Buf` of any value that `params()` takes. The block gets an empty `Params` and one element, and gives back the `Params` with exactly one value:
@@ -320,6 +320,76 @@ fun main(io: Io): U8 {
   and the others into lists of domains over their type. Everything else is `Fail.Untyped`: nothing has run, `mayHaveRun` is false, a transaction stays open and good, and the message names the place and the way. For a list whose type is not written here give the texts to `textArray`, with the cast of the column's own type behind the parameter; an infinite interval goes that way too.
 - **Where the place does not say a type**, as in `SELECT $1` or for a function that exists for several types, the server takes text: write the cast of the column's own type, `$1::timestamptz[]`.
 - **A list that does not fit, in a batch or a pipeline.** A batch is refused whole, and none of its statements is sent. In a pipeline that statement fails at its place and the others run; in a transaction, or when one of the statements begins one, the whole pipeline is refused, and none is sent. The message names the statement.
+
+**Ranges and multiranges.** `PgRange` has the two bounds, `lower` and `upper`, whether each belongs to the range, `lowerIn` and `upperIn`, and `empty`. A bound that is `null` is no bound. `range` reads and sends one; as in `list`, the block gets one bound and reads or gives it. A multirange is a list of ranges.
+
+<!-- program: 22 -->
+```clever
+package p22
+
+import pgclient.*
+
+fun day(d: &PgDate?): String {
+  val o = d.share()
+  if (o == null) { return "no bound" }
+  val v = o
+  v.text()
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val options = pgOptions(b"127.0.0.1", b"app").database(b"shop").plaintext().scram()
+  val password = args.env(b"PGPASSWORD") ?: b""
+  val e = pgWith(net, rng, clock, options, password) { db, n, c ->
+    db.exec(n, c, b"CREATE TEMP TABLE stay (room int8, days daterange, guests int8range)", params())
+    val put: Bytes = b"INSERT INTO stay VALUES ($1, $2, $3)"
+    // two values that may be null: who has not said when he leaves has no upper bound
+    val from: PgDate? = pgDate(2026i64, 1u8, 2u8)
+    val to: PgDate? = null
+    val open = pgRange(from, to)
+    db.exec(n, c, put, params().int8(1i64).range(open) { p, x -> p.date(x) }.range(pgRange<I64>(1i64, null)) { p, x -> p.int8(x) })
+    val week = pgRange(from, pgDate(2026i64, 1u8, 8u8)).closed()
+    db.exec(n, c, put, params().int8(2i64).range(week) { p, x -> p.date(x) }.range(pgEmpty<I64>()) { p, x -> p.int8(x) })
+    db.each(n, c, b"SELECT room, days, guests FROM stay ORDER BY room", params()) { row ->
+      val room = row.int8(0u64)
+      val days: PgRange<PgDate> = row.range(1u64) { e -> e.date(0u64) }
+      val guests: PgRange<I64> = row.range(2u64) { e -> e.int8(0u64) }
+      if (row.ok()) { out.println("room $room: ${day(days.lower)} to ${day(days.upper)}, upperIn ${days.upperIn}, guests empty ${guests.empty}") }
+    }
+    // a multirange is a list of ranges, and as a parameter too
+    var free = Buf<PgRange<I64>>()
+    free.push(pgRange<I64>(1i64, 3i64))
+    free.push(pgRange<I64>(3i64, 5i64))
+    free.push(pgRange<I64>(8i64, null))
+    if (db.one(n, c, b"SELECT $1::int8multirange", params().list(free) { p, r -> p.rangeOrNull(r) { q, x -> q.int8(x) } })) {
+      val got: Buf<PgRange<I64>> = db.list(0u64) { e -> e.range(0u64) { q -> q.int8(0u64) } }
+      if (db.ok()) { out.println("${free.len} ranges sent, ${got.len} came back") }
+    }
+  }
+  if (e.failed()) {
+    out.println(e.describe())
+    return 1u8
+  }
+  0u8
+}
+```
+
+```text
+room 1: 2026-01-02 to no bound, upperIn false, guests empty false
+room 2: 2026-01-02 to 2026-01-09, upperIn false, guests empty true
+3 ranges sent, 2 came back
+```
+
+- **Making one.** `pgRange(a, b)` is `[a,b)`, as PostgreSQL makes them; `.closed()` makes `[a,b]` of it; `pgEmpty<I64>()` is the range that holds nothing. The type stands in the brackets, `pgRange<I64>(1i64, null)`, unless both values are nullable ones. The other forms: `PgRange<I64>(1i64, 5i64, false, true, false)` is `(1,5]`. An empty range with a bound is refused when it is sent.
+- **No bound is not the same as an infinite one.** `[2026-01-01,)` has no upper bound: `upper` is null. `[2026-01-01,infinity]` has one, the date `pgDateInfinity()`.
+- **What comes back is not always what was sent.** Ranges of whole numbers and of dates have one form in the server, `[a,b)`: `[1,5]` is read as `[1,6)`, `(1,5]` as `[2,6)`; ranges of `numeric` and of timestamps keep theirs. `[3,3)` is empty in every type. A multirange drops its empty parts and joins those that touch or overlap. So compare ranges in the SQL, with `=`, `&&` or `@>`, and not field by field.
+- **NULL.** `rangeOrNull` reads and sends a range that may be NULL. As a parameter, the null of `rangeOrNull`, and that of `listOrNull` with `range` or `rangeOrNull` in its block, go to every range and multirange, and to domains over them; in a row of `copyRows` the column says which of the two calls it takes, for null as well. In the block of `list` write `rangeOrNull(r)`, since the element there is nullable. A list of ranges can have NULL elements; the parts of a multirange cannot be NULL.
+- **The block is called with null first**, as in `list`, then for each bound that is there. It gives exactly one value each time, of one type, and never NULL for a bound.
+- **The bounds must have the type of the place's bounds.** As a parameter `int8` for an `int4range` is `Fail.Untyped`, and the message names `int4()`; in a row of `copyRows` a whole number goes into bounds of every width that holds it, as for lists and single values.
+- **A range is always written for its place**, so the client asks the server for the type first, as for the lists of floats above: one round trip more, none for a statement in the statement cache. Where the place does not say a type, write the cast of the column's own type: `11 <@ $1` alone is the server's error 42725, `11 <@ $1::int4range` works; `r && $1`, `r @> $1` and `r = $1` need none.
+- **What the server refuses.** A lower bound above the upper one is its error 22000. `[1,2147483647]` for an `int4range` is 22003, since its form `[1,2147483648)` does not fit.
+- **Ranges of your own** (`CREATE TYPE .. AS RANGE`), their multiranges, and lists of domains over ranges are known after `learnTypes()`; the built-in ones need no call. A range whose bounds are `int2`, a list or a range is read (`int2` with `int8()`) and not sent, and so is a list of multiranges; one whose bounds are a composite is neither read (write `::text` in the SQL) nor sent. To send one of these give its text to `text()`, or the texts to `textArray()`, with the cast of the column's own type behind the parameter.
+- **A place that changes its type meanwhile** is an error of the server and never another value. One change is none: a column that became `text` or `varchar` takes the range by assignment, as it takes a number there, and stores the text that the server makes of it in the `DateStyle` and `TimeZone` of the session. For a `varchar(n)` that is too short that is the server's error 22001; no text is cut.
 - **Cost.** An element is a `Params` of its own: about 660 instructions for an `int8`, where `int8Array` takes 34. For very long lists of ids use `int8Array`.
 - **What is refused before anything is sent** is `Fail.Config`: a block that gives no value, two values, or values of different types, and lines of different lengths, for an empty list as for a full one.
 
@@ -431,10 +501,10 @@ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2024-02-29 12:00:00+00 2024-02-29
 
 **Types of your own.** If a column is an enum, `citext`, or a list of one of them, call `db.learnTypes(net, clock)` once after connecting: without it `text()` and `textArray()` refuse such a column and say
 what to do (call `learnTypes()` once, or write `::text` in the SQL). The reason is that an enum or a `citext` is a type that was made in your database, with an oid of its own, which the client cannot know until it asks.
-The call asks once, with one statement that the statement cache does not keep, for every enum, every domain and every `citext`-like text type of the database and for their lists (in a test database of 2,000 tables
+The call asks once, with one statement that the statement cache does not keep, for every enum, every domain, every range and every `citext`-like text type of the database and for their lists (in a test database of 2,000 tables
 there were 4,040 types above the built-in ones, and the call read 26 of them: the types of the tables are left out), and keeps the answer on the connection as three small lists (about 17 bytes a type; no row
 copies it). After it `text()` reads an enum, a `citext`, a domain over text and over an enum, and `textArray()` a list of them (a zero byte in such a value, and the single byte 01 of an enum, are refused: no
-text of PostgreSQL is that); hstore, a composite type and a range stay refused with `::text` as the way out. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
+text of PostgreSQL is that); hstore and a composite type stay refused with `::text` as the way out, and a range is read with `range()`. A domain over text is read without the call (the server reports its base type); a list of it, and a list sent to such a place, need the call.
 Call it again when a type was made, dropped or made again after the call (a dropped and made again type has a new oid; `text()` says that the call did not find the type, and calling it again does), and after a switch of the
 database behind a pooler, whose oids are another's. It works behind PgBouncer, in a transaction and in a block. The library never calls it by itself, except in a pool whose options say `learnTypes()`.
 If the call fails (a role that may not read `pg_type` gets the server's 42501, a failed transaction 25P02) it learns nothing and forgets what it knew. A call that is refused before it sends anything (a result still
@@ -1012,10 +1082,11 @@ fun main(io: Io): U8 {
 | `bool`, `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval` | only the type of that name |
 | `int8Array`; `textArray`; `uuidArray` | lists of `int2`, `int4`, `int8`; of every type that `text` goes into, but `jsonb`; of `uuid`. No NULL elements, one dimension |
 | `list(v) { w, x -> w.date(x) }`, `listOrNull`, `listFrom` | a list of any type of this table, also with NULL elements and up to six dimensions: see "Lists in a row", below |
+| `range(v) { w, x -> w.date(x) }`, `rangeOrNull` | a range whose bounds have a type of this table; in the block of `list` a multirange, or a list of ranges |
 | `sqlNull()` | every column; most functions also take `null`, and `textOrNull`, `byteaOrNull`, `numericOrNull` a value that may be null. It counts as one column, like every other call |
 
 - **A row that does not fit fails the whole COPY**, so that no row is lost unseen. To leave such rows out, ask before you send: `if (row.err().failed()) { row.clear() } else { db.putRow(net, clock, row) }`.
-- **A column of another type** (`inet`, a range, a composite, a list of one of them, `int2vector`) refuses `copyRows` and is named. Load it as text, with `copyFrom` below, or into a temporary table with a text column and then with `INSERT INTO .. SELECT x::inet ..`.
+- **A column of another type** (`inet`, a composite, a list of multiranges, a range whose bounds the row does not write, a list of one of them, `int2vector`) refuses `copyRows` and is named. Load it as text, with `copyFrom` below, or into a temporary table with a text column and then with `INSERT INTO .. SELECT x::inet ..`.
 - **`xml` is such a type**, and so are a domain over it and a list of it. In binary, which typed rows use, the server reads a document in the encoding that the document names: with `encoding="ISO-8859-1"` in front, an `é` sent as UTF-8 would be stored as `Ã©`, without an error. As text it is stored as you gave it, whatever it names.
 - **A text type with an input function of its own is refused too**, and so are a list of it and a domain over it, when `learnTypes()` finds that function to be another than that of `text`, `varchar`, `char` or `name`. A COPY in binary passes such a function by, and with it whatever it checks. `citext` has the one of `text`. Load it as text, with `copyFrom`; reading it and `params()` are as for the other text types.
 - **An infinite `interval` is refused in typed rows.** Send it as text: with `copyFrom` and `infinity` in the text format, or with `text("infinity")` into a temporary table with a text column and then `INSERT INTO .. SELECT x::interval ..`. The reason, as far as we know it: servers before 17 have no such value, and a COPY in binary would hand them its bytes without a check. That was not tested here, only 17 was.
@@ -1106,6 +1177,7 @@ fun main(io: Io): U8 {
   of equal length; `listFrom(0i64, v) { .. }` sets the first index.
 - **The same types go here as in `params()`**, and no list costs a question: the server has said the type of each column when the COPY started. Whole numbers and `numeric` fit every column of numbers that holds them, which in `params()` is left to the server's casts.
 - **An element must fit as a single value must.** `w.timestamp(x)` for a `timestamptz[]`, or 2147483648 for an `int4[]`, breaks the row. So does a block that writes no value, or two. `row.err()` names the column, the element, its type and what was given: `column 2 (days): the elements are date: text() does not go there (for null, with which it is called first)`.
+- **Ranges** go in the same way: `w.range(r) { w, x -> w.date(x) }` for a range, and `w.list(rs) { w, r -> w.rangeOrNull(r) { w, x -> w.date(x) } }` for a multirange or a list of ranges. A bound must fit as a single value of its type must; the message then names the column and the bound. A range of your own needs `learnTypes()` before `copyRows`.
 - **For numbers, texts and uuids without a NULL** `int8Array`, `textArray` and `uuidArray` do the same with less work, also as a line in the block of `list`.
 - **A column that is a list does not say how many dimensions it has**; PostgreSQL does not hold it to `int4[][]` either, and stores what comes.
 
@@ -1571,8 +1643,9 @@ tests/run.sh --suite NAME
 | `scrub` | what a login leaves in memory (Linux, needs `/proc` and perl; refused where it cannot read them): after a login the memory of the process is read and holds none of the keys of the SCRAM exchange and no form of the password outside the caller's own buffer, in the default and the release build; with `--no-zeroize-secrets` it holds the keys, so that the scan is known to see |
 | `susp`, `twins` | the suspended calls of one connection against PostgreSQL 17, built by default and with `--via-c` (a call ends when the server answers; a limit; a cancel from another task; a notification; 16 MiB sent; 16 tasks); and the check that the twins in `src/` are what `tools/twins.pl` derives, with eighteen controls where the tool must stop. The suites named under "Suspended calls, for tasks" run through the twins too: `ASYNC=1 tests/run.sh --suite NAME`, and `--async` runs them all |
 | `book`, `bookplants1`, `bookplants2`, `pool`, `poolblocks`, `poolage`, `poolplants1` to `3`, `restlist` | the pool: its book without a server (laws, single cases, a simulation, a model in Perl, real threads), the pool against PostgreSQL 17 and a scripted server, blocking and suspended (what a user leaves behind, every way out of a block, another connection in the place of the block's own, random blocks, every answer to a reset and to a question, ages, a proxy that goes silent, a password that changes, `shut` at every moment, inserts through all of that compared with the rows, cancels, handles, memory), and the list of what becomes of every field of a connection; a plant for each rule |
-| `lists`, `listplants` | what is inside a value: every type with a getter in lists of 1 to 600 elements and in records, 1 to 6 dimensions and other lower bounds, against the same values as rows of their own; types of the database; every shape that is refused, by its message; 17,879 changed and cut values, each judged by the server too: nothing is taken that the server refuses, and nothing is read differently; and each rule of it broken once, after which a suite must be red |
+| `lists`, `listplants` | what is inside a value: every type with a getter in lists of 1 to 600 elements and in records, 1 to 6 dimensions and other lower bounds, against the same values as rows of their own; types of the database; every shape that is refused, by its message; 29,724 changed and cut values, ranges and multiranges among them, each judged by the server too: nothing is taken that the server refuses, and nothing is read differently; and each rule of it broken once, after which a suite must be red |
 | `listask`, `listgate`, `askplants` | lists as parameters whose type the client asks for: 15 sorts of elements into 59 types of place, random lists there and back against the server's own text of the values, the calls, the cache, an entry of the cache from before the table was changed (a call, a batch, a pipeline, prepared, in transactions, two clients), a pool and PgBouncer in transaction mode; what happens between the question and the statement: both time limits, an `ALTER` by another session, a cancel, the connection cut at every byte, answers that lie; and each rule broken once |
+| `ranges`, `rangeplants` | ranges and multiranges read, sent, inserted and in typed rows of COPY: 19 types (the six built-in ones, ranges over twelve more types, a domain), each with every pair of no bound, two values and the infinities, the four kinds of brackets and the empty range, against the server's `lower()`, `upper()`, `lower_inc()` and the others and against its text; every sort of bound for every type of place; every refusal by its words, with nothing run, and what it names; NULL; pools, batches, pipelines; a place that changes its type earlier in the batch, between the question and the statement, and behind a statement that the cache or PgBouncer kept; each rule broken once |
 | `copyrows` | typed rows: random rows of 33 columns against `INSERT` with `params()` and with literals, compared by the server; every function of the row against every type of column; the rules one by one |
 | `copylists` | lists in typed rows: random lists of 31 types of elements, with NULL elements, 1 to 6 dimensions and other first indexes, against the same lists by COPY as text and by `INSERT`, in text and in binary form, directly and through PgBouncer; every function of the row in the block of a list against 29 types; each way to write a wrong block, and the row behind it; 200,000 elements; a type that changes while the COPY is open |
 | `copyrules` | typed rows: a value that is refused at any place among random rows, and what the table holds then; rows, and copies of rows and of the connection, used twice, and random calls on three copies of a connection, for bytes too; the limits of a value, a row and the time |
@@ -1581,7 +1654,7 @@ tests/run.sh --suite NAME
 | `copycut`, `copycalls`, `copyfake`, `copyto`, `copyout`, `copymem`, `poolcopy`, `copytx`, `copyplants1` to `3` | COPY, in with bytes and typed rows and out: the connection cut after every byte and the session ended behind every message, compared with the rows; each failure against PostgreSQL; a scripted server that judges what the client sends; 400 MB in and 540 MB out on a heap of 4 MiB, and one row of 200 MB in; out: four formats against the file that the server writes, a cancel that comes late, is lost or cannot be sent, and a cancel and `statement_timeout` while the program stands still; a file or a program of the server, alone and in a transaction, by every call, with the loop that repeats; with a pool, directly and behind PgBouncer; twelve clients behind PgBouncer outside transactions; a plant for each rule |
 | `bench`, `cachebench`, `speed` | client CPU against hand-written loops on clever-pgwire, the cost of a lookup with and without the cache; `speed` needs a quiet machine and is in no lane |
 
-Only PostgreSQL 17 on Linux was tested, and PgBouncer 1.24.1 and 1.26.2: the suites `pooler`, `settings`, `pool`, `poolcopy`, `copycut`, `cancel`, `cancelrace` and `serieswk` with both, `copytx` with 1.26.2. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
+Only PostgreSQL 17 on Linux was tested, and PgBouncer 1.24.1 and 1.26.2: the suites `pooler`, `settings`, `pool`, `poolcopy`, `copycut`, `copylists`, `listask`, `ranges`, `cancel`, `cancelrace` and `serieswk` with both, `copytx` with 1.26.2. This version ran on ARM64 with every suite of `tests/run.sh`, with the suites that have a suspended form in that form too, and with the gate, but without the rest of `--full`. The last version that ran with all of `--full`, and on x86-64 with a part of the suites, had no pool and no COPY yet. Nothing of these two has run on x86-64. Two suites run only by name: `speed` and `seriesidlew`. Which parts of the behaviour are proven, tested or only assumed, and the defects that were planted to see each suite red, are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Speed
 

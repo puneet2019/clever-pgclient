@@ -1,0 +1,75 @@
+# One broken rule of the ranges and multiranges per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+an infinite bound is no bound|row.clvr|ranges|s/  if \(n < 0i64 \|\| w\.e\.bad != 0u64\) \{ return false \}/  if (n < 0i64 || w.e.bad != 0u64 || (n == 4i64 \&\& w.e.buf.loadBe32(at) == 0x7FFF_FFFFu32)) { return false }/
+the empty range is read as one without bounds|row.clvr|ranges|s/\(k & RG_EMPTY\) != 0u8/false/
+the brackets are read in the wrong order|row.clvr|ranges|s/\(k & RG_LOWER_IN\) != 0u8/(k \& RG_UPPER_IN) != 0u8/
+the bounds are read in the wrong order|row.clvr|ranges|s/if \(endsNext\(w, false\)\) \{ lower = f\(w\.e\) \}/if (endsNext(w, true)) { lower = f(w.e) }/
+a flag that no range has is passed over|rules.clvr|listbytes|s/\(f & 0xE1u8\) == 0u8/(f \& 1u8) == 0u8/
+the empty range may have other flags|rules.clvr|listbytes|s/  f == 1u8 \|\| /  (f \& 1u8) == 1u8 || /
+a bound that is not there may belong to the range|rules.clvr|listbytes|s/ && \(f & 10u8\) != 10u8//
+bytes behind the empty range are passed over|arrays.clvr|listbytes|s/if \(hi\.next != end\)/if (f != RG_EMPTY \&\& hi.next != end)/
+bytes behind the last bound are passed over|arrays.clvr|listbytes|s/if \(hi\.next != end\)/if (f == RG_EMPTY \&\& hi.next != end)/
+a lower bound that is cut is none|arrays.clvr|listbytes|s/if \(lo\.len < 0i64 && /if (lo.len == 77i64 \&\& /
+an upper bound that is cut is none|arrays.clvr|listbytes|s/if \(hi\.len < 0i64 && /if (hi.len == 77i64 \&\& /
+the bounds of a built-in range are another type|arrays.clvr|listbytes|s/o == 3910u64\) \{ 1184u64 \}/o == 3910u64) { 1114u64 }/
+the count of a multirange is not compared with its bytes|row.clvr|listbytes|s/if \(!countFits\(1u64, count, \(n - 4u64\) \/ 4u64\)\)/if (false)/
+a range of 1 GiB is cut and not refused|ranges.clvr|listparts|s/  if \(o\.b\.len >= LIST_MAX\) \{ endsBad\([^"]*"[^"]*"\s*\) \}/  if (o.b.len >= LIST_MAX) { o.b.resize(5u64, 0u8) }/
+a range of 1 GiB goes into a row|rows.clvr|copyrules|s/  if \(n \+ l >= VALUE_MAX\) \{/  if (false) {/
+a multirange of 1 GiB is taken into a row|lists.clvr|copyrules|s/  if \(d\.b\.len >= LIST_MAX\) \{\n[^\n]*"a multirange of 1 GiB[^\n]*\n  \}\n//
+a multirange may have a NULL|row.clvr|listbytes|s/ \|\| \(w\.spans && x\.len == -1i64\)//
+the row does not get its buffer back from range()|row.clvr|ranges|s/    r\.buf = rowTakeBuf\(w\.e\)\n(    val which)/$1/
+the row is not told of a misfit in a bound|row.clvr|ranges|s/    taken\(r, w\.e, "the \$which bound of column \$c"\)\n//
+a range with a misfit has what was read of it|row.clvr|ranges|s/  if \(this\.misses != was\) \{ return pgEmpty<PgT>\(\) \}\n//
+the upper bound is read behind a misfit in the lower one|row.clvr|ranges|s/  if \(n < 0i64 \|\| w\.e\.bad != 0u64\)/  if (n < 0i64)/
+a bound is not looked at through its domain|row.clvr|ranges|s/types\.push\(rowReadAs\(r, partOf\(r, t\)\)\)\n(.*?private|.*?Ends\()/types.push(partOf(r, t).truncU32())\n$1/s
+range() reads a list|row.clvr|ranges|s/if \(hasInside\(r, t\) != HAS_BOUNDS\)/if (hasInside(r, t) != HAS_BOUNDS \&\& hasInside(r, t) != HAS_ELEMENTS)/
+range() reads a multirange|row.clvr|ranges|s/if \(hasInside\(r, t\) != HAS_BOUNDS\)/if (hasInside(r, t) != HAS_BOUNDS \&\& hasInside(r, t) != HAS_RANGES)/
+list() reads a range|row.clvr|ranges|s/if \(has != HAS_ELEMENTS && has != HAS_RANGES\)/if (has != HAS_ELEMENTS \&\& has != HAS_RANGES \&\& has != HAS_BOUNDS)/
+the NULL of a multirange is a NULL range|row.clvr|ranges|s/nullWith\(this, c, HAS_BOUNDS, HAS_BOUNDS, /nullWith(this, c, HAS_BOUNDS, HAS_RANGES, /
+the NULL of a range is a NULL list|row.clvr|ranges|s/nullWith\(this, c, HAS_ELEMENTS, HAS_RANGES, /nullWith(this, c, HAS_ELEMENTS, HAS_BOUNDS, /
+a getter names the wrong call for a range|row.clvr|ranges|s/if \(k == HAS_BOUNDS\) \{ " \(a range/if (k == HAS_FIELDS) { " (a range/
+a getter names the wrong call for a multirange|row.clvr|ranges|s/else if \(k == HAS_RANGES\) \{ " \(a multirange/else if (k == HAS_FIELDS) { " (a multirange/
+the text for a range names list()|row.clvr|ranges|s/"is a range: read it with range\(\)"/"is a range: read it with list()"/
+the text for a multirange names range()|row.clvr|ranges|s/"is a multirange: read it with list\(\), and range\(\) in its block"/"is a multirange: read it with range()"/
+a block that returns no value is taken|ranges.clvr|ranges|s/  if \(k != 1u64\) \{/  if (k == 0u64) { return }\n  if (k != 1u64) {/
+a block that returns two values is taken|ranges.clvr|ranges|s/  if \(k != 1u64\) \{/  if (k == 0u64) {/
+NULL for a bound that is there goes out|ranges.clvr|ranges|s/  if \(v\.loadBe32\(at\) == 0xFFFF_FFFFu32\) \{/  if (false) {/
+the block is not called with null first|ranges.clvr|ranges|s/  e = f\(e, null\)\n  endsAdd\(o, e, true\)\n//
+the bounds may have two types|ranges.clvr|ranges|s/  if \(sort != o\.sort\) \{/  if (false) {/
+a bound may be a list or a range|ranges.clvr|ranges|s/  if \(check == CK_LIST \|\| sort == PART_LIST[^\n]*/  if (false) {/
+other Params than those of the block are taken|ranges.clvr|ranges|s/  if \(sort == 0u32\) \{/  if (false) {/
+a number of a bound that is none goes out|ranges.clvr|ranges|s/    if \(n == 0u64\) \{/    if (false) {/
+an empty range is sent though it has a bound|ranges.clvr|ranges|s/if \(bounds && flags == RG_EMPTY\)/if (false)/
+a bound that is not there belongs to the range that is sent|rules.clvr|listparts|s/if \(!lower\) \{ RG_LOWER_INF \}/if (!lower \&\& lowerIn) { RG_LOWER_INF | RG_LOWER_IN } else if (!lower) { RG_LOWER_INF }/
+the bounds are not compared with the place|ask.clvr|ranges|s/ \|\| !sortFits\(boundKind\(k\), v\.loadBe32\(from\)\)//
+the misfit of a range in a list is passed over|ask.clvr|ranges|s/      if \(!rangeInto\(k, v, from, p, out\)\) \{ return from \}/      rangeInto(k, v, from, p, out)/
+whole numbers go to bounds of the other width|ask.clvr|ranges|s/if \(sort == OID_INT4\) \{ k == KC_INT4 \}/if (sort == OID_INT4) { k == KC_INT4 || k == KC_INT8 }/
+a range goes without a question|ask.clvr|ranges|s/(  val known = types\.len > 0u64\n)/  for (i in types.len until parCount(p)) { types.push(3926u32) }\n$1/
+a built-in range stays open in the second flight|ask.clvr|ranges|s/ && !builtinRange\(t\.toU64\(\)\)/ \&\& builtinSpan(t.toU64()) == 0u64/
+a built-in multirange stays open in the second flight|ask.clvr|ranges|s/ && !builtinRange\(t\.toU64\(\)\)/ \&\& builtinBound(t.toU64()) == 0u64/
+a multirange takes a list of anything|ask.clvr|ranges|s/  if \(sort != PART_RANGE\) \{ return "\$took[^\n]*\n//
+a multirange takes lines of ranges|ask.clvr|ranges|s/  if \(nd > 1u64\) \{ return "\$took: \$SPAN_LINE" \}\n//
+a multirange takes a NULL|ask.clvr|ranges|s/  if \(v\.loadBe32\(from \+ 4u64\) != 0u32\) \{ return "\$took: \$SPAN_NULL" \}\n//
+a multirange takes a first index|ask.clvr|ranges|s/  if \(nd == 1u64 && v\.loadBe32\(from \+ 16u64\) != 1u32\) \{ return "\$took: \$SPAN_FIRST" \}\n//
+a range for a multirange does not name list()|ask.clvr|ranges|s/  if \(!inside && \(el != 0u64 \|\| span != 0u64\)\) \{ return[^\n]*\n//
+a list for a range does not name range()|ask.clvr|ranges|s/  if \(rowBoundOf\(r, t\.toU64\(\)\) != 0u64\) \{/  if (false) {/
+a NULL range is compared with the place|ask.clvr|ranges|s/(  if \(none && \(span != 0u64 \|\| bound != 0u64\)\) \{ return )"" \}/$1if (form == PART_RANGE) { "a NULL range" } else { "" } }/
+a NULL range does not go to a multirange|ask.clvr|ranges|s/  if \(none && \(span != 0u64 \|\| bound/  if (none \&\& ((span != 0u64 \&\& form == PART_LIST) || bound/
+a NULL list does not go to a range|ask.clvr|ranges|s/  if \(none && \(span != 0u64 \|\| bound != 0u64\)/  if (none \&\& (span != 0u64 || (bound != 0u64 \&\& form == PART_RANGE))/
+a bound of a jsonb has no version|ask.clvr|ranges|s/  if \(boundKind\(k\) != KC_JSONB\) \{/  if (true) {/
+the input function of the bounds is not looked at|row.clvr|ranges|s/ && c != 6u64 && c != 7u64\) \{ return 0u64 \}/ \&\& c != 7u64) { return 0u64 }/
+the input function of the ranges of a multirange is not looked at|row.clvr|ranges|s/ && c != 6u64 && c != 7u64\) \{ return 0u64 \}/ \&\& c != 6u64) { return 0u64 }/
+a list of multiranges is one of ranges|rows.clvr|ranges|s/if \(one == KC_NONE \|\| listKind\(one\)\)/if (one == KC_NONE)/
+a bound has its own width in a row|rows.clvr|ranges|s/  val k = boundKind\(this\.kinds\[this\.col\]\)\n(  var e = partRowNew\()k, /  val k = boundKind(this.kinds[this.col])\n$1if (k == KC_INT4) { KC_INT8 } else { k }, /
+the row goes though a bound does not fit|rows.clvr|ranges|s/    rowRefuse\(r, k, "\$at\$why\$note"\)\n    return n/    return n/
+a row takes NULL for a bound that is there|rows.clvr|ranges|s/ \|\| e\.col == 0u64 \|\| none\) \{/ || e.col == 0u64) {/
+the block of a row is not called with null first|rows.clvr|ranges|s/  f\(e, null\)\n  endsTake\(e, this, 0u64\)\n  this\.buf/  this.buf/
+a row takes an empty range with a bound|rows.clvr|ranges|s/  if \(v\.empty && \(lower \|\| upper\)\) \{/  if (false) {/
+a multirange is written as a list|rows.clvr|ranges|s/  if \(\(k & KC_SPANS\) != 0u8\) \{ draftSpans\(d\) \}\n//
+a multirange of a row takes a NULL|lists.clvr|ranges|s/  if \(line \|\| v\.loadBe32\(at\) == 0xFFFF_FFFFu32\) \{/  if (line) {/
+a multirange of a row takes lines|lists.clvr|ranges|s/  if \(line \|\| v\.loadBe32\(at\) == 0xFFFF_FFFFu32\) \{/  if (v.loadBe32(at) == 0xFFFF_FFFFu32) {/
+a multirange of a row takes a first index|lists.clvr|ranges|s/  if \(d\.first != 1i64\) \{ draftBad\(d, SPAN_FIRST\) \}\n//
+a range goes into a column of a multirange|rules.clvr|ranges|s/ \{ k >= KC_RANGE && !listKind\(k\) \}/ { k >= KC_RANGE }/
+a column of a multirange is named by its own oid|copy.clvr|ranges|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(one)/
+learnTypes() takes a range for a multirange|api.clvr|ranges|s/rngtypid AS oid, 6 AS c/rngtypid AS oid, 7 AS c/
+learnTypes() has no multirange|api.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid, 7, r\.rngtypid FROM pg_catalog\.pg_range r WHERE \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid >= 16384//
+learnTypes() has no list of ranges|api.clvr|ranges|s/ UNION ALL SELECT oid FROM rg\) ORDER/) ORDER/

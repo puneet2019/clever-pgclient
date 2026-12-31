@@ -120,7 +120,7 @@ who had a connection too late is not counted|pool.clvr|look|s/        pool\.book
 too little time for the question is no time at all|pool.clvr|look|s/if \(limit < NS_PER_MS && what == K_TEND\)/if (limit < NS_PER_MS \&\& what != K_LEND)/g
 too little time for the question, and it is asked|pool.clvr|look|s/if \(limit >= NS_PER_MS\)/if (what == K_ASK)/g
 tend takes too little time for an answer|pool.clvr|tend|s/if \(limit < NS_PER_MS && what == K_TEND\)/if (false)/g
-tend waits for two seconds|pool.clvr|tend|s/tendLimit\(pool\.waitNs\)/2u64 * ASK_NS/g
+tend waits twice as long as wait()|pool.clvr|tend|s/tendLimit\(pool\.waitNs\)/2u64 * pool.waitNs/g
 give says that the server was heard now|pool.clvr|look|s/var heard = c\.mark/var heard = clock.now()/g
 a take without time left counts as an answer|pool.clvr|tend|s/poolLay\(pool, net, c, slot, 0u64\)/poolLay(pool, net, c, slot, clock.now())/g
 a new password of exactly 256 bytes is refused|pool.clvr|age|s/if \(password\.len > VAULT\) \{\n    return failed/if (password.len >= VAULT) {\n    return failed/g

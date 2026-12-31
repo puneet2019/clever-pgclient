@@ -47,25 +47,45 @@ internal fun askNew(): Ask =
 // the parameters as they go, or why not (kind None: they go)
 internal data Written(val p: Params, val kind: Fail, val why: String)
 
-// the function of a row that gives a value of this sort, for colTakes(): the rule for the element is that of the typed rows of COPY. 0: no list holds it
+// the function of a row that gives a value of this sort, for colTakes(): the rule for the element or the bound is that of the typed rows of COPY. 0: it is never held (whole numbers: sortFits)
 private fun sortGives(sort: U32): U8 =
-  if (sort == OID_FLOAT4) { GV_FLOAT4 } else if (sort == OID_FLOAT8) { GV_FLOAT8 } else if (sort == OID_TEXT) { GV_TEXT } else if (sort == OID_TIMESTAMP) { GV_TIMESTAMP } else if (sort == OID_TIMESTAMPTZ) { GV_TIMESTAMPTZ } else if (sort == OID_INTERVAL) { GV_INTERVAL } else { 0u8 }
+  if (sort == OID_FLOAT4) { GV_FLOAT4 } else if (sort == OID_FLOAT8) { GV_FLOAT8 } else if (sort == OID_TEXT) { GV_TEXT } else if (sort == OID_TIMESTAMP) { GV_TIMESTAMP } else if (sort == OID_TIMESTAMPTZ) { GV_TIMESTAMPTZ } else if (sort == OID_INTERVAL) { GV_INTERVAL } else if (sort == OID_NUMERIC) { GV_NUMERIC } else if (sort == OID_DATE) { GV_DATE } else if (sort == OID_TIME) { GV_TIME } else if (sort == OID_BOOL) { GV_BOOL } else if (sort == OID_UUID) { GV_UUID } else if (sort == OID_BYTEA) { GV_BYTEA } else { 0u8 }
+
+// May a value of this sort be an element or a bound of the kind k? Whole numbers have the type of their function, and go only where that is the type of the place: they are not converted.
+private fun sortFits(k: U8, sort: U32): Bool =
+  if (sort == OID_INT8) { k == KC_INT8 } else if (sort == OID_INT4) { k == KC_INT4 } else if (sort == PART_RANGE) { colTakes(
+    k,
+    GV_RANGE
+  ) } else { colTakes(
+    k,
+    sortGives(sort)
+  ) }
 
 // Writes the part at v[at ..) (lists.clvr, the inner form) for a place of the type t behind `out`; nothing for a NULL. The text is why it does not go there, "" when it does.
 private fun heldInto(r: &Row, t: U32, v: &Bytes, at: U64, num: U64, out: &mut Buf<U8>): String {
-  if (v.loadBe32(at) != PART_LIST) { return "\$$num is no list: this version sends no other value with parts" }
+  val form = v.loadBe32(at)
+  if (form != PART_LIST && form != PART_RANGE) { return "\$$num is no list and no range: this version sends no other value with parts" }
   val none = v.loadBe32(at + 4u64) == 0xFFFF_FFFFu32
   val from = at + 8u64
-  val sort = if (none) { 0u32 } else { v.loadBe32(from + 8u64) }
   // a parameter for a column whose type is a domain is described as the domain, where a column of a result is described as what it is over
   val place = rowReadAs(r, t.toU64())
+  val span = rowSpanOf(r, place.toU64())
+  val bound = rowBoundOf(r, place.toU64())
+  // the NULL of a range or a list goes to every range and every multirange: it has nothing that could be misread
+  if (none && (span != 0u64 || bound != 0u64)) { return "" }
+  if (form == PART_RANGE) {
+    if (bound == 0u64) { return rangeWhy(r, t, v, from, none, false, num) }
+    val to = from + v.loadBe32(at + 4u64).toU64()
+    val k = placeKind(r, place, 0u32)
+    if (rangeInto(k, v, from, to, out)) { return tooLong(out.len, num) }
+    return rangeWhy(r, t, v, from, false, false, num)
+  }
+  if (span != 0u64) { return spansInto(r, t, place, v, from, num, out) }
+  val sort = if (none) { 0u32 } else { v.loadBe32(from + 8u64) }
   val el = rowPartOf(r, place.toU64()).truncU32()
   val k = if (el == 0u32) { KC_NONE } else { placeKind(r, place, el) }
   // (a list of no lines says that its elements are lists, and not of what: it has none that could be misread)
-  if (el == 0u32 || (!none && sort != PART_LIST && !colTakes(
-    k & 63u8,
-    sortGives(sort)
-  ))) { return heldWhy(
+  if (el == 0u32 || (!none && sort != PART_LIST && !sortFits(partKind(k), sort))) { return heldWhy(
     r,
     t,
     el,
@@ -76,7 +96,14 @@ private fun heldInto(r: &Row, t: U32, v: &Bytes, at: U64, num: U64, out: &mut Bu
   if (none) { return "" }
   val n = v.loadBe32(at + 4u64).toU64()
   val to = out.len
-  if ((k & 63u8) != KC_JSONB) {
+  if (sort == PART_RANGE) {
+    val nd = v.loadBe32(from).toU64()
+    val p = from + 12u64 + 8u64 * nd
+    out.append(v.sub(from, p - from))
+    val bad = rangesInto(partKind(k), v, p, from + n, out)
+    if (bad != NONE) { return rangeWhy(r, t, v, bad, false, true, num) }
+    if (out.len - to >= LIST_MAX) { return tooLong(out.len - to, num) }
+  } else if (partKind(k) != KC_JSONB) {
     out.append(v.sub(from, n))
   } else {
     // each element has the version of the form in front
@@ -96,14 +123,132 @@ private fun heldInto(r: &Row, t: U32, v: &Bytes, at: U64, num: U64, out: &mut Bu
         p = p + 4u64 + l.toU64()
       }
     }
-    if (out.len - to >= LIST_MAX) { return "the list for \$$num has 1 GiB or more, which is longer than the server takes" }
+    if (out.len - to >= LIST_MAX) { return tooLong(out.len - to, num) }
   }
   out.storeBe32(to + 8u64, el)
   ""
 }
+private fun tooLong(n: U64, num: U64): String =
+  if (n >= LIST_MAX) { "the value for \$$num has 1 GiB or more, which is longer than the server takes" } else { "" }
+
+// The range v[from, to) of the inner form as the server's own, behind `out`, for a place of the kind k: the flags, and each bound with its length. False: its bounds are not of the type of the place's, whether it has any or not.
+private fun rangeInto(k: U8, v: &Bytes, from: U64, to: U64, out: &mut Buf<U8>): Bool {
+  if (!colTakes(k, GV_RANGE) || !sortFits(boundKind(k), v.loadBe32(from))) { return false }
+  if (boundKind(k) != KC_JSONB) {
+    out.append(v.sub(from + 4u64, to - from - 4u64))
+    return true
+  }
+  // each bound has the version of the form in front
+  out.push(v[from + 4u64])
+  var p = from + 5u64
+  for (i in 0u64 until 2u64) {
+    if (p >= to) { break }
+    val l = v.loadBe32(p)
+    out.pushBe32(l + 1u32)
+    out.push(1u8)
+    out.append(v.sub(p + 4u64, l.toU64()))
+    p = p + 4u64 + l.toU64()
+  }
+  true
+}
+// The ranges at v[at, end), each with its length in front (-1 is a NULL element), for elements of the kind k. NONE, or where the first one lies that does not go there.
+private fun rangesInto(k: U8, v: &Bytes, at: U64, end: U64, out: &mut Buf<U8>): U64 {
+  var p = at
+  for (i in 0u64 until end) {
+    if (p >= end) { break }
+    val l = v.loadBe32(p)
+    val from = p + 4u64
+    val was = out.len
+    out.pushBe32(l)
+    if (l == 0xFFFF_FFFFu32) {
+      p = from
+    } else {
+      p = from + l.toU64()
+      if (!rangeInto(k, v, from, p, out)) { return from }
+      out.storeBe32(was, (out.len - was - 4u64).truncU32())
+    }
+  }
+  NONE
+}
+// A list for a place that is a multirange: how many ranges, then each with its length. It has no NULL, no dimensions and no index, and its elements are ranges.
+private fun spansInto(
+  r: &Row,
+  t: U32,
+  place: U32,
+  v: &Bytes,
+  from: U64,
+  num: U64,
+  out: &mut Buf<U8>
+): String {
+  val name = placeName(r, place)
+  val took = "the server took the list for \$$num as $name"
+  val nd = v.loadBe32(from).toU64()
+  val sort = v.loadBe32(from + 8u64)
+  if (sort != PART_RANGE) { return "$took, whose parts are ranges: give list() a block with range()" }
+  if (nd > 1u64) { return "$took: $SPAN_LINE" }
+  if (v.loadBe32(from + 4u64) != 0u32) { return "$took: $SPAN_NULL" }
+  if (nd == 1u64 && v.loadBe32(from + 16u64) != 1u32) { return "$took: $SPAN_FIRST" }
+  val to = out.len
+  out.pushBe32(if (nd == 0u64) { 0u32 } else { v.loadBe32(from + 12u64) })
+  if (nd == 0u64) { return "" }
+  val end = from + v.loadBe32(from - 4u64).toU64()
+  val bad = rangesInto(partKind(placeKind(r, place, 0u32)), v, from + 20u64, end, out)
+  if (bad != NONE) { return rangeWhy(r, t, v, bad, false, true, num) }
+  tooLong(out.len - to, num)
+}
+private fun placeName(r: &Row, place: U32): String {
+  if (place < 16384u32) { return typeNameOf(place.toU64()) }
+  val k = placeKind(r, place, 0u32)
+  if (k == KC_NONE) { typeNameOf(place.toU64()) } else { kindName2(k, place) }
+}
+// Why the range at v[at ..) (its sort first; none: a NULL) does not go to the place of the type t. inside: it is an element of the list that is given there
+private fun rangeWhy(
+  r: &Row,
+  t: U32,
+  v: &Bytes,
+  at: U64,
+  none: Bool,
+  inside: Bool,
+  num: U64
+): String {
+  val sort = if (none) { 0u32 } else { v.loadBe32(at) }
+  val own = if (none) { "a NULL range" } else { "a range of ${sortName(sort)}" }
+  val place = rowReadAs(r, t.toU64())
+  val el = rowPartOf(r, place.toU64())
+  val span = rowSpanOf(r, place.toU64())
+
+  if (el == 0u64 && span == 0u64 && rowBoundOf(r, place.toU64()) == 0u64) {
+    if (rowListKind(r, t.toU64()) == 2u64) {
+      val more =
+        if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again" } else { "which this connection does not know: call learnTypes() first" }
+      return "the place of \$$num, where $own is given, has a type of the database (oid $t), $more"
+    }
+    return "the server took the range for \$$num as ${typeNameOf(place.toU64())}, which is no range: where the place does not say a type, write the cast of the column's own type behind it${rangeCast(sort, num)}"
+  }
+  val name =
+    if (el != 0u64) { "a list of ${placeName(r, el.truncU32())}" } else { placeName(r, place) }
+  val given = if (inside) { "list" } else { "range" }
+  val took = "the server took the $given for \$$num as $name"
+  if (!inside && (el != 0u64 || span != 0u64)) { return "$took: give list() a block with range()" }
+  val k = placeKind(r, place, el.truncU32())
+  val b = boundKind(k)
+  if (k == KC_NONE || b == KC_INT2 || b == KC_OID) {
+    return if (inside && el != 0u64) { "$took, and $own does not go there: give the texts of the ranges to textArray(), with the cast of the column's own type behind the parameter" } else { "$took, and $own does not go there: give the text of the whole to text(), with the cast of the column's own type behind the parameter" }
+  }
+  val call = if (b == KC_INT4) { "int4()" } else { kindCall(b) }
+  "$took, and $own does not go there: give range() a block with $call"
+}
+private fun rangeCast(sort: U32, num: U64): String {
+  val n =
+    if (sort == OID_INT4) { "int4range" } else if (sort == OID_INT8) { "int8range" } else if (sort == OID_NUMERIC) { "numrange" } else if (sort == OID_DATE) { "daterange" } else if (sort == OID_TIMESTAMP) { "tsrange" } else if (sort == OID_TIMESTAMPTZ) { "tstzrange" } else { "" }
+  if (n == "") { "" } else { ", \$$num::$n for a column of $n" }
+}
 private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): String {
   val own =
-    if (sort == 0u32) { "a NULL list" } else if (sort == PART_LIST) { "an empty list" } else { "a list of ${sortName(sort)}" }
+    if (sort == 0u32) { "a NULL list" } else if (sort == PART_LIST) { "an empty list" } else if (sort == PART_RANGE) { "a list of ranges" } else { "a list of ${sortName(sort)}" }
+  if (rowBoundOf(r, t.toU64()) != 0u64) {
+    return "the server took the list for \$$num as ${placeName(r, rowReadAs(r, t.toU64()))}, which is a range: give it with range()"
+  }
   if (el == 0u32) {
     if (rowListKind(r, t.toU64()) == 2u64) {
       val more =
@@ -112,7 +257,7 @@ private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): Strin
     }
     val found = typeNameOf(rowReadAs(r, t.toU64()).toU64())
     val way =
-      if (sort == 0u32 || sort == PART_LIST) { "write the cast of the column's own type behind it" } else { "for a column of ${sortName(sort)} write \$$num::${sortName(sort)}[]; for a column of another type give values of that type (this cast would convert them without an error)" }
+      if (sort == 0u32 || sort == PART_LIST) { "write the cast of the column's own type behind it" } else if (sort == PART_RANGE) { "write the cast of the column's own type behind it, \$$num::int4range[] or \$$num::int4multirange" } else { "for a column of ${sortName(sort)} write \$$num::${sortName(sort)}[]; for a column of another type give values of that type (this cast would convert them without an error)" }
     return "the server took the list for \$$num as $found, which is no list: use it as = ANY(\$$num); where the place does not say a type, $way"
   }
   val place = if (k == KC_NONE) { "a list of ${typeNameOf(el.toU64())}" } else { kindName2(k, el) }
@@ -122,13 +267,13 @@ private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): Strin
   if (k == KC_NONE) {
     return "the server took the list for \$$num as $place, and $own does not go there: give the texts of the values to textArray(), with the cast of the column's own type behind the parameter"
   }
-  "the server took the list for \$$num as $place, and $own does not go there: give list() a block with ${kindCall(k & 63u8)}"
+  "the server took the list for \$$num as $place, and $own does not go there: give list() a block with ${kindCall(partKind(k))}"
 }
 
 // The parameters with every held value written for its type; types[from ..) is what the server described. The other values that go open are looked at here too: beside a held value the client knows
 // before the statement runs what it otherwise finds behind it.
-// A type of the database is declared (the server does not look at the head of its lists), a built-in one stays open (there it does): so a place that changes its type before the statement comes is an
-// error and never another value.
+// A type of the database is declared (the server does not look at the head of its lists), and so is every range and multirange (their bytes do not name the type of the bounds); a built-in list stays open (there the
+// server compares its head). So a place that changes its type before the statement comes is an error and never another value.
 fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
   var w = params()
   val vals = parValues(p)
@@ -144,7 +289,7 @@ fun Core.askWrite(&this, p: &Params, types: &Buf<U32>, from: U64): Written {
       var b = Buf<U8>()
       val why = heldInto(this.row, t, vals, here, i + 1u64, b)
       if (why != "") { return Written(w, Fail.Untyped, why) }
-      val declared = if (t < 16384u32) { 0u32 } else { t }
+      val declared = if (t < 16384u32 && !builtinRange(t.toU64())) { 0u32 } else { t }
       w =
         if (vals.loadBe32(here + 4u64) == 0xFFFF_FFFFu32) { addNull(
           w,

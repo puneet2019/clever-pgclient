@@ -91,6 +91,9 @@ else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "dat
 else if (oid == 1114u64) { "timestamp" } else if (oid == 1184u64) { "timestamptz" } else if (oid == 1186u64) { "interval" }
 else if (oid == 142u64) { "xml" } else if (oid == 143u64) { "xml[]" } else if (oid == 1700u64) { "numeric" } else if (oid == 2950u64) { "uuid" } else if (oid == 3802u64) { "jsonb" }
 else if (oid == 1007u64) { "integer[]" } else if (oid == 1009u64) { "text[]" } else if (oid == 1016u64) { "bigint[]" }
+else if (oid == 3904u64) { "int4range" } else if (oid == 3926u64) { "int8range" } else if (oid == 3906u64) { "numrange" } else if (oid == 3912u64) { "daterange" }
+else if (oid == 3908u64) { "tsrange" } else if (oid == 3910u64) { "tstzrange" } else if (oid == 4451u64) { "int4multirange" } else if (oid == 4536u64) { "int8multirange" }
+else if (oid == 4532u64) { "nummultirange" } else if (oid == 4535u64) { "datemultirange" } else if (oid == 4533u64) { "tsmultirange" } else if (oid == 4534u64) { "tstzmultirange" }
 else { "the type with oid $oid" }
 
 // The rule for a float whose place does not say its type: the cast of the column's own type reads the digits that the parameter carries, and any other one converts. 0.1 in double precision

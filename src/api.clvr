@@ -206,7 +206,7 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
   this.core.look()
 }
 // Reads the types that the database made (an oid from 16384 on) that matter to the client, once, in one unnamed statement that is not kept by the cache: the text types (citext and
-// the like), the enums, the domains with what they are over, and the arrays of those. Afterwards text() and textArray() read an enum, citext or a domain over text, a list is refused for
+// the like), the enums, the domains with what they are over, the ranges with the type of their bounds, their multiranges, and the arrays of those. Afterwards text() and textArray() read an enum, citext or a domain over text, a list is refused for
 // a place that is such a type, and the failure text of a parameter says what the type of its place is over. It is called by the program and by nothing else, and it replaces what was learned
 // before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It is no cost behind a pooler and works in a transaction. A type dropped and made again
 // has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
@@ -284,13 +284,17 @@ fun Pg.uuidArray(&mut this, c: U64): Buf<PgUuid> = this.core.row.uuidArray(c)
 fun Pg.int8ArrayOrNull(&mut this, c: U64): Buf<I64?>? = this.core.row.int8ArrayOrNull(c)
 fun Pg.textArrayOrNull(&mut this, c: U64): Buf<String?>? = this.core.row.textArrayOrNull(c)
 fun Pg.uuidArrayOrNull(&mut this, c: U64): Buf<PgUuid?>? = this.core.row.uuidArrayOrNull(c)
-// what is inside a value (row.clvr): list() a list of any type, inside() a record or a list, dims() the dimensions of a list
+// what is inside a value (row.clvr): list() a list of any type or a multirange, inside() a record or a list, range() a range, dims() the dimensions of a list
 fun <PgT> Pg.list(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT> = this.core.row.list(c, f)
 fun <PgT> Pg.listOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT>? =
   this.core.row.listOrNull(c, f)
 fun <PgT> Pg.inside(&mut this, c: U64, f: (&mut Row) -> PgT): PgT = this.core.row.inside(c, f)
 fun <PgT> Pg.insideOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgT? =
   this.core.row.insideOrNull(c, f)
+fun <PgT> Pg.range(&mut this, c: U64, f: (&mut Row) -> PgT): PgRange<PgT> =
+  this.core.row.range(c, f)
+fun <PgT> Pg.rangeOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgRange<PgT>? =
+  this.core.row.rangeOrNull(c, f)
 fun Pg.dims(&mut this, c: U64): Buf<PgDim> = this.core.row.dims(c)
 fun Pg.columns(&this): U64 = this.core.row.columns()
 fun Pg.uuidOrNull(&mut this, c: U64): PgUuid? = this.core.row.uuidOrNull(c)
@@ -558,7 +562,7 @@ fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNot
 // the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those.
 // 1 a text type, 5 one whose input function is another than those of the built-in text types (it may refuse a text that the receive function takes), 2 an enum, 3 a domain, 4 an array
 private const LEARN_SQL: Bytes =
-  b"WITH sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc) ORDER BY 1"
+  b"WITH rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg) ORDER BY 1"
 
 // ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
 

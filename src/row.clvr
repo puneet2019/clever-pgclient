@@ -115,7 +115,7 @@ private fun learnedAt(r: &Row, oid: U64): U64 {
   }
   NONE
 }
-// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array, 5 a text type with an input function of its own
+// what the oid is, as learned: 0 unknown, 1 a text type, 2 an enum, 3 a domain, 4 an array, 5 a text type with an input function of its own, 6 a range (over its bounds), 7 a multirange (over its range)
 internal fun rowClassOf(r: &Row, oid: U64): U64 {
   val i = learnedAt(r, oid)
   if (i == NONE) { return 0u64 }
@@ -142,14 +142,14 @@ private fun learnedText(r: &Row, t: U32): U8 {
   0u8
 }
 
-// what the oid is over, through the domains: a built-in oid, 25 for a text type or an enum of our own, the oid of an array, or 0 when it is not learned
+// what the oid is over, through the domains: a built-in oid, 25 for a text type or an enum of our own, the oid of an array, a range or a multirange, or 0 when it is not learned
 internal fun rowBaseOf(r: &Row, oid: U64): U64 {
   var o = oid
   for (i in 0u64 until 16u64) {
     if (o < 16384u64) { return o }
     val c = rowClassOf(r, o)
     if (c == 1u64 || c == 2u64 || c == 5u64) { return 25u64 }
-    if (c == 4u64) { return o }
+    if (c == 4u64 || c == 6u64 || c == 7u64) { return o }
     if (c != 3u64) { return 0u64 }
     o = learnedRef(r, o)
   }
@@ -212,6 +212,7 @@ private fun whatOf(k: U64): String {
   if (k == 18u64) { return "list" }
   if (k == 19u64) { return "inside" }
   if (k == 20u64) { return "dims" }
+  if (k == 21u64) { return "range" }
   "bytes"
 }
 
@@ -245,7 +246,10 @@ private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
   val t = r.types[c]
   // inside a value the server names a domain, where it describes a column by what the domain is over
   val more =
-    if (t < 16384u32 || rowClassOf(r, t.toU64()) != 0u64) { "" } else if (r.learnt) {
+    if (shapeCall(r, t) != "") { shapeCall(r, t) } else if (t < 16384u32 || rowClassOf(
+      r,
+      t.toU64()
+    ) != 0u64) { "" } else if (r.learnt) {
       " (a type of the database that learnTypes() did not find)"
     } else {
       " (a type of the database that this connection does not know: a domain is read as what it is over after learnTypes())"
@@ -253,6 +257,11 @@ private fun wrongType(r: &mut Row, c: U64, what: &String, reads: &String) {
   miss(r, c, "$what: column $c has the type with oid $t$more; $what reads $reads")
 }
 
+// for a getter of one value that meets a range or a multirange: the call that reads it, or ""
+private fun shapeCall(r: &Row, t: U32): String {
+  val k = hasInside(r, t.toU64())
+  if (k == HAS_BOUNDS) { " (a range: read it with range())" } else if (k == HAS_RANGES) { " (a multirange: read it with list(), and range() in its block)" } else { "" }
+}
 // the kind of the type of a column, for the fast way (see the top of this file)
 private fun kindOf(t: U32): U8 =
   if (t == OID_INT2) {
@@ -433,10 +442,11 @@ fun Row.text(&mut this, c: U64): String {
         "text: column $c has the type with oid $t, which learnTypes() did not find as a text type, an enum or a domain over one (a type made after it is found by calling it again): write ::text in the SQL"
       )
     } else {
+      val way = shapeCall(this, t)
       miss(
         this,
         c,
-        "text: column $c has the type with oid $t; text reads text, varchar, char, name, json, jsonb, xml, uuid, date, time, timestamp, timestamptz, interval and numeric (and, after learnTypes(), an enum, citext and a domain over text): write ::text in the SQL for another type"
+        "text: column $c has the type with oid $t$way; text reads text, varchar, char, name, json, jsonb, xml, uuid, date, time, timestamp, timestamptz, interval and numeric (and, after learnTypes(), an enum, citext and a domain over text): write ::text in the SQL for another type"
       )
     }
     return ""
@@ -677,17 +687,26 @@ internal fun rowTypes(r: &Row): Buf<U32> = r.types.share()
 internal fun rowNames(r: &Row): Buf<Bytes> = r.names.share()
 // is t a text type or an enum of the database, as learnTypes() found it?
 internal fun rowTextOf(r: &Row, t: U32): Bool = t >= 16384u32 && learnedText(r, t) != 0u8
-// is t such a text type whose input function is its own, or a list of it, or a domain over one? 0 no, 1 yes, 2 the walk has not reached an end. In binary the server does not call that function: typed rows of COPY do not write it
+// is t such a text type whose input function is its own, or a list, a range or a domain over one? 0 no, 1 yes, 2 the walk has not reached an end. In binary the server does not call that function: typed rows of COPY do not write it
 // (one step more than learnedText() takes, for the list in front of them: whatever is known as text has its answer here)
 internal fun rowOwnInput(r: &Row, t: U32): U64 {
   var o = t.toU64()
   for (i in 0u64 until 17u64) {
     val c = if (o < 16384u64) { 0u64 } else { rowClassOf(r, o) }
     if (c == 5u64) { return 1u64 }
-    if (c != 3u64 && c != 4u64) { return 0u64 }
+    if (c != 3u64 && c != 4u64 && c != 6u64 && c != 7u64) { return 0u64 }
     o = learnedRef(r, o)
   }
   2u64
+}
+// the oid of the bounds of a range, or of the ranges of a multirange, built in or learned, through the domains over it; 0 for a type that is none
+internal fun rowBoundOf(r: &Row, t: U64): U64 {
+  val b = rowReadAs(r, t).toU64()
+  if (hasInside(r, b) == HAS_BOUNDS) { partOf(r, b) } else { 0u64 }
+}
+internal fun rowSpanOf(r: &Row, t: U64): U64 {
+  val b = rowReadAs(r, t).toU64()
+  if (hasInside(r, b) == HAS_RANGES) { partOf(r, b) } else { 0u64 }
 }
 // the oid of the elements of a list, built in or learned; 0 for a type that is none, or not known
 internal fun rowPartOf(r: &Row, t: U64): U64 =
@@ -1130,28 +1149,32 @@ private const IS_VECTOR: U64 = 4u64
 private const IS_ANYARRAY: U64 = 5u64
 private const NOT_KNOWN: U64 = 6u64
 private const OVER_UNREAD: U64 = 7u64
+private const HAS_RANGES: U64 = 8u64
 private const OID_RECORD: U64 = 2249u64
 
-internal fun builtinRange(t: U64): Bool =
-  t == 3904u64 || t == 3906u64 || t == 3908u64 || t == 3910u64 ||
-  t == 3912u64 || t == 3926u64 || t == 4451u64 || t == 4532u64 || t == 4533u64 || t == 4534u64 ||
-  t == 4535u64 || t == 4536u64
+internal fun builtinRange(t: U64): Bool = builtinBound(t) != 0u64 || builtinSpan(t) != 0u64
 private fun hasInside(r: &Row, t: U64): U64 {
   if (t == OID_RECORD) { return HAS_FIELDS }
   if (t >= 16384u64) {
     val c = rowClassOf(r, t)
     if (c == 4u64) { return HAS_ELEMENTS }
+    if (c == 6u64) { return HAS_BOUNDS }
+    if (c == 7u64) { return HAS_RANGES }
     if (c == 0u64) { return NOT_KNOWN }
     // a domain that leads to no type that is known
     return if (c == 3u64 && rowBaseOf(r, t) == 0u64) { OVER_UNREAD } else { HAS_NOTHING }
   }
   if (builtinPart(t) != 0u64) { return HAS_ELEMENTS }
-  if (builtinRange(t)) { return HAS_BOUNDS }
+  if (builtinBound(t) != 0u64) { return HAS_BOUNDS }
+  if (builtinSpan(t) != 0u64) { return HAS_RANGES }
   if (t == 22u64 || t == 30u64) { return IS_VECTOR }
   if (t == 2277u64) { IS_ANYARRAY } else { HAS_NOTHING }
 }
 private fun partOf(r: &Row, t: U64): U64 =
-  if (t < 16384u64) { builtinPart(t) } else { learnedRef(r, t) }
+  if (t >= 16384u64) { learnedRef(
+    r,
+    t
+  ) } else if (builtinBound(t) != 0u64) { builtinBound(t) } else if (builtinSpan(t) != 0u64) { builtinSpan(t) } else { builtinPart(t) }
 // The type that a part is read as. The server describes a column whose type is a domain by what the domain is over; inside a value it names the domain, so the client does the same
 // here when it has learned it. A domain over text or an enum stays what it is, since text() knows it.
 internal fun rowReadAs(r: &Row, o: U64): U32 {
@@ -1167,10 +1190,10 @@ private fun otherShape(r: &mut Row, c: U64, what: &String) {
   val t = r.types[c].toU64()
   val k = hasInside(r, t)
   val why =
-    if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range or a multirange (oid $t): write ::text in the SQL" } else if (k == IS_VECTOR) {
+    if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range: read it with range()" } else if (k == HAS_RANGES) { "is a multirange: read it with list(), and range() in its block" } else if (k == IS_VECTOR) {
       val a = if (t == 22u64) { "int2" } else { "oid" }
       "is an ${a}vector: write (c::$a[])[:] in the SQL and read it with list()"
-    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that is not read yet (a composite or a range of the database, or a type made after learnTypes()): write ::text in the SQL" } else if (k == NOT_KNOWN && !r.learnt) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the lists of enums, of domains and of text types), or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, which learnTypes() did not find (a composite or a range of the database is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL" } else { "has the type with oid $t, which is no list and no record: read it with the getter of its type, or write ::text in the SQL" }
+    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that is not read yet (a composite of the database, or a type made after learnTypes()): write ::text in the SQL" } else if (k == NOT_KNOWN && !r.learnt) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the ranges, and the lists of enums, of domains, of ranges and of text types), or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, which learnTypes() did not find (a composite of the database is not read yet, nor a list of one; a type made later is found by calling it again): write ::text in the SQL" } else { "has the type with oid $t, which is no list, no record and no range: read it with the getter of its type, or write ::text in the SQL" }
   miss(r, c, "$what: column $c $why")
 }
 
@@ -1217,23 +1240,46 @@ fun Row.columns(&this): U64 = if (this.base == NO_ROW) { 0u64 } else { this.widt
 //   e     the element as a row of one column. One dimension: with the buffer of the row it comes from; more: with a line, a list of one dimension less that has a head of its own
 //   held  that buffer meanwhile, when e has a line
 //   at    where the next element begins, `end` where the value ends; both from the beginning of the buffer
+//   spans the value is a multirange: its elements are ranges, and none can be NULL
 internal data Walk(val e: Row, private val held: Bytes, private val lent: Bool,
   private val nd: U64, private val at: U64, private val end: U64, private val count: U64,
-  private val each: U64, private val i: U64, private val head: U64)
+  private val each: U64, private val i: U64, private val head: U64, private val spans: Bool)
 
 private fun noWalk(r: &Row): Walk =
-  Walk(noParts(r), Bytes(), false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  Walk(noParts(r), Bytes(), false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false)
+// the binary form of a multirange: the number of its ranges, then the length and the bytes of each
+private fun spansOpen(r: &mut Row, c: U64, at: U64, n: U64, part: U64): Walk {
+  if (at > r.buf.len || n > r.buf.len - at || n < 4u64) {
+    miss(r, c, "list: column $c is not the binary form of a multirange (it has $n bytes)")
+    return noWalk(r)
+  }
+  val count = r.buf.loadBe32(at).toU64()
+  if (!countFits(1u64, count, (n - 4u64) / 4u64)) {
+    miss(r, c, "list: column $c has the count $count, more than its $n bytes can hold")
+    return noWalk(r)
+  }
+  var types = Buf<U32>()
+  types.push(part.truncU32())
+  var spans = Buf<U32>()
+  spans.push(0u32)
+  spans.push(0u32)
+  var e = partRow(r, Bytes(), r.origin, spans, types)
+  e.buf = rowTakeBuf(r)
+  Walk(e, Bytes(), true, 1u64, at + 4u64, at + n, count, 1u64, 0u64, at, true)
+}
 internal fun listOpen(r: &mut Row, c: U64): Walk {
   val s = need(r, c, 18u64)
   if (s == NONE) { return noWalk(r) }
   val t = r.types[c].toU64()
-  if (hasInside(r, t) != HAS_ELEMENTS) {
+  val has = hasInside(r, t)
+  if (has != HAS_ELEMENTS && has != HAS_RANGES) {
     otherShape(r, c, "list")
     return noWalk(r)
   }
   val at = colAt(r, s)
   val n = colLen(r, s)
   val part = partOf(r, t)
+  if (has == HAS_RANGES) { return spansOpen(r, c, at, n, part) }
   val h = listHead(r.buf, at, n, part)
   if (h.why != "") {
     miss(r, c, "list: column $c ${h.why}")
@@ -1255,16 +1301,28 @@ internal fun listOpen(r: &mut Row, c: U64): Walk {
   val origin = r.origin
   var e = partRow(r, Bytes(), if (h.nd > 1u64) { 0u64 } else { origin }, spans, types)
   val buf = rowTakeBuf(r)
-  if (h.nd > 1u64) { return Walk(e, buf, true, h.nd, h.first, at + n, h.count, h.each, 0u64, at) }
+  if (h.nd > 1u64) { return Walk(
+    e,
+    buf,
+    true,
+    h.nd,
+    h.first,
+    at + n,
+    h.count,
+    h.each,
+    0u64,
+    at,
+    false
+  ) }
   e.buf = buf
-  Walk(e, Bytes(), true, h.nd, h.first, at + n, h.count, 1u64, 0u64, at)
+  Walk(e, Bytes(), true, h.nd, h.first, at + n, h.count, 1u64, 0u64, at, false)
 }
 // the next element, for the lambda; false at the end and behind a misfit
 internal fun listNext(w: &mut Walk): Bool {
   if (w.i >= w.count || w.e.bad != 0u64) { return false }
   if (w.nd > 1u64) { return lineNext(w) }
   val x = arrEl(w.e.buf, w.at, w.end)
-  if (x.len == -2i64) {
+  if (x.len == -2i64 || (w.spans && x.len == -1i64)) {
     miss(w.e, 0u64, "the value is cut there, or has a wrong length")
     return false
   }
@@ -1315,7 +1373,7 @@ internal fun listClose(r: &mut Row, w: &mut Walk, c: U64) {
 }
 
 // A list, element by element: f gets each one as column 0 of a row and gives what goes into the Buf. A list with more dimensions is a list of lists: its element is read with list() again. A NULL element
-// is read with a getter OrNull. The list is empty when anything in it did not fit.
+// is read with a getter OrNull. The list is empty when anything in it did not fit. A multirange is a list of ranges, `{ e -> e.range(0u64) { q -> q.date(0u64) } }`, and has no NULL.
 fun <PgT> Row.list(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT> {
   val was = this.misses
   var w = listOpen(this, c)
@@ -1330,7 +1388,7 @@ fun <PgT> Row.list(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT> {
 }
 // null for a NULL list
 fun <PgT> Row.listOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): Buf<PgT>? {
-  if (nullWith(this, c, HAS_ELEMENTS, HAS_ELEMENTS, "list")) { return null }
+  if (nullWith(this, c, HAS_ELEMENTS, HAS_RANGES, "list")) { return null }
   val was = this.misses
   val o: Buf<PgT> = this.list(c, f)
   if (this.misses != was) { return null }
@@ -1342,6 +1400,83 @@ internal fun nullWith(r: &mut Row, c: U64, k: U64, k2: U64, what: &String): Bool
   val h = hasInside(r, r.types[c].toU64())
   if (h != k && h != k2) { otherShape(r, c, what) }
   true
+}
+
+// a range that is read: the row of one column for the bound that the lambda gets, with the buffer of the row it comes from meanwhile
+internal data Ends(
+  val e: Row,
+  private val lent: Bool,
+  private val h: RangeHead,
+  private val upper: Bool
+)
+private fun noEnds(r: &Row): Ends = Ends(noParts(r), false, noRange(""), false)
+internal fun endsOpen(r: &mut Row, c: U64): Ends {
+  val s = need(r, c, 21u64)
+  if (s == NONE) { return noEnds(r) }
+  val t = r.types[c].toU64()
+  if (hasInside(r, t) != HAS_BOUNDS) {
+    otherShape(r, c, "range")
+    return noEnds(r)
+  }
+  val h = rangeHead(r.buf, colAt(r, s), colLen(r, s))
+  if (h.why != "") {
+    miss(r, c, "range: column $c ${h.why}")
+    return noEnds(r)
+  }
+  var types = Buf<U32>()
+  types.push(rowReadAs(r, partOf(r, t)))
+  var spans = Buf<U32>()
+  spans.push(0u32)
+  spans.push(0u32)
+  var e = partRow(r, Bytes(), r.origin, spans, types)
+  e.buf = rowTakeBuf(r)
+  Ends(e, true, h, false)
+}
+// the lower or the upper bound for the lambda; false when it is not there, and behind a misfit
+internal fun endsNext(w: &mut Ends, upper: Bool): Bool {
+  val at = if (upper) { w.h.hi.at } else { w.h.lo.at }
+  val n = if (upper) { w.h.hi.len } else { w.h.lo.len }
+  if (n < 0i64 || w.e.bad != 0u64) { return false }
+  w.upper = upper
+  w.e.spans[0u64] = (at - w.e.origin).truncU32()
+  w.e.spans[1u64] = n.truncU64().truncU32()
+  true
+}
+internal fun endsClose(r: &mut Row, w: &mut Ends, c: U64): U8 {
+  if (w.lent) {
+    r.buf = rowTakeBuf(w.e)
+    val which = if (w.upper) { "upper" } else { "lower" }
+    taken(r, w.e, "the $which bound of column $c")
+  }
+  w.h.flags
+}
+
+// A range: f gets each bound that is there as column 0 of a row, `{ e -> e.date(0u64) }`; a bound that is not there is null, and an infinite date or timestamp is a value. The range is the empty one when anything
+// in it did not fit.
+fun <PgT> Row.range(&mut this, c: U64, f: (&mut Row) -> PgT): PgRange<PgT> {
+  val was = this.misses
+  var w = endsOpen(this, c)
+  var lower: PgT? = null
+  var upper: PgT? = null
+  if (endsNext(w, false)) { lower = f(w.e) }
+  if (endsNext(w, true)) { upper = f(w.e) }
+  val k = endsClose(this, w, c)
+  if (this.misses != was) { return pgEmpty<PgT>() }
+  PgRange<PgT>(
+    lower,
+    upper,
+    (k & RG_LOWER_IN) != 0u8,
+    (k & RG_UPPER_IN) != 0u8,
+    (k & RG_EMPTY) != 0u8
+  )
+}
+// null for a NULL range
+fun <PgT> Row.rangeOrNull(&mut this, c: U64, f: (&mut Row) -> PgT): PgRange<PgT>? {
+  if (nullWith(this, c, HAS_BOUNDS, HAS_BOUNDS, "range")) { return null }
+  val was = this.misses
+  val v: PgRange<PgT> = this.range(c, f)
+  if (this.misses != was) { return null }
+  v
 }
 
 // the parts of column c as the columns of a row, which has the buffer meanwhile (or, for a list with more dimensions, a copy of the lines)

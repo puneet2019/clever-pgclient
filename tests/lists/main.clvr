@@ -673,19 +673,20 @@ fun shapes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut
     "is a record: read it with inside()"
   )
   shape(out, net, clock, db, t, "ARRAY[ROW(5, 9)]", "", "", "")
-  val range = "is a range or a multirange (oid"
+  val range = "is a range: read it with range()"
+  val multi = "is a multirange: read it with list(), and range() in its block"
   shape(out, net, clock, db, t, "'[1,5)'::int4range", range, range, range)
   shape(out, net, clock, db, t, "'(,5)'::int8range", range, range, range)
   shape(out, net, clock, db, t, "'empty'::daterange", range, range, range)
   shape(out, net, clock, db, t, "'[1,5)'::numrange", range, range, range)
   shape(out, net, clock, db, t, "'(,)'::tsrange", range, range, range)
   shape(out, net, clock, db, t, "'(,)'::tstzrange", range, range, range)
-  shape(out, net, clock, db, t, "'{[1,5)}'::int4multirange", range, range, range)
-  shape(out, net, clock, db, t, "'{[1,5)}'::int8multirange", range, range, range)
-  shape(out, net, clock, db, t, "'{[1,5)}'::nummultirange", range, range, range)
-  shape(out, net, clock, db, t, "'{}'::datemultirange", range, range, range)
-  shape(out, net, clock, db, t, "'{}'::tsmultirange", range, range, range)
-  shape(out, net, clock, db, t, "'{}'::tstzmultirange", range, range, range)
+  shape(out, net, clock, db, t, "'{[1,5)}'::int4multirange", "", multi, multi)
+  shape(out, net, clock, db, t, "'{[1,5)}'::int8multirange", "", multi, multi)
+  shape(out, net, clock, db, t, "'{[1,5)}'::nummultirange", "", multi, multi)
+  shape(out, net, clock, db, t, "'{}'::datemultirange", "", multi, multi)
+  shape(out, net, clock, db, t, "'{}'::tsmultirange", "", multi, multi)
+  shape(out, net, clock, db, t, "'{}'::tstzmultirange", "", multi, multi)
   val vector = "is an int2vector: write (c::int2[])[:] in the SQL"
   shape(out, net, clock, db, t, "'1 2'::int2vector", vector, vector, vector)
   val oids = "is an oidvector: write (c::oid[])[:] in the SQL"
@@ -715,7 +716,7 @@ fun shapes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut
     "",
     ""
   )
-  val none = "which is no list and no record: read it with the getter of its type"
+  val none = "which is no list, no record and no range: read it with the getter of its type"
   shape(out, net, clock, db, t, "5", none, none, none)
   shape(out, net, clock, db, t, "'{1,2}'::text", none, none, none)
   shape(out, net, clock, db, t, "'(10.0.0.1/8)'::text", none, none, none)
@@ -806,7 +807,7 @@ fun own(
     params()
   )
   val over =
-    "a domain over a type that is not read yet (a composite or a range of the database, or a type made after learnTypes()): write ::text in the SQL"
+    "a domain over a type that is not read yet (a composite of the database, or a type made after learnTypes()): write ::text in the SQL"
   val d1: Buf<U64> = db.list(0u64) { e -> e.inside(0u64) { p -> p.columns() } }
   fails(out, t, db, "a domain over a composite in a list: ${d1.len}", over)
   val d2: Buf<U64> = db.inside(1u64) { p -> p.list(0u64) { e -> e.columns() } }
@@ -828,9 +829,8 @@ fun own(
     db.err().describe()
   )
   // what is not read yet is refused by its name
-  for (k in 0u64 until 4u64) {
-    val q =
-      if (k == 0u64) { "SELECT ROW(1,2)::pt" } else if (k == 1u64) { "SELECT ARRAY[ROW(1,2)::pt]" } else if (k == 2u64) { "SELECT '[1,2)'::span" } else { "SELECT ARRAY['[1,2)'::span]" }
+  for (k in 0u64 until 2u64) {
+    val q = if (k == 0u64) { "SELECT ROW(1,2)::pt" } else { "SELECT ARRAY[ROW(1,2)::pt]" }
     db.one(net, clock, q.utf8, params())
     val n: U64 = db.inside(0u64) { p -> p.columns() }
     fails(
@@ -1065,8 +1065,7 @@ fun advice(
   way(out, net, clock, db, t, "list", "'3 4 5'::int2vector", "(@::int2[])[:]", "list", "{3,4,5}")
   way(out, net, clock, db, t, "inside", "'3 4 5'::int2vector", "(@::int2[])[:]", "list", "{3,4,5}")
   way(out, net, clock, db, t, "dims", "'3 4 5'::oidvector", "(@::oid[])[:]", "list", "{3,4,5}")
-  way(out, net, clock, db, t, "list", "'[1,5)'::int4range", "@::text", "text", "[1,5)")
-  way(out, net, clock, db, t, "inside", "'{[1,5)}'::int4multirange", "@::text", "text", "{[1,5)}")
+
   way(out, net, clock, db, t, "dims", "ROW(1,2)::pt", "@::text", "text", "(1,2)")
   way(out, net, clock, db, t, "list", "ARRAY[ROW(1,2)::pt]", "@::text", "text", "{\"(1,2)\"}")
   way(out, net, clock, db, t, "inside", "5", "@::text", "text", "5")
@@ -1316,8 +1315,8 @@ fun advice(
     db,
     t,
     "NULL::int4range",
-    "is a range or a multirange (oid",
-    "is a range or a multirange (oid"
+    "is a range: read it with range()",
+    "is a range: read it with range()"
   )
   nulls(
     out,

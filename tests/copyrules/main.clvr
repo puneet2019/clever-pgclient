@@ -594,6 +594,37 @@ partial fun limits(out: &mut Out, net: &mut Net, clock: &mut Clock, t: &mut Tall
       "$put $end $h ${e.message}"
     )
   }
+  // a range of two bounds of 540 MB, and a multirange of eleven ranges of 100 MB: a new connection learns the types
+  val wide = pgTable(b"bigr").column(b"r").column(b"m")
+  db.learnTypes(net, clock)
+  for (k in 0u64 until 2u64) {
+    db.copyRows(net, clock, wide)
+    var r = db.newRow()
+    if (k == 0u64) {
+      val z = Bytes.zeros(540000000u64)
+      r.range(pgRange<Bytes>(z.share(), z.share())) { w, x -> w.byteaOrNull(x) }
+    } else { r.sqlNull() }
+    if (k == 1u64) {
+      val z = Bytes.zeros(50000000u64)
+      var w = Buf<PgRange<Bytes>>()
+      for (i in 0u64 until 11u64) { w.push(pgRange<Bytes>(z.share(), z.share())) }
+      r.list(w) { q, s -> q.rangeOrNull(s) { o, x -> o.byteaOrNull(x) } }
+    } else { r.sqlNull() }
+    val e = r.err()
+    val put = db.putRow(net, clock, r)
+    val end = db.copyEnd(net, clock)
+    val e2 = db.err()
+    val h = count(net, clock, db, b"SELECT count(*) FROM bigr")
+    val words: Bytes = if (k == 0u64) { b"a range of 10800000" } else { b"a multirange of 1 GiB" }
+    check(
+      out,
+      t,
+      "a range that is too long $k",
+      e.kind == Fail.TooLarge && !put && !end && e2.message == e.message &&
+        has(e.message, words) && h == 0i64,
+      "$put $end $h ${e.message}"
+    )
+  }
   // as many columns as a table can have
   var many = pgTable(b"many")
   for (i in 1u64 until 1601u64) {

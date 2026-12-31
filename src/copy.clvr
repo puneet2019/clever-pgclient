@@ -333,13 +333,19 @@ fun Core.cpColumns(&mut this): Bool {
     val el = rowPartOf(this.row, t.toU64()).truncU32()
     val own = rowOwnInput(this.row, t)
     val one = if (el != 0u32) { el } else { t }
+    // (a multirange has the name of its ranges)
+    val span = rowSpanOf(this.row, one.toU64()).truncU32()
     val k = placeKind(this.row, t, el)
     if (k == KC_NONE) {
       val name = String.fromUtf8(copyOf(names[i])) ?: "?"
       val what =
         if (el != 0u32 && t != 143u32) { "a list of ${typeNameOf(el.toU64())}" } else { typeNameOf(t.toU64()) }
       val more =
-        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (t < 16384u32) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else { "call learnTypes() first when it is an enum, a text type, or a list of one or of a domain, or " }
+        if (own == 1u64) { "the input function of this type is its own, and a COPY in binary passes it by: " } else if (own == 2u64) { "it stands over more domains than are looked through: " } else if (t < 16384u32 || span != 0u32 || rowBoundOf(
+          this.row,
+          one.toU64()
+        ) !=
+            0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else { "call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or " }
       this.fail(failed(
         Fail.Untyped,
         "column ${i + 1u64} ($name) is $what, which typed rows cannot write: ${more}load it as text with copyFrom()",
@@ -348,7 +354,7 @@ fun Core.cpColumns(&mut this): Bool {
       return false
     }
     kinds.push(k)
-    with.push(one)
+    with.push(if (span != 0u32) { span } else { one })
   }
   this.cp.kinds = kinds
   this.cp.types = with

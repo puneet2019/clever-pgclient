@@ -1,8 +1,8 @@
 package pgclient
 
-// The inner form of a value with parts (src/lists.clvr), before there is a public call that needs it. What a program will write for a list of composites with ranges is built here from stand-ins on the real
-// Params and the real list(): composite, compositeNull, compositeList, range, rangeOrNull. A stand-in for the question knows the types of the place and turns the parts into the server's form (`fit`), and
-// PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
+// The inner form of a value with parts (src/lists.clvr), before there is a public call that needs all of it. What a program will write for a list of composites with ranges is built here from stand-ins on the
+// real Params and the real list(), range() and rangeOrNull(): composite, compositeNull, compositeList. A stand-in for the question knows the types of the place and turns the parts into the server's form
+// (`fit`), and PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
 
 data Tally(val right: U64, val wrong: U64)
 fun has(s: &String, w: &String): Bool {
@@ -30,8 +30,6 @@ fun num(b: &Bytes): U64 {
 }
 
 // ---- stand-ins of the calls to come ----------------------------------------------------------
-
-data PgRange<T>(val lower: T?, val upper: T?, val lowerIn: Bool, val upperIn: Bool, val empty: Bool)
 
 // the value `i` of p as a part: a declared type is its sort, an open text is text
 fun fieldInto(b: &mut Buf<U8>, sort: U32, check: U8, v: &Bytes) {
@@ -73,33 +71,6 @@ fun <PgT> Params.compositeList(this, v: &Buf<PgT>, f: (Params, &PgT) -> Params):
     draftAdd(d, e, false)
   }
   draftEnd(this, d)
-}
-// the bounds, each by f; their sort is what f gives for null
-fun <PgT: Share> Params.range(this, r: &PgRange<PgT>, f: (Params, PgT?) -> Params): Params {
-  val none = f(params(), null)
-  var b = Bytes()
-  b.pushBe32(parTypeAt(none, 0u64))
-  var flags = 0u8
-  if (r.empty) { flags = 1u8 } else {
-    if (r.lower == null) { flags = flags | 8u8 } else if (r.lowerIn) { flags = flags | 2u8 }
-    if (r.upper == null) { flags = flags | 16u8 } else if (r.upperIn) { flags = flags | 4u8 }
-  }
-  b.push(flags)
-  if (!r.empty && r.lower != null) {
-    val e = f(params(), r.lower.share())
-    b.append(parValues(e))
-  }
-  if (!r.empty && r.upper != null) {
-    val e = f(params(), r.upper.share())
-    b.append(parValues(e))
-  }
-  addPart(this, PART_RANGE, b)
-}
-fun <PgT: Share> Params.rangeOrNull(this, r: &PgRange<PgT>?, f: (Params, PgT?) -> Params): Params {
-  val o = r.share()
-  if (o == null) { return addPartNull(this, PART_RANGE) }
-  val w = o
-  this.range(w, f)
 }
 
 // ---- a stand-in for the question: the types of the place -------------------------------------
@@ -649,6 +620,17 @@ partial fun main(io: Io): U8 {
       parWhy(huge, 0u64) == "a list of 1 GiB or more is longer than the server takes",
     parWhy(huge, 0u64)
   )
+  // and a range: two bounds of 540 MB
+  val half = Bytes.zeros(540000000u64)
+  val wide = params().range(pgRange<Bytes>(half.share(), half.share())) { p, x -> p.byteaOrNull(x) }
+  check(
+    out,
+    y,
+    "a range of 1 GiB",
+    parCheckAt(wide, 0u64) == CK_BAD &&
+      parWhy(wide, 0u64) == "a range of 1 GiB or more is longer than the server takes",
+    parWhy(wide, 0u64)
+  )
   // what it takes to write a list for its place is not counted by the limit: the call takes that much longer than the limit has counted. (4,000,000 floats take well over 5 ms anywhere; what is not counted
   // when the limit counts the writing are some microseconds)
   var many = Buf<F64>()
@@ -673,6 +655,18 @@ partial fun main(io: Io): U8 {
       sent && counted > 0u64 && all > counted + 5000000u64,
       "$all ns in all, $counted counted, ${db.err().describe()}"
     )
+  }
+  // the flags of a range: "belongs to it" is said only of a bound that is there (the server would pass over it, so that its answer does not show it)
+  for (k in 0u64 until 16u64) {
+    val lower: I64? = if (k % 2u64 == 0u64) { null } else { 1i64 }
+    val upper: I64? = if (k / 2u64 % 2u64 == 0u64) { null } else { 9i64 }
+    val li = k / 4u64 % 2u64 == 1u64
+    val ui = k / 8u64 == 1u64
+    val p = params().range(PgRange<I64>(lower, upper, li, ui, false)) { q, x -> q.int8(x) }
+    val v = parValues(p)
+    val l = if (lower == null) { 8u8 } else if (li) { 2u8 } else { 0u8 }
+    val u = if (upper == null) { 16u8 } else if (ui) { 4u8 } else { 0u8 }
+    check(out, y, "the flags of a range $k", v[16u64] == l + u, "${v[16u64]}, not ${l + u}")
   }
   // 70 composites in one another: the walk of the question stops, it does not run away
   var deep = params().int8(1i64)

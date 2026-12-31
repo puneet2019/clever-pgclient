@@ -1,15 +1,24 @@
 package pgclient
 
-// Hostile values: the binary form of lists and records with each byte and each word changed, cut at every place, longer, and with several changes at once. `listbytes PORT`. PostgreSQL 17 gets the same bytes as
-// a parameter of the type and says whether it is one, and what is in it. list(), inside() and dims() must
+// Hostile values: the binary form of lists, records, ranges and multiranges with each byte and each word changed, cut at every place, longer, and with several changes at once. `listbytes PORT`. PostgreSQL 17
+// gets the same bytes as a parameter of the type and says whether it is one, and what is in it. list(), inside(), range() and dims() must
 //   - refuse what the server refuses, and read what the server reads (its text, its dimensions),
 //   - give the same between other bytes: nothing outside the value is read,
 //   - agree with int8Array() where that reads the list too.
 // Where the client refuses what the server takes, the reason is a known one: an oid of the elements or of a field that no built-in type has (the server passes over it, the client reads by it), several dimensions of
-// which one is empty, or a value of one element that the getter by itself refuses too (`stricter` in the output).
+// which one is empty, flags that no range has (the server passes over those too), or a value of one element that the getter by itself refuses too (`stricter` in the output).
+// Of a range the client does not know the order of the bounds: a lower bound over the upper one, or a bound whose closed form is past the end of the type, is refused by the server only (`looser`). What it
+// reads is compared after the server has put it into its own form ([1,5] is [1,6), and the ranges of a multirange are joined).
 
 data Seen(val ok: Bool, val text: String, val dims: String, val why: String)
-data Tally(val cases: U64, val taken: U64, val stricter: U64, val oids: U64, val wrong: U64)
+data Tally(
+  val cases: U64,
+  val taken: U64,
+  val stricter: U64,
+  val oids: U64,
+  val looser: U64,
+  val wrong: U64
+)
 
 fun num(b: &Bytes): U64 {
   var x = 0u64
@@ -49,6 +58,25 @@ fun rowOf(v: &Bytes, oid: U64, pad: U8, n: U64): Row {
 // ---- what is in a list, element by element ---------------------------------------------------
 
 const PT_LIST: U64 = 5u64
+// the same for a range, whose bounds the getter below reads: 6 int8, 7 date, 8 timestamp
+const SPAN: U64 = 6u64
+fun ends(r: &PgRange<String>): String {
+  if (r.empty) { return "empty" }
+  val a = if (r.lowerIn) { "[" } else { "(" }
+  val b = if (r.upperIn) { "]" } else { ")" }
+  val none = ""
+  val lo = r.lower.share() ?: none.share()
+  val hi = r.upper.share() ?: none
+  "$a$lo,$hi$b"
+}
+fun bound(e: &mut Row, get: U64): String =
+  if (get == SPAN) { "${e.int8(0u64)}" } else if (get == 7u64) { e.date(0u64).text() } else { e.timestamp(0u64).text() }
+fun span(r: &mut Row, c: U64, get: U64): String {
+  val o: PgRange<String>? = r.rangeOrNull(c) { e -> bound(e, get) }
+  if (o == null) { return "NULL" }
+  val v = o
+  ends(v)
+}
 // the getters: 0 int8, 1 text, 2 numeric, 3 date, 4 bool, 5 the record of tests/listbytes.sh
 fun one(r: &mut Row, c: U64, get: U64): String {
   if (get == 1u64) { return r.textOrNull(c) ?: "NULL" }
@@ -95,7 +123,11 @@ fun point(r: &mut Row, c: U64): String {
   o ?: "NULL"
 }
 fun part(r: &mut Row, c: U64, get: U64): String =
-  if (get == PT_LIST) { point(r, c) } else { one(r, c, get) }
+  if (get == PT_LIST) { point(r, c) } else if (get >= SPAN) { span(
+    r,
+    c,
+    get
+  ) } else { one(r, c, get) }
 fun join(b: &Buf<String>): String {
   var s = Bytes()
   for (i in 0u64 until b.len) {
@@ -213,6 +245,16 @@ fun read(v: &Bytes, oid: U64, get: U64, pad: U8, n: U64, ways: &mut Buf<String>)
     val s = point(a, 0u64)
     return Seen(a.ok(), s, "", rowWhy(a))
   }
+  if (get >= SPAN && builtinRange(oid)) {
+    if (builtinSpan(oid) == 0u64) {
+      val s = span(a, 0u64, get)
+      return Seen(a.ok(), s, "", rowWhy(a))
+    }
+    val l: Buf<String> = a.list(0u64) { e -> span(e, 0u64, get) }
+    var s = ""
+    for (i in 0u64 until l.len) { s = if (i == 0u64) { l[i].share() } else { "$s,${l[i]}" } }
+    return Seen(a.ok(), "{$s}", "", rowWhy(a))
+  }
   val d = a.dims(0u64)
   val head = a.ok()
   val s = byInside(a, get, d.len)
@@ -248,12 +290,14 @@ fun read(v: &Bytes, oid: U64, get: U64, pad: U8, n: U64, ways: &mut Buf<String>)
 // The table of the built-in lists and ranges against pg_type, both ways: every oid below 10,000 (the types above are the rows of the catalog and of information_schema)
 fun table(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
   var parts = Buf<U64>.zeros(10000u64)
-  var ranges = Buf<U64>.zeros(10000u64)
+  var bounds = Buf<U64>.zeros(10000u64)
+  var spans = Buf<U64>.zeros(10000u64)
   var lists = 0u64
+  var ranges = 0u64
   val read = db.each(
     net,
     clock,
-    b"SELECT oid, typarray, typtype IN ('r', 'm') FROM pg_type WHERE oid < 10000",
+    b"SELECT oid, typarray, coalesce(r.rngsubtype, 0), coalesce(m.rngtypid, 0) FROM pg_type t LEFT JOIN pg_range r ON r.rngtypid = t.oid LEFT JOIN pg_range m ON m.rngmultitypid = t.oid WHERE oid < 10000",
     params()
   ) { r ->
       val o = r.int8(0u64).truncU64()
@@ -262,20 +306,41 @@ fun table(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut 
       parts[a] = o
       lists = lists + 1u64
     }
-    if (o < 10000u64) { if (r.bool(2u64)) { ranges[o] = 1u64 } }
+    if (o < 10000u64) {
+      bounds[o] = r.int8(2u64).truncU64()
+      spans[o] = r.int8(3u64).truncU64()
+      if (bounds[o] + spans[o] > 0u64) { ranges = ranges + 1u64 }
+    }
   }
   var off = 0u64
   for (o in 0u64 until 10000u64) {
-    if (builtinPart(o) != parts[o] || builtinRange(o) != (ranges[o] == 1u64)) {
+    if (builtinPart(o) != parts[o] || builtinBound(o) != bounds[o] || builtinSpan(o) != spans[o] || builtinRange(o) != (bounds[o] + spans[o] > 0u64)) {
       off = off + 1u64
-      out.println("WRONG the type with oid $o: ${builtinPart(o)} ${builtinRange(o)}, the server has ${parts[o]} ${ranges[o]}")
+      out.println("WRONG the type with oid $o: ${builtinPart(o)} ${builtinBound(o)} ${builtinSpan(o)}, the server has ${parts[o]} ${bounds[o]} ${spans[o]}")
     }
   }
   if (!read || off != 0u64) { t.wrong = t.wrong + 1u64 }
-  out.println("listbytes: $lists built-in lists as in pg_type, $off not")
+  out.println("listbytes: $lists built-in lists as in pg_type and $ranges ranges and multiranges as in pg_range, $off not")
 }
 
 data Kind(val name: String, val oid: U64, val sent: U64, val get: U64, val ask: String)
+// what the server makes of the ranges that the client read
+fun own(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: &Kind, s: &String): String {
+  if (k.get < SPAN) { return s.share() }
+  val one =
+    if (k.get == SPAN) { "int8range" } else if (k.get == 7u64) { "daterange" } else { "tsrange" }
+  val sql =
+    if (has(
+      k.name,
+      "multi"
+    )) { "SELECT \$1::${k.name}::text" } else { "SELECT coalesce(string_agg(coalesce(nullif(x, 'NULL')::$one::text, 'NULL'), '|' ORDER BY o), '') FROM string_to_table(\$1, '|') WITH ORDINALITY u(x, o)" }
+  if (db.one(
+    net,
+    clock,
+    sql.utf8,
+    params().text(s)
+  )) { db.text(0u64) } else { "$s: ${db.err().describe()}" }
+}
 fun judge(
   out: &mut Out,
   net: &mut Net,
@@ -298,19 +363,22 @@ fun judge(
     val e = db.err()
     if (e.sqlstate == "") { ways.push("the question failed: ${e.describe()}") }
     // text() by itself takes a zero byte, which the server never has in a text
-    if (a.ok && !(e.sqlstate == "22021" && zero(a.text))) { ways.push("the server refuses it: ${e.describe()}; the client has ${a.dims} ${a.text}") }
+    if (a.ok && k.get >= SPAN && (e.sqlstate == "22000" || e.sqlstate == "22003" || e.sqlstate == "22008")) {
+      t.looser = t.looser + 1u64
+    } else if (a.ok && !(e.sqlstate == "22021" && zero(a.text))) { ways.push("the server refuses it: ${e.describe()}; the client has ${a.dims} ${a.text}") }
   } else {
     t.taken = t.taken + 1u64
     val s = db.textOrNull(0u64) ?: ""
     val d = db.textOrNull(1u64) ?: ""
     if (a.ok) {
-      if (s != a.text || d != a.dims) { ways.push("the server has $d $s, the client ${a.dims} ${a.text}") }
+      val text = own(net, clock, db, k, a.text)
+      if (s != text || d != a.dims) { ways.push("the server has $d $s, the client ${a.dims} $text") }
     } else {
       t.stricter = t.stricter + 1u64
       if (!has(
         a.why,
         "dimensions and no element"
-      ) && !has(a.why, "bool") &&
+      ) && !has(a.why, "bool") && !(k.get >= SPAN && has(a.why, ", which no range has")) &&
           !has(
             a.why,
             "numeric"
@@ -381,6 +449,19 @@ fun kind(k: U64, pt: U64, pts: U64): Kind {
   if (k == 7u64) { return Kind("numeric[]", 1231u64, 1231u64, 2u64, "$list") }
   if (k == 8u64) { return Kind("date[]", 1182u64, 1182u64, 3u64, "$list") }
   if (k == 9u64) { return Kind("bool[]", 1000u64, 1000u64, 4u64, "$list") }
+  val span = "SELECT \$1::text, ''"
+  if (k == 12u64 || k == 13u64) { return Kind("int8range", 3926u64, 3926u64, SPAN, "$span") }
+  if (k == 14u64) { return Kind("daterange", 3912u64, 3912u64, 7u64, "$span") }
+  if (k == 15u64 || k == 16u64) { return Kind("tsrange", 3908u64, 3908u64, 8u64, "$span") }
+  if (k == 17u64) { return Kind("int8multirange", 4536u64, 4536u64, SPAN, "$span") }
+  if (k == 18u64) { return Kind("datemultirange", 4535u64, 4535u64, 7u64, "$span") }
+  if (k == 19u64) { return Kind(
+    "tsrange[]",
+    3909u64,
+    3909u64,
+    8u64,
+    "SELECT string_agg(coalesce(u::text, 'NULL'), '|' ORDER BY o), array_dims(\$1) FROM unnest(\$1) WITH ORDINALITY x(u, o)"
+  ) }
   if (k == 10u64) { return Kind(
     "record",
     2249u64,
@@ -397,7 +478,7 @@ fun kind(k: U64, pt: U64, pts: U64): Kind {
   )
 }
 fun seed(k: U64): String =
-  if (k == 0u64) { "'{1,NULL,-3}'::int4[]" } else if (k == 1u64) { "'{}'::int4[]" } else if (k == 2u64) { "'{{1,2,3},{4,5,NULL}}'::int4[]" } else if (k == 3u64) { "'[0:1][-2:-1]={{1,2},{3,4}}'::int4[]" } else if (k == 4u64) { "'{{{{{{7}}}}}}'::int4[]" } else if (k == 5u64) { "'{1,9000000000}'::int8[]" } else if (k == 6u64) { "ARRAY['a', '', NULL, 'éx']" } else if (k == 7u64) { "'{1.50,NULL,-12345.678,NaN}'::numeric[]" } else if (k == 8u64) { "'{2026-01-02,infinity,NULL}'::date[]" } else if (k == 9u64) { "'{t,f,NULL}'::bool[]" } else if (k == 10u64) { "ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[])" } else { "ARRAY[ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[]), ROW(NULL::int4, ''::text, NULL::date, '{}'::int4[])]" }
+  if (k == 0u64) { "'{1,NULL,-3}'::int4[]" } else if (k == 1u64) { "'{}'::int4[]" } else if (k == 2u64) { "'{{1,2,3},{4,5,NULL}}'::int4[]" } else if (k == 3u64) { "'[0:1][-2:-1]={{1,2},{3,4}}'::int4[]" } else if (k == 4u64) { "'{{{{{{7}}}}}}'::int4[]" } else if (k == 5u64) { "'{1,9000000000}'::int8[]" } else if (k == 6u64) { "ARRAY['a', '', NULL, 'éx']" } else if (k == 7u64) { "'{1.50,NULL,-12345.678,NaN}'::numeric[]" } else if (k == 8u64) { "'{2026-01-02,infinity,NULL}'::date[]" } else if (k == 9u64) { "'{t,f,NULL}'::bool[]" } else if (k == 10u64) { "ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[])" } else if (k == 12u64) { "'[1,5)'::int8range" } else if (k == 13u64) { "'(,-9000000000)'::int8range" } else if (k == 14u64) { "'[2026-01-02,infinity)'::daterange" } else if (k == 15u64) { "'(2026-01-02,2026-02-03]'::tsrange" } else if (k == 16u64) { "'(,)'::tsrange" } else if (k == 17u64) { "'{[1,3),[5,8)}'::int8multirange" } else if (k == 18u64) { "'{(,2026-01-02),[2026-02-03,2026-02-04)}'::datemultirange" } else if (k == 19u64) { "ARRAY['[2026-01-02,)'::tsrange, NULL, 'empty']" } else { "ARRAY[ROW(7, 'ab'::text, '2026-01-02'::date, '{1,NULL}'::int4[]), ROW(NULL::int4, ''::text, NULL::date, '{}'::int4[])]" }
 const WORDS: Array<U32, 14> =
   [0, 1, 2, 3, 4, 5, 6, 7, 8, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE, 0x40000001]
 
@@ -416,20 +497,65 @@ fun main(io: Io): U8 {
   }
   val pt = db.int8(0u64).truncU64()
   val pts = db.int8(1u64).truncU64()
-  var t = Tally(0u64, 0u64, 0u64, 0u64, 0u64)
+  var t = Tally(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
   table(out, net, clock, db, t)
   var reasons = Buf<String>()
   var x = 99u64
-  for (s in 0u64 until 12u64) {
+  for (s in 0u64 until 20u64) {
     val k = kind(s, pt, pts)
-    val send = if (k.oid == 2249u64) { "record_send" } else { "array_send" }
+    val send =
+      if (k.oid == 2249u64) { "record_send" } else if (!builtinRange(k.oid)) { "array_send" } else if (builtinSpan(k.oid) == 0u64) { "range_send" } else { "multirange_send" }
     db.one(net, clock, "SELECT $send(${seed(s)})".utf8, params())
     val v: Bytes = db.bytes(0u64)
-    if (!db.ok() || v.len < 12u64) { t.wrong = t.wrong + 1u64 }
+    if (!db.ok() || v.len < 12u64 && s != 16u64) { t.wrong = t.wrong + 1u64 }
     val was = t.taken
     judge(out, net, clock, db, t, k, v, forServer(k, v, pt), reasons)
     // the value itself is one that both take
     if (t.taken != was + 1u64 || t.stricter != 0u64 && s == 0u64) { t.wrong = t.wrong + 1u64; out.println("WRONG ${k.name}: the seed $s") }
+    // every byte of flags, and a word at every place: the parts of a range do not stand at a multiple of four
+    if (k.get >= SPAN && builtinRange(k.oid)) {
+      val flags = if (builtinSpan(k.oid) == 0u64) { 0u64 } else { 8u64 }
+      for (m in 0u64 until 256u64) {
+        var b: Bytes = v.toBuf()
+        b[flags] = m.truncU8()
+        judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+        // the server passes over the flags that no range has, and the client names them
+        if (flags == 0u64) {
+          var none = Buf<String>()
+          val y = read(b, k.oid, k.get, 0u8, 9u64, none)
+          val f = m
+          val known = f == 0u64 || f == 1u64 || f == 2u64 || f == 4u64 || f == 6u64 || f == 8u64 ||
+            f == 12u64 || f == 16u64 || f == 18u64 || f == 24u64
+          if (has(y.why, ", which no range has") == known) {
+            t.wrong = t.wrong + 1u64
+            out.println("WRONG ${k.name} with the flags $m: ${y.ok} ${y.why}")
+          }
+        }
+      }
+      for (n in 0u64 until (if (v.len < 4u64) { 0u64 } else { v.len - 3u64 })) {
+        for (m in 0u64 until 14u64) {
+          var b: Bytes = v.toBuf()
+          put32(b, n, WORDS[m].toU64())
+          judge(out, net, clock, db, t, k, b, forServer(k, b, pt), reasons)
+        }
+      }
+    }
+    if (s == 17u64) {
+      // a count that the bytes cannot hold is refused by itself, before a range is read
+      var b: Bytes = v.toBuf()
+      put32(b, 0u64, 0xFFFF_FFFFu64)
+      var none = Buf<String>()
+      val y = read(b, k.oid, k.get, 0u8, 9u64, none)
+      if (y.ok || !has(y.why, "has the count 4294967295, more than its")) {
+        t.wrong = t.wrong + 1u64
+        out.println("WRONG the count of a multirange: ${y.why}")
+      }
+      // one range, which is NULL
+      var nul = Bytes()
+      nul.pushBe32(1u32)
+      nul.pushBe32(0xFFFF_FFFFu32)
+      judge(out, net, clock, db, t, k, nul, forServer(k, nul, pt), reasons)
+    }
     if (s == 4u64) {
       // the list of six dimensions with a seventh, which has its bytes too
       var b = Bytes()
@@ -464,7 +590,7 @@ fun main(io: Io): U8 {
     // several words of the head at once: counts that multiply, dimensions that take the place of elements
     val head =
       if (k.get == 2u64) { 6u64 } else if (v.len / 4u64 < 9u64) { v.len / 4u64 } else { 9u64 }
-    for (round in 0u64 until 600u64) {
+    for (round in 0u64 until (if (head == 0u64) { 0u64 } else { 600u64 })) {
       var b: Bytes = v.toBuf()
       for (m in 0u64 until 3u64) {
         x = next(x)
@@ -483,6 +609,6 @@ fun main(io: Io): U8 {
   }
   for (r in said) { out.println("  stricter: $r") }
   db.close(net)
-  out.println("listbytes: ${t.cases} values, the server takes ${t.taken}, the client refuses ${t.stricter} of them (${t.oids} for the oid of the elements), ${t.wrong} wrong")
+  out.println("listbytes: ${t.cases} values, the server takes ${t.taken}, the client refuses ${t.stricter} of them (${t.oids} for the oid of the elements), ${t.looser} ranges are refused by the server only, ${t.wrong} wrong")
   if (t.wrong == 0u64) { 0u8 } else { 1u8 }
 }

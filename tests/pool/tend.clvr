@@ -791,24 +791,24 @@ suspend fun early(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Cl
 
 // ---- how long tend() keeps one ----------------------------------------------------------------
 
-// max(1), wait(700), and a server that falls silent while tend() asks: who takes then has his connection in time, for tend() waits
-// for half of wait() at the most
+// max(1), wait(6000), and a server that falls silent while tend() asks: who takes then has his connection in time, for tend() waits for a second and for half of wait() at the most, and five seconds are left
+// for the login. (With wait(700) it had 350 ms, which a busy machine does not keep. That it is half and not more is a law of bookrules.clvr, tend_keeps_one_for_half_a_wait.)
 suspend fun patient(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
   var net = net0
   var clock = clock0
   var good = false
   var why = ""
-  // a machine that stands still can spoil a round; a tend() that waits for a second spoils each
-  for (i in 0u64 until 5u64) {
+  // a machine that stands still for seconds can spoil a round; a tend() that waits longer than wait() spoils each
+  for (i in 0u64 until 2u64) {
     val p: PgPool =
       pgPool(
         net,
         rng,
-        askedAfter(poolOptions(w.options()).max(1u64).wait(700u64), 10000000u64),
+        askedAfter(poolOptions(w.options()).max(1u64).wait(6000u64), 10000000u64),
         b""
       )
     rest(p, net, clock, 1u64)
-    gap(net, w.control, b"silent")
+    val sent0 = gap(net, w.control, b"sent")
     val o = oneNew()
     val o2 = oneNew()
     scope {
@@ -819,6 +819,13 @@ suspend fun patient(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: 
       net = r2
       clock = q2
       spawn { tender(p, n1, c1, w.hold, o) }
+      // the answer to the reset is out of the way when tend() has asked once: that one has a time limit of its own, a second
+      for (k in 0u64 until 2000u64) {
+        if (gap(net, w.control, b"sent") > sent0) { break }
+        clock.sleepMs(5u64)
+      }
+      clock.sleepMs(100u64)
+      gap(net, w.control, b"silent")
       val has1 = comes(p, net, clock, 2u64, 1u64)
       spawn { taker(p, n2, c2, w.hold, o2) }
       done(o2, clock, 1u64)
@@ -830,10 +837,10 @@ suspend fun patient(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: 
     gap(net, w.control, b"cut")
     if (good) { break }
   }
-  t.want(out, "tend waits for half of wait(): who takes meanwhile is served", good, why)
+  t.want(out, "tend waits for less than wait(): who takes meanwhile is served", good, why)
 }
 
-// The same for the answer to a reset that tend() reads. It does not come: he lays the connection back after half of wait(), and who
+// The same for the answer to a reset that tend() reads. It does not come: he lays the connection back after half of wait(), which must be less than the second after which a reset without an answer is silence, and who
 // waits has it, before anybody says that the server is silent
 suspend fun unanswered(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock0: Clock, w: &W) {
   var net = net0
@@ -845,7 +852,7 @@ suspend fun unanswered(t: &mut T, out: &mut Out, net0: Net, rng: &mut Rng, clock
       pgPool(
         net,
         rng,
-        askedAfter(poolOptions(w.options()).max(1u64).wait(700u64), 10000000u64),
+        askedAfter(poolOptions(w.options()).max(1u64).wait(1000u64), 10000000u64),
         b""
       )
     var a: Pg = p.takeAsync(net, clock)

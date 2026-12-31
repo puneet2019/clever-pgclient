@@ -7,6 +7,7 @@ CREATE TABLE mix (c int4, k int4, t text, n numeric, a int2[], w text[], j jsonb
 CREATE TABLE pairs (x int4, y int4);
 CREATE TABLE notes (n int4, t text);
 CREATE TABLE big (y bytea, j jsonb, w text[]);
+CREATE TYPE byterange AS RANGE (subtype = bytea); CREATE TABLE bigr (r byterange, m bytemultirange);
 CREATE TABLE money (m numeric(4,2));
 CREATE TABLE must (x int4 NOT NULL);
 CREATE TABLE spans (i interval);

@@ -149,7 +149,7 @@ fun Params.interval(this, v: PgInterval?): Params {
     if (w.isInfinite()) {
       return addBad(
         this,
-        "a list sends no infinite interval: give the text() of the intervals to textArray(), with ::interval[] behind the parameter"
+        "a list sends no infinite interval: give the text() of the intervals to textArray(), with ::interval[] behind the parameter (and a range sends none: give the text of the range to text(), with the cast of the column's own type)"
       )
     }
     var b = Bytes()

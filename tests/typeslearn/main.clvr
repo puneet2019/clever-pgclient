@@ -336,7 +336,10 @@ partial fun real(
     // hstore, a composite and a range are no text; a timestamp is read by text() as always
     if (k == 3u64) {
       if (!has(r, b"ok:2024-02-29")) { bad2b = bad2b + 1u64 }
-    } else if (!(has(r, b"err:") && has(r, b"did not find") && has(r, b"::text"))) {
+    } else if (!(has(r, b"err:") && has(
+      r,
+      if (k == 2u64) { b"a range: read it with range()" } else { b"did not find" }
+    ) && has(r, b"::text"))) {
       bad2b = bad2b + 1u64
       say2b = "$say2b $col:$r"
     }
@@ -344,7 +347,7 @@ partial fun real(
   val ln = getList(net, rng, clock, port, true, 13u64)
   t.want(
     out,
-    "after learnTypes(): hstore, a composite and a range stay refused with the way out (they were not found as text types); a list of a domain over numeric is no list of text",
+    "after learnTypes(): hstore, a composite and a range stay refused with the way out (they are no text types); a list of a domain over numeric is no list of text",
     bad2b == 0u64 && has(ln, b"err:"),
     "$bad2b wrong$say2b | $ln"
   )

@@ -74,13 +74,13 @@ a value of 1 GiB is sent|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VAL
 the version of a jsonb is not counted|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VALUE_MAX\)/if (v.len >= VALUE_MAX)/
 a list of 1 GiB is sent|rows.clvr|copyrules|s/  if \(n >= VALUE_MAX\) \{/  if (false) {/
 a jsonb has no version|rows.clvr|copyrows|s/  if \(head == 5u64\) \{ r\.buf\[r\.at \+ 4u64\] = 1u8 \}\n//
-a list of an enum has the type of the list|copy.clvr|copyrows|s{with\.push\(one\)}{with.push(t)}
+a list of an enum has the type of the list|copy.clvr|copyrows|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(if (span != 0u32) { span } else { t })/
 a text that is no number is sent|rows.clvr|copyrows|s/  if \(n == 0u64\) \{\n    val at = placeIs\(this\)/  if (false) {\n    val at = placeIs(this)/
 an infinite interval is sent|rows.clvr|copyrules|s/if \(w\.isInfinite\(\)\)/if (false)/
 a name with a double quote is not quoted|rows.clvr|copyrows|s/    if \(c == 34u8\) \{ b\.push\(34u8\) \}\n//
 copyRows() without a column is sent|copy.clvr|copyrows|s/  if \(tabCount\(t\) == 0u64\) \{/  if (false) {/
 a column of a type that is not written is taken|copy.clvr|copyrows|s/    if \(k == KC_NONE\) \{/    if (false) {/
-learnTypes() is not named for an enum|copy.clvr|copyrows|s/else if \(t < 16384u32\) \{ "" \}/else if (true) { "" }/
+learnTypes() is not named for an enum|copy.clvr|copyrows|s/else if \(t < 16384u32 \|\| span != 0u32 \|\| /else if (true || span != 0u32 || /
 put() goes on in a COPY of typed rows|copy.clvr|copyrules|s/(  if \(!this\.cpGoesOn\(net, clock\)\) \{ return false \}\n)  if \(this\.cp\.typed\) \{/$1  if (false) {/
 putRow() in a COPY of bytes names no way|copy.clvr|copyrules|s/  if \(!this\.cp\.typed\) \{\n/  if (false) {\n/
 a table whose name is TO counts as a program|copy.clvr|copyrules|s/this\.cp\.outside = !this\.cp\.typed && /this.cp.outside = /
@@ -120,13 +120,13 @@ the question of copyRows() is run|copy.clvr|copyask|s/(    n = pgwire_put_descri
 a failure points into the question|core.clvr|copyask|s/        e\.position = 0u64\n//
 a rule that refuses the question names no way|core.clvr|copyask|s/&& e\.sqlstate == "0A000"\)/&& false)/
 a type with an input function of its own is written|copy.clvr|copyask|s/val own = rowOwnInput\(this\.row, t\)/val own = 0u64/g
-only the type itself has its own input function|row.clvr|copyask|s/if \(c != 3u64 && c != 4u64\) \{ return 0u64 \}/return 0u64/
+only the type itself has its own input function|row.clvr|copyask|s/if \(c != 3u64 && c != 4u64 && c != 6u64 && c != 7u64\) \{ return 0u64 \}/return 0u64/
 the walk over the domains ends a step early|row.clvr|copyask|s/for \(i in 0u64 until 17u64\) \{/for (i in 0u64 until 16u64) {/; s/(    o = learnedRef\(r, o\)\n  \}\n)  2u64\n/$1  0u64\n/
 the reason of a rule says nothing of views|core.clvr|copyask|s/, a view only when it has an INSTEAD OF INSERT trigger//
 an exponent is cut|numeric.clvr|copyrows|s/      exp = exp \* 10i64 \+ \(c - 48u8\)\.toI64\(\)\n.*?\n.*?\n/      if (exp < 1000000i64) { exp = exp * 10i64 + (c - 48u8).toI64() }\n/
 a refused foreign row may have run|copy.clvr|copyrows|s/(take one with newRow\(\) after copyRows\(\)",\n      )false/$1true/
 # lists in typed rows
-a list goes into a column that is none|rules.clvr|copylists|s/else if \(g == GV_LIST\) \{ k >= KC_LIST \}/else if (g == GV_LIST) { k != KC_NONE }/
+a list goes into a column that is none|rules.clvr|copylists|s/else if \(g == GV_LIST\) \{ listKind\(k\) \}/else if (g == GV_LIST) { k != KC_NONE }/
 an element of a list is not held against its type|rows.clvr|copylists|s/colTakes\(r\.kinds\[r\.col\], g\)\) \{ return true \}/(r.part != 0u8 \&\& r.col == 0u64 || colTakes(r.kinds[r.col], g))) { return true }/
 the block is not called with null|rows.clvr|copylists|s/  f\(e, null\)\n  partAdd\(d, e, this, true\)\n  for/  draftSort(d, this.types[this.col])\n  for/
 the block is not called for a NULL list|rows.clvr|copylists|s/    f\(e, null\)\n    partAdd\(d, e, this, true\)\n    if/    if/
@@ -141,12 +141,12 @@ lines that do not match are sent|rows.clvr|copylists|s{  if \(!d\.bad\) \{ retur
 a line that is NULL is left out|lists.clvr|copylists|s/(  val from = at \+ 4u64\n)  if \(l == -1i32 && line\) \{\n    draftBad\(d, NULL_LINE\)\n/$1  if (l == -1i32 \&\& line) {\n/
 a line of a list is one element|rows.clvr|copylists|s/  if \(r\.part != 0u8\) \{ r\.col = 2u64 \}\n//
 the element that does not fit has another number|rows.clvr|copylists|s/partNext\(e, i \+ 1u64\)/partNext(e, i)/
-a list of a domain is refused|rows.clvr|copylists|s/colKind\(rowScalarOf\(r, one\)\)/colKind(one)/
-a list of a type that no row writes is taken|rows.clvr|copylists|s/if \(el != 0u32 && single != KC_NONE\)/if (el != 0u32)/
+a list of a domain is refused|rows.clvr|copylists|s/colKind\(rowScalarOf\(r, t\)\)/colKind(t)/
+a list of a type that no row writes is taken|rows.clvr|copylists|s/else if \(one == KC_NONE \|\| listKind\(one\)\)/else if (listKind(one))/
 a NULL list is sent as an empty value|rows.clvr|copylists|s/0xFFFF_FFFFu32\)\n    wroteList/0u32)\n    wroteList/
 the first index of a list is lost|rows.clvr|copylists|s/draftNew\(first, v\.len\)/draftNew(1i64, v.len)/
 err() in the block counts the columns|rows.clvr|copylists|s/  if \(this\.part != 0u8\) \{\n    return if/  if (this.part > 7u8) {\n    return if/
-the text names the wrong function for a list|rows.clvr|copylists|s/kindCall\(k & 63u8\)/kindCall(k)/
+the text names the wrong function for a list|rows.clvr|copylists|s/kindCall\(partKind\(k\)\)/kindCall(k)/
 the text does not name the way for a single value|rows.clvr|copylists|s/"; give one value with \$\{kindCall\(k\)\}"/""/
 # a file or a program, and a transaction around it
 an open transaction undoes the file that copyFrom() wrote|copy.clvr|copyout|s/this\.outside = this\.cp\.outside && toOutside\(sql\)/this.outside = false/

@@ -1476,8 +1476,8 @@ fun oddAt(k: U64): (Bytes, Bytes, Bytes) {
   if (k == 0u64) { return (b"int2vector", b"1 2", b"the type with oid 22") }
   if (k == 1u64) { return (b"oidvector", b"1 2", b"the type with oid 30") }
   if (k == 2u64) { return (b"inet[]", b"{10.0.0.1}", b"a list of the type with oid 869") }
-  if (k == 3u64) { return (b"int4range[]", b"{\"[1,3)\"}", b"a list of the type with oid 3904") }
-  if (k == 4u64) { return (b"int4multirange", b"{[1,3)}", b"the type with oid 4451") }
+  if (k == 3u64) { return (b"int4multirange[]", b"{\"{[1,3)}\"}", b"a list of int4multirange") }
+  if (k == 4u64) { return (b"point", b"(1,2)", b"the type with oid 600") }
   if (k == 5u64) { return (b"pair[]", b"{\"(1,a)\"}", b"") }
   if (k == 6u64) { return (b"xml[]", b"{<a/>}", b"xml[]") }
   if (k == 7u64) { return (b"money[]", b"{$1.00}", b"a list of the type with oid 790") }
@@ -1575,7 +1575,7 @@ partial fun said(
     val opened = other.copyRows(net, clock, pgTable(b"sd").column(b"a"))
     val e = other.err()
     val words =
-      if (made == 0u64) { b"cannot write: call learnTypes() first when it is an enum, a text type, or a list of one or of a domain, or load it as text" } else { b"cannot write: call learnTypes() again when the type was made after the last call, or load it as text" }
+      if (made == 0u64) { b"cannot write: call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or load it as text" } else { b"cannot write: call learnTypes() again when the type was made after the last call, or load it as text" }
     check(
       out,
       t,

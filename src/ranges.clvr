@@ -1,0 +1,161 @@
+package pgclient
+
+// Ranges: the value of the program, and a range as a parameter (docs/DESIGN.md "Ranges"). Reading is in row.clvr, the rows of COPY in rows.clvr. A multirange is a list of ranges, for list().
+
+// A range. A bound that is null is no bound; an infinite date or timestamp is a value, and not the same.
+//   lowerIn, upperIn   does the bound itself belong to the range? Without a bound they say nothing
+//   empty              the range that holds nothing. It has no bounds: with one it is refused when it is sent (Config)
+data PgRange<PgT>(
+  val lower: PgT?,
+  val upper: PgT?,
+  val lowerIn: Bool,
+  val upperIn: Bool,
+  val empty: Bool
+)
+
+// [lower, upper): the lower bound belongs to it and the upper one does not, as PostgreSQL's own ranges are made. The type stands in the brackets, pgRange<I64>(1i64, null)
+fun <PgT: Share> pgRange(lower: PgT?, upper: PgT?): PgRange<PgT> {
+  val has = isThere(lower)
+  PgRange<PgT>(lower, upper, has, false, false)
+}
+// is the bound there? (A bound that is a String or Bytes is shared for the look: comparing would take it out of its record.)
+internal fun <PgT: Share> isThere(b: &PgT?): Bool {
+  val o = b.share()
+  o != null
+}
+// [lower, upper]: both bounds belong to it
+fun <PgT: Share> PgRange<PgT>.closed(this): PgRange<PgT> {
+  var r = this
+  r.lowerIn = isThere(r.lower)
+  r.upperIn = isThere(r.upper)
+  r
+}
+fun <PgT> pgEmpty(): PgRange<PgT> = PgRange<PgT>(null, null, false, false, true)
+
+internal const EMPTY_BOUND: String = "an empty range has no bounds"
+
+// a range while it is written: the inner form of lists.clvr (the sort of the bounds, the flags, each bound that is there with its length)
+private data EndsOut(val b: Bytes, val sort: U32, val bad: Bool, val why: String)
+private fun endsNew(flags: U8, bounds: Bool): EndsOut {
+  var b = Bytes()
+  b.pushBe32(0u32)
+  b.push(flags)
+  var o = EndsOut(b, 0u32, false, "")
+  if (bounds && flags == RG_EMPTY) { endsBad(o, EMPTY_BOUND) }
+  o
+}
+private fun endsBad(o: &mut EndsOut, why: &String) {
+  o.bad = true
+  o.why = why.share()
+}
+// what the block returned for one bound, or for null (asked), with which it is called first
+private fun endsAdd(o: &mut EndsOut, e: &Params, asked: Bool) {
+  if (o.bad) { return }
+  val k = parCount(e)
+  if (k != 1u64) {
+    val more =
+      if (asked) { " (for null, with which it is called first, to learn the type)" } else { "" }
+    endsBad(o, "the block of a range must return exactly one value, not $k$more")
+    return
+  }
+  val check = parCheckAt(e, 0u64)
+  if (check == CK_BAD) {
+    endsBad(o, parWhy(e, 0u64))
+    return
+  }
+  val late = check == CK_LATE
+  val t = parTypeAt(e, 0u64)
+  val v = parValues(e)
+  val sort = if (late) { v.loadBe32(4u64) } else { t }
+  if (check == CK_LIST || sort == PART_LIST || sort == PART_RECORD || sort == PART_RANGE || builtinPart(sort.toU64()) != 0u64) {
+    endsBad(o, "a bound is one value, and no list, record or range")
+    return
+  }
+  if (sort == 0u32) {
+    endsBad(
+      o,
+      "the block of a range must put the bound into the Params that it is given, not into another one"
+    )
+    return
+  }
+  if (asked) {
+    o.sort = sort
+    return
+  }
+  if (sort != o.sort) {
+    val a = sortName(o.sort)
+    val b = sortName(sort)
+    endsBad(
+      o,
+      "the block of a range gives $a for null, with which it is called first, and $b for a bound: it must be one type"
+    )
+    return
+  }
+  // where the length of the value itself stands: behind the sort of a part
+  val at = if (late) { 8u64 } else { 0u64 }
+  if (v.loadBe32(at) == 0xFFFF_FFFFu32) {
+    endsBad(
+      o,
+      "the block of a range gives NULL for a bound that is there: a range without the bound is another one"
+    )
+    return
+  }
+  if (sort == OID_NUMERIC) {
+    val from = o.b.len
+    o.b.resize(from + 4u64 + numWireRoom(v.len - 4u64), 0u8)
+    val n = numWireText(v.sub(4u64, v.len - 4u64), o.b, from + 4u64)
+    if (n == 0u64) {
+      endsBad(
+        o,
+        "a bound of the type numeric is out of its range, or not written as a range takes a number: digits, with a point and an exponent, or NaN, inf, Infinity, and no blanks, no 1_000 and no 0x1F"
+      )
+      return
+    }
+    o.b.storeBe32(from, n.truncU32())
+    o.b.resize(from + 4u64 + n, 0u8)
+  } else {
+    o.b.append(v.sub(at, v.len - at))
+  }
+  if (o.b.len >= LIST_MAX) { endsBad(
+    o,
+    "a range of 1 GiB or more is longer than the server takes"
+  ) }
+}
+private fun endsPart(p: Params, o: &mut EndsOut): Params {
+  if (o.bad) { return addBad(p, o.why) }
+  o.b.storeBe32(0u64, o.sort)
+  addPart(p, PART_RANGE, o.b)
+}
+
+// A range: f is given an empty Params and one bound, and returns the Params with exactly one value, `{ p, x -> p.date(x) }`. It is called with null first, to learn the type, and then for each bound that is
+// there. The bounds must have the type of the place's own bounds, int4() for an int4range and int8() for an int8range: the server is asked for the place first.
+fun <PgT: Share> Params.range(this, v: &PgRange<PgT>, f: (Params, PgT?) -> Params): Params {
+  val lower = isThere(v.lower)
+  val upper = isThere(v.upper)
+  var o =
+    endsNew(endFlags(v.empty, lower, upper, v.lowerIn, v.upperIn), lower || upper)
+  var e = blockParams()
+  e = f(e, null)
+  endsAdd(o, e, true)
+  if (lower && !o.bad) {
+    e = f(e.clear(), v.lower.share())
+    endsAdd(o, e, false)
+  }
+  if (upper && !o.bad) {
+    e = f(e.clear(), v.upper.share())
+    endsAdd(o, e, false)
+  }
+  endsPart(this, o)
+}
+// null is a NULL range, of any type of range
+fun <PgT: Share> Params.rangeOrNull(this, v: &PgRange<PgT>?, f: (Params, PgT?) -> Params): Params {
+  val o = v.share()
+  if (o == null) {
+    var n = endsNew(RG_EMPTY, false)
+    val e = f(blockParams(), null)
+    endsAdd(n, e, true)
+    return if (n.bad) { addBad(this, n.why) } else { addPartNull(this, PART_RANGE) }
+  }
+  val w = o
+  this.range(w, f)
+}

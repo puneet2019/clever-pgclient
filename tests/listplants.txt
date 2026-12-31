@@ -23,8 +23,8 @@ the walk goes on behind a misfit|row.clvr|lists|s/  if \(w\.i >= w\.count \|\| w
 the place of a misfit is one too far|row.clvr|lists|s/if \(w\.i > 0u64\) \{ w\.i - 1u64 \} else \{ 0u64 \}/w.i/
 a misfit in what was kept is one of nobody|row.clvr|lists|s/    r\.total\.share\(\),\n    kinds,\n    r\.lt\.share\(\),\n    r\.lc\.share\(\),\n    r\.lr\.share\(\),\n    r\.learnt\n/    Atomic<U64>(0u64),\n    kinds,\n    r.lt.share(),\n    r.lc.share(),\n    r.lr.share(),\n    r.learnt\n/
 a built-in list has another element|arrays.clvr|listbytes|s/(private const LIST_PARTS[^\n]*\n[^\n]*?)\b142\b/${1}143/
-list() reads a record|row.clvr|lists|s/(internal fun listOpen\(.*?)  if \(hasInside\(r, t\) != HAS_ELEMENTS\) \{/$1  if (hasInside(r, t) != HAS_ELEMENTS \&\& hasInside(r, t) != HAS_FIELDS) {/s
-a range is taken for a scalar|row.clvr|lists|s/  if \(builtinRange\(t\)\) \{ return HAS_BOUNDS \}\n//
+list() reads a record|row.clvr|lists|s/if \(has != HAS_ELEMENTS && has != HAS_RANGES\)/if (has != HAS_ELEMENTS \&\& has != HAS_RANGES \&\& has != HAS_FIELDS)/
+a range is taken for a scalar|row.clvr|lists|s/  if \(builtinBound\(t\) != 0u64\) \{ return HAS_BOUNDS \}\n//
 an int2vector is taken for a list|row.clvr|lists|s/  if \(t == 22u64 \|\| t == 30u64\) \{ return IS_VECTOR \}/  if (t == 22u64 || t == 30u64) { return HAS_ELEMENTS }/
 an anyarray is taken for a scalar|row.clvr|lists|s/if \(t == 2277u64\) \{ IS_ANYARRAY \} else \{ HAS_NOTHING \}/HAS_NOTHING/
 a type that is not known is taken for a scalar|row.clvr|lists|s/    if \(c == 0u64\) \{ return NOT_KNOWN \}\n//
@@ -93,7 +93,7 @@ a list that cannot be sent is sent (one statement)|core.clvr|listsend|s/  if \(p
 the reason of another parameter is told|params.clvr|listsend|s/(internal fun parWhy.*?)    at = at \+ 4u64 \+ \(/$1    at = at + 0u64 * (/s
 the flag of NULL is not set by a line|lists.clvr|listparts|s/    if \(v\.loadBe32\(from \+ 4u64\) != 0u32\) \{ d\.nulls = true \}\n//
 a type without a list goes open|lists.clvr|listparts|s/  if \(!late && listOf\(elem\) == 0u32\) \{.*?\n  \}\n//s
-a list of 1 GiB is taken|lists.clvr|listparts|s/  if \(d\.b\.len >= LIST_MAX\) \{\n[^\n]*\n  \}\n//
+a list of 1 GiB is taken|lists.clvr|listparts|s/  if \(d\.b\.len >= LIST_MAX\) \{\n[^\n]*"a list of 1 GiB[^\n]*\n  \}\n//
 a held value is sent|params.clvr|listparts|s/    if \(k >= CK_BAD\) \{ return true \}/    if (k == CK_BAD) { return true }/
 a held element and a declared one make one list|lists.clvr|listparts|s/ else if \(d\.elem != elem \|\| d\.late != late\) \{/ else if (false) {/
 a part has its length before its sort|lists.clvr|listparts|s/  b\.pushBe32\(sort\)\n  b\.pushBe32\(v\.len\.truncU32\(\)\)/  b.pushBe32(v.len.truncU32())\n  b.pushBe32(sort)/

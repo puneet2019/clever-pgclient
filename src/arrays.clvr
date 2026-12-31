@@ -152,6 +152,50 @@ internal fun listHead(buf: &Bytes, at: U64, n: U64, elem: U64): ListHead {
   ListHead("", nd, count, each, lower, at + first)
 }
 
+// ---- ranges and multiranges (`range` and `list` of row.clvr) -------------------------------------------------------------------------------------------------
+
+// what the bounds of the built-in range `o` are, 0 for a type that is none (tests/lists compares both with pg_range)
+internal fun builtinBound(o: U64): U64 =
+  if (o == 3904u64) { 23u64 } else if (o == 3906u64) { 1700u64 } else if (o == 3908u64) { 1114u64 } else if (o == 3910u64) { 1184u64 } else if (o == 3912u64) { 1082u64 } else if (o == 3926u64) { 20u64 } else { 0u64 }
+// what the parts of the built-in multirange `o` are, 0 for a type that is none
+internal fun builtinSpan(o: U64): U64 =
+  if (o == 4451u64) { 3904u64 } else if (o == 4532u64) { 3906u64 } else if (o == 4533u64) { 3908u64 } else if (o == 4534u64) { 3910u64 } else if (o == 4535u64) { 3912u64 } else if (o == 4536u64) { 3926u64 } else { 0u64 }
+
+// A range as it lies in buf[at, at + n): `why` as in ArrHead; its flags; its bounds, with the length -1 for one that is not there. No server sends a flag that is not one of the five, one beside "empty", or a bound that
+// belongs to the range and is not there: what has them is refused, and so is a byte behind the last bound.
+internal data RangeHead(val why: String, val flags: U8, val lo: ArrEl, val hi: ArrEl)
+internal fun noRange(why: String): RangeHead =
+  RangeHead(why, RG_EMPTY, ArrEl(-1i64, 0u64, 0u64), ArrEl(-1i64, 0u64, 0u64))
+internal fun rangeHead(buf: &Bytes, at: U64, n: U64): RangeHead {
+  if (at >= buf.len || n > buf.len - at || n == 0u64) {
+    return noRange("is not the binary form of a range (it has $n bytes)")
+  }
+  val f = buf[at]
+  if (!rangeFlags(f)) { return noRange("has the flags $f, which no range has") }
+  val end = at + n
+  val first = at + 1u64
+  val lo =
+    if ((f & (RG_EMPTY | RG_LOWER_INF)) == 0u8) { arrEl(buf, first, end) } else { ArrEl(
+      -1i64,
+      0u64,
+      first
+    ) }
+  if (lo.len < 0i64 && (f & (RG_EMPTY | RG_LOWER_INF)) == 0u8) {
+    return noRange("is cut inside its lower bound, or that has a wrong length")
+  }
+  val hi =
+    if ((f & (RG_EMPTY | RG_UPPER_INF)) == 0u8) { arrEl(buf, lo.next, end) } else { ArrEl(
+      -1i64,
+      0u64,
+      lo.next
+    ) }
+  if (hi.len < 0i64 && (f & (RG_EMPTY | RG_UPPER_INF)) == 0u8) {
+    return noRange("is cut inside its upper bound, or that has a wrong length")
+  }
+  if (hi.next != end) { return noRange("has bytes after its end") }
+  RangeHead("", f, lo, hi)
+}
+
 // ---- parameters --------------------------------------------------------------------------------------------------------------------------------------------
 
 // the head of a list of `count` elements of the type `elem`: no dimension for none

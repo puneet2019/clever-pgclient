@@ -144,9 +144,14 @@ law a_whole_number_never_goes_into_a_float_or_a_time(k: U8): !colTakes(k, GV_WHO
 law a_column_of_an_unknown_type_takes_nothing(g: U8): !colTakes(KC_NONE, g)
   proof by bv
 
+// a range goes only where a range is, and a range takes nothing else: no list, no single value, only NULL
+law a_range_and_another_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
+  (k >= KC_RANGE && !listKind(k)) == (g == GV_RANGE)
+  proof by bv
+
 // a list goes only where a list is, and a list takes no single value: only lists and NULL
 law a_list_and_a_single_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
-  (k >= KC_LIST) == (g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)
+  listKind(k) == (g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)
   proof by bv
 
 // what is written into two or four bytes reads back as the number itself: the bytes, with the sign put in front again, are its 64 bits
@@ -753,6 +758,33 @@ law a_count_over_the_room_is_refused(e: U64, c: U64, r: U64): !(c > r && e >= 1u
 law a_bound_that_fits_has_a_last_number(b: U64, c: U64): !(b < 0x8000_0000u64 && boundFits(b, c)) ||
   (b +% c <= 0x7FFF_FFFFu64 && c <= 0x7FFF_FFFFu64)
   proof by bv
+// the flags of a range that is read: none but the five, "empty" alone, and no bound that belongs to it and is not there
+law an_empty_range_has_no_other_flag(f: U8): !rangeFlags(f) || (f & 1u8) == 0u8 || f == 1u8
+  proof by bv
+
+law a_range_has_no_unknown_flag(f: U8): !rangeFlags(f) || f < 32u8
+  proof by bv
+
+law a_bound_that_is_not_there_does_not_belong_to_the_range(f: U8): !rangeFlags(f) ||
+  ((f & 8u8) == 0u8 || (f & 2u8) == 0u8) && ((f & 16u8) == 0u8 || (f & 4u8) == 0u8)
+  proof by bv
+
+// what the program sends has flags that the client itself would read
+law a_range_that_is_sent_can_be_read(
+  e: Bool,
+  l: Bool,
+  u: Bool,
+  li: Bool,
+  ui: Bool
+): rangeFlags(endFlags(
+  e,
+  l,
+  u,
+  li,
+  ui
+))
+  proof by bv
+
 law a_record_has_room_for_its_fields(c: U64, n: U64): !fieldsFit(c, n) ||
   (n >= 4u64 && c <= n / 8u64)
   proof by bv

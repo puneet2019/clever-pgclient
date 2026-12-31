@@ -719,6 +719,18 @@ internal fun boundFits(b: U64, c: U64): Bool = b >= 0x8000_0000u64 || (c <= 0x7F
     b + c <= 0x7FFF_FFFFu64)
 // how many fields a record of n bytes can have at most: 4 bytes of count, and 8 (oid and length) for each
 internal fun fieldsFit(count: U64, n: U64): Bool = n >= 4u64 && count <= (n - 4u64) / 8u64
+// the flags in front of a range
+internal const RG_EMPTY: U8 = 1u8
+internal const RG_LOWER_IN: U8 = 2u8
+internal const RG_UPPER_IN: U8 = 4u8
+internal const RG_LOWER_INF: U8 = 8u8
+internal const RG_UPPER_INF: U8 = 16u8
+// may a range have these flags? "Empty" stands alone, and no bound that is not there belongs to the range
+internal fun rangeFlags(f: U8): Bool =
+  f == 1u8 || ((f & 0xE1u8) == 0u8 && (f & 10u8) != 10u8 && (f & 20u8) != 20u8)
+// the flags of a range of the program. "Belongs to it" is said only of a bound that is there
+internal fun endFlags(empty: Bool, lower: Bool, upper: Bool, lowerIn: Bool, upperIn: Bool): U8 =
+  if (empty) { RG_EMPTY } else { (if (!lower) { RG_LOWER_INF } else if (lowerIn) { RG_LOWER_IN } else { 0u8 }) | (if (!upper) { RG_UPPER_INF } else if (upperIn) { RG_UPPER_IN } else { 0u8 }) }
 
 // ---- typed rows of a COPY (rows.clvr) ------------------------------------------------------------
 
@@ -743,6 +755,14 @@ internal const KC_TIMESTAMPTZ: U8 = 16u8
 internal const KC_INTERVAL: U8 = 17u8
 // a list: this and the kind of its elements
 internal const KC_LIST: U8 = 64u8
+// a range has KC_RANGE and the kind of its bounds, a multirange KC_SPANS too, a list of ranges KC_LIST too; a list of multiranges is not written
+internal const KC_RANGE: U8 = 128u8
+internal const KC_SPANS: U8 = 32u8
+// is the kind one that list() writes: a list or a multirange?
+internal fun listKind(k: U8): Bool = (k & (KC_LIST | KC_SPANS)) != 0u8
+// the kind of what is in it, and of the bounds of a range
+internal fun partKind(k: U8): U8 = k & 159u8
+internal fun boundKind(k: U8): U8 = k & 31u8
 internal const KC_INT2A: U8 = 65u8
 internal const KC_INT4A: U8 = 66u8
 internal const KC_INT8A: U8 = 67u8
@@ -768,6 +788,7 @@ internal const GV_TEXTS: U8 = 15u8
 internal const GV_UUIDS: U8 = 16u8
 internal const GV_NULL: U8 = 17u8
 internal const GV_LIST: U8 = 18u8
+internal const GV_RANGE: U8 = 19u8
 
 // May a value of the program of this sort stand in a column of this kind? No sort fits two kinds in which it would mean something else.
 internal fun colTakes(k: U8, g: U8): Bool =
@@ -788,7 +809,8 @@ else if (g == GV_INTERVAL) { k == KC_INTERVAL }
 else if (g == GV_WHOLES) { k >= KC_INT2A && k <= KC_INT8A }
 else if (g == GV_TEXTS) { k == KC_TEXTA }
 else if (g == GV_UUIDS) { k == KC_UUIDA }
-else if (g == GV_LIST) { k >= KC_LIST }
+else if (g == GV_LIST) { listKind(k) }
+else if (g == GV_RANGE) { k >= KC_RANGE && !listKind(k) }
 else { g == GV_NULL }
 
 // Does the number fit a column of this kind (a whole one, or numeric)? x: its 64 bits, two's complement; the laws are about words.

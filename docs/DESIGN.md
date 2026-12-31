@@ -449,7 +449,7 @@ Each rule of the time limit, the handle, the cache and LISTEN has a test that wa
 
 ## What the library does not have
 
-No TLS or channel binding, no typed rows out of a COPY, no ranges or composite types as values. `Row.text` refuses a type made in the database and proposes `::text`.
+No TLS or channel binding, no typed rows out of a COPY, no composite types as values. `Row.text` refuses a type made in the database and proposes `::text`.
 No TLS: `encrypted()` is false and `pgConnect` needs `plaintext()`. No Unix sockets and no keepalive
 (Net has none): the default time limit of 30 s is what notices a peer that vanished.
 
@@ -626,7 +626,7 @@ for all numbers.
 **A misfit** stays with the part row as its reason, and `taken` carries it up, once per level and with the place in front; the counter of the misfits is shared, so the connection knows of it at once, also for a part that was kept. The walk of `list` ends
 with the first misfit, and its `Buf` is empty then.
 
-**Types.** The elements of a built-in list are looked up in a sorted table of the 82 that `pg_type` has below 10,000 (`builtinPart`; `tests/listbytes` compares it and the list of the ranges with the server, both ways). The server describes a column whose type is a
+**Types.** The elements of a built-in list are looked up in a sorted table of the 82 that `pg_type` has below 10,000 (`builtinPart`; `tests/listbytes` compares it and the two small tables of the ranges, `builtinBound` and `builtinSpan`, with the server, both ways). The server describes a column whose type is a
 domain by what the domain is over, but names the domain inside a value; `readAs` therefore does the same for a learned domain that is not over text.
 
 **The type parameter is called `PgT`.** A program that has a type of its own named like a type parameter of a library does not compile (0.4.3: ``type parameter `T` of `pgclient::Row$list` would hide the record `T` ``), so the usual
@@ -638,9 +638,34 @@ domain by what the domain is over, but names the domain inside a value; `readAs`
 timestamptz for `date()`, `timestamp()` or `time()`, and a timestamp or a date for `timestamptz()`, name `(c) AT TIME ZONE 'UTC'`, since the bare cast goes by the zone of the session (with the brackets, since AT TIME ZONE binds closer than `+`); a float for `numeric()` names `::text::numeric`, since `::numeric` keeps 15 digits (6 of a `real`); `int8Array()` says that `::int8[]` rounds. `tests/lists`
 (`advice`) takes each text, runs the SQL that it names in a session that is not in UTC, reads it by the call that it names and compares the whole value.
 
-**The evidence.** `tests/lists` compares with the same values as rows of their own. `tests/listbytes` changes the bytes of twelve values (each byte in eleven ways, each word to fourteen numbers, cut at every place, longer, three words of the head at once) and
-sends every one to the server as a parameter of the type. The client may be stricter for three reasons only: an oid that no built-in type has, which the server passes over; several dimensions of which one is empty; a value of one element that its getter refuses anyway.
+**The evidence.** `tests/lists` compares with the same values as rows of their own. `tests/listbytes` changes the bytes of twenty values, eight of them ranges and multiranges (each byte in eleven ways, each word to fourteen numbers, cut at every place, longer, three words of the head at once) and
+sends every one to the server as a parameter of the type. The client may be stricter for four reasons only: an oid that no built-in type has, which the server passes over; several dimensions of which one is empty; flags that no range has, which the server passes over too; a value of one element that its getter refuses anyway. It is laxer for ranges in one thing: it does not
+know the order of the bounds, so a lower bound above the upper one, or a closed bound at the end of its type, is seen by the server only (22000, 22003, 22008), which never sends such a value.
 The text getter takes a zero byte, which the server refuses in a text and never sends. Every value is read twice, between bytes 00 and between bytes ff, with the same result.
+
+## Ranges (`range`, `rangeOrNull`: ranges.clvr, row.clvr, rows.clvr)
+
+**The value.** `PgRange<PgT>` has nullable bounds. `pgRange` takes them nullable too, though `pgRange(1i64, 5i64)` then needs its type in the brackets: with parameters of the type `PgT` a `pgRange(from, to)` of two `I64?` would compile into a range of `I64?`, whose missing bound is a value and not "no bound", without a word. An infinite date is a value. An empty range with a bound can be made by
+the constructor, so it is looked at when it is sent (`Config`).
+
+**Reading.** `rangeHead` reads one byte of flags and the bounds. Refused is what no server sends: a flag beside the five, "empty" with any other or with bytes behind it, a side that has no bound and to which it belongs (`rangeFlags`, with laws), a bound that is cut or of the length -1, bytes behind the last one. The server's own receive function masks the unknown flags, the client does not: what it does not
+understand it does not read. The bound is column 0 of a row of one column that has the buffer meanwhile, as in `list`. A multirange is walked by `list`: a count, then length and bytes of each range, no head, no dimensions, no NULL (`Walk.spans`).
+
+**D3, one call for one shape.** `list` takes a list or a multirange, `range` a range, `inside` a record or a list; every other shape is a misfit that names the right call, a getter of one value too, and a NULL of the wrong shape is no NULL of the right one.
+
+**Sending.** A range is held (`PART_RANGE`, above) and always asks for its place, also when the bounds have a declared type: `int8` bounds are those of an `int8range`, but the same bounds go into a domain over it or a range type of the database, and nothing in the bytes says which. For the same reason **the second Parse declares the described type of every range and multirange, the built-in ones too**.
+A list names the type of its elements in its head and the server compares it, so a built-in list stays open there; a range names nothing. Left open, the bytes of a `tsrange` would be read as a `tstzrange` when the place changes between the flights, without an error. Declared, they are 42804 against another range, a multirange, `jsonb`, and 42883 for a function that takes another type.
+A list of ranges has the oid of the range type in its head and stays under the rule for lists. `tests/ranges change` has the ALTER earlier in the same batch, a statement of the cache behind an ALTER of another session, and a function that is replaced between the flights, for a `tsrange`, a `tsmultirange` and an `int8range`, whose bytes the other type would take or not. `pooled` sends the values of both types through PgBouncer while the column goes there and back, so that the pooler has statements for the one text from both times. Neither the repeat of "42804 at the Bind" nor the declared type is needed for that alone: each can be taken out and no call goes wrong, so neither has a plant there.
+
+**One change is no error**: a column that became `text` or `varchar`. The declared range goes there by the server's assignment cast, as a declared `int8` does. It is the server's conversion and not ours: `SET DateStyle = 'SQL, DMY'` or another `TimeZone` in the session gives `["01/01/2000 00:00:00 UTC",)` or `["2000-01-01 04:00:00+04",)`, byte for byte what `x::text` is in that session, and it reads back as the same range there. Too long
+for a `varchar(n)` it is 22001, with nothing stored. A place that is `text` when it is described is refused by the client.
+
+**What a bound may be** is the rule of an element (`sortFits`, on `colTakes`): the sort of the bounds must be what the subtype takes. Whole numbers are not converted: `int8` for an `int4range` is refused and `int4()` named. In a typed row they are written in the width of the column, as elements are there. That difference is the one of lists and single values. A kind has one bit each for list, range and multirange
+(`KC_LIST`, `KC_RANGE`, `KC_SPANS`) beside the kind of the bounds, so `placeKind` is one function for parameters and COPY, for all shapes. Not written: a range over `int2` in parameters, over a composite, a list or a range, or over a text type with an input function of its own; and a list of multiranges, whose inner form is that of a list of lines of ranges, which must have one length. The texts name the way as text, and `tests/ranges` goes it.
+
+**A NULL range and a NULL multirange go to every range and every multirange**, whatever the bounds are, through domains as well, as a NULL list goes to every list: there is no value that could be misread. Only a value must have the shape of its place. A NULL range is refused for a list of ranges, with `list()` named. In a typed row the column is known before, and a null follows the rules of a value there, as the null of a list does: the call must fit the column.
+
+**A multirange as a parameter** is a list whose place is one. The head goes, the count stays (`spansInto`); refused are elements that are no ranges, a NULL, lines, a first index. In a typed row the place is known before, and `draftSpans` writes the form at once.
 
 ## A list as a parameter (`list`, `listOrNull`, `listFrom`: lists.clvr)
 
@@ -687,7 +712,7 @@ The binary form of a list has the type of the elements in its head. So a list of
 C: [BEGIN] Parse "" (the list open), Describe, Flush
 S: ParseComplete, ParameterDescription, RowDescription or NoData
    the client looks: an answer that fits, a cancel, the time; writes the values
-C: Parse "" (the list open again, or declared when it is a type of the database), Bind, Describe, Execute, Sync
+C: Parse "" (the list open again, or declared when it is a type of the database; a range declared), Bind, Describe, Execute, Sync
 ```
 
 - **No Sync between them.** So both are one transaction, and the lock that the first Parse took on a table holds the types of its columns: an ALTER of another session waits. A function is not held. There the list stays open in the second Parse, and the server compares the oid in its head with the type that it finds then: another built-in type is 42804. It makes no such
@@ -700,7 +725,7 @@ C: Parse "" (the list open again, or declared when it is a type of the database)
   (`serBuild`) and goes with its own Parse.
 - **How often.** A call has at most two flights, the second being the one repeat of `tryRepeat`, and each asks at most once: two questions at the very most. A series is not repeated and asks in two passes at most: first for the statements whose types are not known, then for those whose entry did not fit.
 - **42804 at the Bind of a new entry** (`isOld`): a pooler has answered the Parse with the statement that it kept for this text, from before the table was changed. The entry goes and the number of the text goes up at once. The call is repeated when the server was asked in this very call (`ask.fit` is the number of the entry's name), for then the types are known to be right; the rules of the repeat
-  for 0A000 hold: nothing has run, no transaction, once, time left. Other errors there (22P02, 22003) can be a wrong value of the program, which would make a new statement in the pooler each time: they change nothing, the entry stays, and the next error is one of a hit.
+  for 0A000 hold: nothing has run, no transaction, once, time left. (A CHECK of a domain, or an IMMUTABLE function, that itself raises 42804 at the Bind runs twice in a call that asked, with nothing kept of the first time.) Other errors there (22P02, 22003) can be a wrong value of the program, which would make a new statement in the pooler each time: they change nothing, the entry stays, and the next error is one of a hit.
 - **The rule for an element** is that of a row of COPY (`placeKind`, `colTakes`), and the bytes are those of the inner form with the oid of the place in the head; an element for a `jsonb[]` gets its byte of version. A NULL list goes to every list. So does an empty list of lines, which does not say what its elements are. An infinite interval is refused as in a row of COPY.
 - **The other values** that go open are checked at the answer too. Alone they are checked when their statement is described, which is behind its Bind; beside a list that is asked for a misfit is found earlier, before the statement has run.
 - **What the limit counts.** One count for both flights, without the time that it takes to write the values and to build the second message: `askMay` ends the count (`mark` 0) behind its look, and `leaving` begins it again when the statement goes, or the Sync of `askStop`. A flight that only asks is no statement that was kept (`noteEnd`), so a block (`pgWith`, `pool.use`) in which all was refused says `mayHaveRun` false.
@@ -763,6 +788,7 @@ One line each: what was planted, which suite is red.
 | uuid halves swapped, width not checked, upper case digits, declared as text, any type taken, `uuidOrNull` null for any NULL, length 37 accepted | `typesuuid`, `getters` |
 | a list, a record or an advised SQL: 65 rules, each in `tests/listplants.txt` | `lists`, `listbytes`, `castloss` |
 | a list whose type is asked for, and an entry of the cache whose types do not fit: 51 rules, each in `tests/askplants.txt` | `listask`, `listgate` |
+| a range or a multirange, read, sent and in a typed row: 74 rules, each in `tests/rangeplants.txt` | `ranges`, `listbytes`, `listparts`, `copyrules` |
 | a list as a parameter: 41 rules, each in `tests/listplants.txt` | `listsend`, `listparts` |
 | a list in a typed row: 22 rules, each in `tests/copyplants.txt` | `copylists` |
 | a list: lower bound, flags, dimension count, element oid, trailing bytes, a NULL element returned silently, backslash not escaped, the list unchecked, declared `int4[]`, uuid halves swapped | `typesarr` |
@@ -813,8 +839,8 @@ must be the one that was read (`tests/castloss/expected.txt`), so a new cast of 
 What the server says (a database with an enum, citext in a schema off the search path, domains over text, enum, timestamp, date, timestamptz, time, timetz, numeric and a domain, arrays of them, hstore, a composite, a range):
 the receive function decides, in the language `internal`: `textrecv` for citext (as for text), `enum_recv` for an enum, `domain_recv` for a domain, `array_recv` for an array, `hstore_recv` is language `c`; a column of a domain is
 described with its base type (a domain over an enum shows the enum's oid; a domain over a domain, the base's); a place that is a domain, and an array of a domain, carry the domain's own oid; a type dropped and made
-again has another oid (16619 to 22667); a role without the right gets 42501. The unfiltered catalogue above oid 16383 is 4,040 rows in a database with 2,000 tables (the row types and arrays of the tables); the query keeps 26.
-The map is in the `Row` (oids ascending, a class: 1 text, 5 text with an input function of its own, 2 enum, 3 domain, 4 array, and what each is over), found by a binary search, replaced as a whole by a call and emptied by a failed one; a row that was kept keeps the map it
+again has another oid (16619 to 22667); a role without the right gets 42501. The unfiltered catalogue above oid 16383 is 4,040 rows in a database with 2,000 tables (the row types and arrays of the tables); the query keeps 26. Ranges come from `pg_range`: four rows for each type, the range with its subtype, its multirange with the range, and the list of each. The column `rngmultitypid` is read by `to_jsonb(r)->>'rngmultitypid'`, which gives NULL where a server has no such column instead of failing the call; only 17 was run.
+The map is in the `Row` (oids ascending, a class: 1 text, 5 text with an input function of its own, 2 enum, 3 domain, 4 array, 6 range, 7 multirange, and what each is over), found by a binary search, replaced as a whole by a call and emptied by a failed one; a row that was kept keeps the map it
 was made with. `text()` of an oid from 16384 on: learned and text-like (through the domains) is read, with a refusal for a zero byte and for the single byte 01 of an enum; unknown without a call says "call learnTypes()", unknown after one
 says that learnTypes() did not find it and a call again does, and a known non-text type is the old refusal with `::text`. The list kinds: a list for a place is refused when the type is learned and is no array (a domain over an array is an array).
 The check of the described type asks the connection (`Core.checkOk`) and the texts of the failures ask what a type is over (`Core.typeBase`); a type that is not learned behaves as before. `tests/typeslearn` has the server as the oracle for all
@@ -996,7 +1022,7 @@ one column: an element goes through the same function, the same `colTakes`, `who
 - *Broken.* What is wrong in the block marks the row around it, with the column, the element or line and the reason; the block is not called again, nothing of the list is in the row, and `putRow` refuses it as any row that does not fit. A row that is broken before does not call the block at all.
 - *Another row in the place of the block's own.* The block can assign to `w`. A row of a COPY is refused; one that was lent for a list of the same kind holds one value of that kind and is taken, whichever block wrote it.
 - *The head* has the oid of the element type, of the domain when it is one. The server compares it only between built-in types; for a type of the database it goes by the column.
-- *What is no list here*: `int2vector` and `oidvector`, whose form has the first index 0 and which are types of their own, `anyarray`, which no table of a user has, a domain over a list below another list, and lists of a type that no row writes (ranges, composites, `inet`). They refuse `copyRows` with their name, before a byte.
+- *What is no list here*: `int2vector` and `oidvector`, whose form has the first index 0 and which are types of their own, `anyarray`, which no table of a user has, a domain over a list below another list, and lists of a type that no row writes (composites, `inet`, multiranges). They refuse `copyRows` with their name, before a byte.
 
 An element costs about 270 instructions (`int8`), against 660 with `params()`, for the row is filled again and nothing is declared. A row without a list costs what it did (593 instructions for four columns).
 

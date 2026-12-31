@@ -103,17 +103,27 @@ internal fun colKind(t: U32): U8 {
 // The kind of the type t of a place, with what learnTypes() found; el: the oid of its elements (rowPartOf), 0 for a type that is no list. A list has KC_LIST and the kind of its elements. KC_NONE: its binary
 // form is not written here. COPY asks it for its columns, and ask.clvr for the place of a list that is a parameter: one rule for both.
 internal fun placeKind(r: &Row, t: U32, el: U32): U8 {
-  val one = if (el != 0u32) { el } else { t }
   if (rowOwnInput(r, t) != 0u64) { return KC_NONE }
-  val single = if (rowTextOf(r, one)) { KC_TEXT } else { colKind(rowScalarOf(r, one)) }
-  if (el != 0u32 && single != KC_NONE) { KC_LIST | single } else { single }
+  val one = partPlaceKind(r, if (el != 0u32) { el } else { t })
+  // (a list of multiranges is none: what the program gives for it cannot be told from a list of lists of ranges)
+  if (el == 0u32) { one } else if (one == KC_NONE || listKind(one)) { KC_NONE } else { KC_LIST | one }
 }
+// of a type that is no list: a range and a multirange have the kind of their bounds in it
+private fun partPlaceKind(r: &Row, t: U32): U8 {
+  val span = rowSpanOf(r, t.toU64())
+  val bound = rowBoundOf(r, if (span != 0u64) { span } else { t.toU64() }).truncU32()
+  if (bound == 0u32) { return oneKind(r, t) }
+  val k = oneKind(r, bound)
+  if (k == KC_NONE) { KC_NONE } else if (span != 0u64) { KC_RANGE | KC_SPANS | k } else { KC_RANGE | k }
+}
+private fun oneKind(r: &Row, t: U32): U8 =
+  if (rowTextOf(r, t)) { KC_TEXT } else { colKind(rowScalarOf(r, t)) }
 // a built-in type of that kind, for the texts
 private fun kindOid(k: U8): U32 =
   if (k == KC_INT2) { OID_INT2 } else if (k == KC_INT4) { OID_INT4 } else if (k == KC_INT8) { OID_INT8 } else if (k == KC_OID) { OID_OID } else if (k == KC_NUMERIC) { OID_NUMERIC } else if (k == KC_FLOAT4) { OID_FLOAT4 } else if (k == KC_FLOAT8) { OID_FLOAT8 } else if (k == KC_BOOL) { OID_BOOL } else if (k == KC_TEXT) { OID_TEXT } else if (k == KC_JSONB) { OID_JSONB } else if (k == KC_BYTEA) { OID_BYTEA } else if (k == KC_UUID) { OID_UUID } else if (k == KC_DATE) { OID_DATE } else if (k == KC_TIME) { OID_TIME } else if (k == KC_TIMESTAMP) { OID_TIMESTAMP } else if (k == KC_TIMESTAMPTZ) { OID_TIMESTAMPTZ } else { OID_INTERVAL }
 // the function of the row for a value of that kind, for the texts
 internal fun kindCall(k: U8): String =
-  if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
+  if (k >= KC_RANGE) { "range()" } else if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
 
 private fun givenName(g: U8): String {
   if (g == GV_WHOLE) { return "a whole number" }
@@ -133,6 +143,7 @@ private fun givenName(g: U8): String {
   if (g == GV_TEXTS) { return "textArray()" }
   if (g == GV_UUIDS) { return "uuidArray()" }
   if (g == GV_LIST) { return "list()" }
+  if (g == GV_RANGE) { return "range()" }
   "sqlNull()"
 }
 
@@ -145,10 +156,14 @@ private fun givenName(g: U8): String {
 //   col    the values so far
 //   part   0 for a row of a COPY. A row that list() lends to its block, for one element at a time, has PART_ASKED (the first call, with null) or PART_ELEM, and nth is the number of the element.
 //          Its kinds are that of the elements and two times KC_NONE, which takes nothing: so it is never whole, and col says what was written, 1 a value or a NULL, 2 a line (a list in the list).
+//          A row that range() lends for one bound has ENDS_ASKED, ENDS_LOWER or ENDS_UPPER, and takes no line.
 data PgCopyRow(private val buf: Bytes, private val at: U64, private val col: U64, private val kinds: Buf<U8>, private val types: Buf<U32>,
   private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>, private val part: U8, private val nth: U64)
 private const PART_ASKED: U8 = 1u8
 private const PART_ELEM: U8 = 2u8
+private const ENDS_ASKED: U8 = 3u8
+private const ENDS_LOWER: U8 = 4u8
+private const ENDS_UPPER: U8 = 5u8
 
 private const ROW_START: U64 = 256u64
 private const ROW_SPARE: U64 = 32u64
@@ -245,12 +260,19 @@ private fun rowRefuse(r: &mut PgCopyRow, k: Fail, why: &String) {
 }
 private const PART_ONE: String =
   "the block of a list must write exactly one value into the row that it is given, not"
+private const ENDS_ONE: String =
+  "the block of a range must write exactly one value into the row that it is given, not"
+private fun isAsked(r: &PgCopyRow): Bool = r.part == PART_ASKED || r.part == ENDS_ASKED
 private fun notOne(e: &PgCopyRow, how: &String): String {
   val at = placeText(e)
-  if (e.part == PART_ASKED) { "$PART_ONE $how" } else { "$at: $PART_ONE $how" }
+  val what = if (e.part >= ENDS_ASKED) { ENDS_ONE } else { PART_ONE }
+  if (isAsked(e)) { "$what $how" } else { "$at: $what $how" }
 }
 private fun placeText(r: &PgCopyRow): String {
   if (r.part == PART_ASKED) { return "the elements" }
+  if (r.part == ENDS_ASKED) { return "the bounds" }
+  if (r.part == ENDS_LOWER) { return "the lower bound" }
+  if (r.part == ENDS_UPPER) { return "the upper bound" }
   val nth = r.nth
   if (r.part != 0u8) { return "the element $nth" }
   val n = String.fromUtf8(copyOf(r.names[r.col])) ?: "?"
@@ -259,7 +281,7 @@ private fun placeText(r: &PgCopyRow): String {
 }
 private fun placeIs(r: &PgCopyRow): String {
   val at = placeText(r)
-  if (r.part == PART_ASKED) { "$at are" } else { "$at is" }
+  if (isAsked(r)) { "$at are" } else { "$at is" }
 }
 // the value of the sort g does not go here: a column too many, or another type
 private fun misfit(r: &mut PgCopyRow, g: U8) {
@@ -279,18 +301,18 @@ private fun misfit(r: &mut PgCopyRow, g: U8) {
   val at = placeIs(r)
   // the way, where one of the two is a list and the other is not, or both are lists of something else
   val way =
-    if (k >= KC_LIST) { "; give list() a block with ${kindCall(k & 63u8)}" } else if (g < GV_WHOLES) { "" } else { "; give one value with ${kindCall(k)}" }
+    if (listKind(k)) { "; give list() a block with ${kindCall(partKind(k))}" } else if (k >= KC_RANGE) { "; give a range with range()" } else if (g < GV_WHOLES) { "" } else { "; give one value with ${kindCall(k)}" }
   rowRefuse(r, Fail.Untyped, "$at $ty: $what does not go there$way")
 }
 internal fun kindName2(k: U8, t: U32): String {
-  val e = singleName(k & 63u8, t)
-  if (k >= KC_LIST) { "a list of $e" } else { e }
+  val e = singleName(partKind(k), t)
+  if ((k & KC_LIST) != 0u8) { "a list of $e" } else if (listKind(k)) { "a multirange of $e" } else { e }
 }
 private fun singleName(k: U8, t: U32): String {
   if (t < 16384u32) { return typeNameOf(t.toU64()) }
   if (k == KC_TEXT) { return "a text type or an enum of the database" }
-  val b = typeNameOf(kindOid(k).toU64())
-  "a domain over $b"
+  val b = typeNameOf(kindOid(boundKind(k)).toU64())
+  if (k >= KC_RANGE) { "a range of $b" } else { "a domain over $b" }
 }
 
 // may a value of the sort g come next? If not, the row is marked.
@@ -302,7 +324,8 @@ private inline fun comes(r: &mut PgCopyRow, g: U8): Bool {
 // May a list of the sort g come next? In the row of a block it is a line of the list, and the kind of its elements is that of all. KC_NONE: no, and the row is marked.
 private fun listComes(r: &mut PgCopyRow, g: U8): U8 {
   if (!r.broken && r.col < r.kinds.len && !(r.part != 0u8 && r.col > 0u64)) {
-    val k = if (r.part != 0u8) { r.kinds[r.col] | KC_LIST } else { r.kinds[r.col] }
+    val k =
+      if (r.part != 0u8 && r.part < ENDS_ASKED) { r.kinds[r.col] | KC_LIST } else { r.kinds[r.col] }
     if (colTakes(k, g)) { return k }
   }
   misfit(r, g)
@@ -551,7 +574,7 @@ fun PgCopyRow.int8Array(&mut this, v: &Buf<I64>) {
   val k = listComes(this, GV_WHOLES)
   if (k == KC_NONE) { return }
   val w = if (k == KC_INT2A) { 2u64 } else if (k == KC_INT4A) { 4u64 } else { 8u64 }
-  val ek = k & 63u8
+  val ek = partKind(k)
   if (!listRoom(this, 20u64 + v.len * (4u64 + w))) { return }
   val from = this.at + 4u64
   var n = putHead(this.buf, from, v.len, this.types[this.col])
@@ -618,7 +641,7 @@ fun <PgT: Share> PgCopyRow.listOrNull(&mut this, v: &Buf<PgT>?, f: (&mut PgCopyR
     val k = listComes(this, GV_LIST)
     if (k == KC_NONE) { return }
     var d = draftNew(1i64, 0u64)
-    var e = partRowNew(k & 63u8, this.types[this.col])
+    var e = partRowNew(partKind(k), this.types[this.col])
     f(e, null)
     partAdd(d, e, this, true)
     if (this.broken) { return }
@@ -639,7 +662,8 @@ fun <PgT: Share> PgCopyRow.listFrom(
   val k = listComes(this, GV_LIST)
   if (k == KC_NONE) { return }
   var d = draftNew(first, v.len)
-  var e = partRowNew(k & 63u8, this.types[this.col])
+  var e = partRowNew(partKind(k), this.types[this.col])
+  if ((k & KC_SPANS) != 0u8) { draftSpans(d) }
   f(e, null)
   partAdd(d, e, this, true)
   for (i in 0u64 until v.len) {
@@ -659,7 +683,7 @@ private fun partNext(e: &mut PgCopyRow, nth: U64) {
 // what the block wrote for one element, or for null (asked); what is wrong marks the row `r` that the list is for. The block can put another row in the place of its
 // own: one that was lent for a list of the same kind holds one value of that kind, whichever block wrote it, and any other is refused
 private fun partAdd(d: &mut Draft, e: &PgCopyRow, r: &mut PgCopyRow, asked: Bool) {
-  val own = e.part != 0u8 && e.kinds[0u64] == (r.kinds[r.col] & 63u8)
+  val own = e.part != 0u8 && e.kinds[0u64] == partKind(r.kinds[r.col])
   if (e.broken || !own || e.col == 0u64) {
     val at = partPlace(r)
     val k = if (own && e.broken) { e.why.kind } else { Fail.Config }
@@ -693,6 +717,104 @@ private fun partPlace(r: &PgCopyRow): String {
   val at = placeText(r)
   "$at: "
 }
+
+// ---- ranges ----------------------------------------------------------------------------------
+
+// A range, for a column of a range: f gets a row of its own for one bound, `{ w, x -> w.date(x) }`, and writes exactly one value into it, by the rules of a column of the type of the bounds. It is called with null first,
+// and then for each bound that is there. For a multirange, and for a list of ranges, it stands in the block of list().
+fun <PgT: Share> PgCopyRow.range(
+  &mut this,
+  v: &PgRange<PgT>,
+  f: (&mut PgCopyRow, PgT?) -> Unit
+) {
+  if (!comes(this, GV_RANGE)) { return }
+  val lower = isThere(v.lower)
+  val upper = isThere(v.upper)
+  if (v.empty && (lower || upper)) {
+    val at = endsPlace(this)
+    rowRefuse(this, Fail.Config, "$at$EMPTY_BOUND")
+    return
+  }
+  val k = boundKind(this.kinds[this.col])
+  var e = partRowNew(k, kindOid(k))
+  e.part = ENDS_ASKED
+  f(e, null)
+  endsTake(e, this, 0u64)
+  this.buf[this.at + 4u64] = endFlags(v.empty, lower, upper, v.lowerIn, v.upperIn)
+  var n = 1u64
+  if (lower && !this.broken) {
+    e.clear()
+    e.part = ENDS_LOWER
+    f(e, v.lower.share())
+    n = endsTake(e, this, n)
+  }
+  if (upper && !this.broken) {
+    e.clear()
+    e.part = ENDS_UPPER
+    f(e, v.upper.share())
+    n = endsTake(e, this, n)
+  }
+  if (this.broken) { return }
+  this.buf.storeBe32(this.at, n.truncU32())
+  wrote(this, 4u64 + n)
+}
+// null is a NULL range
+fun <PgT: Share> PgCopyRow.rangeOrNull(
+  &mut this,
+  v: &PgRange<PgT>?,
+  f: (&mut PgCopyRow, PgT?) -> Unit
+) {
+  val o = v.share()
+  if (o == null) {
+    if (!comes(this, GV_RANGE)) { return }
+    val k = boundKind(this.kinds[this.col])
+    var e = partRowNew(k, kindOid(k))
+    e.part = ENDS_ASKED
+    f(e, null)
+    endsTake(e, this, 0u64)
+    if (this.broken) { return }
+    this.buf.storeBe32(this.at, 0xFFFF_FFFFu32)
+    wrote(this, 4u64)
+    return
+  }
+  val w = o
+  this.range(w, f)
+}
+// What the block wrote for one bound goes behind the n bytes that the range `r.buf[r.at + 4 ..)` has so far: how many it has then. For null (n is 0) only what is wrong counts; it marks the row that the range is for.
+private fun endsTake(e: &PgCopyRow, r: &mut PgCopyRow, n: U64): U64 {
+  val own = e.part != 0u8 && e.kinds[0u64] == boundKind(r.kinds[r.col])
+  val none = own && !e.broken && e.col == 1u64 && n > 0u64 && e.buf.loadBe32(2u64) == 0xFFFF_FFFFu32
+  if (e.broken || !own || e.col == 0u64 || none) {
+    val at = endsPlace(r)
+    val k = if (own && e.broken) { e.why.kind } else { Fail.Config }
+    val note =
+      if (n == 0u64 && !isAsked(r)) { " (for null, with which it is called first)" } else { "" }
+    val why =
+      if (!own) { "$ENDS_ONE into another one" } else if (e.broken) { e.why.message.share() } else if (none) { "${placeText(e)}: the block of a range writes NULL for a bound that is there: a range without the bound is another one" } else { notOne(
+        e,
+        "none"
+      ) }
+    rowRefuse(r, k, "$at$why$note")
+    return n
+  }
+  if (n == 0u64) { return n }
+  val l = e.at - 2u64
+  if (n + l >= VALUE_MAX) {
+    val at = endsPlace(r)
+    rowRefuse(r, Fail.TooLarge, "${at}a range of ${n + l} bytes is longer than the server takes")
+    return n
+  }
+  widen(r, 4u64 + n + l + ROW_SPARE)
+  r.buf.sub(r.at + 4u64 + n, l).copyFrom(e.buf.sub(2u64, l))
+  n + l
+}
+// what stands in front of the reason of a range that is for `r`
+private fun endsPlace(r: &PgCopyRow): String {
+  if (isAsked(r)) { return "" }
+  val at = placeText(r)
+  "$at: "
+}
+
 // the list becomes the next value of the row
 private fun partsEnd(d: &mut Draft, r: &mut PgCopyRow) {
   if (r.broken) { return }

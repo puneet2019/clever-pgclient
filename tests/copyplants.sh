@@ -18,7 +18,7 @@ cp -r clever-pkg.toml clever.toml src tests tools "$D/pkg/"
 first() { # LOG PROGRAM: in the background, until it is killed
   while sleep 0.3; do if grep -q '^WRONG ' "$1" 2> /dev/null; then pkill -TERM -f "^$2" || true; fi; done
 }
-# copylists, listask: without their second run through PgBouncer. A suite with ":pooled" behind it (listask): only its cases through PgBouncer
+# copylists, listask, ranges: without their second run through PgBouncer. A suite with ":pooled" behind it (listask, ranges): only its cases through PgBouncer
 export POOLED=0 CC_C2S=${CC_C2S:-230} CC_S2C=${CC_S2C:-260} CC_MSG=1 CC_MOM=0 CC_TYPED=0 CC_READS=${CC_READS:-0}
 red=0 all=0 seen=0
 declare -A had=()

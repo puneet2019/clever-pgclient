@@ -113,8 +113,8 @@ my %hand;      # file => the text above the marker
 my @files;
 our $MODE = "";
 our $PIN = "";
-# a definition; its type parameters (`fun <T> Row.list(..)`) are skipped
-my $sig = qr/^((?:(?:private|internal|inline|partial|suspend|public)\s+)*)fun\s+(?:<[^()]*?>\s+)?(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\s*\(/m;
+# a definition; its type parameters (`fun <T> Row.list(..)`) and those of its owner (`fun <T> PgRange<T>.closed(..)`) are skipped
+my $sig = qr/^((?:(?:private|internal|inline|partial|suspend|public)\s+)*)fun\s+(?:<[^()]*?>\s+)?(?:([A-Za-z_]\w*)(?:<[^()]*?>)?\.)?([A-Za-z_]\w*)\s*\(/m;
 
 sub load_file {
   my ($f) = @_;
