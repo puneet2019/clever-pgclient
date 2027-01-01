@@ -1,0 +1,33 @@
+# One broken rule of the check of the learned types behind a pooler per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+no check is sent|typecheck.clvr|exchange:matrix|s/if \(this\.chk\.types\.len == 0u64\) \{ Bytes\(\) \} else \{ checkText\(this\.row, this\.chk\.types\) \}/Bytes()/
+what a domain is over is not compared|typecheck.clvr|exchange:matrix|s/    b\.append\(b" AND "\)\n    sqlIs\(b, b"t\.typbasetype", ref\)\n//
+the bounds of a range are not compared|typecheck.clvr|exchange:matrix|s/    b\.append\(b" AND "\)\n    sqlIs\(b, if \(class == 6u64\) \{ b"g\.rngsubtype" \} else \{ b"g\.rngtypid" \}, ref\)\n//
+a type that is gone lets the statement pass|typecheck.clvr|exchange:matrix|s/  b\.append\(b"EXISTS \(SELECT FROM pg_catalog\.pg_type t WHERE "\)\n  sqlIs/  b.append(b"(SELECT true FROM pg_catalog.pg_type t WHERE ")\n  sqlIs/
+the types of the columns of a COPY are not noted|copy.clvr|exchange:matrix|s/    this\.chkNote\(t\.toU64\(\)\)\n//
+the input function of a text type is not compared|typecheck.clvr|exchange:cases|s/    sqlText\(b, true\)\n    b\.append\(b" AND "\)\n    sqlPlain\(b, true\)\n/    sqlText(b, true)\n/
+the types below a type are not checked|typecheck.clvr|exchange:cases|s/if \(class != 3u64 && class != 4u64 && class != 6u64 && class != 7u64\) \{ break \}/break/
+the CommandComplete of the check counts as the statement's|typecheck.clvr|exchange:cases|s/  this\.chk\.left = this\.chk\.left - 1u64\n  true\n/  this.chk.left = this.chk.left - 1u64\n  kind != MSG_COMPLETE\n/
+the CommandComplete of the BEGIN is taken for the check's|core.clvr|exchange:cases|s/this\.chkGoes\(check\.len > 0u64, if \(this\.begun\) \{ 1u64 \} else \{ 0u64 \}\)/this.chkGoes(check.len > 0u64, 0u64)/
+the CommandComplete of the COPY is taken for the check's|copy.clvr|exchange:cases|s/this\.chkGoes\(check\.len > 0u64, 1u64\)/this.chkGoes(check.len > 0u64, 0u64)/
+the division by zero of a statement is taken for the check's|typecheck.clvr|exchange:cases|s/  this\.chk\.left > 0u64 && this\.chk\.wait == 0u64 && /  /
+the check's failure goes to the program as it came|typecheck.clvr|exchange:cases|s/if \(e\.sqlstate != "22012"\) \{ return e \}/if (e.sqlstate != "") { return e }/
+no Close is owed for the name in a flight whose check failed|typecheck.clvr|exchange:cases|s/    this\.cache\.closing\.push\(name\)\n//
+what was learned stays after a check that failed|typecheck.clvr|exchange:cases|s/  this\.unlearn\(\)\n  this\.chk\.failed/  this.chk.failed/
+the words are the same in a transaction|typecheck.clvr|exchange:cases|s/if \(kind != 0u64\) \{ this\.ser\.inTx \} else \{ this\.block \}/false/
+a kept statement does not note the types of its places|core.clvr|exchange:cases|s/          this\.chkNote\(t\)\n//
+a kept statement in a batch does not note the types of its places|typecheck.clvr|exchange:cases|s/\{ this\.chkNote\(pts\.loadBe32\(j \* 4u64\)\.toU64\(\)\) \}/{ this.chkNote(0u64) }/
+only the first statement of a pipeline has a check|typecheck.clvr|exchange:cases|s/  i < this\.chk\.which\.len && |= i < this\.chk\.which\.len && /= i == 0u64 && i < this.chk.which.len && /
+a COPY without a row has a check|copy.clvr|exchange:cases|s/if \(this\.cp\.typed && this\.cp\.sent > 0u64\)/if (this.cp.typed)/
+the option behindPooler() does nothing|typecheck.clvr|exchange:cases|s/ \|\| this\.chk\.forced//
+a pooler that says so is not believed|typecheck.clvr|exchange:cases|s/ \|\| this\.poolKnown//
+a direct connection has checks|typecheck.clvr|exchange:cases|s/= !this\.chk\.direct \|\| /= true || /
+another server process is taken for the same|api.clvr|exchange:cases|s/direct = this\.cancel\.known && r\.truncU64\(\) == this\.cancel\.pid/direct = this.cancel.known/
+the word of a direct connection does not rest in the pool|rest.clvr|exchange:pool|s/c\.chk\.direct = \(f & RF_DIRECT\) != 0u64/c.chk.direct = false/
+the pool does not learn again for a check that failed|pool.clvr|exchange:pool|s/if \(mine == number\) \{ again = true \}/if (mine != number) { again = true }/
+a connection whose check failed does not rest|pool.clvr|exchange:pool|s/ \|\| c\.chk\.failed\)/)/
+a check that is longer than the buffer of a COPY has no room|copy.clvr|exchange:cases|s/  if \(out\.len < COPY_HEAD \+ this\.cp\.fill \+ more\) \{ out\.resize\(\n    COPY_HEAD \+ this\.cp\.fill \+ more,\n    0u8\n  \) \}\n//
+the walk of the check ends after 17 types|typecheck.clvr|exchange:cases|s/until FOREVER\) \{\n      val class/until 17u64) {\n      val class/
+what an earlier flight noted stays noted|pump.clvr|exchange:cases|s/(  this\.trim\(\)\n)  this\.chkNone\(\)\n/$1/
+what the entry of a kept statement said stays noted|ask.clvr|exchange:cases|s/  this\.chk\.types = Buf<U32>\(\)\n  for \(i in 0u64 until parCount\(p\)\)/  for (i in 0u64 until parCount(p))/
+a FATAL shows a position in the check|typecheck.clvr|exchange:cases|s/  e\.position = 0u64\n  if \(fatal\) \{ return e \}/  if (fatal) { return e }\n  e.position = 0u64/
+the second call says another way out than the first|typecheck.clvr|exchange:pool|s/  rowLost\(this\.row\)\n//

@@ -2,10 +2,11 @@
 # Runs a command against a PostgreSQL 17 server of its own on 127.0.0.1:$PGPORT (5432 unless set), one that is gone
 # afterwards: tests/pg.sh CMD [ARG..]. Needs initdb, postgres and psql on PATH. Roles: `app`
 # (SCRAM, password `correct horse`, owns the database `shop`), `carol` (password in clear, for the
-# server that asks for it), `postgres` and everybody else without a password (trust).
+# server that asks for it), `postgres` and everybody else without a password (trust). PGADDR: another address than 127.0.0.1.
 # Databases: shop (users and accounts), latin (LATIN1, empty). CMD sees PGPORT and PGLOG (the server's log).
 set -euo pipefail
 port=${PGPORT:-5432}
+addr=${PGADDR:-127.0.0.1}
 D=$(mktemp -d)
 P=
 # the server and all its processes are gone before its directory goes (a killed postmaster leaves processes that still write)
@@ -17,12 +18,12 @@ initdb -D "$D/pg" -U postgres -A trust -E UTF8 --locale=C --no-sync > "$D/initdb
   echo 'host all slow 127.0.0.1/32 scram-sha-256'
   cat "$D/pg/pg_hba.conf"; } > "$D/hba"
 cp "$D/hba" "$D/pg/pg_hba.conf"
-postgres -D "$D/pg" -p $port -h "${PGLISTEN:-127.0.0.1}" -k "$D" -c fsync=off -c max_connections=100 -c max_prepared_transactions=5 -c log_min_messages=${PGLOGLEVEL:-warning} \
+postgres -D "$D/pg" -p $port -h "${PGLISTEN:-$addr}" -k "$D" -c fsync=off -c max_connections=100 -c max_prepared_transactions=5 -c log_min_messages=${PGLOGLEVEL:-warning} \
   > "$D/pg.log" 2>&1 &
 P=$!
 disown
-for _ in $(seq 100); do pg_isready -q -U postgres -h 127.0.0.1 -p $port && break; sleep 0.1; done
-sql() { psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $port -U postgres "$@"; }
+for _ in $(seq 100); do pg_isready -q -U postgres -h $addr -p $port && break; sleep 0.1; done
+sql() { psql -X -q -v ON_ERROR_STOP=1 -h $addr -p $port -U postgres "$@"; }
 sql -d postgres << 'SQL' > "$D/setup.log" 2>&1 || { cat "$D/setup.log"; exit 1; }
 CREATE ROLE app LOGIN PASSWORD 'correct horse';
 CREATE ROLE carol LOGIN PASSWORD 'in the clear';

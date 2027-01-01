@@ -26,7 +26,7 @@ read -r len login < <("$fake" 0 length)
 bad=0
 i=0
 for mode in "${modes[@]}"; do
-  port=$((5600 + i)); i=$((i + 1))
+  port=$((5640 + i)); i=$((i + 1))
   case $mode in
     cut) fa="cut 0"; da="$len $login" ;;
     drip) fa="drip 1"; da= ;;

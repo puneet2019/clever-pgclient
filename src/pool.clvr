@@ -110,10 +110,11 @@ internal const SOUGHT_GAP_NS: U64 = 1000000000u64
 //   number  goes up when somebody met a type that a connection with this number did not know. A connection has the number that it read BEFORE
 //           it asked the server, so what comes meanwhile is not lost; one with another number learns again when it is lent
 //   due     the types met since, which the next take() looks at: only it has a clock at hand for all
+//   again   a check of the learned types has failed (typecheck.clvr): the types of all are of another server. No oid is sought, so it goes up without a place
 //   oids    the types that made it go up, each until its time in `till`. No place is taken before its time is over: when all are taken, what is met is dropped and raises nothing
 internal locked class Sought(var number: U64, var due: Array<U64, 64>, var dues: U64,
   var oids: Array<U64, 64>, var till: Array<U64, 64>, var next: U64,
-  var keeps: U64, var gap: U64) {
+  var keeps: U64, var gap: U64, var again: Bool) {
   // mine: the number of the connection that met it. With an older one it says nothing: a newer answer is there already
   fun met(mine: U64, oid: U64) {
     if (mine != number || dues >= 64u64) { return }
@@ -121,7 +122,14 @@ internal locked class Sought(var number: U64, var due: Array<U64, 64>, var dues:
     due[dues] = oid
     dues = dues + 1u64
   }
+  fun differs(mine: U64) { if (mine == number) { again = true } }
   fun current(now: U64): U64 {
+    if (again && now >= next) {
+      again = false
+      next = now + gap
+      number = number + 1u64
+      return number
+    }
     if (dues == 0u64) { return number }
     var n = 0u64
     for (i in 0u64 until dues) {
@@ -155,6 +163,7 @@ internal locked class Sought(var number: U64, var due: Array<U64, 64>, var dues:
   }
 }
 internal fun soughtNote(pool: &PgPool, c: &Core) {
+  if (c.chk.failed) { pool.sought.differs(c.learnedAt) }
   val met = rowStrangers(c.row)
   for (o in met) { pool.sought.met(c.learnedAt, o.toU64()) }
 }
@@ -226,7 +235,7 @@ fun pgPool(net: &mut Net, rng: &mut Rng, o: PgPoolOptions, password: &Bytes): Pg
     Atomic<U64>(pr & 0xFFFF_FFFFu64),
     Atomic<U64>(still),
     numbers,
-    Sought(1u64, [0; 64], 0u64, [0; 64], [0; 64], 0u64, SOUGHT_NS, SOUGHT_GAP_NS).share()
+    Sought(1u64, [0; 64], 0u64, [0; 64], [0; 64], 0u64, SOUGHT_NS, SOUGHT_GAP_NS, false).share()
   )
 }
 
@@ -725,7 +734,8 @@ internal fun poolGive(pool: &PgPool, net: &mut Net, clock: &mut Clock, c: &mut C
   if (!c.serOpen()) { c.serOwes() }
   // learned types belong to the pool or to nobody, so that no text() depends on which connection one got
   if (pool.learns) { soughtNote(pool, c) } else { c.unlearn() }
-  var rests = c.mayRest() && rowLearnt(c.row) == pool.learns
+  // (one whose types a check has taken away rests without them, and learns when it is lent: one question, where a new one costs a login)
+  var rests = c.mayRest() && (rowLearnt(c.row) == pool.learns || c.chk.failed)
   if (rests && v == G_OLD) {
     // its age is over: that is no failure, so what nobody has looked at is asked before it is closed
     val e = c.unseen()

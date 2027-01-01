@@ -138,6 +138,9 @@ internal fun pgNotsLen(db: &Pg): U64 = db.core.nots.items.len
 internal fun pgHold(db: &Pg): Bool = db.core.hold
 internal fun pgDiscards(db: &Pg): U64 = db.core.cache.discards
 internal fun pgHits(db: &Pg): U64 = db.core.cache.hits
+// how many checks of the learned types were sent (typecheck.clvr), and how many Closes are owed: for the tests
+internal fun pgTypeChecks(db: &Pg): U64 = db.core.chk.sent
+internal fun pgClosesOwed(db: &Pg): U64 = db.core.cache.closing.len
 // for the tests: what learnTypes() found, and the way to put a catalogue in without a server
 internal fun pgLearned(db: &Pg): U64 = rowLearnedCount(db.core.row)
 internal fun pgLearnSet(
@@ -213,7 +216,7 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
 // the like), the enums, the domains with what they are over, the ranges with the type of their bounds, their multiranges, the composites of CREATE TYPE .. AS with their fields, and the arrays of those. Afterwards text() and textArray()
 // read an enum, citext or a domain over text, inside() a composite, a list is refused for
 // a place that is such a type, and the failure text of a parameter says what the type of its place is over. It is called by the program and by nothing else, and it replaces what was learned
-// before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It is no cost behind a pooler and works in a transaction. A type dropped and made again
+// before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It works behind a pooler, where what it found is checked with each value that is sent by it (typecheck.clvr), and in a transaction. A type dropped and made again
 // has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
 fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)
 fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
@@ -223,9 +226,11 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var fields = Bytes()
   // where the number of the fields of the last composite stands
   var head = 0u64
+  // the server process that answers: is it the one of the login?
+  var direct = false
   this.cache.noCache = true
   val started = this.cancel.calls.load()
-  if (this.runQuery(net, clock, LEARN_SQL, params())) {
+  if (this.runQuery(net, clock, learnText(), params())) {
     for (k in 0u64 until FOREVER) {
       if (this.i < this.n && this.clean() && this.inside) {
         rowAt(this.row, this.i)
@@ -236,7 +241,9 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       val o = this.row.int8(0u64)
       val kd = this.row.int8(1u64)
       val r = this.row.int8(2u64)
-      if (kd > LEARN_FIELD) {
+      if (kd == 0i64) {
+        direct = this.cancel.known && r.truncU64() == this.cancel.pid
+      } else if (kd > LEARN_FIELD) {
         // a field of the composite whose row was the last one that is no field; they come in the order of their places
         fields.pushBe32(r.truncU64().truncU32())
         fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
@@ -262,11 +269,14 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   rowLearn(this.row, lt, lc, lr)
   this.fields = fields
+  this.chk.direct = direct
+  this.chk.failed = false
   true
 }
 fun Core.unlearn(&mut this) {
   rowUnlearn(this.row)
   this.fields = Bytes()
+  this.chk.direct = false
 }
 // the types of the fields of a composite, in the order of their places; none for a type that is none, or not known
 fun Core.fieldsOf(&this, oid: U64): Buf<U32> {
@@ -603,13 +613,6 @@ fun Pg.notify(
 fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNotification? =
   this.core.waitNotification(net, clock, ms)
 
-// the one query of learnTypes: the types whose oid is from 16384 on that are text types by their receive function and their send function (internal ones: what text() reads is what the send function wrote), enums, domains, and the arrays of those.
-// 1 a text type, 5 one whose input function is another than those of the built-in text types (it may refuse a text that the receive function takes), 2 an enum, 3 a domain, 4 an array, 6 a range, 7 a multirange, 8 a composite of
-// CREATE TYPE .. AS. Behind the row of a composite come its fields, 15 + attnum each, without the dropped ones. The row types of tables are left out: a database has as many as tables, and ROW(t.*) reads them without any learning
-private const LEARN_FIELD: I64 = 15i64
-private const LEARN_SQL: Bytes =
-  b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_class c ON c.oid = t.typrelid WHERE t.oid >= 16384 AND t.typtype = 'c' AND c.relkind = 'c'), rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (SELECT t.oid, t.typtype, t.typbasetype, (n.prosrc IN ('textin', 'varcharin', 'bpcharin', 'namein') AND k.lanname = 'internal') AS plain FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_proc n ON n.oid = t.typinput LEFT JOIN pg_catalog.pg_language k ON k.oid = n.prolang LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive LEFT JOIN pg_catalog.pg_language l ON l.oid = p.prolang LEFT JOIN pg_catalog.pg_proc q ON q.oid = t.typsend LEFT JOIN pg_catalog.pg_language m ON m.oid = q.prolang WHERE t.oid >= 16384 AND (t.typtype = 'd' OR (t.typtype = 'e' AND m.lanname = 'internal' AND q.prosrc = 'enum_send') OR (t.typtype = 'b' AND l.lanname = 'internal' AND p.prosrc IN ('textrecv', 'varcharrecv', 'bpcharrecv', 'namerecv') AND m.lanname = 'internal' AND q.prosrc IN ('textsend', 'varcharsend', 'bpcharsend', 'namesend')))) SELECT oid::int8, (CASE typtype WHEN 'e' THEN 2 WHEN 'd' THEN 3 ELSE CASE WHEN plain THEN 1 ELSE 5 END END)::int8, (CASE WHEN typtype = 'd' THEN typbasetype ELSE 0 END)::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT oid::int8, 8::int8, typrelid::int8 FROM cp UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, a.atttypid::int8 FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_proc p ON p.oid = t.typreceive JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE t.oid >= 16384 AND t.typtype = 'b' AND t.typcategory = 'A' AND l.lanname = 'internal' AND p.prosrc = 'array_recv' AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2"
-
 // ==== twins: derived by tools/twins.pl from the functions above; do not edit: tests/twins.sh derives them again and compares ====
 
 suspend fun pgConnectAsync(net: &mut Net, rng: &mut Rng, clock: &mut Clock, options: &PgOptions,
@@ -650,9 +653,11 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   var fields = Bytes()
   // where the number of the fields of the last composite stands
   var head = 0u64
+  // the server process that answers: is it the one of the login?
+  var direct = false
   this.cache.noCache = true
   val started = this.cancel.calls.load()
-  if (this.runQueryAsync(net, clock, LEARN_SQL, params())) {
+  if (this.runQueryAsync(net, clock, learnText(), params())) {
     for (k in 0u64 until FOREVER) {
       if (this.i < this.n && this.clean() && this.inside) {
         rowAt(this.row, this.i)
@@ -663,7 +668,9 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       val o = this.row.int8(0u64)
       val kd = this.row.int8(1u64)
       val r = this.row.int8(2u64)
-      if (kd > LEARN_FIELD) {
+      if (kd == 0i64) {
+        direct = this.cancel.known && r.truncU64() == this.cancel.pid
+      } else if (kd > LEARN_FIELD) {
         // a field of the composite whose row was the last one that is no field; they come in the order of their places
         fields.pushBe32(r.truncU64().truncU32())
         fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
@@ -689,6 +696,8 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   rowLearn(this.row, lt, lc, lr)
   this.fields = fields
+  this.chk.direct = direct
+  this.chk.failed = false
   true
 }
 

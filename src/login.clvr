@@ -48,6 +48,7 @@ internal fun connectCore(net: &mut Net, clock: &mut Clock, options: &PgOptions,
   }
   // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
   core.asked = optCache(options)
+  core.chk.forced = optPooler(options)
   core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
   core.cache.hmask = optHashMask(options)
   core.cancel.grace = optGrace(options)
@@ -296,6 +297,7 @@ internal suspend fun connectCoreAsync(net: &mut Net, clock: &mut Clock, options:
   }
   // the statement cache: the number asked for (a pooler's announcement at login may lower it), the test seam, the names' prefix
   core.asked = optCache(options)
+  core.chk.forced = optPooler(options)
   core.cache.n = cacheAllowed(core.asked, false, false, 0u64)
   core.cache.hmask = optHashMask(options)
   core.cancel.grace = optGrace(options)

@@ -79,6 +79,7 @@ Core.leasePool new the lease: written by the pool at every take
 Core.leaseSlot new the lease: written by the pool at every take
 Core.leaseTicket new the lease: written by the pool at every take
 Core.fields rests the fields of the learned composites, moved with the learned types
+Core.chk rests its word `direct` with the learned types, as a flag; forced is from the options; the rest is of one flight, and a failed check leaves the types unlearned
 Core.learnedAt rests the number of the pool under which the types were learned: the next take learns again when the pool has another
 Core.ownLearn rests as the number 0: what a user learned himself is learned again at the next take
 Core.resetAt rests when the reset was sent whose answer is owed

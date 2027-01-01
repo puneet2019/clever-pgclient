@@ -278,6 +278,8 @@ fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
   var w = params()
   val vals = parValues(p)
   var at = 0u64
+  // the types that this answer has: what an entry of the cache said before does not count any more
+  this.chk.types = Buf<U32>()
   for (i in 0u64 until parCount(p)) {
     val l = vals.loadBe32(at)
     val here = at + 4u64
@@ -285,6 +287,7 @@ fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
     at = here + size
     val ck = parCheckAt(p, i)
     val t = types[from + i]
+    if (ck != CK_NONE) { this.chkNote(t.toU64()) }
     if (ck == CK_LATE) {
       var b = Buf<U8>()
       val why = heldInto(this.row, t, vals, here, i + 1u64, b)
@@ -347,6 +350,8 @@ private fun putWhy(n: U64): String =
 
 // the state of a flight of n bytes that asks and runs nothing
 fun Core.askBegins(&mut this, n: U64, left: U64, begin: Bool, synced: Bool) {
+  // it runs nothing, so nothing is checked in front of it: the statement that follows can go to another server
+  this.chkGoes(false, 0u64)
   // the cache makes no entry of it; `learn` leads the ParameterDescription to askNote()
   this.cache.mode = 0u64
   this.cache.learn = true
@@ -635,17 +640,28 @@ fun Core.askGo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Par
 private const ASK_ROUND: U64 = 64u64
 
 // What a series sends in place of what the program gave: the statements with their values written; keys: the types as the program gave them, for the key of the cache; refAt and refs: the statements of
-// a pipeline that were refused, and why. ok false: the series does not start, the failure is set. again: only a question can tell whether a value goes.
+// a pipeline that were refused, and why. asked, askedAt: the types of the database that the learned map was asked about, one statement behind the other, and where each one's end (chkPlan). ok false: the series does not start, the failure is set. again: only a question can tell whether a value goes.
 internal data SerAsked(
   val ok: Bool,
   val again: Bool,
   val q: Qa,
   val keys: Buf<U32>,
   val refAt: Buf<U64>,
-  val refs: Buf<PgError>
+  val refs: Buf<PgError>,
+  val asked: Buf<U32>,
+  val askedAt: Buf<U64>
 )
 private fun serNot(): SerAsked =
-  SerAsked(false, false, qaNew(), Buf<U32>(), Buf<U64>(), Buf<PgError>())
+  SerAsked(
+    false,
+    false,
+    qaNew(),
+    Buf<U32>(),
+    Buf<U64>(),
+    Buf<PgError>(),
+    Buf<U32>(),
+    Buf<U64>()
+  )
 
 // The questions of a series: of: for each statement which one is its, NONE when it holds nothing. For each question the first statement that needs it, and what came of it: where its types begin, how many
 // (NONE: not asked yet), and its error (kind None: none). entry: ENTRY_NONE: the cache has none; ENTRY_USED: the types are those of its entry; ENTRY_ASKED: it has one, whose types (was, none when it
@@ -892,12 +908,22 @@ fun Core.askFill(
   a: &mut AskList,
   first: Bool
 ): SerAsked {
-  var r = SerAsked(true, false, qaNew(), Buf<U32>(), Buf<U64>(), Buf<PgError>())
+  var r = SerAsked(
+    true,
+    false,
+    qaNew(),
+    Buf<U32>(),
+    Buf<U64>(),
+    Buf<PgError>(),
+    Buf<U32>(),
+    Buf<U64>()
+  )
   for (i in 0u64 until q.n) {
     val p = q.paramsOf(i)
     val j = a.of[i]
     var w = Written(p.share(), Fail.None, "")
     var e = noError()
+    this.chk.types = Buf<U32>()
     if (j != NONE) {
       e = a.err[j].share()
       if (e.kind == Fail.None && a.count[j] != NONE) {
@@ -938,7 +964,11 @@ fun Core.askFill(
     } else {
       r.q.addOne(q.sqlOf(i), w.p)
       for (k in q.parAt[i].toU64() until q.parAt[i + 1u64].toU64()) { r.keys.push(q.types[k]) }
+      val noted = this.chk.types.share()
+      for (t in noted) { r.asked.push(t) }
     }
+    val end = r.asked.len
+    r.askedAt.push(end)
   }
   r
 }

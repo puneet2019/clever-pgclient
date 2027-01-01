@@ -618,6 +618,7 @@ fun Core.flight(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Pa
 // What comes before every flight of a single statement: the state of the one before is put away, the limit is set, the socket is looked at, and no cancel is under way. False with the failure set, and nothing was sent.
 fun Core.flightStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
   this.trim()
+  this.chkNone()
   this.cp.phase = CP_NONE
   this.flight = 0u64
   this.pushed = 0u64
@@ -1090,6 +1091,7 @@ suspend fun Core.flightAsync(
 
 suspend fun Core.flightStartAsync(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): Bool {
   this.trim()
+  this.chkNone()
   this.cp.phase = CP_NONE
   this.flight = 0u64
   this.pushed = 0u64

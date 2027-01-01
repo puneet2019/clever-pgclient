@@ -47,7 +47,7 @@ what a program did is denied when the answer is lost|core.clvr|copyout|s/ && !th
 a COPY FROM STDIN with the word TO is taken for one of a program for good|core.clvr|copyout|s/      this\.cp\.outside = false\n//
 a FATAL behind the error that undid the COPY counts|core.clvr|copyfake|s/\(!undone && this\.mayRunNow/(this.mayRunNow/
 the limit begins anew with each put|copy.clvr|copyfake|s/(fun Core\.cpGoesOn\(&mut this[^\n]*\n  if \(!this\.current\(\)\) \{ return false \}\n)/$1  this.spent = 0u64\n/
-a full buffer is not sent before the end|copy.clvr|copyfake|s/COPY_HEAD \+ this\.cp\.fill \+ 12u64 > COPY_ROOM && /false \&\& /
+a full buffer is not sent before the end|copy.clvr|copyfake|s/COPY_HEAD \+ this\.cp\.fill \+ more > COPY_ROOM && /false \&\& /; s/  if \(out\.len < COPY_HEAD \+ this\.cp\.fill \+ more\) \{ out\.resize\(\n    COPY_HEAD \+ this\.cp\.fill \+ more,\n    0u8\n  \) \}\n//
 # Typed rows (copyRows): a value must fit, a row is whole or not there, and it belongs to one COPY
 a timestamp goes into a timestamptz|rules.clvr|copyrows|s/else if \(g == GV_TIMESTAMP\) \{ k == KC_TIMESTAMP \}/else if (g == GV_TIMESTAMP) { k == KC_TIMESTAMP || k == KC_TIMESTAMPTZ }/
 a real goes into a double precision|rules.clvr|copyrows|s/\{ k == KC_FLOAT4 \}/{ k == KC_FLOAT4 || k == KC_FLOAT8 }/

@@ -30,6 +30,7 @@ data Row(private val buf: Bytes, private val spans: Buf<U32>, private val types:
 private const LEARNT: U8 = 1u8
 private const POOLED: U8 = 2u8
 private const AGAIN: U8 = 4u8
+private const LOST: U8 = 8u8
 
 internal const NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 // `base` while no row is current though the columns are known: behind the end of every span, so that no getter finds one
@@ -75,7 +76,7 @@ internal fun rowLearn(r: &mut Row, lt: Buf<U64>, lc: Buf<U8>, lr: Buf<U64>) {
   r.lt = lt
   r.lc = lc
   r.lr = lr
-  r.learnt = r.learnt | LEARNT
+  r.learnt = (r.learnt | LEARNT) & (LEARNT | POOLED | AGAIN)
 }
 // forgotten: a failed lookup, or the connection is closed
 internal fun rowUnlearn(r: &mut Row) {
@@ -85,6 +86,10 @@ internal fun rowUnlearn(r: &mut Row) {
   r.learnt = r.learnt & (POOLED | AGAIN)
 }
 internal fun rowLearnt(r: &Row): Bool = (r.learnt & LEARNT) != 0u8
+// forgotten because the check of the types failed (typecheck.clvr), until they are learned again
+internal fun rowLost(r: &mut Row) {
+  r.learnt = r.learnt | LOST
+}
 // The learned types leave the row for a connection that rests, and come back (rest.clvr). Moved and not copied, so that a take() costs the same however many there are
 internal fun rowTakeLearnt(r: &mut Row, fields: Bytes): Learned {
   if (!rowLearnt(r)) { return learnedNone() }
@@ -95,6 +100,8 @@ internal fun rowTakeLearnt(r: &mut Row, fields: Bytes): Learned {
 internal fun rowPutLearnt(r: &mut Row, l: &Learned) {
   if (l.yes) { rowLearn(r, l.lt.share(), l.lc.share(), l.lr.share()) }
 }
+// it is lent by a pool that learns
+internal fun rowAgain(r: &Row): Bool = (r.learnt & AGAIN) != 0u8
 internal fun rowLearnedCount(r: &Row): U64 = r.lt.len
 // the connection is lent by a pool; learns: one that learns the types itself
 internal fun rowPooled(r: &mut Row, learns: Bool) {
@@ -109,7 +116,7 @@ internal fun rowMissing(r: &Row, t: U64): U64 {
     val c = rowClassOf(r, o)
     if (c == 0u64) { return o }
     if (c != 3u64 && c != 4u64 && c != 6u64 && c != 7u64) { return 0u64 }
-    o = learnedRef(r, o)
+    o = rowRefOf(r, o)
   }
   0u64
 }
@@ -221,6 +228,7 @@ private fun poolToo(r: &Row): String =
 private fun poolOption(r: &Row): String =
   if (r.learnt == POOLED) { ", or give the pool the option learnTypes()" } else { "" }
 internal fun rowLater(r: &Row): String {
+  if ((r.learnt & (LOST | AGAIN)) == (LOST | AGAIN)) { return "which this connection no longer knows, since the check of the types failed: give the connection back, the pool learns the types again for the next one" }
   val more = poolToo(r)
   val option = poolOption(r)
   if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again$more" } else { "which this connection does not know: call learnTypes() first$option" }
@@ -246,14 +254,14 @@ internal fun rowClassOf(r: &Row, oid: U64): U64 {
   if (i == NONE) { return 0u64 }
   r.lc[i].toU64()
 }
-private fun learnedRef(r: &Row, oid: U64): U64 {
+internal fun rowRefOf(r: &Row, oid: U64): U64 {
   val i = learnedAt(r, oid)
   if (i == NONE) { return 0u64 }
   r.lr[i]
 }
 // where the fields of the composite begin among those of all (Core.fieldsOf), or NONE for a type that is none
 internal fun rowFieldsAt(r: &Row, oid: U64): U64 =
-  if (rowClassOf(r, oid) == 8u64) { learnedRef(r, oid) } else { NONE }
+  if (rowClassOf(r, oid) == 8u64) { rowRefOf(r, oid) } else { NONE }
 private fun builtinText(o: U64): Bool = o == 25u64 || o == 1043u64 || o == 1042u64 || o == 19u64
 
 // does a value of this type read as text: 0 no (or not known), 1 a text type, 2 an enum (through the domains over it)
@@ -265,7 +273,7 @@ private fun learnedText(r: &Row, t: U32): U8 {
     if (c == 1u64 || c == 5u64) { return 1u8 }
     if (c == 2u64) { return 2u8 }
     if (c != 3u64) { return 0u8 }
-    o = learnedRef(r, o)
+    o = rowRefOf(r, o)
   }
   0u8
 }
@@ -279,7 +287,7 @@ internal fun rowBaseOf(r: &Row, oid: U64): U64 {
     if (c == 1u64 || c == 2u64 || c == 5u64) { return 25u64 }
     if (c == 4u64 || c == 6u64 || c == 7u64 || c == 8u64) { return o }
     if (c != 3u64) { return 0u64 }
-    o = learnedRef(r, o)
+    o = rowRefOf(r, o)
   }
   0u64
 }
@@ -868,7 +876,7 @@ internal fun rowOwnInput(r: &Row, t: U32): U64 {
     val c = if (o < 16384u64) { 0u64 } else { rowClassOf(r, o) }
     if (c == 5u64) { return 1u64 }
     if (c != 3u64 && c != 4u64 && c != 6u64 && c != 7u64) { return 0u64 }
-    o = learnedRef(r, o)
+    o = rowRefOf(r, o)
   }
   2u64
 }
@@ -950,7 +958,7 @@ private fun listElemOf(r: &Row, t: U32, k: U64): U64 {
   val e = listElem(t, k)
   if (e != 0u64 || k != 1u64 || t < 16384u32) { return e }
   if (rowClassOf(r, t.toU64()) != 4u64) { return 0u64 }
-  val ref = learnedRef(r, t.toU64())
+  val ref = rowRefOf(r, t.toU64())
   if (learnedText(r, ref.truncU32()) != 0u8) { ref } else { 0u64 }
 }
 private fun listElem(t: U32, k: U64): U64 {
@@ -1345,7 +1353,7 @@ private fun hasInside(r: &Row, t: U64): U64 {
   if (t == 2277u64) { IS_ANYARRAY } else { HAS_NOTHING }
 }
 private fun partOf(r: &Row, t: U64): U64 =
-  if (t >= 16384u64) { learnedRef(
+  if (t >= 16384u64) { rowRefOf(
     r,
     t
   ) } else if (builtinBound(t) != 0u64) { builtinBound(t) } else if (builtinSpan(t) != 0u64) { builtinSpan(t) } else { builtinPart(t) }

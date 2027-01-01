@@ -38,9 +38,9 @@ while IFS='|' read -r name file suite change; do
   log=$out/plant$seen.log
   if cmp -s "src/$file" "$D/pkg/src/$file"; then echo "   WRONG: copy plant $name: its text is not in $file"; continue; fi
   watch=
-  # listbytes, listparts and typeslearn are built by their scripts, from a copy of src/
+  # listbytes, listparts, typeslearn and exchange are built by their scripts, from a copy of src/. "exchange:PART": only that part
   own=0
-  case $suite in listbytes | listparts | typeslearn) own=1 ;; esac
+  case $suite in exchange:*) export EXCHANGE_PARTS=${suite#*:}; suite=exchange; own=1 ;; listbytes | listparts | typeslearn) own=1 ;; esac
   if [[ $own == 0 ]] && ! (cd "$D/pkg/tests/$suite" && ../../tools/clever.sh build --no-lock -o "$D/bin/$suite") > "$log" 2>&1; then
     echo "   WRONG: copy plant $name: it does not build: $(tail -1 "$log")"; cp "src/$file" "$D/pkg/src/$file"; continue
   fi

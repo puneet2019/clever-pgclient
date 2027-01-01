@@ -313,8 +313,23 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
   val s = pgwire_status(this.st)
   val block = s == 84u64 || s == 69u64 || this.begun
   val pre = if (this.begun && kind == 1u64) { 1u64 } else { 0u64 }
-  this.ser = serMake(kind, todo.share(), block, noHit || unc, pre, this.kept)
   val g2 = had.share()
+  if (g2 != null) { this.chkPlan(
+    todo,
+    kind,
+    noHit || unc,
+    g2.asked,
+    g2.askedAt,
+    g2.keys
+  ) } else { this.chkPlan(
+    todo,
+    kind,
+    noHit || unc,
+    Buf<U32>(),
+    Buf<U64>(),
+    Buf<U32>()
+  ) }
+  this.ser = serMake(kind, todo.share(), block, noHit || unc, pre, this.kept)
   if (g2 != null) {
     this.ser.keys = g2.keys.share()
     this.ser.refAt = g2.refAt.share()
@@ -533,10 +548,12 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     val idx = this.ser.sent
     val startAt = at
     // room for this statement (the buffer is the owner's here: a view cannot grow)
+    val check = this.chkSerText(idx)
     val need =
-      at + 800u64 + this.ser.q.sqlSize(idx) + this.ser.q.valSize(idx) + 8u64 * this.ser.q.count(idx)
+      at + 800u64 + check.len + this.ser.q.sqlSize(idx) + this.ser.q.valSize(idx) +
+      8u64 * this.ser.q.count(idx)
     if (out.len < need) { out.resize(need, 0u8) }
-    at = this.serBuild(idx, idx == 0u64 && this.ser.pre > 0u64, out, at)
+    at = this.serBuild(idx, idx == 0u64 && this.ser.pre > 0u64, check, out, at)
     if (isErr(at) || at == 0u64) {
       this.out = out
       this.lose(net, Fail.Config, "a statement or a value is longer than the server reads")
@@ -603,7 +620,15 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 
 // The messages of statement idx at out[at ..), BEGIN first when `withBegin`: a hit of an entry (Bind of its name, Describe of the portal,
 // Execute) or the unnamed statement (Parse, Bind, Describe, Execute); a Sync after it in a pipeline. The new end, or an error code.
-fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U64): U64 {
+// check: the check of its types, behind the BEGIN and in front of all else; empty for none.
+fun Core.serBuild(
+  &mut this,
+  idx: U64,
+  withBegin: Bool,
+  check: &Bytes,
+  out: &mut Bytes,
+  at0: U64
+): U64 {
   // everything is read from the statement's place in the list: no copy of its SQL, its types or its values is made
   var n = at0
   val bin: Array<U16, 1> = [1u16]
@@ -618,6 +643,10 @@ fun Core.serBuild(&mut this, idx: U64, withBegin: Bool, out: &mut Bytes, at0: U6
     n = pgwire_put_parse(out, n, b"", b"BEGIN", parTypes(none))
     n = pgwire_put_bind(out, n, b"", b"", parFormats(none), parValues(none), 0u64, bin)
     n = pgwire_put_execute(out, n, b"", 0u64)
+  }
+  if (check.len > 0u64) {
+    n = checkPut(out, n, check)
+    this.chk.sent = this.chk.sent + 1u64
   }
   var name = Bytes()
   var hit = false

@@ -1,0 +1,406 @@
+package pgclient
+
+import pgwire.*
+
+// The check of the learned types behind a pooler (docs/DESIGN.md "The types behind a pooler").
+//
+// learnTypes() reads what the oids of the database's own types mean. The binary form of a list, a range or a multirange of such a type is written by that, and the server that reads it does not
+// compare all of it. Behind a pooler it can be another server than the one that was asked, where the same oids mean other types. So a flight whose values were written by the learned map begins
+// with a statement of our own that fails when the server does not have these types: one flight stays on one server, and the server runs nothing behind an error until the Sync.
+//
+//   order   the Closes that are owed, the BEGIN of begin(), the check, the statement. COPY of typed rows: CopyDone, the check, the Sync (the types of the columns are known only when the COPY has begun)
+//   which   each type that the map was asked about for this flight (chkNote, called where it is asked), and each type below it
+//   answer  ParseComplete, BindComplete, CommandComplete; they are known by their place and no other rule of the parser sees them (chkTook). An error at that place ran nothing of the user's
+//   when    not on a direct connection: the server process that answers learnTypes() is the one that the login named (Chk.direct)
+//
+// The conditions stand here once: learnTypes() finds a class by the same text that the check asks for. `t` is the row of pg_type. Every operator of these conditions and of the check has its
+// schema: a search_path can put a user's own in front. The rest of the query of learnTypes() has plain ones: under such a path it can find fewer types, and then a value of a type that it did not find is refused
+
+private const EQ: Bytes = b" OPERATOR(pg_catalog.=) "
+
+// The function of the type in this column is the server's own, one of these. 12 is the oid of the language `internal`, given by the server's sources.
+// Two forms with one meaning. one: for the check, which looks at single types: a scalar subquery, since the planner takes 45 us more for a nested EXISTS with a list of an enum. Else for learnTypes(), which goes through the
+// catalogue: EXISTS becomes a join there, and the subquery would take 39 ms and not 3 with 2,000 tables. IS TRUE: a function of another language gives no row, and NOT of a NULL would be no answer
+private fun sqlOwnFn(b: &mut Buf<U8>, column: &Bytes, names: &Bytes, one: Bool) {
+  b.append(if (one) { b"((SELECT p.prosrc" } else { b"EXISTS (SELECT" })
+  b.append(b" FROM pg_catalog.pg_proc p WHERE p.oid")
+  b.append(EQ)
+  b.append(b"t.")
+  b.append(column)
+  b.append(b" AND p.prolang")
+  b.append(EQ)
+  b.append(if (one) { b"'12')" } else { b"'12' AND p.prosrc" })
+  b.append(EQ)
+  b.append(b"ANY ('{")
+  b.append(names)
+  b.append(if (one) { b"}'::pg_catalog.text[])) IS TRUE" } else { b"}'::pg_catalog.text[]))" })
+}
+private fun sqlKind(b: &mut Buf<U8>, letter: &Bytes) {
+  b.append(b"t.typtype")
+  b.append(EQ)
+  b.append(b"'")
+  b.append(letter)
+  b.append(b"'")
+}
+// what text() reads is what the send function wrote, so both functions count
+private fun sqlText(b: &mut Buf<U8>, one: Bool) {
+  sqlKind(b, b"b")
+  b.append(b" AND ")
+  sqlOwnFn(b, b"typreceive", b"textrecv,varcharrecv,bpcharrecv,namerecv", one)
+  b.append(b" AND ")
+  sqlOwnFn(b, b"typsend", b"textsend,varcharsend,bpcharsend,namesend", one)
+}
+// the input function of a text type is that of a built-in one: else it may refuse, or change, a text that the receive function takes
+private fun sqlPlain(b: &mut Buf<U8>, one: Bool) {
+  sqlOwnFn(b, b"typinput", b"textin,varcharin,bpcharin,namein", one)
+}
+private fun sqlEnum(b: &mut Buf<U8>, one: Bool) {
+  sqlKind(b, b"e")
+  b.append(b" AND ")
+  sqlOwnFn(b, b"typsend", b"enum_send", one)
+}
+private fun sqlDomain(b: &mut Buf<U8>) { sqlKind(b, b"d") }
+private fun sqlList(b: &mut Buf<U8>, one: Bool) {
+  sqlKind(b, b"b")
+  b.append(b" AND t.typcategory")
+  b.append(EQ)
+  b.append(b"'A' AND ")
+  sqlOwnFn(b, b"typreceive", b"array_recv", one)
+}
+// a composite of CREATE TYPE .. AS, and not the row type of a table
+private fun sqlComposite(b: &mut Buf<U8>) {
+  sqlKind(b, b"c")
+  b.append(b" AND EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.oid")
+  b.append(EQ)
+  b.append(b"t.typrelid AND c.relkind")
+  b.append(EQ)
+  b.append(b"'c')")
+}
+
+// ---- the question of learnTypes() ------------------------------------------------------------
+
+// The one query of learnTypes(): the types whose oid is from 16384 on. (0, 0, the server process that answers) first, then by oid: the oid, the class, and what it is over: 1 a text type by its receive and
+// send functions, 5 one whose input function is its own, 2 an enum, 3 a domain, 4 an array of any of these, 6 a range, 7 a multirange, 8 a composite of CREATE TYPE .. AS. Behind the row of a composite come its fields,
+// LEARN_FIELD + attnum each, without the dropped ones. The row types of tables are left out: a database has as many as tables, and ROW(t.*) reads them without any learning. to_jsonb(): a server before 14 has no multiranges
+internal const LEARN_FIELD: I64 = 15i64
+private fun learnPart(b: &mut Buf<U8>, class: &Bytes, ref: &Bytes) {
+  b.append(b"SELECT t.oid, ")
+  b.append(class)
+  b.append(b" AS c, ")
+  b.append(ref)
+  b.append(b" AS ref FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+}
+internal fun learnText(): Bytes {
+  var b = Buf<U8>()
+  b.append(b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  sqlComposite(b)
+  b.append(b"), rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (")
+  learnPart(b, b"2", b"0::oid")
+  sqlEnum(b, false)
+  b.append(b" UNION ALL ")
+  learnPart(b, b"3", b"t.typbasetype")
+  sqlDomain(b)
+  b.append(b" UNION ALL SELECT t.oid, CASE WHEN ")
+  sqlPlain(b, false)
+  b.append(b" THEN 1 ELSE 5 END, 0::oid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  sqlText(b, false)
+  b.append(b") SELECT 0::int8, 0::int8, pg_catalog.pg_backend_pid()::int8 UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT oid::int8, 8::int8, typrelid::int8 FROM cp UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, a.atttypid::int8 FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  sqlList(b, false)
+  b.append(b" AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2")
+  b
+}
+
+// ---- the check -------------------------------------------------------------------------------
+
+private fun sqlIs(b: &mut Buf<U8>, column: &Bytes, oid: U64) {
+  b.append(column)
+  b.append(EQ)
+  b.push(39u8)
+  val d = "$oid"
+  b.append(d.utf8)
+  b.push(39u8)
+}
+// EXISTS, and no comparison of a value that was looked up: that one is NULL for a type that is gone, and NULL lets the statement pass
+private fun condition(b: &mut Buf<U8>, oid: U64, class: U64, ref: U64) {
+  if (class == 6u64 || class == 7u64) {
+    b.append(b"EXISTS (SELECT FROM pg_catalog.pg_range g WHERE ")
+    sqlIs(b, if (class == 6u64) { b"g.rngtypid" } else { b"g.rngmultitypid" }, oid)
+    b.append(b" AND ")
+    sqlIs(b, if (class == 6u64) { b"g.rngsubtype" } else { b"g.rngtypid" }, ref)
+    b.push(41u8)
+    return
+  }
+  b.append(b"EXISTS (SELECT FROM pg_catalog.pg_type t WHERE ")
+  sqlIs(b, b"t.oid", oid)
+  b.append(b" AND ")
+  if (class == 1u64) {
+    sqlText(b, true)
+    b.append(b" AND ")
+    sqlPlain(b, true)
+  } else if (class == 5u64) {
+    sqlText(b, true)
+    b.append(b" AND NOT ")
+    sqlPlain(b, true)
+  } else if (class == 2u64) {
+    sqlEnum(b, true)
+  } else if (class == 3u64) {
+    sqlDomain(b)
+    b.append(b" AND ")
+    sqlIs(b, b"t.typbasetype", ref)
+  } else if (class == 4u64) {
+    sqlList(b, true)
+    b.append(b" AND ")
+    sqlIs(b, b"t.typelem", ref)
+  } else {
+    sqlComposite(b)
+  }
+  b.push(41u8)
+}
+// The statement for these types and all that is below them, each once; empty when there is none. 1 / 0 is the failure (22012), and it gives no row
+// The walk has no number of steps: a type that was seen ends it, whatever the map holds. The writer takes the domains off a place and counts anew for what is in it, so a number here could be smaller than what it writes.
+// A type that the map does not have ends it too: over such a one the writer writes nothing in binary (the kind of the place is KC_NONE), and what goes as text is read by the server's own input function
+internal fun checkText(r: &Row, types: &Slice<U32>): Bytes {
+  var b = Buf<U8>()
+  var seen = Buf<U64>()
+  for (t in types) {
+    var o = t.toU64()
+    for (i in 0u64 until FOREVER) {
+      val class = rowClassOf(r, o)
+      if (o < 16384u64 || class == 0u64) { break }
+      var had = false
+      for (s in seen) { if (s == o) { had = true } }
+      if (had) { break }
+      seen.push(o)
+      val ref = rowRefOf(r, o)
+      b.append(if (b.len == 0u64) { b"SELECT FROM (SELECT) x WHERE 1 OPERATOR(pg_catalog./) (" } else { b" AND " })
+      condition(b, o, class, ref)
+      if (class != 3u64 && class != 4u64 && class != 6u64 && class != 7u64) { break }
+      o = ref
+    }
+  }
+  if (b.len > 0u64) { b.append(b")::pg_catalog.int4 OPERATOR(pg_catalog.=) 2") }
+  b
+}
+// The check at out[at ..), on the unnamed statement and portal; there must be room for the text and CHECK_ROOM. The new end, or an error code
+internal const CHECK_ROOM: U64 = 64u64
+internal fun checkPut(out: &mut Bytes, at: U64, text: &Bytes): U64 {
+  val none = params()
+  val bin: Array<U16, 1> = [1u16]
+  var n = pgwire_put_parse(out, at, b"", text, parTypes(none))
+  if (isErr(n)) { return n }
+  n = pgwire_put_bind(out, n, b"", b"", parFormats(none), parValues(none), 0u64, bin)
+  if (isErr(n)) { return n }
+  pgwire_put_execute(out, n, b"", 0u64)
+}
+
+// ---- its state -------------------------------------------------------------------------------
+
+//   direct  learnTypes() was answered by the server process that the login named: no pooler. It rests in a pool with the learned types; without it a pooler is assumed
+//   forced  the option behindPooler()
+//   types   the types that the map was asked about for the flight that is being built (of a COPY: until its end)
+//   left    how many replies of the check are still to come; wait: how many CommandCompletes come before them (BEGIN's, or the COPY's own)
+//   texts, which  a series: its different checks, and for each statement which one goes in front of it (0: none, 1: texts[0]); a batch has one, at its first statement. They are made before the series starts: the first that
+//           fails takes the learned map away, and what goes later was written by it all the same. armed: the statement whose replies are read
+//   failed  a check has failed since the types were learned: the pool is told, and its connection learns again
+//   sent    how many checks were sent (pgTypeChecks)
+internal data Chk(
+  val direct: Bool,
+  val forced: Bool,
+  val types: Buf<U32>,
+  val left: U64,
+  val wait: U64,
+  val texts: Buf<Bytes>,
+  val which: Buf<U32>,
+  val armed: U64,
+  val failed: Bool,
+  val sent: U64
+)
+internal fun chkNew(): Chk =
+  Chk(
+    false,
+    false,
+    Buf<U32>(),
+    0u64,
+    0u64,
+    Buf<Bytes>(),
+    Buf<U32>(),
+    NONE,
+    false,
+    0u64
+  )
+private const CHECK_REPLIES: U64 = 3u64
+
+// a new flight: nothing was asked for it and no check is in it
+fun Core.chkNone(&mut this) {
+  this.chk.types = Buf<U32>()
+  this.chk.left = 0u64
+  this.chk.wait = 0u64
+  this.chk.texts = Buf<Bytes>()
+  this.chk.which = Buf<U32>()
+  this.chk.armed = NONE
+}
+// Can another server answer than the one that was asked for the types? PgBouncer says that it is there (1.26); for the rest the server process decides, and an option can only add to it
+fun Core.chkPooled(&this): Bool = !this.chk.direct || this.chk.forced || this.poolKnown
+// The learned map is asked about the type of a place: what it says must hold where the flight is read
+fun Core.chkNote(&mut this, oid: U64) {
+  if (oid < 16384u64 || !rowLearnt(this.row) || !this.chkPooled() || rowClassOf(
+    this.row,
+    oid
+  ) == 0u64) { return }
+  val t = oid.truncU32()
+  for (i in 0u64 until this.chk.types.len) { if (this.chk.types[i] == t) { return } }
+  this.chk.types.push(t)
+}
+// what a check of the types noted would say; empty: none is needed
+fun Core.chkText(&this): Bytes =
+  if (this.chk.types.len == 0u64) { Bytes() } else { checkText(this.row, this.chk.types) }
+// the flight has a check, behind `wait` CommandCompletes; or none
+fun Core.chkGoes(&mut this, there: Bool, wait: U64) {
+  this.chk.left = if (there) { CHECK_REPLIES } else { 0u64 }
+  this.chk.wait = wait
+  if (there) { this.chk.sent = this.chk.sent + 1u64 }
+}
+
+// ---- its replies -----------------------------------------------------------------------------
+
+// A message of the server came: is it the check's? Then nobody else looks at it
+fun Core.chkTook(&mut this, kind: U64): Bool {
+  if (this.chk.left == 0u64) { return false }
+  if (this.chk.wait > 0u64) {
+    if (kind == MSG_COMPLETE) { this.chk.wait = this.chk.wait - 1u64 }
+    return false
+  }
+  if (kind != MSG_PARSED && kind != MSG_BOUND && kind != MSG_COMPLETE) { return false }
+  this.chk.left = this.chk.left - 1u64
+  true
+}
+// The same in a series. The statement whose replies are read is `ser.ends`; its first replies are the check's when it has one (behind those of the BEGIN of begin(): ser.pre)
+fun Core.chkTookSer(&mut this, kind: U64): Bool {
+  if (this.chk.texts.len == 0u64) { return false }
+  val si = this.ser.ends
+  if (this.chk.armed != si) {
+    this.chk.armed = si
+    this.chk.left = if (this.chkSerHas(si)) { CHECK_REPLIES } else { 0u64 }
+  }
+  if (this.ser.pre > 0u64) { return false }
+  this.chkTook(kind)
+}
+// An error came: is it the check's? It is read in its place, so the server had come no further: nothing of the user's has run, also when it names the Close in front of the check (a cancel can strike there)
+fun Core.chkErred(&this): Bool =
+  this.chk.left > 0u64 && this.chk.wait == 0u64 && (!this.serOpen() || this.ser.pre == 0u64)
+
+// The error of a check, as the program sees it. Nothing of the user's has run: the server skips all behind an error to the Sync (of a COPY: it takes the rows back). A division by zero is the check's own way to say no; every other
+// error there (a cancel, a right, a failed transaction) goes on as it is. It has no step: the rules for a kept statement that the server refused must not take it for that statement's
+// fatal: the connection ended there. That can be a pooler's word, which lost the answers before it, so mayHaveRun stays as it is for a lost connection; a position in our text says nothing to the program
+fun Core.chkError(&mut this, e0: &PgError, fatal: Bool): PgError {
+  var e = e0.share()
+  e.position = 0u64
+  if (fatal) { return e }
+  this.chk.left = 0u64
+  e.step = 0u64
+  e.mayHaveRun = false
+  // The Parse behind the check was not run. PgBouncer has noted its name all the same, and closes the connection at a second Parse of it: the name does not come again (Cache.fresh), and its Close is owed
+  if (!this.serOpen() && this.cache.mode == 2u64) {
+    val name = copyOf(this.cache.fname)
+    this.cache.closing.push(name)
+  }
+  if (e.sqlstate != "22012") { return e }
+  val q = e.query
+  e = failed(Fail.Untyped, this.chkWords(), false)
+  e.query = q
+  // what was learned is of another server, and so is what the kept statements were described as
+  this.unlearn()
+  this.chk.failed = true
+  rowLost(this.row)
+  this.cache.forgetEvery()
+  e
+}
+fun Core.chkWords(&this): String {
+  val kind = if (this.serOpen()) { this.ser.kind } else { 0u64 }
+  val inside = if (kind != 0u64) { this.ser.inTx } else { this.block }
+  val copy = this.cp.phase == CP_ENDING
+  val pool = rowAgain(this.row)
+  val what =
+    if (copy) { "no row was stored" } else if (kind == 1u64) { "nothing of the batch was run" } else if (inside || kind == 2u64) { "it was not run" } else { "nothing was run" }
+  val it =
+    if (inside) { "the transaction" } else if (copy) { "the COPY" } else if (kind == 1u64) { "the batch" } else { "the statement" }
+  val failed = if (inside) { ", and the transaction has failed" } else { "" }
+  val first = if (inside) { "rollback(), " } else { "" }
+  val way =
+    if (pool) { "${first}give the connection back, and repeat $it on the next one, for which the pool learns the types again" } else if (inside) { "rollback(), learnTypes(), and repeat $it" } else { "call learnTypes() and repeat $it" }
+  // (the pool learns for all its connections, but one that is lent in that moment was given out with the old types)
+  val again =
+    if (pool) { "Each connection of the pool can be refused once in this way; if it goes on, the servers behind the pooler do not have the same types" } else { "If it fails again, the servers behind the pooler do not have the same types" }
+  "the server does not know the types of this statement as learnTypes() found them (behind a pooler another server may answer); $what$failed: $way. $again"
+}
+
+// ---- a series --------------------------------------------------------------------------------
+
+fun Core.chkSerHas(&this, i: U64): Bool = i < this.chk.which.len && this.chk.which[i] != 0u32
+fun Core.chkSerText(&this, i: U64): Bytes =
+  if (this.chkSerHas(i)) { this.chk.texts[this.chk.which[i].toU64() - 1u64].share() } else { Bytes() }
+
+// among how many of the last different checks of a pipeline the same one is looked for
+private const CHECKS_BACK: U64 = 16u64
+// Before a batch or a pipeline is built: the types that the map was asked about while the held values were written (asked, askedAt: each statement's end; none when nothing was held), and those of the places whose types an
+// entry of the cache knows. A pipeline has a check in each part that needs one, since the pooler can change the server at each Sync; a batch has one Sync, so one check at its head for all.
+fun Core.chkPlan(
+  &mut this,
+  q: &Qa,
+  kind: U64,
+  noHit: Bool,
+  asked: &Buf<U32>,
+  askedAt: &Buf<U64>,
+  keys: &Buf<U32>
+) {
+  this.chkNone()
+  if (kind == 3u64 || !rowLearnt(this.row) || !this.chkPooled()) { return }
+  var sets = Buf<Bytes>()
+  for (i in 0u64 until q.n) {
+    if (kind == 2u64) { this.chk.types = Buf<U32>() }
+    if (i < askedAt.len) {
+      val lo = if (i == 0u64) { 0u64 } else { askedAt[i - 1u64] }
+      for (j in lo until askedAt[i]) { this.chkNote(asked[j].toU64()) }
+    }
+    val ta = q.parAt[i].toU64()
+    val tn = q.count(i)
+    var guards = false
+    for (j in ta until ta + tn) { if (q.checks[j] != CK_NONE) { guards = true } }
+    if (guards && this.cache.n > 0u64 && !noHit && q.sqlSize(i) <= CACHE_TEXT_MAX) {
+      val key = if (keys.len > 0u64) { cacheKey(q.sqlOf(i), keys.sub(ta, tn)) } else { cacheKey(
+        q.sqlOf(i),
+        q.types.sub(ta, tn)
+      ) }
+      val ix = this.cache.find(cacheHash(key, this.cache.hmask), key)
+      if (ix != NONE) {
+        val pts = this.cache.ptypes[ix].share()
+        for (j in 0u64 until tn) {
+          if (q.checks[ta + j] != CK_NONE && (j + 1u64) * 4u64 <= pts.len) { this.chkNote(pts.loadBe32(j * 4u64).toU64()) }
+        }
+      }
+    }
+    if (kind == 2u64) { this.chkSet(sets) }
+  }
+  if (kind == 1u64) { this.chkSet(sets) }
+  this.chk.types = Buf<U32>()
+}
+// The types noted are the check of the next statement
+fun Core.chkSet(&mut this, sets: &mut Buf<Bytes>) {
+  if (this.chk.types.len == 0u64) {
+    this.chk.which.push(0u32)
+    return
+  }
+  var set = Bytes()
+  val noted = this.chk.types.share()
+  for (t in noted) { set.pushBe32(t) }
+  val lo = if (sets.len > CHECKS_BACK) { sets.len - CHECKS_BACK } else { 0u64 }
+  var at = NONE
+  for (k in lo until sets.len) { if (sets[k] == set) { at = k } }
+  if (at == NONE) {
+    at = sets.len
+    sets.push(set)
+    val text = this.chkText()
+    this.chk.texts.push(text)
+  }
+  this.chk.which.push((at + 1u64).truncU32())
+}

@@ -9,7 +9,7 @@ import pgwire.*
 //   CP_ASKED     Parse, Bind, Execute and Flush are out, the answer has not come (the server may wait for a lock)
 //   CP_DATA      the server reads data: the only phase in which a COPY is open between two calls of the program
 //   CP_STOPPING  CopyFail and Sync are out: what the server still says about this COPY is of no interest, it stores nothing
-//   CP_ENDING    CopyDone and Sync are out, or on their way: they alone can store the rows
+//   CP_ENDING    CopyDone and Sync are out, or on their way: they alone can store the rows. Behind a pooler the check of the types of typed rows stands between them (typecheck.clvr): when it fails the server takes them back
 //   CP_FAILED    the COPY is over and failed: put() and copyEnd() stay false until copyEnd(), copyStop() or a call that starts something
 //   CP_OUT       COPY TO STDOUT: the server has said that it sends, and has our Sync. From here on it is a result like that of query(), with one column of bytea; `inside` says whether it is still open
 //
@@ -335,6 +335,7 @@ fun Core.cpColumns(&mut this): Bool {
     val one = if (el != 0u32) { el } else { t }
     // (a multirange has the name of its ranges)
     val span = rowSpanOf(this.row, one.toU64()).truncU32()
+    this.chkNote(t.toU64())
     val k = placeKind(this.row, t, el)
     if (k == KC_NONE) {
       rowStrange(this.row, t.toU64())
@@ -553,13 +554,21 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (this.cp.phase != CP_OUT) { this.cp.phase = CP_NONE }
     return false
   }
-  if (COPY_HEAD + this.cp.fill + 12u64 > COPY_ROOM && !this.cpFlush(net, clock)) {
+  // the rows were written by what learnTypes() found; bytes of the program (copyFrom) are its own, and no row is no value
+  val check = if (this.cp.typed && this.cp.sent > 0u64) { this.chkText() } else { Bytes() }
+  val more = 12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 })
+  if (COPY_HEAD + this.cp.fill + more > COPY_ROOM && !this.cpFlush(net, clock)) {
     this.cpFailed(net, clock)
     this.cp.phase = CP_NONE
     return false
   }
   var out = this.out.share()
   this.out = Bytes()
+  // (types of a great many columns)
+  if (out.len < COPY_HEAD + this.cp.fill + more) { out.resize(
+    COPY_HEAD + this.cp.fill + more,
+    0u8
+  ) }
   var n = 0u64
   if (this.cp.typed) {
     out.storeBe16(COPY_HEAD + this.cp.fill, 0xFFFFu16)
@@ -571,6 +580,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   val at = n
   n = pgwire_put_copy_done(out, n)
+  if (check.len > 0u64) { n = checkPut(out, n, check) }
   n = pgwire_put_sync(out, n)
   this.out = out
   if (!this.cpTrack(at, n, false)) {
@@ -578,6 +588,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cp.phase = CP_NONE
     return false
   }
+  this.chkGoes(check.len > 0u64, 1u64)
   this.cp.endAt = at
   this.cp.phase = CP_ENDING
   // the end is a flight of its own for the last look at the limit
@@ -590,6 +601,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 // Gives the open COPY up: CopyFail and Sync, or the Sync alone when the server has failed it already. Nothing of it is stored. An unseen failure stays.
 fun Core.cpStop(&mut this, net: &mut Net, clock: &mut Clock) {
   this.cp.fill = 0u64
+  this.chkNone()
   this.cp.phase = CP_STOPPING
   var ok = true
   if (this.open && !this.dead && pgwire_wait(this.st) != WAIT_SYNC) {
@@ -955,13 +967,21 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (this.cp.phase != CP_OUT) { this.cp.phase = CP_NONE }
     return false
   }
-  if (COPY_HEAD + this.cp.fill + 12u64 > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
+  // the rows were written by what learnTypes() found; bytes of the program (copyFrom) are its own, and no row is no value
+  val check = if (this.cp.typed && this.cp.sent > 0u64) { this.chkText() } else { Bytes() }
+  val more = 12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 })
+  if (COPY_HEAD + this.cp.fill + more > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
     this.cpFailedAsync(net, clock)
     this.cp.phase = CP_NONE
     return false
   }
   var out = this.out.share()
   this.out = Bytes()
+  // (types of a great many columns)
+  if (out.len < COPY_HEAD + this.cp.fill + more) { out.resize(
+    COPY_HEAD + this.cp.fill + more,
+    0u8
+  ) }
   var n = 0u64
   if (this.cp.typed) {
     out.storeBe16(COPY_HEAD + this.cp.fill, 0xFFFFu16)
@@ -973,6 +993,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   }
   val at = n
   n = pgwire_put_copy_done(out, n)
+  if (check.len > 0u64) { n = checkPut(out, n, check) }
   n = pgwire_put_sync(out, n)
   this.out = out
   if (!this.cpTrack(at, n, false)) {
@@ -980,6 +1001,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cp.phase = CP_NONE
     return false
   }
+  this.chkGoes(check.len > 0u64, 1u64)
   this.cp.endAt = at
   this.cp.phase = CP_ENDING
   // the end is a flight of its own for the last look at the limit
@@ -991,6 +1013,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 
 suspend fun Core.cpStopAsync(&mut this, net: &mut Net, clock: &mut Clock) {
   this.cp.fill = 0u64
+  this.chkNone()
   this.cp.phase = CP_STOPPING
   var ok = true
   if (this.open && !this.dead && pgwire_wait(this.st) != WAIT_SYNC) {

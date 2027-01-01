@@ -70,6 +70,6 @@ a multirange of a row takes lines|lists.clvr|ranges|s/  if \(line \|\| v\.loadBe
 a multirange of a row takes a first index|lists.clvr|ranges|s/  if \(d\.first != 1i64\) \{ draftBad\(d, SPAN_FIRST\) \}\n//
 a range goes into a column of a multirange|rules.clvr|ranges|s/ \{ k >= KC_RANGE && !listKind\(k\) \}/ { k >= KC_RANGE }/
 a column of a multirange is named by its own oid|copy.clvr|ranges|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(one)/
-learnTypes() takes a range for a multirange|api.clvr|ranges|s/rngtypid AS oid, 6 AS c/rngtypid AS oid, 7 AS c/
-learnTypes() has no multirange|api.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid, 7, r\.rngtypid FROM pg_catalog\.pg_range r WHERE \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid >= 16384//
-learnTypes() has no list of ranges|api.clvr|ranges|s/ UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp\) ORDER/ UNION ALL SELECT oid FROM cp) ORDER/
+learnTypes() takes a range for a multirange|typecheck.clvr|ranges|s/rngtypid AS oid, 6 AS c/rngtypid AS oid, 7 AS c/
+learnTypes() has no multirange|typecheck.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid, 7, r\.rngtypid FROM pg_catalog\.pg_range r WHERE \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid >= 16384//
+learnTypes() has no list of ranges|typecheck.clvr|ranges|s/ UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp\) ORDER/ UNION ALL SELECT oid FROM cp) ORDER/

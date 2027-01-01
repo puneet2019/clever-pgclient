@@ -29,8 +29,8 @@ the Closes that are owed do not rest|rest.clvr|cases|s/  b\.pushBe32\(this\.clos
 the names begin again with Never|rest.clvr|cases|s/  b\.pushBe64\(this\.counter\)\n/  b.pushBe64(0u64)\n/
 shut keeps the key of the random numbers|pool.clvr|cases|s/  this\.numbers\.wipe\(\)\n//g
 the option learnTypes() does nothing|pool.clvr|learn|s/pool\.learns && c\.look\(\)/false/g
-what one user learned stays|pool.clvr|learn|s/ else \{ c\.unlearn\(\) \}\n  var rests = c\.mayRest\(\) && rowLearnt\(c\.row\) == pool\.learns\n/\n  var rests = c.mayRest()\n/
-a connection that lost its types is lent|pool.clvr|learn|s/ && rowLearnt\(c\.row\) == pool\.learns//
+what one user learned stays|pool.clvr|learn|s{ else \{ c\.unlearn\(\) \}\n(  //[^\n]*\n)  var rests = [^\n]*\n}{\n$1  var rests = c.mayRest()\n}
+a connection that lost its types is lent|pool.clvr|learn|s{ && \(rowLearnt\(c\.row\) == pool\.learns \|\| c\.chk\.failed\)}{}
 learning has the time of a statement|pool.clvr|learn|s/  c\.once = until1 - now\n//
 learning has a grace time on top|pool.clvr|learn|s/  c\.cancel\.grace = 0u64\n//
 the first user finds the call of the learning|pool.clvr|learn|s/  c\.toRest\(w, x\)\n  var z = wakeCore\(pool\.options, w, x\)\n  z\.notes = notes\n  z\n/  c\n/
@@ -138,7 +138,7 @@ a type sought in vain is sought once for ever|pool.clvr|sought|s/oids\[k\] == du
 there is no pause between two numbers|pool.clvr|sought|s/n == 0u64 \|\| now < next/n == 0u64/
 what is met in the pause is forgotten|pool.clvr|sought|s/    dues = n\n    if \(n == 0u64 \|\| now < next\) \{ return number \}/    dues = n\n    if (n == 0u64 || now < next) {\n      dues = 0u64\n      return number\n    }/
 the number is read behind the question|pool.clvr|sought|s/  c\.learnedAt = number\n/  c.learnedAt = soughtNow(pool, clock.now())\n/g
-what a user learned himself is lent to the next one|rest.clvr|sought|s/if \(this\.ownLearn\) \{ 0u64 \} else \{ this\.learnedAt \}/this.learnedAt/
+what a user learned himself is lent to the next one|rest.clvr|sought|s{if \(this\.ownLearn \|\| !rowLearnt}{if (!rowLearnt}
 who meets a failed learning loses his place|pool.clvr|sought|s/r = learnedWell\(c\)/r = if (c.look()) { RD_WELL } else { RD_LATE }/g
 learning again begins with no time for it|pool.clvr|sought|s/if \(limit < 2u64 \* NS_PER_MS\) \{ r = RD_LATE \}/if (limit == 0u64) { r = RD_LATE }/g
 an answer of the pool tells nobody|poolcalls.clvr|sought|s/    poolMeets\(pool, a\)\n//g

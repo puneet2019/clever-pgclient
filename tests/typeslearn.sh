@@ -40,7 +40,7 @@ grep -v '^ok' "$D/bad.log"
 echo "   $(tail -1 "$D/bad.log")"
 gone "$srv"
 # never in secret: the catalogue is read in one place, by learnTypes() and by a pool whose options say learnTypes()
-n=$(cat src/*.clvr | grep -c 'pg_catalog.pg_type')
+n="$(for f in src/*.clvr; do sed '/^\/\/ ==== twins/,$d' "$f"; done | grep -c 'learnText()') $(grep -l 'pg_catalog.pg_type' src/*.clvr | xargs)"
 u=$(for f in src/*.clvr; do sed '/^\/\/ ==== twins/,$d' "$f"; done | grep '\.learn(' | grep -v '^fun Core\.learn(' | sed 's/^ *//' | sort | tr '\n' '|')
-if [[ $n == 1 && $u == 'fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)|if (!c.learn(net, clock)) {|' ]]; then echo "   learnTypes: the query of the catalogue is in one place, called by the function and by a pool that is told to"; else echo "   WRONG: learnTypes is run from the library or the catalogue is read in $n places (calls: $u)"; bad=1; fi
+if [[ $n == "2 src/typecheck.clvr" && $u == 'fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)|if (!c.learn(net, clock)) {|' ]]; then echo "   learnTypes: the query of the catalogue is in one place, called by the function and by a pool that is told to"; else echo "   WRONG: learnTypes is run from the library or the catalogue is read in $n places (calls: $u)"; bad=1; fi
 exit $bad

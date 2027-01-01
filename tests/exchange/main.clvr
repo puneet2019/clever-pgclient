@@ -1,0 +1,1624 @@
+package pgclient
+
+// The server behind PgBouncer is exchanged for another one (tests/exchange.sh): two clusters in which the same oids are types of other kinds (tests/exchange/types.pl). PgBouncer has both hosts and opens its connections in turn, so
+// RECONNECT brings the other one. What the client writes by what it learned on the first cluster must not be stored by the second: the right value or nothing. The judge is a direct connection to each.
+//   exchange PART PORT POOLER VERSION: matrix, cases, turns (a server that changes at every flight), pool
+
+const WORDS: String = "the server does not know the types of this statement"
+const BIG: I64 = 7234017283807667300i64
+const INT: I32 = 1701867876i32
+const DAY: I32 = 9861i32
+const TS: I64 = 851990400000000i64
+const KINDS: U64 = 14u64
+const MODES: U64 = 6u64
+
+fun numOf(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+data Tally(val part: String, val good: U64, val bad: U64)
+fun Tally.want(&mut this, out: &mut Out, what: &String, ok: Bool, why: &String) {
+  if (ok) {
+    this.good = this.good + 1u64
+  } else {
+    this.bad = this.bad + 1u64
+    out.println("WRONG ${this.part}: $what: $why")
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val a = s.utf8
+  val b = w.utf8
+  if (b.len > a.len) { return false }
+  for (i in 0u64 until a.len - b.len + 1u64) {
+    var same = true
+    for (j in 0u64 until b.len) { if (a[i + j] != b[j]) { same = false } }
+    if (same) { return true }
+  }
+  false
+}
+
+// ---- the kinds of the matrix -----------------------------------------------------------------
+
+fun rFour(): PgRange<I32> = pgRange<I32>(1i32, 9i32)
+fun rInt(): PgRange<I64> = pgRange<I64>(1i64, 9i64)
+fun rTs(): PgRange<PgTimestamp> =
+  pgRange<PgTimestamp>(PgTimestamp(TS), PgTimestamp(TS + 3600000000i64))
+fun rTz(): PgRange<PgTimestamptz> =
+  pgRange<PgTimestamptz>(PgTimestamptz(TS), PgTimestamptz(TS + 3600000000i64))
+fun rDay(): PgRange<PgDate> = pgRange<PgDate>(PgDate(DAY), PgDate(DAY + 1i32))
+fun rFl(): PgRange<F64> = pgRange<F64>(1.5f64, 2.5f64)
+fun literal(k: U64): String {
+  if (k == 0u64) { return "'open'" }
+  if (k == 1u64) { return "'zwei Worte'" }
+  if (k == 2u64) { return "7234017283807667300" }
+  if (k == 3u64) { return "1701867876" }
+  if (k == 4u64) { return "'2026-12-31'" }
+  if (k == 5u64) { return "'2026-12-31 00:00:00'" }
+  if (k == 6u64) { return "'2026-12-31 00:00:00+00'" }
+  if (k == 7u64) { return "1.5" }
+  if (k == 9u64) { return "'[2026-12-31 00:00:00,2026-12-31 01:00:00)'" }
+  if (k == 10u64) { return "'[2026-12-31 00:00:00+00,2026-12-31 01:00:00+00)'" }
+  if (k == 11u64) { return "'[2026-12-31,2027-01-01)'" }
+  if (k == 12u64) { return "'[1.5,2.5)'" }
+  "'[1,9)'"
+}
+fun sortOf(k: U64): String {
+  val names = [
+    "enum",
+    "domain text",
+    "domain int8",
+    "domain int4",
+    "domain date",
+    "domain timestamp",
+    "domain timestamptz",
+    "domain float8",
+    "range int8",
+    "range timestamp",
+    "range timestamptz",
+    "range date",
+    "range float8",
+    "range int4",
+    "nothing"
+  ]
+  names[k].share()
+}
+fun oneP(p: Params, k: U64): Params {
+  if (k == 0u64) { return p.text("open") }
+  if (k == 1u64) { return p.text("zwei Worte") }
+  if (k == 2u64) { return p.int8(BIG) }
+  if (k == 3u64) { return p.int4(INT) }
+  if (k == 4u64) { return p.date(PgDate(DAY)) }
+  if (k == 5u64) { return p.timestamp(PgTimestamp(TS)) }
+  if (k == 6u64) { return p.timestamptz(PgTimestamptz(TS)) }
+  if (k == 7u64) { return p.float8(1.5f64) }
+  if (k == 9u64) { return p.range(rTs()) { q, x -> q.timestamp(x) } }
+  if (k == 10u64) { return p.range(rTz()) { q, x -> q.timestamptz(x) } }
+  if (k == 11u64) { return p.range(rDay()) { q, x -> q.date(x) } }
+  if (k == 12u64) { return p.range(rFl()) { q, x -> q.float8(x) } }
+  if (k == 13u64) { return p.range(rFour()) { q, x -> q.int4(x) } }
+  p.range(rInt()) { q, x -> q.int8(x) }
+}
+fun noneP(p: Params, k: U64): Params {
+  if (k == 0u64) { return p.textOrNull(null) }
+  if (k == 1u64) { return p.textOrNull(null) }
+  if (k == 2u64) { return p.int8(null) }
+  if (k == 3u64) { return p.int4(null) }
+  if (k == 4u64) { return p.date(null) }
+  if (k == 5u64) { return p.timestamp(null) }
+  if (k == 6u64) { return p.timestamptz(null) }
+  if (k == 7u64) { return p.float8(null) }
+  if (k == 9u64) {
+    val n: PgRange<PgTimestamp>? = null
+    return p.rangeOrNull(n) { q, x -> q.timestamp(x) }
+  }
+  if (k == 10u64) {
+    val n: PgRange<PgTimestamptz>? = null
+    return p.rangeOrNull(n) { q, x -> q.timestamptz(x) }
+  }
+  if (k == 11u64) {
+    val n: PgRange<PgDate>? = null
+    return p.rangeOrNull(n) { q, x -> q.date(x) }
+  }
+  if (k == 12u64) {
+    val n: PgRange<F64>? = null
+    return p.rangeOrNull(n) { q, x -> q.float8(x) }
+  }
+  if (k == 8u64) {
+    val n: PgRange<I64>? = null
+    return p.rangeOrNull(n) { q, x -> q.int8(x) }
+  }
+  if (k == 13u64) {
+    val n: PgRange<I32>? = null
+    return p.rangeOrNull(n) { q, x -> q.int4(x) }
+  }
+  p
+}
+// a list of one value
+fun listP(p: Params, k: U64): Params {
+  var l = Buf<U64>()
+  l.push(k)
+  p.list(l) { q, x -> if (x == null) { noneP(q, k) } else { oneP(q, k) } }
+}
+fun oneR(w: &mut PgCopyRow, k: U64) {
+  if (k == 0u64) { w.text("open") }
+  if (k == 1u64) { w.text("zwei Worte") }
+  if (k == 2u64) { w.int8(BIG) }
+  if (k == 3u64) { w.int4(INT) }
+  if (k == 4u64) { w.date(PgDate(DAY)) }
+  if (k == 5u64) { w.timestamp(PgTimestamp(TS)) }
+  if (k == 6u64) { w.timestamptz(PgTimestamptz(TS)) }
+  if (k == 7u64) { w.float8(1.5f64) }
+  if (k == 8u64) { w.range(rInt()) { q, x -> q.int8(x) } }
+  if (k == 13u64) { w.range(rFour()) { q, x -> q.int4(x) } }
+  if (k == 9u64) { w.range(rTs()) { q, x -> q.timestamp(x) } }
+  if (k == 10u64) { w.range(rTz()) { q, x -> q.timestamptz(x) } }
+  if (k == 11u64) { w.range(rDay()) { q, x -> q.date(x) } }
+  if (k == 12u64) { w.range(rFl()) { q, x -> q.float8(x) } }
+}
+fun noneR(w: &mut PgCopyRow, k: U64) {
+  if (k == 0u64) { w.textOrNull(null) }
+  if (k == 1u64) { w.textOrNull(null) }
+  if (k == 2u64) { w.int8(null) }
+  if (k == 3u64) { w.int4(null) }
+  if (k == 4u64) { w.date(null) }
+  if (k == 5u64) { w.timestamp(null) }
+  if (k == 6u64) { w.timestamptz(null) }
+  if (k == 7u64) { w.float8(null) }
+  if (k == 9u64) {
+    val n: PgRange<PgTimestamp>? = null
+    w.rangeOrNull(n) { q, x -> q.timestamp(x) }
+  }
+  if (k == 10u64) {
+    val n: PgRange<PgTimestamptz>? = null
+    w.rangeOrNull(n) { q, x -> q.timestamptz(x) }
+  }
+  if (k == 11u64) {
+    val n: PgRange<PgDate>? = null
+    w.rangeOrNull(n) { q, x -> q.date(x) }
+  }
+  if (k == 12u64) {
+    val n: PgRange<F64>? = null
+    w.rangeOrNull(n) { q, x -> q.float8(x) }
+  }
+  if (k == 8u64) {
+    val n: PgRange<I64>? = null
+    w.rangeOrNull(n) { q, x -> q.int8(x) }
+  }
+  if (k == 13u64) {
+    val n: PgRange<I32>? = null
+    w.rangeOrNull(n) { q, x -> q.int4(x) }
+  }
+}
+fun listR(w: &mut PgCopyRow, k: U64) {
+  var l = Buf<U64>()
+  l.push(k)
+  w.list(l) { q, x -> if (x == null) { noneR(q, k) } else { oneR(q, k) } }
+}
+
+// ---- the server behind the pooler ------------------------------------------------------------
+
+fun options(port: U64, db: &Bytes): PgOptions =
+  pgOptions(b"127.0.0.1", b"postgres").port(port).database(copyOf(db)).plaintext().trust()
+// 1 or 2: which cluster answers this connection now; 0: none
+fun clusterOf(db: &mut Pg, net: &mut Net, clock: &mut Clock): U64 {
+  db.uncached()
+  if (!db.one(
+    net,
+    clock,
+    b"SELECT CASE host(inet_server_addr()) WHEN '127.0.0.1' THEN 1 ELSE 2 END::int8",
+    params()
+  )) {
+    db.err()
+    return 0u64
+  }
+  db.int8(0u64).truncU64()
+}
+fun admin(ctl: &mut Pg, net: &mut Net, clock: &mut Clock, what: &Bytes): Bool {
+  if (!ctl.script(net, clock, what)) { return false }
+  ctl.finish(net, clock)
+}
+// brings cluster `to` behind the pooler: its connection is closed, and the next one that it opens is to the other host
+fun bring(ctl: &mut Pg, eye: &mut Pg, net: &mut Net, clock: &mut Clock, out: &mut Out, to: U64) {
+  for (i in 0u64 until 8u64) {
+    if (clusterOf(eye, net, clock) == to) { return }
+    if (!admin(
+      ctl,
+      net,
+      clock,
+      b"RECONNECT"
+    ) || !admin(
+      ctl,
+      net,
+      clock,
+      b"WAIT_CLOSE"
+    )) { out.println("WRONG exchange: the pooler does not obey: ${ctl.err().describe()}") }
+  }
+  out.println("WRONG exchange: the cluster $to does not come")
+}
+fun count(w: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): I64 {
+  if (!w.one(net, clock, sql, params())) {
+    w.err()
+    return -1i64
+  }
+  w.int8(0u64)
+}
+fun textOf1(w: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &Bytes): String {
+  if (!w.one(net, clock, sql, params())) { return "none: ${w.err().describe()}" }
+  w.text(0u64)
+}
+
+// ---- the matrix ------------------------------------------------------------------------------
+
+// mode 0 a value as a parameter, 1 a list as a parameter, 2 a value by copyRows, 3 a list by copyRows, 4 a list in a batch behind another statement, 5 in a pipeline
+fun put(
+  db: &mut Pg,
+  net: &mut Net,
+  clock: &mut Clock,
+  mode: U64,
+  t: U64,
+  v: U64,
+  id: U64,
+  fresh: Bool
+): PgError {
+  val col = if (mode == 0u64 || mode == 2u64) { "a" } else { "l" }
+  val tail = if (fresh) { " " } else { "" }
+  if (mode != 2u64 && mode != 3u64) {
+    val p = params().int8(id.truncI64())
+    val sql = "INSERT INTO c_${t}_$v (id, $col) VALUES (\$1, \$2)$tail"
+    if (mode < 2u64) {
+      db.exec(net, clock, sql.utf8, if (mode == 0u64) { oneP(p, t) } else { listP(p, t) })
+      return db.err()
+    }
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    q.add(sql.utf8, listP(p, t))
+    if (mode == 4u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    db.finish(net, clock)
+    return db.err()
+  }
+  if (db.copyRows(net, clock, pgTable("c_${t}_$v".utf8).column(b"id").column(col.utf8))) {
+    var row = db.newRow()
+    row.int8(id.truncI64())
+    if (mode == 2u64) { oneR(row, t) } else { listR(row, t) }
+    val e = row.err()
+    if (e.failed()) {
+      db.copyStop(net, clock)
+      db.err()
+      return e
+    }
+    db.putRow(net, clock, row)
+    db.copyEnd(net, clock)
+  }
+  db.err()
+}
+// what the connection knew on the first cluster: its learned types and its kept statements, put back after each check that failed
+data Known(val lt: Buf<U64>, val lc: Buf<U8>, val lr: Buf<U64>, val pack: Bytes)
+fun knownOf(db: &mut Pg): Known {
+  var k = Known(Buf<U64>(), Buf<U8>(), Buf<U64>(), Bytes())
+  insideOf(db) { c ->
+      val l = rowTakeLearnt(c.row, Bytes())
+    k = Known(l.lt.share(), l.lc.share(), l.lr.share(), c.packed())
+  }
+  k
+}
+fun putBack(db: &mut Pg, k: &Known) {
+  insideOf(db) { c ->
+      rowLearn(c.row, k.lt.share(), k.lc.share(), k.lr.share())
+    // a name of a statement whose flight failed does not come again, so the counter stays
+    val counter = c.cache.counter
+    val n = c.cache.n
+    val prefix = c.cache.prefix.share()
+    val mask = c.cache.hmask
+    c.cache = cacheNew()
+    c.cache.n = n
+    c.cache.hmask = mask
+    c.cache.prefix = prefix
+    var at = 0u64
+    c.cache.unpackFrom(k.pack, at)
+    if (counter > c.cache.counter) { c.cache.counter = counter }
+  }
+}
+
+fun matrix(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  t: &mut Tally,
+  db: &mut Pg,
+  ctl: &mut Pg,
+  eye: &mut Pg,
+  far: &mut Pg
+) {
+  bring(ctl, eye, net, clock, out, 1u64)
+  t.want(
+    out,
+    "learnTypes() on the first cluster",
+    db.learnTypes(net, clock),
+    "${db.err().describe()}"
+  )
+  // each statement twice: the second time it is kept
+  var failed = 0u64
+  for (a in 0u64 until KINDS) {
+    for (b in 0u64 until 15u64) {
+      for (mode in 0u64 until 2u64) {
+        for (i in 0u64 until 3u64) {
+          val e = put(db, net, clock, mode, a, b, 1000u64, false)
+          // (a date or a float for a domain wants a cast: refused behind the run, and before it once the statement is kept)
+          if (e.failed() && !(e.kind == Fail.Untyped && mode == 0u64)) {
+            failed = failed + 1u64
+            if (i == 0u64 && b == 0u64) { out.println("WRONG matrix: before the exchange: ${sortOf(a)} mode $mode: ${e.describe()}") }
+          }
+        }
+      }
+    }
+  }
+  t.want(out, "all is stored before the exchange", failed == 0u64, "$failed refused")
+  // the third use of each of the 420 texts, without the 45 that are refused before it
+  val hits = pgHits(db)
+  val know = knownOf(db)
+  putBack(db, know)
+  bring(ctl, eye, net, clock, out, 2u64)
+  for (mode in 0u64 until MODES) {
+    for (fresh in 0u64 until 2u64) {
+      var right = 0u64
+      var checked = 0u64
+      var ours = 0u64
+      var late = 0u64
+      var server = 0u64
+      var wrong = 0u64
+      for (a in 0u64 until KINDS) {
+        for (b in 0u64 until 15u64) {
+          val id = 10u64 * mode + fresh
+          val e = put(db, net, clock, mode, a, b, id, fresh == 1u64)
+          val col = if (mode == 0u64 || mode == 2u64) { "a" } else { "l" }
+          val x =
+            if (col == "a") { "${literal(a)}::t_${a}_$b" } else { "ARRAY[${literal(a)}::t_${a}_$b]" }
+          far.one(
+            net,
+            clock,
+            "SELECT count(*), count(*) FILTER (WHERE $col IS NOT DISTINCT FROM $x), coalesce(max($col::text), 'NULL') FROM c_${a}_$b WHERE id = $id".utf8,
+            params()
+          )
+          val n = far.int8(0u64)
+          val good = far.int8(1u64)
+          val got = far.text(2u64)
+          val fe = far.err()
+          if (fe.failed()) { out.println("WRONG matrix: the judge: ${fe.describe()}") }
+          val how = if (fresh == 1u64) { "a new text" } else { "a kept text" }
+          val what =
+            "mode $mode $how, ${sortOf(a)}, whose oid is now ${sortOf(b)}"
+          if (e.failed()) {
+            // a date or a float for a domain goes as text and has run when the server names the type of its place: refused for the cast that is missing, and stored right
+            val ran = e.kind == Fail.Untyped && e.mayHaveRun && !has(e.message, WORDS)
+            if (n != good || (n != 0i64 && !ran)) {
+              wrong = wrong + 1u64
+              out.println("WRONG matrix: $what: refused and stored $got: ${e.describe()}")
+            }
+            if (ran && n != 0i64) { late = late + 1u64 }
+            if (has(
+              e.message,
+              WORDS
+            )) { checked = checked + 1u64 } else if (e.sqlstate.len > 0u64) { server = server + 1u64 } else { ours = ours + 1u64 }
+            // the same kind in both is no reason to refuse a value that the check lets pass
+            putBack(db, know)
+          } else if (n == 1i64 && good == 1i64) {
+            right = right + 1u64
+          } else {
+            wrong = wrong + 1u64
+            out.println("WRONG matrix: $what: stored $got ($n rows), right is $x")
+          }
+        }
+      }
+      t.want(out, "mode $mode", wrong == 0u64, "$wrong stored wrong")
+      val sort = if (fresh == 1u64) { "new" } else { "kept" }
+      out.println("exchange matrix: mode $mode $sort: $right right, $checked refused by the check, $ours by the client ($late of them behind a run, stored right), $server by the server, $wrong stored wrong")
+    }
+  }
+  t.want(out, "the statements were kept", hits == 375u64, "$hits hits")
+}
+
+// ---- the cases -------------------------------------------------------------------------------
+
+// r: the oid of the type r, the same in both
+data Lab(val port: U64, val pooler: U64, val clear: Bool, val r: U64)
+// a connection through the pooler that has learned the types of the first cluster, and the second is behind it now if `gone`
+fun learned(
+  lab: &Lab,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  ctl: &mut Pg,
+  eye: &mut Pg,
+  cache: U64,
+  gone: Bool
+): Pg {
+  bring(ctl, eye, net, clock, out, 1u64)
+  var db: Pg = pgConnect(net, rng, clock, options(lab.pooler, b"shop").statementCache(cache), b"")
+  if (!db.learnTypes(
+    net,
+    clock
+  )) { out.println("WRONG cases: learnTypes(): ${db.err().describe()}") }
+  if (gone) { bring(ctl, eye, net, clock, out, 2u64) }
+  db
+}
+fun range4(p: Params): Params = p.range(rFour()) { q, x -> q.int4(x) }
+fun range8(p: Params): Params = p.range(rInt()) { q, x -> q.int8(x) }
+fun wipe(near: &mut Pg, far: &mut Pg, net: &mut Net, clock: &mut Clock) {
+  near.exec(net, clock, b"TRUNCATE s, u, log", params())
+  far.exec(net, clock, b"TRUNCATE s, u, log", params())
+}
+// the failure of a check that did not pass, with nothing run
+fun refusedWell(t: &mut Tally, out: &mut Out, what: &String, e: &PgError, way: &String) {
+  t.want(out, "$what: kind", e.kind == Fail.Untyped && has(e.message, WORDS), "${e.describe()}")
+  t.want(out, "$what: mayHaveRun", !e.mayHaveRun, "true")
+  t.want(out, "$what: the way out", has(e.message, way), "${e.message} (due: $way)")
+  t.want(out, "$what: no SQLSTATE of the check", e.sqlstate == "", "${e.sqlstate}")
+}
+fun oneRow(db: &mut Pg, net: &mut Net, clock: &mut Clock, table: &Bytes, n: U64): Bool {
+  if (!db.copyRows(net, clock, pgTable(table).column(b"k").column(b"same"))) { return false }
+  for (i in 0u64 until n) {
+    var row = db.newRow()
+    row.int8(i.truncI64())
+    row.range(rFour()) { q, x -> q.int4(x) }
+    db.putRow(net, clock, row)
+  }
+  db.copyEnd(net, clock)
+}
+
+// a list of one float for the column col of `deep`. way 0 a parameter, 1 in a batch, 2 in a pipeline, 3 by copyRows
+fun intoDeep(db: &mut Pg, net: &mut Net, clock: &mut Clock, way: U64, col: &String): PgError {
+  var l = Buf<F64>()
+  l.push(1.5f64)
+  val sql = "INSERT INTO deep (k, $col) VALUES (\$1, \$2)"
+  val p = params().int8(way.truncI64()).list(l) { q, x -> q.float8(x) }
+  if (way == 0u64) {
+    db.exec(net, clock, sql.utf8, p)
+    return db.err()
+  }
+  if (way < 3u64) {
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    q.add(sql.utf8, p)
+    if (way == 1u64) {
+      db.batch(net, clock, q)
+      db.finish(net, clock)
+      return db.err()
+    }
+    // (finish() alone would say mayHaveRun for all that the pipeline kept, so the statement is asked itself; one more behind it)
+    q.add(b"SELECT 1", params())
+    db.pipeline(net, clock, q)
+    db.nextResult(net, clock)
+    db.endResult(net, clock)
+    db.nextResult(net, clock)
+    db.endResult(net, clock)
+    val e = db.err()
+    db.finish(net, clock)
+    return e
+  }
+  if (db.copyRows(net, clock, pgTable(b"deep").column(b"k").column(col.utf8))) {
+    var row = db.newRow()
+    row.int8(3i64)
+    row.list(l) { q, x -> q.float8(x) }
+    val e = row.err()
+    if (e.failed()) {
+      db.copyStop(net, clock)
+      db.err()
+      return e
+    }
+    db.putRow(net, clock, row)
+    db.copyEnd(net, clock)
+  }
+  db.err()
+}
+
+fun cases(
+  lab: &Lab,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  t: &mut Tally,
+  ctl: &mut Pg,
+  eye: &mut Pg,
+  near: &mut Pg,
+  far: &mut Pg
+) {
+  val insU = b"INSERT INTO u (k, same) VALUES ($1, $2)"
+  val insS = b"INSERT INTO s (k, r) VALUES ($1, $2)"
+  // ---- the query of learnTypes() and the check look a type's functions up in two forms: what the one finds, the other must let pass on the same server, for every type
+  for (k in 0u64 until 2u64) {
+    var db: Pg = pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(
+        if (k == 0u64) { b"127.0.0.1" } else { b"127.0.0.2" },
+        b"postgres"
+      ).port(lab.port).database(b"shop").plaintext().trust(),
+      b""
+    )
+    t.want(
+      out,
+      "learnTypes() on cluster ${k + 1u64}",
+      db.learnTypes(net, clock),
+      "${db.err().describe()}"
+    )
+    var texts = Buf<Bytes>()
+    var classes: Array<U64, 9> = [0; 9]
+    insideOf(db) { c ->
+        val l = rowTakeLearnt(c.row, Bytes())
+      val oids = l.lt.share()
+      rowPutLearnt(c.row, l)
+      for (o in oids) {
+        var one = Buf<U32>()
+        one.push(o.truncU32())
+        texts.push(checkText(c.row, one))
+        val class = rowClassOf(c.row, o)
+        classes[class] = classes[class] + 1u64
+      }
+    }
+    var bad = 0u64
+    for (s in texts) {
+      if (s.len == 0u64 || !db.exec(net, clock, s, params())) {
+        db.err()
+        bad = bad + 1u64
+      }
+    }
+    t.want(
+      out,
+      "cluster ${k + 1u64}: each type passes its own check",
+      bad == 0u64 && texts.len > 1000u64,
+      "$bad of ${texts.len} do not"
+    )
+    // (a text type is of class 1 in the first and, for its input function, of class 5 in the second)
+    val w = if (k == 0u64) { 1u64 } else { 5u64 }
+    var kinds = 0u64
+    for (j in 2u64 until 9u64) { if (j != 5u64 && classes[j] > 0u64) { kinds = kinds + 1u64 } }
+    t.want(
+      out,
+      "cluster ${k + 1u64}: every class is among them",
+      kinds == 6u64 && classes[w] == 1u64,
+      "$kinds, ${classes[w]}"
+    )
+    db.close(net)
+  }
+  // ---- a check that passes counts for nothing
+  wipe(near, far, net, clock)
+  for (cache in 0u64 until 2u64) {
+    for (gone in 0u64 until 2u64) {
+      val w = "passed, cache $cache, cluster ${gone + 1u64}"
+      wipe(near, far, net, clock)
+      var db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, gone == 1u64)
+      val before = pgTypeChecks(db)
+      t.want(
+        out,
+        "$w: stored",
+        db.exec(net, clock, insU, range4(params().int8(1i64))),
+        "${db.err().describe()}"
+      )
+      t.want(out, "$w: affected", db.affected() == 1u64, "${db.affected()}")
+      t.want(
+        out,
+        "$w: a check was sent",
+        pgTypeChecks(db) == before + 1u64,
+        "${pgTypeChecks(db) - before}"
+      )
+      for (i in 0u64 until 3u64) {
+        db.exec(net, clock, insU, range4(params().int8(1i64)))
+        val e = db.err()
+        t.want(
+          out,
+          "$w: 23505 behind it",
+          e.kind == Fail.Server && e.sqlstate == "23505" && !e.mayHaveRun,
+          "${e.describe()} ${e.mayHaveRun}"
+        )
+      }
+      db.exec(
+        net,
+        clock,
+        b"INSERT INTO u (k, same) SELECT 1 / ($1 - $1), $2",
+        range4(params().int8(1i64))
+      )
+      val z = db.err()
+      t.want(
+        out,
+        "$w: a division by zero of the statement is its own",
+        z.kind == Fail.Server && z.sqlstate == "22012",
+        "${z.describe()}"
+      )
+      db.exec(net, clock, b"CALL ps($1)", range4(params()))
+      val c = db.err()
+      t.want(
+        out,
+        "$w: a CALL that failed behind its COMMIT",
+        c.kind == Fail.Server && c.mayHaveRun,
+        "${c.describe()} ${c.mayHaveRun}"
+      )
+      wipe(near, far, net, clock)
+      t.want(out, "$w: copyEnd()", oneRow(db, net, clock, b"u", 3u64), "${db.err().describe()}")
+      t.want(out, "$w: the rows of the COPY", db.affected() == 3u64, "${db.affected()}")
+      t.want(out, "$w: copyEnd() with a row twice", !oneRow(db, net, clock, b"u", 3u64), "true")
+      val u = db.err()
+      t.want(
+        out,
+        "$w: its failure",
+        u.sqlstate == "23505" && !u.mayHaveRun,
+        "${u.describe()} ${u.mayHaveRun}"
+      )
+      db.begin()
+      t.want(
+        out,
+        "$w: behind begin()",
+        db.exec(net, clock, insU, range4(params().int8(50i64))),
+        "${db.err().describe()}"
+      )
+      t.want(out, "$w: commit()", db.commit(net, clock), "${db.err().describe()}")
+      val both = if (gone == 1u64) { count(
+        far,
+        net,
+        clock,
+        b"SELECT count(*) FROM u WHERE same = '[1,9)'"
+      ) } else { count(near, net, clock, b"SELECT count(*) FROM u WHERE same = '[1,9)'") }
+      t.want(out, "$w: the rows", both == 4i64, "$both")
+      db.close(net)
+    }
+  }
+  // ---- a check that fails: every way to send
+  for (cache in 0u64 until 2u64) {
+    val w = "failed, cache $cache"
+    wipe(near, far, net, clock)
+    var db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    db.exec(net, clock, insS, range8(params().int8(1i64)))
+    refusedWell(
+      t,
+      out,
+      "$w: exec",
+      db.err(),
+      "nothing was run: call learnTypes() and repeat the statement. If it fails again"
+    )
+    t.want(out, "$w: what was learned is gone", pgLearned(db) == 0u64, "${pgLearned(db)}")
+    db.exec(net, clock, insS, range8(params().int8(1i64)))
+    val e2 = db.err()
+    t.want(
+      out,
+      "$w: and refused as not known",
+      e2.kind == Fail.Untyped && !has(e2.message, WORDS),
+      "${e2.describe()}"
+    )
+    db.close(net)
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    db.exec(net, clock, b"CALL pc($1)", range8(params()))
+    refusedWell(t, out, "$w: CALL", db.err(), "nothing was run")
+    t.want(
+      out,
+      "$w: again behind learnTypes()",
+      db.learnTypes(net, clock),
+      "${db.err().describe()}"
+    )
+    db.exec(net, clock, b"CALL pc($1)", params().range(rFl()) { q, x -> q.float8(x) })
+    t.want(out, "$w: by what is there now", db.ok(), "${db.err().describe()}")
+    db.close(net)
+    // in a transaction
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    db.begin()
+    db.exec(net, clock, insS, range8(params().int8(1i64)))
+    refusedWell(
+      t,
+      out,
+      "$w: begin()",
+      db.err(),
+      "it was not run, and the transaction has failed: rollback(), learnTypes(), and repeat the transaction"
+    )
+    t.want(out, "$w: the block has failed", db.status() == Tx.Failed, "it has not")
+    t.want(out, "$w: rollback()", db.rollback(net, clock), "${db.err().describe()}")
+    t.want(out, "$w: learnTypes() behind it", db.learnTypes(net, clock), "${db.err().describe()}")
+    db.begin()
+    t.want(
+      out,
+      "$w: the transaction again",
+      db.exec(net, clock, insS, params().int8(7i64).range(rFl()) { q, x -> q.float8(x) }),
+      "${db.err().describe()}"
+    )
+    t.want(out, "$w: its commit()", db.commit(net, clock), "${db.err().describe()}")
+    db.close(net)
+    // a kept statement asks nothing first, so the BEGIN, the check and the statement are one flight
+    if (cache == 1u64 && !lab.clear) {
+      db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+      for (i in 0u64 until 3u64) { db.exec(net, clock, insS, range8(params().int8(1i64))) }
+      near.exec(net, clock, b"TRUNCATE s", params())
+      bring(ctl, eye, net, clock, out, 2u64)
+      val hits = pgHits(db)
+      db.begin()
+      db.exec(net, clock, insS, range8(params().int8(1i64)))
+      t.want(
+        out,
+        "$w: begin(), kept: it was a hit",
+        pgHits(db) == hits + 1u64,
+        "${pgHits(db) - hits}"
+      )
+      refusedWell(
+        t,
+        out,
+        "$w: begin(), kept",
+        db.err(),
+        "it was not run, and the transaction has failed: rollback(), learnTypes(), and repeat the transaction"
+      )
+      t.want(out, "$w: begin(), kept: the block has failed", db.status() == Tx.Failed, "it has not")
+      t.want(
+        out,
+        "$w: begin(), kept: rollback()",
+        db.rollback(net, clock),
+        "${db.err().describe()}"
+      )
+      db.close(net)
+    }
+    // a batch: one check, its failure is the batch's
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    var q = queries()
+    q.add(b"INSERT INTO log VALUES (77)", params())
+    q.add(insS, range8(params().int8(1i64)))
+    q.add(insS, range8(params().int8(2i64)))
+    var n0 = pgTypeChecks(db)
+    db.batch(net, clock, q)
+    t.want(out, "$w: a batch: finish()", !db.finish(net, clock), "true")
+    val be = db.err()
+    refusedWell(
+      t,
+      out,
+      "$w: a batch",
+      be,
+      "nothing of the batch was run: call learnTypes() and repeat the batch"
+    )
+    t.want(out, "$w: a batch: its place", be.query == 0u64, "${be.query}")
+    t.want(out, "$w: a batch: one check", pgTypeChecks(db) == n0 + 1u64, "${pgTypeChecks(db) - n0}")
+    db.close(net)
+    // a pipeline: each statement for itself
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    var pq = queries()
+    pq.add(b"INSERT INTO log VALUES (80)", params())
+    pq.add(insS, range8(params().int8(3i64)))
+    pq.add(b"INSERT INTO log VALUES (81)", params())
+    pq.add(insU, range4(params().int8(82i64)))
+    pq.add(insS, range8(params().int8(4i64)))
+    // (a failure of the last one would say mayHaveRun for all that the pipeline kept)
+    pq.add(b"SELECT 1", params())
+    n0 = pgTypeChecks(db)
+    db.pipeline(net, clock, pq)
+    for (i in 0u64 until 6u64) {
+      db.nextResult(net, clock)
+      val well = db.endResult(net, clock)
+      val pe = db.err()
+      if (i == 1u64 || i == 4u64) {
+        refusedWell(
+          t,
+          out,
+          "$w: a pipeline, $i",
+          pe,
+          "it was not run: call learnTypes() and repeat the statement"
+        )
+        t.want(out, "$w: a pipeline, $i: its place", pe.query == i, "${pe.query}")
+      } else { t.want(out, "$w: a pipeline, $i", well, "${pe.describe()}") }
+    }
+    db.finish(net, clock)
+    db.err()
+    t.want(
+      out,
+      "$w: a pipeline: three checks",
+      pgTypeChecks(db) == n0 + 3u64,
+      "${pgTypeChecks(db) - n0}"
+    )
+    db.close(net)
+    // typed rows
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    if (db.copyRows(net, clock, pgTable(b"s").column(b"k").column(b"r"))) {
+      for (i in 0u64 until 4u64) {
+        var row = db.newRow()
+        row.int8(i.truncI64())
+        row.range(rInt()) { p, x -> p.int8(x) }
+        db.putRow(net, clock, row)
+      }
+    }
+    t.want(out, "$w: copyEnd()", !db.copyEnd(net, clock), "true")
+    refusedWell(
+      t,
+      out,
+      "$w: copyRows()",
+      db.err(),
+      "no row was stored: call learnTypes() and repeat the COPY"
+    )
+    t.want(out, "$w: copyRows(): affected", db.affected() == 0u64, "${db.affected()}")
+    db.close(net)
+    // no row, or given up: no check
+    db = learned(lab, out, net, clock, rng, ctl, eye, cache * 20u64, true)
+    n0 = pgTypeChecks(db)
+    db.copyRows(net, clock, pgTable(b"s").column(b"k").column(b"r"))
+    t.want(out, "$w: a COPY of no row", db.copyEnd(net, clock), "${db.err().describe()}")
+    db.copyRows(net, clock, pgTable(b"s").column(b"k").column(b"r"))
+    t.want(out, "$w: a COPY given up", db.copyStop(net, clock), "${db.err().describe()}")
+    t.want(out, "$w: no check for them", pgTypeChecks(db) == n0, "${pgTypeChecks(db) - n0}")
+    db.close(net)
+    val s2 = count(far, net, clock, b"SELECT count(*) FROM s")
+    val l2 =
+      textOf1(far, net, clock, b"SELECT coalesce(string_agg(k::text, ' ' ORDER BY k), '') FROM log")
+    t.want(
+      out,
+      "$w: what the second cluster has",
+      s2 == 1i64 && l2 == "1 2 80 81",
+      "$s2 rows in s, log $l2"
+    )
+    val s1 = count(near, net, clock, b"SELECT count(*) FROM s")
+    t.want(out, "$w: and the first", s1 == 0i64, "$s1")
+  }
+  // ---- the same text again behind a first use that failed: PgBouncer knows the name, and closes the connection at a second Parse of it
+  wipe(near, far, net, clock)
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    db.exec(net, clock, insS, range8(params().int8(1i64)))
+    bring(ctl, eye, net, clock, out, 2u64)
+    db.exec(net, clock, insS, range8(params().int8(2i64)))
+    refusedWell(t, out, "the second use", db.err(), "nothing was run")
+    t.want(
+      out,
+      "the second use: a Close is owed",
+      lab.clear || pgClosesOwed(db) == 1u64,
+      "${pgClosesOwed(db)}"
+    )
+    db.learnTypes(net, clock)
+    for (i in 0u64 until 4u64) { t.want(
+      out,
+      "the same text, $i",
+      db.exec(net, clock, insS, params().int8(3i64).range(rFl()) { q, x -> q.float8(x) }),
+      "${db.err().describe()}"
+    ) }
+    t.want(out, "the same text: it is kept again", lab.clear || pgHits(db) > 0u64, "no hit")
+    db.close(net)
+  }
+  // ---- a prepared statement
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    val st = db.prepare(net, clock, insS, range8(params().int8(1i64)))
+    if (st != null) {
+      bring(ctl, eye, net, clock, out, 2u64)
+      db.queryPrepared(net, clock, st, range8(params().int8(9i64)))
+      db.skip(net, clock)
+      refusedWell(t, out, "a prepared statement", db.err(), "nothing was run")
+    } else { t.want(out, "prepare()", lab.clear, "${db.err().describe()}") }
+    db.err()
+    db.close(net)
+  }
+  // ---- a text type whose input function is another there: COPY passes it by, and '\x41' would be stored as it stands where INSERT stores 'A'
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, true)
+    if (db.copyRows(net, clock, pgTable(b"s").column(b"k").column(b"w"))) {
+      var row = db.newRow()
+      row.int8(60i64)
+      row.text("\\x41")
+      db.putRow(net, clock, row)
+      db.copyEnd(net, clock)
+    }
+    refusedWell(t, out, "a text type with its own input function", db.err(), "no row was stored")
+    db.close(net)
+  }
+  // ---- a check that is longer than the buffer of a COPY: 420 columns, of 210 types and their lists
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, false)
+    var wide = pgTable(b"wide").column(b"k")
+    for (a in 0u64 until KINDS) {
+      for (b in 0u64 until 15u64) {
+        val one = "a_${a}_$b"
+        val all = "l_${a}_$b"
+        wide = wide.column(one.utf8).column(all.utf8)
+      }
+    }
+    var long = 0u64
+    if (db.copyRows(net, clock, wide)) {
+      var row = db.newRow()
+      row.int8(1i64)
+      for (i in 0u64 until 30u64 * KINDS) { row.sqlNull() }
+      db.putRow(net, clock, row)
+      insideOf(db) { c -> long = c.chkText().len }
+      t.want(out, "a wide COPY", db.copyEnd(net, clock), "${db.err().describe()}")
+    }
+    t.want(
+      out,
+      "a wide COPY: the check is long",
+      long > 65536u64,
+      "$long bytes, ${db.err().describe()}"
+    )
+    t.want(
+      out,
+      "a wide COPY: one check, and the row",
+      pgTypeChecks(db) == 1u64 && count(near, net, clock, b"SELECT count(*) FROM wide") == 1i64,
+      "${pgTypeChecks(db)}"
+    )
+    db.close(net)
+  }
+  // ---- text[] in one, text in the other, under a domain: the kept statement is checked; the first use is not, since the type of its place comes behind it (README)
+  {
+    val insG = b"INSERT INTO s (k, g) VALUES ($1, $2)"
+    var two = Buf<String>()
+    two.push("a")
+    two.push("b")
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    for (i in 0u64 until 3u64) { t.want(
+      out,
+      "textArray() for a domain over text[], $i",
+      db.exec(net, clock, insG, params().int8(61i64).textArray(two)),
+      "${db.err().describe()}"
+    ) }
+    bring(ctl, eye, net, clock, out, 2u64)
+    db.exec(net, clock, insG, params().int8(62i64).textArray(two))
+    if (lab.clear) { db.err() } else { refusedWell(
+      t,
+      out,
+      "textArray(), kept",
+      db.err(),
+      "nothing was run"
+    ) }
+    db.close(net)
+    // the same in a batch: the entry of the cache knows the type of the place
+    db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    for (i in 0u64 until 3u64) { db.exec(net, clock, insG, params().int8(61i64).textArray(two)) }
+    bring(ctl, eye, net, clock, out, 2u64)
+    var gb = queries()
+    gb.add(b"SELECT 1", params())
+    gb.add(insG, params().int8(64i64).textArray(two))
+    db.batch(net, clock, gb)
+    db.finish(net, clock)
+    if (lab.clear) { db.err() } else { refusedWell(
+      t,
+      out,
+      "textArray(), kept, in a batch",
+      db.err(),
+      "nothing of the batch was run"
+    ) }
+    db.close(net)
+    db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, true)
+    db.exec(net, clock, insG, params().int8(63i64).textArray(two))
+    t.want(out, "textArray(), first use: not noticed", db.ok(), "${db.err().describe()}")
+    t.want(
+      out,
+      "textArray(), first use: the text is stored",
+      textOf1(far, net, clock, b"SELECT g::text FROM s WHERE k = 63") == "{\"a\",\"b\"}",
+      "another"
+    )
+    db.close(net)
+  }
+  // ---- what stops a check is no answer to it: a lock on the catalogue and the time limit
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, false)
+    // (the plan of nothing else needs pg_range)
+    near.exec(net, clock, b"DROP TABLE IF EXISTS keep", params())
+    near.begin()
+    near.exec(net, clock, b"LOCK TABLE pg_catalog.pg_range IN ACCESS EXCLUSIVE MODE", params())
+    db.timeoutOnce(400u64)
+    db.exec(net, clock, insU, range4(params().int8(90i64)))
+    val e = db.err()
+    t.want(
+      out,
+      "the time limit strikes in a check",
+      e.kind == Fail.Timeout && !e.mayHaveRun,
+      "${e.describe()} ${e.mayHaveRun}"
+    )
+    near.rollback(net, clock)
+    t.want(out, "what was learned stays", pgLearned(db) > 0u64, "gone")
+    t.want(
+      out,
+      "the same call",
+      db.exec(net, clock, insU, range4(params().int8(90i64))),
+      "${db.err().describe()}"
+    )
+    db.close(net)
+  }
+  // ---- a connection that ends while the check waits: the position in the check's text is not shown. way 0 a single call, 1 a batch
+  for (way in 0u64 until 2u64) {
+    var db: Pg = pgConnect(net, rng, clock, options(lab.port, b"shop").behindPooler(), b"")
+    db.learnTypes(net, clock)
+    db.exec(net, clock, b"SET transaction_timeout = 400", params())
+    near.begin()
+    near.exec(net, clock, b"LOCK TABLE pg_catalog.pg_range IN ACCESS EXCLUSIVE MODE", params())
+    if (way == 0u64) {
+      db.exec(net, clock, insU, range4(params().int8(95i64)))
+    } else {
+      var q = queries()
+      q.add(insU, range4(params().int8(95i64)))
+      db.batch(net, clock, q)
+      db.finish(net, clock)
+    }
+    val e = db.err()
+    t.want(
+      out,
+      "a FATAL in a check, way $way",
+      e.sqlstate == "25P04" && e.position == 0u64,
+      "${e.describe()}"
+    )
+    near.rollback(net, clock)
+    db.close(net)
+  }
+  // ---- what one call noted is not checked by the next: SELECT 1 behind a range, and the server was exchanged in between
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    db.exec(net, clock, insS, range8(params().int8(70i64)))
+    t.want(out, "a range before the exchange", db.ok(), "${db.err().describe()}")
+    bring(ctl, eye, net, clock, out, 2u64)
+    val was = pgTypeChecks(db)
+    t.want(
+      out,
+      "SELECT 1 behind a range has no check",
+      db.one(net, clock, b"SELECT 1::int8", params()) && pgTypeChecks(db) == was,
+      "${pgTypeChecks(db) - was}, ${db.err().describe()}"
+    )
+    db.close(net)
+  }
+  // ---- a pipeline that is read with finish() alone speaks for the whole of it: the other statement was kept
+  {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    bring(ctl, eye, net, clock, out, 2u64)
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    q.add(insS, range8(params().int8(71i64)))
+    db.pipeline(net, clock, q)
+    db.finish(net, clock)
+    val e = db.err()
+    t.want(out, "finish() alone", e.kind == Fail.Untyped && e.mayHaveRun, "${e.describe()}")
+    db.close(net)
+  }
+  // ---- a kept statement whose column got another type, while the old one is gone: what the entry said is not checked any more
+  {
+    near.exec(net, clock, b"DROP TABLE IF EXISTS kt", params())
+    near.exec(net, clock, b"DROP TYPE IF EXISTS o1, n1", params())
+    near.exec(net, clock, b"CREATE TYPE o1 AS RANGE (subtype = int8)", params())
+    near.exec(net, clock, b"CREATE TYPE n1 AS RANGE (subtype = float8)", params())
+    near.exec(net, clock, b"CREATE TABLE kt (k int8, r o1)", params())
+    val insK = b"INSERT INTO kt (k, r) VALUES ($1, $2)"
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    for (i in 0u64 until 3u64) { db.exec(net, clock, insK, range8(params().int8(1i64))) }
+    t.want(
+      out,
+      "the statement is kept",
+      db.ok() && (lab.clear || pgHits(db) > 0u64),
+      "no hit, ${db.err().describe()}"
+    )
+    near.exec(net, clock, b"ALTER TABLE kt DROP COLUMN r", params())
+    near.exec(net, clock, b"ALTER TABLE kt ADD COLUMN r n1", params())
+    near.exec(net, clock, b"DROP TYPE o1", params())
+    t.want(out, "the column has another type", near.ok(), "${near.err().describe()}")
+    db.exec(net, clock, insK, params().int8(2i64).range(rFl()) { q, x -> q.float8(x) })
+    t.want(out, "the old type is not checked", db.ok(), "${db.err().describe()}")
+    t.want(
+      out,
+      "the new value is stored",
+      count(near, net, clock, b"SELECT count(*) FROM kt WHERE r = '[1.5,2.5)'") == 1i64,
+      "it is not"
+    )
+    db.close(net)
+    near.exec(net, clock, b"DROP TABLE IF EXISTS kt", params())
+    near.exec(net, clock, b"DROP TYPE IF EXISTS o1, n1", params())
+  }
+  // ---- the Closes that are owed do not pile up: a random run of 40 texts on a cache of 8, a check in every flight, and one in about nine fails (the connection is told the types of the other server) and drops every entry
+  {
+    t.want(
+      out,
+      "the types of the second server",
+      far.learnTypes(net, clock),
+      "${far.err().describe()}"
+    )
+    val other = knownOf(far)
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 8u64, false)
+    var most = 0u64
+    var bad = 0u64
+    var x = 77u64
+    for (i in 0u64 until 2000u64) {
+      x = (x *% 6364136223846793005u64) +% 1442695040888963407u64
+      val tail = "ON CONFLICT DO NOTHING -- ${(x >> 40u64) % 40u64}"
+      if ((x >> 50u64) % 9u64 == 0u64) {
+        insideOf(db) { c -> rowLearn(c.row, other.lt.share(), other.lc.share(), other.lr.share()) }
+        val s = "INSERT INTO s (k, r) VALUES (\$1, \$2) $tail"
+        db.exec(net, clock, s.utf8, params().int8(1i64).range(rFl()) { q, v -> q.float8(v) })
+        val e = db.err()
+        if (has(e.message, WORDS)) { bad = bad + 1u64 } else if (!e.failed()) { t.want(
+          out,
+          "a check that must fail, $i",
+          false,
+          "it passed"
+        ) }
+        if (!db.learnTypes(net, clock)) { t.want(
+          out,
+          "learnTypes(), $i",
+          false,
+          "${db.err().describe()}"
+        ) }
+      } else {
+        val s = "INSERT INTO u (k, same) VALUES (\$1, \$2) $tail"
+        if (!db.exec(net, clock, s.utf8, range4(params().int8(1i64)))) { t.want(
+          out,
+          "the cache under change, $i",
+          false,
+          "${db.err().describe()}"
+        ) }
+      }
+      val o = pgClosesOwed(db)
+      if (o > most) { most = o }
+    }
+    t.want(out, "checks failed in the run", bad > 20u64, "$bad")
+    t.want(out, "the Closes that are owed", most <= 9u64, "$most")
+    out.println("exchange cases: at the most $most Closes were owed with a cache of 8, in 2000 calls with $bad checks that failed")
+    db.close(net)
+  }
+  // ---- when there is no pooler
+  {
+    var db: Pg = pgConnect(net, rng, clock, options(lab.port, b"shop"), b"")
+    db.learnTypes(net, clock)
+    t.want(
+      out,
+      "directly",
+      db.exec(net, clock, insU, range4(params().int8(91i64))),
+      "${db.err().describe()}"
+    )
+    t.want(out, "directly: no check", pgTypeChecks(db) == 0u64, "${pgTypeChecks(db)}")
+    insideOf(db) { c -> c.notePooler(b"pgbouncer.pool_mode", b"session") }
+    db.exec(net, clock, insU, range4(params().int8(92i64)))
+    t.want(out, "a pooler that says so", pgTypeChecks(db) == 1u64, "${pgTypeChecks(db)}")
+    db.close(net)
+    // one that says nothing (PgBouncer before 1.26): the server process is another than the one that the login named
+    var old = learned(lab, out, net, clock, rng, ctl, eye, 0u64, false)
+    insideOf(old) { c -> c.poolKnown = false }
+    old.exec(net, clock, insU, range4(params().int8(94i64)))
+    t.want(
+      out,
+      "a pooler that says nothing",
+      old.ok() && pgTypeChecks(old) == 1u64,
+      "${pgTypeChecks(old)} ${old.err().describe()}"
+    )
+    old.close(net)
+    var o: Pg = pgConnect(net, rng, clock, options(lab.port, b"shop").behindPooler(), b"")
+    o.learnTypes(net, clock)
+    o.exec(net, clock, insU, range4(params().int8(93i64)))
+    t.want(
+      out,
+      "behindPooler()",
+      o.ok() && pgTypeChecks(o) == 1u64,
+      "${pgTypeChecks(o)} ${o.err().describe()}"
+    )
+    o.close(net)
+  }
+  // ---- a snapshot that is older than the type: refused though nothing is wrong
+  {
+    near.exec(net, clock, b"DROP TYPE IF EXISTS late CASCADE", params())
+    var a: Pg = pgConnect(net, rng, clock, options(lab.port, b"shop"), b"")
+    a.exec(net, clock, b"BEGIN ISOLATION LEVEL REPEATABLE READ", params())
+    val snap = textOf1(a, net, clock, b"SELECT pg_export_snapshot()")
+    near.exec(net, clock, b"CREATE TYPE late AS RANGE (subtype = int4)", params())
+    near.exec(net, clock, b"CREATE TABLE IF NOT EXISTS lt (v late)", params())
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, false)
+    db.exec(net, clock, b"BEGIN ISOLATION LEVEL REPEATABLE READ", params())
+    db.exec(net, clock, "SET TRANSACTION SNAPSHOT '$snap'".utf8, params())
+    db.exec(net, clock, b"INSERT INTO lt VALUES ($1)", range4(params()))
+    refusedWell(
+      t,
+      out,
+      "a snapshot older than the type",
+      db.err(),
+      "rollback(), learnTypes(), and repeat the transaction"
+    )
+    db.rollback(net, clock)
+    db.close(net)
+    a.close(net)
+    near.exec(net, clock, b"DROP TYPE IF EXISTS late CASCADE", params())
+  }
+  // ---- domains over domains, a range over a domain, a multirange
+  for (i in 0u64 until 3u64) {
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, true)
+    if (i == 0u64) {
+      // (a list of int8 names its type, and the server converts it; one of timestamps goes by the type of its place)
+      var l = Buf<PgTimestamp>()
+      l.push(PgTimestamp(TS))
+      db.one(net, clock, b"SELECT ($1::ee[])::text", params().list(l) { q, v -> q.timestamp(v) })
+    } else if (i == 1u64) {
+      db.one(net, clock, b"SELECT ($1::rd)::text", range8(params()))
+    } else {
+      var l = Buf<I64>()
+      l.push(1i64)
+      db.one(
+        net,
+        clock,
+        b"SELECT ($1::mr)::text",
+        params().list(l) { q, v -> if (v == null) { noneP(q, 8u64) } else { range8(q) } }
+      )
+    }
+    refusedWell(t, out, "what is below counts too, $i", db.err(), "nothing was run")
+    db.close(net)
+  }
+  // ---- as deep as the client writes: domains over the list of domains, which differ in the lowest one only. a: 15 over the list of the 15th, 31 types, the deepest place that it takes; b: one more over the list;
+  // c: one more below it. The server names a column of a COPY without the domains over it, so b is no deeper than a there
+  near.exec(net, clock, b"TRUNCATE deep", params())
+  for (gone in 0u64 until 2u64) {
+    for (way in 0u64 until 4u64) {
+      for (j in 0u64 until 3u64) {
+        val col = if (j == 0u64) { "a" } else if (j == 1u64) { "b" } else { "c" }
+        val w = "deep, cluster ${gone + 1u64}, way $way, column $col"
+        val takes = j == 0u64 || (j == 1u64 && way == 3u64)
+        var db = learned(lab, out, net, clock, rng, ctl, eye, 0u64, gone == 1u64)
+        val before = pgTypeChecks(db)
+        val e = intoDeep(db, net, clock, way, col)
+        if (!takes) {
+          t.want(
+            out,
+            "$w: refused by the client",
+            e.kind == Fail.Untyped && !e.mayHaveRun && !has(e.message, WORDS) &&
+              pgTypeChecks(db) == before,
+            "${e.describe()}"
+          )
+        } else if (gone == 0u64) {
+          t.want(
+            out,
+            "$w: stored",
+            !e.failed() && pgTypeChecks(db) == before + 1u64,
+            "${e.describe()}"
+          )
+        } else {
+          t.want(
+            out,
+            "$w: refused by the check",
+            e.kind == Fail.Untyped && !e.mayHaveRun && has(e.message, WORDS),
+            "${e.describe()}"
+          )
+        }
+        db.close(net)
+      }
+    }
+  }
+  val d1 = textOf1(
+    near,
+    net,
+    clock,
+    b"SELECT concat_ws(' ', count(*), string_agg(DISTINCT a::text, ' '), string_agg(DISTINCT b::text, ' ')) FROM deep"
+  )
+  t.want(out, "deep: what the first cluster has", d1 == "5 {1.5} {1.5}", "$d1")
+  val d2 = textOf1(
+    far,
+    net,
+    clock,
+    b"SELECT concat_ws(' ', count(*), string_agg(DISTINCT a::text, ' '), string_agg(DISTINCT b::text, ' ')) FROM deep"
+  )
+  t.want(out, "deep: nothing in the second", d2 == "0", "$d2")
+}
+
+// ---- a server that changes at every flight ---------------------------------------------------
+
+// Two connections of the pooler, one to each cluster, which it takes in turn. learnTypes() believes one of them; what is stored in either must be right.
+fun turns(
+  lab: &Lab,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  t: &mut Tally,
+  near: &mut Pg,
+  far: &mut Pg
+) {
+  wipe(near, far, net, clock)
+  val ins = b"INSERT INTO s (k, r) VALUES ($1, $2)"
+  for (cache in 0u64 until 2u64) {
+    val o = options(lab.pooler, b"both").statementCache(cache * 20u64)
+    var a: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    var b: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    // both at once: the pooler opens a second one
+    a.begin()
+    val wa = clusterOf(a, net, clock)
+    b.begin()
+    val wb = clusterOf(b, net, clock)
+    a.rollback(net, clock)
+    b.rollback(net, clock)
+    t.want(out, "both clusters are there", wa + wb == 3u64, "$wa and $wb")
+    var stored = 0u64
+    var refused = 0u64
+    var last = 0u64
+    var changes = 0u64
+    for (i in 0u64 until 120u64) {
+      if (pgLearned(a) == 0u64) {
+        if (!a.learnTypes(net, clock)) { t.want(
+          out,
+          "learnTypes()",
+          false,
+          "${a.err().describe()}"
+        ) }
+      }
+      // now and then one flight of another client in between, so that the turn is not always the same
+      if ((i * 7u64 + i / 3u64) % 3u64 == 1u64) {
+        val x = clusterOf(b, net, clock)
+        if (x != last) { changes = changes + 1u64 }
+        last = x
+        // (max_prepared_statements = 0: the statements of the first client that this server has are gone, and a hit is refused at its Bind)
+        if (lab.clear && i % 4u64 == 3u64) {
+          b.uncached()
+          b.exec(net, clock, b"DEALLOCATE ALL", params())
+          b.err()
+        }
+      }
+      // the program does not know who will answer: the value is written as the learned type wants it
+      val id = (1000u64 * (cache + 1u64) + i).truncI64()
+      val fl = learnedFloat(a, lab.r)
+      val p =
+        if (fl) { params().int8(id).range(rFl()) { q, x -> q.float8(x) } } else { range8(params().int8(id)) }
+      if (a.exec(net, clock, ins, p)) {
+        stored = stored + 1u64
+      } else {
+        val e = a.err()
+        refused = refused + 1u64
+        t.want(
+          out,
+          "a flight that is refused, $i",
+          !e.mayHaveRun &&
+            (e.kind == Fail.Untyped || e.sqlstate == "26000" || e.sqlstate == "42P05"),
+          "${e.describe()}"
+        )
+      }
+    }
+    val n1 = count(near, net, clock, b"SELECT count(*) FROM s WHERE r = '[1,9)'")
+    val n2 = count(far, net, clock, b"SELECT count(*) FROM s WHERE r = '[1.5,2.5)'")
+    val all = count(near, net, clock, b"SELECT count(*) FROM s") +
+      count(far, net, clock, b"SELECT count(*) FROM s")
+    t.want(out, "cache $cache: all that is stored is right", n1 + n2 == all, "$n1 and $n2 of $all")
+    t.want(
+      out,
+      "cache $cache: what was said to be stored is there",
+      all == stored.truncI64(),
+      "$all, said $stored"
+    )
+    t.want(
+      out,
+      "cache $cache: both happened",
+      stored > 10u64 && refused > 10u64,
+      "$stored stored, $refused refused"
+    )
+    out.println("exchange turns: cache $cache: $stored stored, $refused refused, ${a.cacheRepeats()} repeated, ${pgTypeChecks(a)} checks, $changes changes seen from beside")
+    wipe(near, far, net, clock)
+    a.close(net)
+    b.close(net)
+  }
+  // The pooler keeps no statements: a kept one can meet a server that has lost it (26000 at its Bind), and the client sends it again. That flight goes to the other server and needs a check of its own. sort 0: a type that is
+  // another there; 1: one that is the same in both
+  if (!lab.clear) { return }
+  for (sort in 0u64 until 2u64) {
+    val o = options(lab.pooler, b"both").statementCache(20u64)
+    var a: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    var b: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    a.begin()
+    clusterOf(a, net, clock)
+    b.begin()
+    clusterOf(b, net, clock)
+    a.rollback(net, clock)
+    b.rollback(net, clock)
+    val sql = if (sort == 0u64) { ins.share() } else { b"INSERT INTO u (k, same) VALUES ($1, $2)" }
+    t.want(out, "repeat $sort: the first is next", nextIs(b, net, clock, 1u64), "it is not")
+    t.want(out, "repeat $sort: learnTypes()", a.learnTypes(net, clock), "${a.err().describe()}")
+    for (i in 0u64 until 3u64) {
+      nextIs(b, net, clock, 1u64)
+      val p = params().int8(i.truncI64())
+      t.want(
+        out,
+        "repeat $sort: use $i",
+        a.exec(net, clock, sql, if (sort == 0u64) { range8(p) } else { range4(p) }),
+        "${a.err().describe()}"
+      )
+    }
+    if (pgHits(a) == 0u64) {
+      // (1.26 says that it keeps none, and the client keeps none either)
+      out.println("exchange turns: repeat $sort: the cache is off behind this pooler")
+    } else {
+      nextIs(b, net, clock, 1u64)
+      b.uncached()
+      b.exec(net, clock, b"DEALLOCATE ALL", params())
+      t.want(out, "repeat $sort: the statements are gone", b.ok(), "${b.err().describe()}")
+      nextIs(b, net, clock, 1u64)
+      val was = pgTypeChecks(a)
+      val p = params().int8(9i64)
+      val well = a.exec(net, clock, sql, if (sort == 0u64) { range8(p) } else { range4(p) })
+      if (sort == 0u64) { refusedWell(
+        t,
+        out,
+        "repeat $sort",
+        a.err(),
+        "nothing was run"
+      ) } else { t.want(out, "repeat $sort", well, "${a.err().describe()}") }
+      t.want(out, "repeat $sort: it was repeated", a.cacheRepeats() == 1u64, "${a.cacheRepeats()}")
+      t.want(
+        out,
+        "repeat $sort: a check in each flight",
+        pgTypeChecks(a) == was + 2u64,
+        "${pgTypeChecks(a) - was}"
+      )
+      val there = count(
+        far,
+        net,
+        clock,
+        if (sort == 0u64) { b"SELECT count(*) FROM s" } else { b"SELECT count(*) FROM u WHERE k = 9 AND same = '[1,9)'" }
+      )
+      t.want(out, "repeat $sort: what the second server has", there == sort.truncI64(), "$there")
+      out.println("exchange turns: repeat $sort: sent again to the other server")
+    }
+    wipe(near, far, net, clock)
+    a.close(net)
+    b.close(net)
+  }
+}
+// the pooler takes its two servers in turn: flights of b until the next one goes to cluster `to`
+fun nextIs(b: &mut Pg, net: &mut Net, clock: &mut Clock, to: U64): Bool {
+  for (i in 0u64 until 4u64) { if (clusterOf(b, net, clock) == 3u64 - to) { return true } }
+  false
+}
+// are the bounds of r a float8 by what was learned?
+fun learnedFloat(db: &mut Pg, r: U64): Bool {
+  var f = false
+  insideOf(db) { c -> f = rowBoundOf(c.row, r) == 701u64 }
+  f
+}
+
+// ---- a pool ----------------------------------------------------------------------------------
+
+fun inPool(
+  lab: &Lab,
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  t: &mut Tally,
+  ctl: &mut Pg,
+  eye: &mut Pg,
+  near: &mut Pg,
+  far: &mut Pg
+) {
+  val insU = b"INSERT INTO u (k, same) VALUES ($1, $2)"
+  val insS = b"INSERT INTO s (k, r) VALUES ($1, $2)"
+  // the sign rests with the types: directly no check, behind the pooler one for each
+  for (way in 0u64 until 2u64) {
+    wipe(near, far, net, clock)
+    bring(ctl, eye, net, clock, out, 1u64)
+    val port = if (way == 0u64) { lab.port } else { lab.pooler }
+    val pool: PgPool =
+      pgPool(net, rng, poolOptions(options(port, b"shop")).max(1u64).learnTypes(), b"")
+    for (i in 0u64 until 4u64) {
+      var db: Pg = pool.take(net, clock)
+      db.exec(net, clock, insU, range4(params().int8(i.truncI64())))
+      t.want(out, "way $way, round $i", db.ok(), "${db.err().describe()}")
+      t.want(out, "way $way, round $i: the checks", pgTypeChecks(db) == way, "${pgTypeChecks(db)}")
+      val e = pool.give(net, clock, db)
+      t.want(out, "way $way, round $i: give()", !e.failed(), "${e.describe()}")
+    }
+    pool.shut(net, clock, 1000u64)
+  }
+  // the exchange: the call that meets it is refused, the next one is right, on the connection that is there
+  wipe(near, far, net, clock)
+  bring(ctl, eye, net, clock, out, 1u64)
+  val pool: PgPool = pgPool(
+    net,
+    rng,
+    poolOptions(options(lab.pooler, b"shop").statementCache(20u64)).max(1u64).learnTypes(),
+    b""
+  )
+  for (i in 0u64 until 3u64) {
+    val a = pool.exec(net, clock, insS, range8(params().int8(1i64)))
+    t.want(out, "before the exchange", a.ok(), "refused")
+  }
+  bring(ctl, eye, net, clock, out, 2u64)
+  var x = pool.exec(net, clock, insS, range8(params().int8(2i64)))
+  refusedWell(
+    t,
+    out,
+    "the exchange",
+    x.err(),
+    "nothing was run: give the connection back, and repeat the statement on the next one, for which the pool learns the types again. Each connection of the pool can be refused once"
+  )
+  for (i in 0u64 until 3u64) {
+    var y = pool.exec(net, clock, insS, params().int8(3i64).range(rFl()) { q, v -> q.float8(v) })
+    t.want(out, "the next call, $i", y.ok(), "${y.err().describe()}")
+  }
+  val f = pool.figures(clock)
+  t.want(out, "no other login was needed", f.logins == 1u64, "${f.logins}")
+  bring(ctl, eye, net, clock, out, 1u64)
+  val txe = pool.transaction(net, clock) { db, n, c ->
+      db.exec(n, c, insS, params().int8(4i64).range(rFl()) { q, v -> q.float8(v) })
+  }
+  refusedWell(
+    t,
+    out,
+    "a transaction of the pool",
+    txe,
+    "it was not run, and the transaction has failed: rollback(), give the connection back, and repeat the transaction on the next one"
+  )
+  pool.shut(net, clock, 1000u64)
+  // one check that fails is enough for every connection of the pool: the others learn before they are lent
+  bring(ctl, eye, net, clock, out, 1u64)
+  val two: PgPool =
+    pgPool(net, rng, poolOptions(options(lab.pooler, b"shop")).max(2u64).learnTypes(), b"")
+  poolSought(two, 30000000000u64, 0u64)
+  var d1: Pg = two.take(net, clock)
+  var d2: Pg = two.take(net, clock)
+  bring(ctl, eye, net, clock, out, 2u64)
+  d1.exec(net, clock, insS, range8(params().int8(5i64)))
+  refusedWell(t, out, "one of two", d1.err(), "nothing was run")
+  two.give(net, clock, d1)
+  two.give(net, clock, d2)
+  var e1: Pg = two.take(net, clock)
+  var e2: Pg = two.take(net, clock)
+  t.want(out, "the first knows the types that are there", learnedFloat(e1, lab.r), "it does not")
+  t.want(out, "the second too, though it met nothing", learnedFloat(e2, lab.r), "it does not")
+  two.give(net, clock, e1)
+  two.give(net, clock, e2)
+  two.shut(net, clock, 1000u64)
+  // a second call on the connection whose check failed (in a pool of its own: this refusal is a reason to learn again too)
+  bring(ctl, eye, net, clock, out, 1u64)
+  val own: PgPool =
+    pgPool(net, rng, poolOptions(options(lab.pooler, b"shop")).max(1u64).learnTypes(), b"")
+  var o1: Pg = own.take(net, clock)
+  bring(ctl, eye, net, clock, out, 2u64)
+  o1.exec(net, clock, insS, range8(params().int8(6i64)))
+  refusedWell(t, out, "a pool of one", o1.err(), "nothing was run")
+  o1.exec(net, clock, insS, range8(params().int8(6i64)))
+  val again = o1.err()
+  t.want(
+    out,
+    "the same connection again: the same way out",
+    again.kind == Fail.Untyped && !again.mayHaveRun &&
+      has(again.message, "give the connection back") && !has(again.message, "call learnTypes()"),
+    "${again.describe()}"
+  )
+  own.give(net, clock, o1)
+  own.shut(net, clock, 1000u64)
+  val bad = count(near, net, clock, b"SELECT count(*) FROM s WHERE r <> '[1,9)'") +
+    count(far, net, clock, b"SELECT count(*) FROM s WHERE r <> '[1.5,2.5)'")
+  t.want(out, "all that is stored is right", bad == 0i64, "$bad are not")
+}
+
+@limits(heap = 512 MiB)
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val part = String.fromUtf8(args.bytes(0u64)) ?: ""
+  val port = numOf(args.bytes(1u64))
+  val pooler = numOf(args.bytes(2u64))
+  var t = Tally(part.share(), 0u64, 0u64)
+  var near: Pg = pgConnect(net, rng, clock, options(port, b"shop"), b"")
+  var far: Pg =
+    pgConnect(
+      net,
+      rng,
+      clock,
+      pgOptions(b"127.0.0.2", b"postgres").port(port).database(b"shop").plaintext().trust(),
+      b""
+    )
+  var ctl: Pg = pgConnect(net, rng, clock, options(pooler, b"pgbouncer"), b"")
+  var eye: Pg = pgConnect(net, rng, clock, options(pooler, b"shop"), b"")
+  for (k in 0u64 until 4u64) {
+    val ok =
+      if (k == 0u64) { near.ok() } else if (k == 1u64) { far.ok() } else if (k == 2u64) { ctl.ok() } else { eye.ok() }
+    if (!ok) {
+      out.println("WRONG $part: the connection $k is not made: ${ctl.err().describe()} ${eye.err().describe()} ${far.err().describe()}")
+      return 1u8
+    }
+  }
+  val lab = Lab(
+    port,
+    pooler,
+    numOf(args.bytes(3u64)) == 0u64,
+    count(near, net, clock, b"SELECT 'r'::regtype::oid::int8").truncU64()
+  )
+  if (part == "matrix") {
+    var db: Pg =
+      pgConnect(net, rng, clock, options(pooler, b"shop").statementCache(4000u64), b"")
+    matrix(out, net, clock, t, db, ctl, eye, far)
+    db.close(net)
+  } else if (part == "cases") {
+    cases(lab, out, net, clock, rng, t, ctl, eye, near, far)
+  } else if (part == "turns") {
+    turns(lab, out, net, clock, rng, t, near, far)
+  } else { inPool(lab, out, net, clock, rng, t, ctl, eye, near, far) }
+  near.close(net)
+  far.close(net)
+  eye.close(net)
+  ctl.close(net)
+  out.println("exchange $part: ${t.good} right, ${t.bad} wrong")
+  if (t.bad == 0u64 && t.good > 0u64) { 0u8 } else { 1u8 }
+}
