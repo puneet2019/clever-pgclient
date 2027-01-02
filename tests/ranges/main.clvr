@@ -271,7 +271,7 @@ fun kindAt(k: U64): Kind {
     inf
   ) }
   if (k == 17u64) { return Kind("boolrange", "boolmultirange", "bool", 13u64, "f", "t", "", "") }
-  // (its bounds are int2, which is read by int8(), and which no function of params() gives)
+  // (its bounds are int2, which int4() and int8() give)
   Kind("smallrange", "smallmultirange", "int2", 1u64, "-7", "5", "", "")
 }
 // the functions that make a range of these bounds; wk is a domain over daterange
@@ -388,120 +388,118 @@ fun values(
         deep[0u64] == many.len && deep[1u64] == 99u64 && deep[2u64] == 0u64 && db.ok(),
       "$hole ${n5.len} ${deep.len} ${db.err().describe()}"
     )
-    if (k != 18u64) {
-      // ---- sent: what comes back is what was read, for each range by itself and for all in a list and a multirange
-      for (i in 0u64 until all.len) {
-        val x = all[i].r.share()
-        val due = all[i].text.share()
-        val sent = db.one(
-          net,
-          clock,
-          "SELECT \$1::${y.name}::text".utf8,
-          params().rangeOrNull(x) { p, v -> give(p, v ?: null, s) }
-        )
-        val got = if (sent) { db.text(0u64) } else { "" }
-        check(
-          out,
-          t,
-          "sent ${y.name} $due",
-          sent && got == due && db.ok(),
-          "$got ${db.err().describe()}"
-        )
-      }
+    // ---- sent: what comes back is what was read, for each range by itself and for all in a list and a multirange
+    for (i in 0u64 until all.len) {
+      val x = all[i].r.share()
+      val due = all[i].text.share()
       val sent = db.one(
         net,
         clock,
-        "SELECT \$1::${y.name}[]::text, \$2::${y.multi}::text, (SELECT string_agg(u::text, ' ') FROM unnest(\$3::${y.multi}) u), \$4::${y.multi}::text, \$5::${y.name}[]::text".utf8,
-        params().list(some) { p, x -> p.rangeOrNull(x) { q, v -> give(
-          q,
-          v ?: null,
-          s
-        ) } }.list(many) { p, x -> p.rangeOrNull(x) { q, v -> give(
-          q,
-          v ?: null,
-          s
-        ) } }.list(some) { p, x -> p.rangeOrNull(x) { q, v -> give(
-          q,
-          v ?: null,
-          s
-        ) } }.list(n5) { p, x -> p.rangeOrNull(x) { q, v -> give(
-          q,
-          v ?: null,
-          s
-        ) } }.list(n4) { p, x -> p.rangeOrNull(x ?: null) { q, v -> give(q, v ?: null, s) } }
+        "SELECT \$1::${y.name}::text".utf8,
+        params().rangeOrNull(x) { p, v -> give(p, v ?: null, s) }
       )
-      if (sent) {
-        val a = db.text(0u64)
-        val c = db.text(2u64)
-        val d = db.text(3u64)
-        val e = db.text(4u64)
-        check(out, t, "a list of ${y.name}", a == listed, "$a, not $listed")
-        check(out, t, "a ${y.multi} of all", c == spans, "$c, not $spans")
-        check(out, t, "an empty ${y.multi}", d == "{}", d)
-        check(out, t, "a list of ${y.name} with NULL", e == "{NULL,empty}", e)
-      } else { check(out, t, "lists of ${y.name}", false, db.err().describe()) }
-      // ---- into columns, by an INSERT and by a COPY: the same rows
-      db.exec(net, clock, "TRUNCATE t_${y.name}".utf8, params())
-      val put = "INSERT INTO t_${y.name} (k, r, m, a) VALUES (\$1, \$2, \$3, \$4)"
-      var good = true
-      for (i in 0u64 until all.len + 1u64) {
-        val x: PgRange<Val>? = if (i < all.len) { all[i].r.share() } else { null }
-        val one = oneOf(x)
-        val two = twoOf(x)
-        good = db.exec(
-          net,
-          clock,
-          put.utf8,
-          params().int8(i.truncI64()).rangeOrNull(x) { p, v -> give(
-            p,
-            v ?: null,
-            s
-          ) }.listOrNull(one) { p, z -> p.rangeOrNull(z ?: null) { q, v -> give(
-            q,
-            v ?: null,
-            s
-          ) } }.list(two) { p, z -> p.rangeOrNull(z ?: null) { q, v -> give(q, v ?: null, s) } }
-        ) && good
-      }
-      check(out, t, "INSERT of ${y.name}", good, db.err().describe())
-      val table =
-        pgTable("t_${y.name}".utf8).column(b"k").column(b"r").column(b"m").column(b"a")
+      val got = if (sent) { db.text(0u64) } else { "" }
       check(
         out,
         t,
-        "copyRows of ${y.name}",
-        db.copyRows(net, clock, table),
-        db.err().describe()
-      )
-      var w = db.newRow()
-      for (i in 0u64 until all.len + 1u64) {
-        val x: PgRange<Val>? = if (i < all.len) { all[i].r.share() } else { null }
-        val one = oneOf(x)
-        val two = twoOf(x)
-        w.int8(1000i64 + i.truncI64())
-        w.rangeOrNull(x) { p, v -> write(p, v ?: null, s) }
-        w.listOrNull(one) { p, z -> p.rangeOrNull(z ?: null) { q, v -> write(q, v ?: null, s) } }
-        w.list(two) { p, z -> p.rangeOrNull(z ?: null) { q, v -> write(q, v ?: null, s) } }
-        good = db.putRow(net, clock, w) && good
-      }
-      val ended = db.copyEnd(net, clock)
-      check(out, t, "COPY of ${y.name}", good && ended, db.err().describe())
-      val same = db.one(
-        net,
-        clock,
-        "WITH due AS (SELECT k - 1 AS k, r FROM (${allOf(y)}) q UNION ALL SELECT ${all.len}, NULL) SELECT count(*), count(*) FILTER (WHERE a.r::text IS NOT DISTINCT FROM d.r::text AND a.m::text IS NOT DISTINCT FROM (CASE WHEN d.r IS NOT NULL THEN range_agg_one END)::text AND a.a::text = ARRAY[d.r, NULL]::${y.name}[]::text) FROM t_${y.name} a JOIN LATERAL (SELECT d.k, d.r, (SELECT range_agg(z.r) FROM (SELECT d.r WHERE d.r IS NOT NULL) z)::${y.multi} AS range_agg_one FROM due d) d ON d.k = a.k % 1000".utf8,
-        params()
-      )
-      val rows = if (same) { db.int8(0u64) } else { 0i64 }
-      val fit = if (same) { db.int8(1u64) } else { 0i64 }
-      check(
-        out,
-        t,
-        "the table of ${y.name}",
-        same && rows == 2i64 * (all.len + 1u64).truncI64() && fit == rows,
-        "$fit of $rows ${db.err().describe()}"
+        "sent ${y.name} $due",
+        sent && got == due && db.ok(),
+        "$got ${db.err().describe()}"
       )
     }
+    val sent = db.one(
+      net,
+      clock,
+      "SELECT \$1::${y.name}[]::text, \$2::${y.multi}::text, (SELECT string_agg(u::text, ' ') FROM unnest(\$3::${y.multi}) u), \$4::${y.multi}::text, \$5::${y.name}[]::text".utf8,
+      params().list(some) { p, x -> p.rangeOrNull(x) { q, v -> give(
+        q,
+        v ?: null,
+        s
+      ) } }.list(many) { p, x -> p.rangeOrNull(x) { q, v -> give(
+        q,
+        v ?: null,
+        s
+      ) } }.list(some) { p, x -> p.rangeOrNull(x) { q, v -> give(
+        q,
+        v ?: null,
+        s
+      ) } }.list(n5) { p, x -> p.rangeOrNull(x) { q, v -> give(
+        q,
+        v ?: null,
+        s
+      ) } }.list(n4) { p, x -> p.rangeOrNull(x ?: null) { q, v -> give(q, v ?: null, s) } }
+    )
+    if (sent) {
+      val a = db.text(0u64)
+      val c = db.text(2u64)
+      val d = db.text(3u64)
+      val e = db.text(4u64)
+      check(out, t, "a list of ${y.name}", a == listed, "$a, not $listed")
+      check(out, t, "a ${y.multi} of all", c == spans, "$c, not $spans")
+      check(out, t, "an empty ${y.multi}", d == "{}", d)
+      check(out, t, "a list of ${y.name} with NULL", e == "{NULL,empty}", e)
+    } else { check(out, t, "lists of ${y.name}", false, db.err().describe()) }
+    // ---- into columns, by an INSERT and by a COPY: the same rows
+    db.exec(net, clock, "TRUNCATE t_${y.name}".utf8, params())
+    val put = "INSERT INTO t_${y.name} (k, r, m, a) VALUES (\$1, \$2, \$3, \$4)"
+    var good = true
+    for (i in 0u64 until all.len + 1u64) {
+      val x: PgRange<Val>? = if (i < all.len) { all[i].r.share() } else { null }
+      val one = oneOf(x)
+      val two = twoOf(x)
+      good = db.exec(
+        net,
+        clock,
+        put.utf8,
+        params().int8(i.truncI64()).rangeOrNull(x) { p, v -> give(
+          p,
+          v ?: null,
+          s
+        ) }.listOrNull(one) { p, z -> p.rangeOrNull(z ?: null) { q, v -> give(
+          q,
+          v ?: null,
+          s
+        ) } }.list(two) { p, z -> p.rangeOrNull(z ?: null) { q, v -> give(q, v ?: null, s) } }
+      ) && good
+    }
+    check(out, t, "INSERT of ${y.name}", good, db.err().describe())
+    val table =
+      pgTable("t_${y.name}".utf8).column(b"k").column(b"r").column(b"m").column(b"a")
+    check(
+      out,
+      t,
+      "copyRows of ${y.name}",
+      db.copyRows(net, clock, table),
+      db.err().describe()
+    )
+    var w = db.newRow()
+    for (i in 0u64 until all.len + 1u64) {
+      val x: PgRange<Val>? = if (i < all.len) { all[i].r.share() } else { null }
+      val one = oneOf(x)
+      val two = twoOf(x)
+      w.int8(1000i64 + i.truncI64())
+      w.rangeOrNull(x) { p, v -> write(p, v ?: null, s) }
+      w.listOrNull(one) { p, z -> p.rangeOrNull(z ?: null) { q, v -> write(q, v ?: null, s) } }
+      w.list(two) { p, z -> p.rangeOrNull(z ?: null) { q, v -> write(q, v ?: null, s) } }
+      good = db.putRow(net, clock, w) && good
+    }
+    val ended = db.copyEnd(net, clock)
+    check(out, t, "COPY of ${y.name}", good && ended, db.err().describe())
+    val same = db.one(
+      net,
+      clock,
+      "WITH due AS (SELECT k - 1 AS k, r FROM (${allOf(y)}) q UNION ALL SELECT ${all.len}, NULL) SELECT count(*), count(*) FILTER (WHERE a.r::text IS NOT DISTINCT FROM d.r::text AND a.m::text IS NOT DISTINCT FROM (CASE WHEN d.r IS NOT NULL THEN range_agg_one END)::text AND a.a::text = ARRAY[d.r, NULL]::${y.name}[]::text) FROM t_${y.name} a JOIN LATERAL (SELECT d.k, d.r, (SELECT range_agg(z.r) FROM (SELECT d.r WHERE d.r IS NOT NULL) z)::${y.multi} AS range_agg_one FROM due d) d ON d.k = a.k % 1000".utf8,
+      params()
+    )
+    val rows = if (same) { db.int8(0u64) } else { 0i64 }
+    val fit = if (same) { db.int8(1u64) } else { 0i64 }
+    check(
+      out,
+      t,
+      "the table of ${y.name}",
+      same && rows == 2i64 * (all.len + 1u64).truncI64() && fit == rows,
+      "$fit of $rows ${db.err().describe()}"
+    )
   }
 }
 
@@ -601,13 +599,13 @@ fun places(
   db: &mut Pg,
   t: &mut Tally
 ) {
-  // every sort of bound into every range, multirange and list: it goes only where the bounds have its type
+  // every sort of bound into every range, multirange and list: it goes only where the bounds have its type, and int4 and int8 where they are int2, if the number fits
   for (c in 0u64 until KINDS) {
     val y = kindAt(c)
     for (g in 0u64 until 18u64) {
       val x = kindAt(g)
       val s = x.sort
-      val fits = s == y.sort && c != 18u64
+      val fits = s == y.sort || (c == 18u64 && s == 0u64)
       db.one(
         net,
         clock,
@@ -644,7 +642,31 @@ fun places(
         val sql = "INSERT INTO t_${y.name} ($col) SELECT \$1 WHERE nextval('ran') < 0"
         // (the values of a kind need not be ones of the other: jsonb and an enum are both text, and the server reads them)
         val judge = fits && s != 7u64 || fits && x.name == y.name
-        if (judge) {
+        if (c == 18u64 && g == 1u64 && (f == 0u64 || f == 3u64)) {
+          // (-9000000000 is no int2)
+          no(
+            out,
+            net,
+            clock,
+            db,
+            t,
+            sql,
+            p,
+            Fail.Config,
+            "is smallint, from -32768 to 32767, and the number does not fit it"
+          )
+          if (f == 3u64) { no(
+            out,
+            net,
+            clock,
+            db,
+            t,
+            "INSERT INTO t_${y.name} (m) SELECT \$1 WHERE nextval('ran') < 0",
+            m,
+            Fail.Config,
+            "is smallint, from -32768 to 32767, and the number does not fit it"
+          ) }
+        } else if (judge) {
           val ok = db.exec(net, clock, sql.utf8, p)
           check(out, t, "${x.name} into ${y.name}.$col, $f", ok, db.err().describe())
           if (f == 3u64) { check(
@@ -676,6 +698,67 @@ fun places(
       }
     }
   }
+}
+
+// the bounds int2 and oid: int4() and int8() go there, written in the width of the place, when the number fits it
+fun whole(q: Params, way: U64, v: I64?): Params {
+  if (v == null) { return if (way == 0u64) { q.int8(null) } else { q.int4(null) } }
+  val x = v
+  if (way == 0u64) { q.int8(x) } else { q.int4(x.truncI32()) }
+}
+fun narrow(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (way in 0u64 until 2u64) { for (k in 0u64 until 6u64) {
+    val oid = k >= 3u64
+    val f = k % 3u64
+    val ty =
+      if (k == 0u64) { "smallrange" } else if (k == 1u64) { "smallmultirange" } else if (k == 2u64) { "smallrange[]" } else if (k == 3u64) { "oidspan" } else if (k == 4u64) { "oidspans" } else { "oidspan[]" }
+    val low = if (oid) { 0i64 } else { -32768i64 }
+    val high = if (!oid) { 32767i64 } else if (way == 0u64) { 4294967295i64 } else { 2147483647i64 }
+    val of = if (oid) { "oid" } else { "smallint" }
+    for (n in 0u64 until 4u64) {
+      val x =
+        if (n == 0u64) { low } else if (n == 1u64) { high } else if (n == 2u64) { low - 1i64 } else { high + 1i64 }
+      if (n == 3u64 && oid && way == 1u64) { continue }
+      // (as the lower bound and, for the first two, as both)
+      val r = if (n < 2u64) { pgRange<I64>(x, x).closed() } else { pgRange<I64>(1i64, x) }
+      var l = Buf<PgRange<I64>>()
+      l.push(r.share())
+      val p =
+        if (f == 0u64) { params().range(r) { q, v -> whole(
+          q,
+          way,
+          v
+        ) } } else { params().list(l) { q, z -> q.rangeOrNull(z) { o, v -> whole(o, way, v) } } }
+      val sql = "SELECT \$1::$ty::text"
+      val due =
+        if (f == 0u64) { "[$x,$x]" } else if (f == 1u64) { "{[$x,$x]}" } else { "{\"[$x,$x]\"}" }
+      val part =
+        if (f == 0u64) { "a bound of the range" } else { "a bound of the element 1 of the list" }
+      val ends = if (oid) { "oid, from 0 to 4294967295" } else { "smallint, from -32768 to 32767" }
+      if (n < 2u64) { yes(out, net, clock, db, t, sql, p, due) } else { no(
+        out,
+        net,
+        clock,
+        db,
+        t,
+        sql,
+        p,
+        Fail.Config,
+        "$part for \$1 is $ends, and the number does not fit it"
+      ) }
+    }
+    if (f == 0u64) { no(
+      out,
+      net,
+      clock,
+      db,
+      t,
+      "SELECT \$1::$ty::text",
+      params().range(pgRange<F64>(1.5f64, 2.5f64)) { q, v -> q.float8(v) },
+      Fail.Untyped,
+      "the place of the range for \$1 is a range of $of, and a range of float8 does not go there: give range() with int8()"
+    ) }
+  } }
 }
 
 fun wrongs(
@@ -829,10 +912,11 @@ fun wrongs(
   )
   // a bound that is a composite has a call
   no(out, net, clock, db, t, into("pr"), i4, u, "give range() with composite()")
-  // no function of params() gives an int2, a list or a range as a bound: the text is named, and it goes
+  // no function of params() gives a list or a range as a bound: the text is named, and it goes
   val byText =
     "give the text of the whole to text(), with the cast of the column's own type behind the parameter"
-  no(out, net, clock, db, t, into("sr"), i4, u, byText)
+  yes(out, net, clock, db, t, back("sr"), i4, "[1,5)")
+  yes(out, net, clock, db, t, back("sr"), i8, "[1,5)")
   no(out, net, clock, db, t, into("ar"), i4, u, byText)
   no(out, net, clock, db, t, into("rr"), i4, u, byText)
   // (a text type whose input function is its own: in binary the server would pass it by)
@@ -1650,7 +1734,7 @@ fun learnt(
     b"SELECT count(*) FROM pg_range WHERE rngtypid >= 16384",
     params()
   )
-  check(out, t, "the ranges of the catalogue", found && db.int8(0u64) == 17i64, "${db.int8(0u64)}")
+  check(out, t, "the ranges of the catalogue", found && db.int8(0u64) == 18i64, "${db.int8(0u64)}")
   db.close(net)
 }
 
@@ -1974,7 +2058,7 @@ fun wrongRows(
     params(),
     "21 [1,5) {[1,5)} {\"[1,5)\",NULL} 21|22 22|23 23"
   )
-  // a list of multiranges, and a range whose bounds are not written, are refused before a row leaves; as text they go
+  // a list of multiranges, and a range whose bounds are not written, are refused before a row leaves; as text they go. A range of a composite (pr) goes
   for (k in 0u64 until 6u64) {
     val c =
       if (k == 0u64) { "ma" } else if (k == 1u64) { "pr" } else if (k == 2u64) { "ar" } else if (k == 3u64) { "rr" } else if (k == 4u64) { "cr" } else { "ma" }
@@ -1987,7 +2071,7 @@ fun wrongRows(
       out,
       t,
       "copyRows of $c",
-      !opened && has(e.message, words),
+      if (k == 1u64) { opened } else { !opened && has(e.message, words) },
       "$opened ${e.describe()}"
     ) }
     db.copyEnd(net, clock)
@@ -2298,6 +2382,7 @@ fun main(io: Io): U8 {
     if (same(part, b"values")) { values(out, net, clock, db, t) } else {
       places(out, net, clock, db, t)
       wrongs(out, net, clock, db, t)
+      narrow(out, net, clock, db, t)
       nulls(out, net, clock, db, t)
       forms(out, net, clock, db, t)
       shapes(out, net, clock, db, t)

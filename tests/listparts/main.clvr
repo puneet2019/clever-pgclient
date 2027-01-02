@@ -77,6 +77,13 @@ partial fun fit(
       val x = v.loadBe64(0u64).truncI64()
       if (x > 0x7FFF_FFFFi64 || x < -0x8000_0000i64) { o.why = "$x does not fit int4" }
       o.b.append(v.sub(4u64, 4u64))
+    } else if ((sort == OID_INT8 || sort == OID_INT4) && (y.oid == OID_INT2 || y.oid == OID_OID)) {
+      val x =
+        if (sort == OID_INT8) { v.loadBe64(0u64).truncI64() } else { v.loadBe32(0u64).truncI32().toI64() }
+      val low = if (y.oid == OID_INT2) { -32768i64 } else { 0i64 }
+      val high = if (y.oid == OID_INT2) { 32767i64 } else { 4294967295i64 }
+      if (x < low || x > high) { o.why = "$x does not fit ${y.oid}" }
+      if (y.oid == OID_INT2) { o.b.pushBe16(x.truncU64().truncU16()) } else { o.b.pushBe32(x.truncU64().truncU32()) }
     } else { o.why = "sort $sort for the type ${y.oid}" }
   } else if (y.kind == 1u64 || y.kind == 4u64) {
     // a declared list has the oid of its type as its sort, a held one PART_LIST: the same bytes
@@ -358,6 +365,13 @@ partial fun main(io: Io): U8 {
   types.push(typeAt(net, clock, db, "daterange[]", 1u64, two(3u64, 0u64)))      // 12
   types.push(typeAt(net, clock, db, "datemultirange", 4u64, two(3u64, 0u64)))   // 13
   types.push(typeAt(net, clock, db, "int4multirange", 4u64, two(6u64, 0u64)))   // 14
+  types.push(typeAt(net, clock, db, "int2", 0u64, no.share()))                  // 15
+  types.push(typeAt(net, clock, db, "oid", 0u64, no.share()))                   // 16
+  types.push(typeAt(net, clock, db, "oid[]", 1u64, two(16u64, 0u64)))           // 17
+  types.push(typeAt(net, clock, db, "wr", 3u64, two(15u64, 0u64)))              // 18
+  var wee = Buf<U64>()
+  for (i in 15u64 until 19u64) { wee.push(i) }
+  types.push(typeAt(net, clock, db, "wee", 2u64, wee))                          // 19
   check(out, y, "the types", db.ok(), db.err().describe())
 
   val day = PgDate(9498i32)
@@ -749,6 +763,28 @@ partial fun main(io: Io): U8 {
     params().range(span) { p, x -> p.date(x) },
     3u64
   )
+  // int2 and oid places, which take int4 and int8 in another width
+  var few = Buf<I64>()
+  few.push(0i64)
+  few.push(3000000000i64)
+  val wees =
+    params().composite { q -> q.int4(-32768i32).int8(4294967295i64).list(few) { z, x -> z.int8(x) }.range(pgRange<I32>(
+      -5i32,
+      32767i32
+    )) { z, x -> z.int4(x) } }
+  same(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a composite of int2 and oid",
+    wees,
+    19u64,
+    "ROW(-32768, 4294967295, '{0,3000000000}'::oid[], '[-5,32767)'::wr)::wee"
+  )
+  cuts(out, net, clock, db, y, types, "a composite of int2 and oid", wees, 19u64)
   cuts(out, net, clock, db, y, types, "a list of ranges", list, 12u64)
   cuts(out, net, clock, db, y, types, "a multirange", list, 13u64)
   // the bytes of a list of float8 that says it is a float8, and so for a composite: no part of that sort is a parameter

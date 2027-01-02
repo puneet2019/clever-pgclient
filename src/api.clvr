@@ -471,10 +471,19 @@ fun Pg.newRow(&this): PgCopyRow =
       this.core.cp.kinds.share(),
       this.core.cp.types.share(),
       this.core.cp.names.share(),
-      this.core.cp.mine.share()
+      this.core.cp.mine.share(),
+      this.core.cp.inside.share(),
+      this.core.cp.comps.share()
     )
   } else {
-    copyRowNew(Buf<U8>(), Buf<U32>(), Buf<Bytes>(), Atomic<U64>(0u64))
+    copyRowNew(
+      Buf<U8>(),
+      Buf<U32>(),
+      Buf<Bytes>(),
+      Atomic<U64>(0u64),
+      Buf<U32>(),
+      Buf<CopyComp>()
+    )
   }
 // Gives the row to the COPY and empties it; it is sent when 64 KiB are together. False: the COPY has failed, or the row does not fit (err() says which column; look at r.err() before to leave a row out).
 fun Pg.putRow(&mut this, net: &mut Net, clock: &mut Clock, row: &mut PgCopyRow): Bool =
@@ -687,7 +696,7 @@ fun Pg.listen(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bo
   this.core.listenCall(net, clock, b"LISTEN", channel, true)
 fun Pg.unlisten(&mut this, net: &mut Net, clock: &mut Clock, channel: &String): Bool =
   this.core.listenCall(net, clock, b"UNLISTEN", channel, false)
-// pg_notify($1, $2): the channel and the payload are values, not text of the statement
+// pg_notify($1, $2): the channel and the payload are values, not text of the statement. With its schema: another function of this name can stand in front on the search path
 fun Pg.notify(
   &mut this,
   net: &mut Net,
@@ -695,7 +704,12 @@ fun Pg.notify(
   channel: &String,
   payload: &String
 ): Bool =
-  this.exec(net, clock, b"SELECT pg_notify($1, $2)", params().text(channel).text(payload))
+  this.exec(
+    net,
+    clock,
+    b"SELECT pg_catalog.pg_notify($1, $2)",
+    params().text(channel).text(payload)
+  )
 // The next notification: one that was kept first (they arrive during any other call and are kept in order, 1 MiB); a call that waits up to `ms` otherwise (0: what has arrived, no wait). null with ok() true: none came. null with
 // err(): see README (the number of dropped ones, Busy, State, Closed). It waits without a flight: no cancel is sent for it, and the time limit of the connection does not apply.
 fun Pg.notification(&mut this, net: &mut Net, clock: &mut Clock, ms: U64): PgNotification? =
@@ -1029,7 +1043,12 @@ suspend fun Pg.notifyAsync(
   channel: &String,
   payload: &String
 ): Bool =
-  this.execAsync(net, clock, b"SELECT pg_notify($1, $2)", params().text(channel).text(payload))
+  this.execAsync(
+    net,
+    clock,
+    b"SELECT pg_catalog.pg_notify($1, $2)",
+    params().text(channel).text(payload)
+  )
 
 suspend fun Pg.notificationAsync(
   &mut this,

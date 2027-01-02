@@ -92,9 +92,10 @@ fun <PgT: Share> Params.compositeList(this, v: &Buf<PgT>, f: (Params, PgT) -> Pa
 
 // ---- writing for the place -------------------------------------------------------------------
 
-// what is found on the way through a value: of: the way to the place that refused, from the inside out ("the field 2 of the element 1 of "); why: what is wrong there; types: the composite types that were written, each once
-internal data Deep(val of: String, val why: String, val types: Buf<U32>)
-internal fun deepNew(): Deep = Deep("", "", Buf<U32>())
+// what is found on the way through a value: of: the way to the place that refused, from the inside out ("the field 2 of the element 1 of "); why: what is wrong there; types: the composite types that were written, each once;
+// large: what is wrong is a number that its place cannot hold (Config), and not its type
+internal data Deep(val of: String, val why: String, val types: Buf<U32>, val large: Bool)
+internal fun deepNew(): Deep = Deep("", "", Buf<U32>(), false)
 
 // Has the type t a composite in it: itself, its elements, its bounds?
 internal fun holdsFields(r: &Row, t: U32): Bool {
@@ -245,9 +246,21 @@ private fun partInto(
   }
   if (sort == PART_LIST) { return linesInto(r, t, place, v, from, n, was, out, open, w) }
   if (!deepFits(r, t, sort)) { return goesNot(r, t, "a value of ${sortName(sort)}", w) }
-  // (the binary form of a jsonb has its version in front)
-  if (placeKind(r, place, 0u32) == KC_JSONB) { out.push(1u8) }
-  out.append(v.sub(from, n))
+  val k = placeKind(r, place, 0u32)
+  if (wholeGoes(k, sort)) {
+    if (n != (if (sort == OID_INT4) { 4u64 } else { 8u64 })) { return cut(w) }
+    if (!wholeInto(k, sort, v, from, out)) {
+      val ends = if (k == KC_INT2) { "-32768 to 32767" } else { "0 to 4294967295" }
+      val why = "${shapeName(r, t)}, from $ends, and the number does not fit it"
+      w.why = why
+      w.large = true
+      return false
+    }
+  } else {
+    // (the binary form of a jsonb has its version in front)
+    if (k == KC_JSONB) { out.push(1u8) }
+    out.append(v.sub(from, n))
+  }
   if (was != NONE) { out.storeBe32(was, (out.len - was - 4u64).truncU32()) }
   true
 }
@@ -301,11 +314,23 @@ private fun deepFits(r: &Row, t: U32, sort: U32): Bool {
   val place = rowReadAs(r, t.toU64())
   if (sort == PART_RECORD) { return rowFieldsAt(r, place.toU64()) != NONE }
   if (sort == PART_RANGE) { return rowBoundOf(r, place.toU64()) != 0u64 }
-  sort != PART_LIST && sortFits(placeKind(r, place, 0u32), sort)
+  val k = placeKind(r, place, 0u32)
+  sort != PART_LIST && (sortFits(k, sort) || wholeGoes(k, sort))
+}
+// No function has int2 or oid as its own type, so int4() and int8() go to both, and the number is written in the width of the place. To an int8 place goes int8() alone, and to an int4 place int4()
+private fun wholeGoes(k: U8, sort: U32): Bool =
+  (sort == OID_INT4 || sort == OID_INT8) && (k == KC_INT2 || k == KC_OID)
+// the number at v[from ..), given as `sort`, for such a place. False: it does not fit, and nothing was written
+private fun wholeInto(k: U8, sort: U32, v: &Bytes, from: U64, out: &mut Buf<U8>): Bool {
+  val x =
+    if (sort == OID_INT4) { v.loadBe32(from).truncI32().toI64() } else { v.loadBe64(from).truncI64() }
+  if (!wholeFits(k, x)) { return false }
+  if (k == KC_INT2) { out.pushBe16(x.truncU64().truncU16()) } else { out.pushBe32(x.truncU64().truncU32()) }
+  true
 }
 // The oid that is sent for what has the type t: of a domain that of what it is over, and of a text type or an enum that of text. The server compares it only when both are built in, so this one
 // is refused where the type of the field was altered to another built-in one; that of a domain is never compared
-private fun sentAs(r: &Row, t: U32): U32 {
+internal fun sentAs(r: &Row, t: U32): U32 {
   val b = rowScalarOf(r, t)
   if (b == 0u32) { t } else { b }
 }
@@ -386,7 +411,7 @@ private fun shapeWay(r: &Row, t: U32): String {
     place = rowReadAs(r, inner)
   }
   val k = placeKind(r, place, 0u32)
-  if (k == KC_NONE || k == KC_INT2 || k == KC_OID) { return "" }
+  if (k == KC_NONE) { return "" }
   val call = if (k == KC_INT4) { "int4()" } else { kindCall(k) }
   "$s$call"
 }

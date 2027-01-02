@@ -1,0 +1,16 @@
+direct learnTypes(): P(WITH)BDES P(WITH)BDES P(DISCARD)BDES
+direct no composite: P(INSERT)D P(COPY)BEH dcS
+direct a composite: P(INSERT)D P(COPY)BEH dc P(last)BES
+direct without a row: P(INSERT)D P(COPY)BEH dcS
+direct behind begin(): P(BEGIN)BE P(INSERT)D P(COPY)BEH dc P(last)BES P(COMMIT)BDES
+direct given up: P(INSERT)D P(COPY)BEHfS
+direct too many types: P(INSERT)D P(COPY)BEHfS
+direct a statement behind it: P(SELECT)BDESX
+pooled learnTypes(): P(WITH)BDES P(DISCARD)BDES P(WITH)BDES P(DISCARD)BDES
+pooled no composite: P(INSERT)D P(COPY)BEH dcS
+pooled a composite: P(INSERT)D P(COPY)BEH dc P(types)BE P(last)BES
+pooled without a row: P(INSERT)D P(COPY)BEH dcS
+pooled behind begin(): P(BEGIN)BE P(INSERT)D P(COPY)BEH dc P(types)BE P(last)BES P(COMMIT)BDES
+pooled given up: P(INSERT)D P(COPY)BEHfS
+pooled too many types: P(INSERT)D P(COPY)BEHfS
+pooled a statement behind it: P(SELECT)BDESX

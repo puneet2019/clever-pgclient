@@ -13,8 +13,8 @@ import pgwire.*
 //   answer  ParseComplete, BindComplete, CommandComplete; they are known by their place and no other rule of the parser sees them (chkTook). An error at that place ran nothing of the user's
 //   when    not on a direct connection: the server process that answers learnTypes() is the one that the login named (Chk.direct)
 //
-// The conditions stand here once: learnTypes() finds a class by the same text that the check asks for. `t` is the row of pg_type. Every operator of these conditions and of the check has its
-// schema: a search_path can put a user's own in front. The rest of the query of learnTypes() has plain ones: under such a path it can find fewer types, and then a value of a type that it did not find is refused
+// The conditions stand here once: learnTypes() finds a class by the same text that the check asks for. `t` is the row of pg_type. Every operator of these conditions, of the check and of the
+// rest of the query of learnTypes() has its schema: a search_path can put a user's own in front
 
 private const EQ: Bytes = b" OPERATOR(pg_catalog.=) "
 
@@ -88,32 +88,33 @@ private fun learnPart(b: &mut Buf<U8>, class: &Bytes, ref: &Bytes) {
   b.append(class)
   b.append(b" AS c, ")
   b.append(ref)
-  b.append(b" AS ref FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  b.append(b" AS ref FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) 16384 AND ")
 }
 // hears: the question calls currtid2() for each field. A snapshot can show a change of which the session has not been told, when its transaction has used the type before: it would read the next value by the old fields, and the
 // checks find all as it was learned here. currtid2() opens the catalogue by its name, and there the session takes in what it was told: behind the snapshot of this question, so it is not behind what it learns.
+// Every type, function and operator has its schema: the search path of the session can have others of these names in front of the server's own (IN would look its = up there, so it is ANY).
 // And the question is never a kept statement: its Parse, where the session hears as well, goes each time. A server that has no such function, or does not let this role call it, is asked without it (Core.learn)
 internal fun learnText(hears: Bool): Bytes {
   var b = Buf<U8>()
-  b.append(b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  b.append(b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) 16384 AND ")
   sqlComposite(b)
-  b.append(b"), rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid >= 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r)->>'rngmultitypid')::oid >= 16384), sc AS (")
-  learnPart(b, b"2", b"0::oid")
+  b.append(b"), rg AS (SELECT rngtypid AS oid, 6 AS c, rngsubtype AS ref FROM pg_catalog.pg_range WHERE rngtypid OPERATOR(pg_catalog.>=) 16384 UNION ALL SELECT (pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->>) 'rngmultitypid')::pg_catalog.oid, 7, r.rngtypid FROM pg_catalog.pg_range r WHERE (pg_catalog.to_jsonb(r) OPERATOR(pg_catalog.->>) 'rngmultitypid')::pg_catalog.oid OPERATOR(pg_catalog.>=) 16384), sc AS (")
+  learnPart(b, b"2", b"0::pg_catalog.oid")
   sqlEnum(b, false)
   b.append(b" UNION ALL ")
   learnPart(b, b"3", b"t.typbasetype")
   sqlDomain(b)
   b.append(b" UNION ALL SELECT t.oid, CASE WHEN ")
   sqlPlain(b, false)
-  b.append(b" THEN 1 ELSE 5 END, 0::oid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  b.append(b" THEN 1 ELSE 5 END, 0::pg_catalog.oid FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) 16384 AND ")
   sqlText(b, false)
-  b.append(b") SELECT 0::int8, 0::int8, pg_catalog.pg_backend_pid()::int8 UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT cp.oid::int8, 8::int8, (k.relnatts::int8 << 32) | cp.typrelid::int8 FROM cp JOIN pg_catalog.pg_class k ON k.oid = cp.typrelid UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, ")
+  b.append(b") SELECT 0::pg_catalog.int8, 0::pg_catalog.int8, pg_catalog.pg_backend_pid()::pg_catalog.int8 UNION ALL SELECT oid::pg_catalog.int8, c::pg_catalog.int8, ref::pg_catalog.int8 FROM sc UNION ALL SELECT oid::pg_catalog.int8, c::pg_catalog.int8, ref::pg_catalog.int8 FROM rg UNION ALL SELECT cp.oid::pg_catalog.int8, 8::pg_catalog.int8, (k.relnatts::pg_catalog.int8 OPERATOR(pg_catalog.<<) 32) OPERATOR(pg_catalog.|) cp.typrelid::pg_catalog.int8 FROM cp JOIN pg_catalog.pg_class k ON k.oid OPERATOR(pg_catalog.=) cp.typrelid UNION ALL SELECT cp.oid::pg_catalog.int8, (15 OPERATOR(pg_catalog.+) a.attnum)::pg_catalog.int8, ")
   if (hears) { b.append(b"CASE WHEN pg_catalog.currtid2('pg_catalog.pg_attribute'::pg_catalog.text, a.ctid) IS NULL THEN NULL ELSE ") }
-  b.append(b"(a.xmin::text::int8 << 32) | a.atttypid::int8")
+  b.append(b"(a.xmin::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.<<) 32) OPERATOR(pg_catalog.|) a.atttypid::pg_catalog.int8")
   if (hears) { b.append(b" END") }
-  b.append(b" FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  b.append(b" FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) cp.typrelid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::pg_catalog.int8, 4::pg_catalog.int8, t.typelem::pg_catalog.int8 FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.>=) 16384 AND ")
   sqlList(b, false)
-  b.append(b" AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2")
+  b.append(b" AND t.typelem OPERATOR(pg_catalog.=) ANY (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2")
   b
 }
 
@@ -123,8 +124,10 @@ internal const CAN_HEAR: Bytes =
 internal fun cannotHear(e: &PgError): Bool =
   e.kind == Fail.Server && (e.sqlstate == "42883" || e.sqlstate == "42501")
 // what sending a composite says on a connection that learned its types without currtid2()
+internal const BLIND_WHY: String =
+  "the client checks with the server's function currtid2() that the type was not altered, and when learnTypes() was called the server had no such function, or this role had no right to it or to SELECT on pg_catalog.pg_attribute"
 internal fun blindWords(num: U64): String =
-  "the value for \$$num has a composite, and this connection cannot send one: behind each such statement the client checks with the server's function currtid2() that the type was not altered, and when learnTypes() was called the server had no such function, or this role had no right to it or to SELECT on pg_catalog.pg_attribute. Give the text of the value to text(), with the cast \$$num::text::t in the SQL; or grant the right and call learnTypes() again"
+  "the value for \$$num has a composite, and this connection cannot send one: behind each such statement $BLIND_WHY. Give the text of the value to text(), with the cast \$$num::text::t in the SQL; or grant the right and call learnTypes() again"
 
 // ---- the check -------------------------------------------------------------------------------
 
@@ -456,6 +459,13 @@ fun Core.pairGoes(&mut this, tail: U64) {
   this.chk.more = 0u64
   this.chk.tail = tail
 }
+// The end of a COPY of typed rows: (2) alone stands in it, behind the reply to the COPY, or behind the check of the types when there is one, whose replies are taken first (chkTook)
+fun Core.pairEnds(&mut this, there: Bool, behind: Bool) {
+  this.pairGoes(0u64)
+  if (!there) { return }
+  this.chk.step = if (behind) { PAIR_TWO } else { PAIR_RUN }
+  if (behind) { this.chk.more = CHECK_REPLIES }
+}
 // Can another server answer than the one that was asked for the types? PgBouncer says that it is there (1.26); for the rest the server process decides, and an option can only add to it
 fun Core.chkPooled(&this): Bool = !this.chk.direct || this.chk.forced || this.poolKnown
 // The learned map is asked about the type of a place: what it says must hold where the flight is read
@@ -569,7 +579,7 @@ fun Core.pairError(&mut this, e0: &PgError, fatal: Bool): PgError {
     if (two) { e.query = if (altered(e)) { this.chk.head[this.ser.ends - 1u64].toU64() } else { this.ser.ends - 1u64 } }
     this.serKeep(0u64, 1u64, inside)
     ran = this.ser.keptNow
-  } else if (kind == 2u64) { ran = ran && !plainWord(this.ser.q.sqlOf(this.ser.ends)) } else { ran = ran && !this.plain }
+  } else if (kind == 2u64) { ran = ran && !plainWord(this.ser.q.sqlOf(this.ser.ends)) } else { ran = ran && !this.plain && this.cp.phase != CP_ENDING }
   this.chk.step = PAIR_NONE
   e.step = 0u64
   e.mayHaveRun = ran
@@ -611,7 +621,9 @@ fun Core.pairWords(
   comps: &Slice<U32>
 ): String {
   val which = pairWhich(comps)
-  val it = if (batch) { "the batch" } else { "the statement" }
+  val copy = this.cp.phase == CP_ENDING
+  val it =
+    if (batch) { "the batch" } else if (copy) { "the COPY" } else { "the statement" }
   val since =
     "$which was altered after learnTypes() had found it, perhaps only for a moment or in the name of a field"
   val was = if (two) { since } else { "$which is not as learnTypes() found it" }
@@ -620,17 +632,18 @@ fun Core.pairWords(
       val rest =
         if (!batch) { "" } else if (ran) { "; what the batch committed before stays" } else { ", and nothing of the batch was kept" }
       "it was altered before the statement ran, which was not run$rest"
-    } else if (ran) { "what $it committed by itself stays, and the value can have been read wrong there" } else { "nothing of $it was kept" }
+    } else if (ran) { "what $it committed by itself stays, and the value can have been read wrong there" } else if (copy) { "no row was stored" } else { "nothing of $it was kept" }
   val failed = if (inside) { "; the transaction has failed" } else { "" }
   val way =
     if (rowAgain(this.row)) { if (inside) { "rollback(), give the connection back, and repeat the transaction on the next one, for which the pool learns the types again" } else { "give the connection back, and repeat $it on the next one, for which the pool learns the types again" } } else if (inside) { "rollback(), learnTypes(), and repeat the transaction" } else { "call learnTypes() and repeat $it" }
   "$was: $what$failed: $way"
 }
-// The server refused the statement itself, at its Parse or Bind, in words that an altered composite gives, or another type of the place: they stay, and what helps in the first case comes behind them
+// The server refused the statement itself, at its Parse or Bind, or the rows of a COPY, in words that an altered composite gives, or another type of the place: they stay, and what helps in the first case comes behind them.
+// 08P01 ("insufficient data left in message"): a field wants more bytes than it did (a wrong number of values has that code too, but the client does not send one)
 fun Core.pairHint(&mut this, e0: &PgError): PgError {
   val comps = if (this.serOpen()) { this.pairComps(false) } else { this.chk.comps.share() }
   var e = e0.share()
-  if (e.sqlstate != "42804" && e.sqlstate != "22P07" && e.sqlstate != "22P03" && !(e.sqlstate == "XX000" && goneType(e.message))) { return e }
+  if (e.sqlstate != "42804" && e.sqlstate != "22P07" && e.sqlstate != "22P03" && e.sqlstate != "08P01" && !(e.sqlstate == "XX000" && goneType(e.message))) { return e }
   val which = pairWhich(comps)
   val way =
     if (rowAgain(this.row)) { "the pool learns it again at a later take()" } else { "learnTypes() finds it as it is now" }

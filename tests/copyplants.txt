@@ -74,7 +74,7 @@ a value of 1 GiB is sent|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VAL
 the version of a jsonb is not counted|rows.clvr|copyrules|s/if \(head - 4u64 \+ v\.len >= VALUE_MAX\)/if (v.len >= VALUE_MAX)/
 a list of 1 GiB is sent|rows.clvr|copyrules|s/  if \(n >= VALUE_MAX\) \{/  if (false) {/
 a jsonb has no version|rows.clvr|copyrows|s/  if \(head == 5u64\) \{ r\.buf\[r\.at \+ 4u64\] = 1u8 \}\n//
-a list of an enum has the type of the list|copy.clvr|copyrows|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(if (span != 0u32) { span } else { t })/
+a list of an enum has the type of the list|rows.clvr|copyrows|s/val with = if \(span != 0u32\) \{ span \} else \{ one \}/val with = if (span != 0u32) { span } else { place }/
 a text that is no number is sent|rows.clvr|copyrows|s/  if \(n == 0u64\) \{\n    val at = placeIs\(this\)/  if (false) {\n    val at = placeIs(this)/
 an infinite interval is sent|rows.clvr|copyrules|s/if \(w\.isInfinite\(\)\)/if (false)/
 a name with a double quote is not quoted|rows.clvr|copyrows|s/    if \(c == 34u8\) \{ b\.push\(34u8\) \}\n//
@@ -132,14 +132,14 @@ the block is not called with null|rows.clvr|copylists|s/  f\(e, null\)\n  partAd
 the block is not called for a NULL list|rows.clvr|copylists|s/    f\(e, null\)\n    partAdd\(d, e, this, true\)\n    if/    if/
 a second value of the block is dropped|rows.clvr|copylists|s/if \(e\.broken \|\| !own \|\| e\.col == 0u64\)/if (e.broken \&\& e.col == 0u64 || !own || e.col == 0u64)/
 a block that writes nothing is not noticed|rows.clvr|copylists|s/if \(e\.broken \|\| !own \|\| e\.col == 0u64\)/if (e.broken || !own)/
-a list behind a value is a second value unnoticed|rows.clvr|copylists|s/ && !\(r\.part != 0u8 && r\.col > 0u64\)\) \{/) {/; s{  types\.push\(t\)\n}{  types.push(t)\n  types.push(t)\n  types.push(t)\n}
-a row lent for another type is taken|rows.clvr|copylists|s/val own = e\.part != 0u8 && [^\n]*/val own = e.part != 0u8/
-a row of a COPY in the place of the block's own is taken|rows.clvr|copylists|s/val own = e\.part != 0u8 && /val own = /
+a list behind a value is a second value unnoticed|rows.clvr|copylists|s/ && !\(isPart\(r\) && r\.col > 0u64\)\) \{/) {/; s{  types\.push\(t\)\n}{  types.push(t)\n  types.push(t)\n  types.push(t)\n}; s{  inside\.push\(r\.inside\[r\.col\]\)\n}{  inside.push(r.inside[r.col])\n  inside.push(0u32)\n  inside.push(0u32)\n}
+a row lent for another type is taken|rows.clvr|copylists|s/  isPart\(e\) && e\.kinds\[0u64\] == k &&\n/  isPart(e) \&\&\n/
+a row of a COPY in the place of the block's own is taken|rows.clvr|copylists|s/  isPart\(e\) && e\.kinds\[0u64\] == k &&\n/  e.kinds[0u64] == k \&\&\n/
 a misfit in the block leaves the row whole|rows.clvr|copylists|s/    rowRefuse\(r, k, "\$at\$why\$note"\)\n//
 the block is called again behind its first mistake|rows.clvr|copylists|s/    if \(this\.broken\) \{ break \}\n//
 lines that do not match are sent|rows.clvr|copylists|s{  if \(!d\.bad\) \{ return \}\n}{  if (!d.bad || draftWhy(d) != "") { return }\n}
 a line that is NULL is left out|lists.clvr|copylists|s/(  val from = at \+ 4u64\n)  if \(l == -1i32 && line\) \{\n    draftBad\(d, NULL_LINE\)\n/$1  if (l == -1i32 \&\& line) {\n/
-a line of a list is one element|rows.clvr|copylists|s/  if \(r\.part != 0u8\) \{ r\.col = 2u64 \}\n//
+a line of a list is one element|rows.clvr|copylists|s/  if \(isPart\(r\)\) \{ r\.col = 2u64 \}\n//
 the element that does not fit has another number|rows.clvr|copylists|s/partNext\(e, i \+ 1u64\)/partNext(e, i)/
 a list of a domain is refused|rows.clvr|copylists|s/colKind\(rowScalarOf\(r, t\)\)/colKind(t)/
 a list of a type that no row writes is taken|rows.clvr|copylists|s/else if \(one == KC_NONE \|\| listKind\(one\)\)/else if (listKind(one))/

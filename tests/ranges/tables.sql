@@ -15,6 +15,7 @@ CREATE TYPE uuidrange AS RANGE (subtype = uuid);
 CREATE TYPE byterange AS RANGE (subtype = bytea);
 CREATE TYPE boolrange AS RANGE (subtype = bool);
 CREATE TYPE smallrange AS RANGE (subtype = int2);
+CREATE TYPE oidspan AS RANGE (subtype = oid, multirange_type_name = oidspans);
 CREATE DOMAIN wk AS daterange;
 CREATE DOMAIN wks AS datemultirange;
 -- ranges whose bounds are written by nobody here

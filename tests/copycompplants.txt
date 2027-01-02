@@ -1,0 +1,42 @@
+# One broken rule per line of composites in typed rows of COPY, and of whole numbers for int2 and oid inside a value: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+a column with a composite has no check behind it|copy.clvr|copycomp|s/val last = if \(rows\) \{ this\.lastNow\(\) \}/val last = if (rows && false) { this.lastNow() }/
+a COPY without a row is checked|copy.clvr|copycomp|s/val last = if \(rows\) \{ this\.lastNow\(\) \}/val last = if (this.cp.typed) { this.lastNow() }/
+the check speaks for the first composite only|copy.clvr|copycomp|s/  this\.chk\.comps = comps\n/  var own = Buf<U32>()\n  for (i in 0u64 until comps.len) { if (i == 0u64) { own.push(comps[i]) } }\n  this.chk.comps = own\n/
+the check behind CopyDone has no room of its own|copy.clvr|copycomp|s/ \+ pairRoom\(last\)\n/\n/
+a connection that cannot check opens the COPY|copy.clvr|copycomp|s/p\.inside != 0u32 && this\.chk\.blind/false/
+201 types open the COPY|copy.clvr|copycomp|s/comps\.len > PAIRS_MAX/comps.len > PAIRS_MAX + 1u64/
+the rows that are refused count as committed|typecheck.clvr|copycomp|s/ && this\.cp\.phase != CP_ENDING \}/ }/
+the COPY is called a statement|typecheck.clvr|copycomp|s/val copy = this\.cp\.phase == CP_ENDING/val copy = false/
+the reply of the check is taken for the one of the types|typecheck.clvr|copycomp:pooled|s/this\.chk\.step = if \(behind\) \{ PAIR_TWO \} else \{ PAIR_RUN \}/this.chk.step = PAIR_RUN/
+every composite is the first one|rows.clvr|copycomp|s/if \(comps\[i\] == o\)/if (i == 0u64)/
+the domain of a field is not looked through|rows.clvr|copycomp|s/(internal fun copyPlace\(.*?)val place = rowReadAs\(r, t\.toU64\(\)\)/$1val place = t/s
+a field of a type without a writer is a text|rows.clvr|copycomp|s/\{ KC_ONLYNULL \} else \{ p\.kind \}/{ KC_TEXT } else { p.kind }/
+the oid in front of a field is that of its elements|rows.clvr|copycomp|s/sent\.push\(sentAs\(r, t\)\)/sent.push(p.with)/
+a row of fields that is emptied has no head|rows.clvr|copycomp|s/  if \(this\.part == PART_FIELDS\) \{ fieldsHead\(this\) \}\n//
+a field has no oid in front|rows.clvr|copycomp|s/  if \(r\.part == PART_FIELDS\) \{ fieldNext\(r\) \}\n//
+err() in a block counts as for an element|rows.clvr|copycomp|s/  if \(this\.part == PART_FIELDS\) \{\n(    return if \(this\.col)/  if (false) {\n$1/
+a lent row is a row of the COPY|rows.clvr|copycomp|s/  r\.part == 0u8 && sameConn/  sameConn/
+a composite with too few fields goes|rows.clvr|copycomp|s/\|\| !own \|\| e\.col != e\.kinds\.len\) \{/|| !own) {/
+one field too many is a column too many|rows.clvr|copycomp|s/r\.part == PART_FIELDS && r\.col >= r\.kinds\.len/false/
+a field that takes only NULL does not say so|rows.clvr|copycomp|s/  if \(k == KC_ONLYNULL\) \{\n    rowRefuse/  if (false) {\n    rowRefuse/
+the row of an element goes for another composite|rows.clvr|copycomp|s/e\.inside\[0u64\] == r\.inside\[r\.col\] &&/true \&\&/
+the fields of another composite go|rows.clvr|copycomp|s/e\.nth == r\.inside\[r\.col\]\.toU64\(\) &&/true \&\&/
+the fields of another COPY go|rows.clvr|copycomp|s/(e\.nth == r\.inside\[r\.col\]\.toU64\(\)) && sameConn\(r\.mine, e\.mine\)/$1/
+a composite takes a row that is none of a block|rows.clvr|copycomp|s/    e\.part == PART_FIELDS && e\.nth == r\.inside\[r\.col\]\.toU64\(\) && sameConn\(r\.mine, e\.mine\)/    sameConn(r.mine, e.mine)/
+a failure in a block loses its kind|rows.clvr|copycomp|s/(val k = )if \(own && e\.broken\) \{ e\.why\.kind \} else \{ Fail\.Config \}(\n    val why)/$1Fail.Config$2/
+a list of composites does not say which element|rows.clvr|copycomp|s/"\$\{at\}the element \$\{i \+ 1u64\}: "/at/
+a composite goes where its elements are due|rules.clvr|copycomp|s/else if \(g == GV_FIELDS\) \{ k == KC_FIELDS \}/else if (g == GV_FIELDS) { k == KC_FIELDS || k == KC_FIELDSA }/
+a list of composites goes to one|rules.clvr|copycomp|s/else if \(g == GV_FIELDSA\) \{ k == KC_FIELDSA \}/else if (g == GV_FIELDSA) { k == KC_FIELDSA || k == KC_FIELDS }/
+a whole number for int2 or oid is not looked at|records.clvr|compsend|s/  if \(!wholeFits\(k, x\)\) \{ return false \}\n//
+a whole number that is too large is a matter of the type|records.clvr|compsend|s/      w\.large = true\n//
+int4() does not go to int2 and oid|records.clvr|compsend|s/\(sort == OID_INT4 \|\| sort == OID_INT8\) && \(k == KC_INT2/(sort == OID_INT8) \&\& (k == KC_INT2/
+an oid is written in two bytes|records.clvr|compsend|s/if \(k == KC_INT2\) \{ out\.pushBe16/if (k == KC_INT2 || k == KC_OID) { out.pushBe16/
+the bounds over int2 and oid are copied|ask.clvr|ranges|s/\(k & KC_RANGE\) != 0u8 && \(b == KC_INT2 \|\| b == KC_OID\)/false/
+the bounds over oid are copied|ask.clvr|ranges|s/\(b == KC_INT2 \|\| b == KC_OID\)\n\}/(b == KC_INT2)\n}/
+the type oid has no name|error.clvr|compsend|s/ else if \(oid == 26u64\) \{ "oid" \}//
+a COPY that the server refuses tells the pool nothing|core.clvr|copycomp|s/this\.cp\.typed && this\.cp\.phase != CP_NONE && this\.chk\.comps\.len > 0u64/false/
+a field that is too short now tells the pool nothing|typecheck.clvr|copycomp|s/ && e\.sqlstate != "08P01"//
+the FATAL of a pooler is called an altered type|core.clvr|copycomp|s/ev\[EV_C\] != 1u64 && \(\(this\.chk\.step == PAIR_ROW/((this.chk.step == PAIR_ROW/
+a FATAL behind the refusal of a check counts|core.clvr|copycomp|s/val undone = this\.pend\.kind != Fail\.None/val undone = this.pend.kind == Fail.Server/
+a FATAL behind a refused statement counts, but for a COPY|core.clvr|copycomp|s/val undone = this\.pend\.kind/val undone = this.cp.phase != CP_NONE && this.pend.kind/
+a CALL that may have committed is undone by its check|core.clvr|copycomp|s/(val undone = this\.pend\.kind != Fail\.None) && !this\.pend\.mayHaveRun/$1/

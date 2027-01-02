@@ -754,6 +754,10 @@ internal const KC_TIME: U8 = 14u8
 internal const KC_TIMESTAMP: U8 = 15u8
 internal const KC_TIMESTAMPTZ: U8 = 16u8
 internal const KC_INTERVAL: U8 = 17u8
+// a composite: what its fields are stands in CopyComp (rows.clvr)
+internal const KC_FIELDS: U8 = 18u8
+// a field of a composite whose type is not written here: it takes sqlNull() and nothing else, where a column of such a type (KC_NONE) refuses the COPY
+internal const KC_ONLYNULL: U8 = 19u8
 // a list: this and the kind of its elements
 internal const KC_LIST: U8 = 64u8
 // a range has KC_RANGE and the kind of its bounds, a multirange KC_SPANS too, a list of ranges KC_LIST too; a list of multiranges is not written
@@ -769,6 +773,7 @@ internal const KC_INT4A: U8 = 66u8
 internal const KC_INT8A: U8 = 67u8
 internal const KC_TEXTA: U8 = 73u8
 internal const KC_UUIDA: U8 = 76u8
+internal const KC_FIELDSA: U8 = 82u8
 
 // what the program gives, one for each function of the row
 internal const GV_WHOLE: U8 = 1u8
@@ -790,6 +795,8 @@ internal const GV_UUIDS: U8 = 16u8
 internal const GV_NULL: U8 = 17u8
 internal const GV_LIST: U8 = 18u8
 internal const GV_RANGE: U8 = 19u8
+internal const GV_FIELDS: U8 = 20u8
+internal const GV_FIELDSA: U8 = 21u8
 
 // May a value of the program of this sort stand in a column of this kind? No sort fits two kinds in which it would mean something else.
 internal fun colTakes(k: U8, g: U8): Bool =
@@ -812,6 +819,8 @@ else if (g == GV_TEXTS) { k == KC_TEXTA }
 else if (g == GV_UUIDS) { k == KC_UUIDA }
 else if (g == GV_LIST) { listKind(k) }
 else if (g == GV_RANGE) { k >= KC_RANGE && !listKind(k) }
+else if (g == GV_FIELDS) { k == KC_FIELDS }
+else if (g == GV_FIELDSA) { k == KC_FIELDSA }
 else { g == GV_NULL }
 
 // Does the number fit a column of this kind (a whole one, or numeric)? x: its 64 bits, two's complement; the laws are about words.

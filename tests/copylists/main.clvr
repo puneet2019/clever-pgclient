@@ -1511,10 +1511,11 @@ partial fun odd(
         out,
         t,
         "$n, learnTypes() $learnt",
-        !opened && !ended && held == 0i64 && e.kind == Fail.Untyped && !e.mayHaveRun && has(
+        // (a list of a composite goes, once the type is known: tests/copycomp)
+        if (k == 5u64 && learnt == 1u64) { opened && ended && held == 0i64 } else { !opened && !ended && held == 0i64 && e.kind == Fail.Untyped && !e.mayHaveRun && has(
           e.message,
           b"column 1 (x) is "
-        ) && has(e.message, words) && has(e.message, b"load it as text with copyFrom()"),
+        ) && has(e.message, words) && has(e.message, b"load it as text with copyFrom()") },
         e.describe()
       )
       db.copyFrom(net, clock, b"COPY od FROM STDIN")
@@ -1575,7 +1576,7 @@ partial fun said(
     val opened = other.copyRows(net, clock, pgTable(b"sd").column(b"a"))
     val e = other.err()
     val words =
-      if (made == 0u64) { b"cannot write: call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or load it as text" } else { b"cannot write: call learnTypes() again when the type was made after the last call, or load it as text" }
+      if (made == 0u64) { b"cannot write: call learnTypes() first when it is an enum, a text type, a range, a composite, or a list of one or of a domain, or load it as text" } else { b"cannot write: call learnTypes() again when the type was made after the last call, or load it as text" }
     check(
       out,
       t,

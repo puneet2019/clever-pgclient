@@ -39,9 +39,10 @@ internal const BINARY_HEAD: Bytes = b"PGCOPY\n\xFF\r\n\x00\x00\x00\x00\x00\x00\x
 //   synced   its Sync was written (asked for a COPY TO only)
 //   form, count  the format and the number of the columns that the CopyInResponse gave
 //   kinds, types, names  its columns (rows.clvr, copyRowNew)
+//   inside, comps  which composite is in each column, and all that they reach (rows.clvr, CopyPlace and CopyComp)
 //   mine     what the rows of this COPY share with it: a new one for each COPY, so that a row of another one is known (sameConn)
 internal data Cp(val phase: U64, val sent: U64, val fill: U64, val endAt: U64, val outside: Bool, val typed: Bool, val reads: Bool, val synced: Bool, val form: U64, val count: U64,
-  val kinds: Buf<U8>, val types: Buf<U32>, val names: Buf<Bytes>, val mine: Atomic<U64>)
+  val kinds: Buf<U8>, val types: Buf<U32>, val names: Buf<Bytes>, val mine: Atomic<U64>, val inside: Buf<U32>, val comps: Buf<CopyComp>)
 internal fun cpNew(): Cp =
   Cp(
     CP_NONE,
@@ -57,7 +58,9 @@ internal fun cpNew(): Cp =
     Buf<U8>(),
     Buf<U32>(),
     Buf<Bytes>(),
-    Atomic<U64>(0u64)
+    Atomic<U64>(0u64),
+    Buf<U32>(),
+    Buf<CopyComp>()
   )
 
 // does the server wait for data of the program?
@@ -327,17 +330,16 @@ fun Core.cpColumns(&mut this): Bool {
   }
   var kinds = Buf<U8>()
   var with = Buf<U32>()
+  var inside = Buf<U32>()
+  var comps = Buf<U32>()
   for (i in 0u64 until types.len) {
     val t = types[i]
-    // of a list the elements count; their oid stands in the head of the list, the oid of a domain too
-    val el = rowPartOf(this.row, t.toU64()).truncU32()
-    val own = rowOwnInput(this.row, t)
-    val one = if (el != 0u32) { el } else { t }
-    // (a multirange has the name of its ranges)
-    val span = rowSpanOf(this.row, one.toU64()).truncU32()
     this.chkNote(t.toU64())
-    val k = placeKind(this.row, t, el)
+    val p = copyPlace(this.row, t, comps)
+    val k = p.kind
     if (k == KC_NONE) {
+      val el = rowPartOf(this.row, t.toU64()).truncU32()
+      val own = rowOwnInput(this.row, t)
       rowStrange(this.row, t.toU64())
       val name = String.fromUtf8(copyOf(names[i])) ?: "?"
       val what =
@@ -347,7 +349,7 @@ fun Core.cpColumns(&mut this): Bool {
           this.row,
           t.toU64()
         ) ==
-            0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else if (rowGoesBack(this.row)) { "this connection no longer knows the types of the database, $GIVE_BACK; or " } else { "call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or " }
+            0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else if (rowGoesBack(this.row)) { "this connection no longer knows the types of the database, $GIVE_BACK; or " } else { "call learnTypes() first when it is an enum, a text type, a range, a composite, or a list of one or of a domain, or " }
       this.fail(failed(
         Fail.Untyped,
         "column ${i + 1u64} ($name) is $what, which typed rows cannot write: ${more}load it as text with copyFrom()",
@@ -355,12 +357,35 @@ fun Core.cpColumns(&mut this): Bool {
       ))
       return false
     }
+    if (p.inside != 0u32 && this.chk.blind) {
+      val name = String.fromUtf8(copyOf(names[i])) ?: "?"
+      this.fail(failed(
+        Fail.Untyped,
+        "column ${i + 1u64} ($name) has a composite, and this connection cannot send one: behind each COPY of such rows $BLIND_WHY. Load the column as text with copyFrom(); or grant the right and call learnTypes() again",
+        false
+      ))
+      return false
+    }
     kinds.push(k)
-    with.push(if (span != 0u32) { span } else { one })
+    with.push(p.with)
+    inside.push(p.inside)
   }
+  val all = copyComps(this.row, this.fields, comps)
+  if (comps.len > PAIRS_MAX) {
+    this.fail(failed(
+      Fail.Config,
+      "the rows of a COPY take $PAIRS_MAX different composite types at the most, and the columns of this one reach ${comps.len}: load some of the columns as text with copyFrom()",
+      false
+    ))
+    return false
+  }
+  // what the check behind CopyDone speaks for: it follows from the columns, and not from what the rows hold
+  this.chk.comps = comps
   this.cp.kinds = kinds
   this.cp.types = with
   this.cp.names = names
+  this.cp.inside = inside
+  this.cp.comps = all
   var out = this.out.share()
   this.out = Bytes()
   out.sub(COPY_HEAD, BINARY_HEAD.len).copyFrom(BINARY_HEAD)
@@ -555,8 +580,12 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     return false
   }
   // the rows were written by what learnTypes() found; bytes of the program (copyFrom) are its own, and no row is no value
-  val check = if (this.cp.typed && this.cp.sent > 0u64) { this.chkText() } else { Bytes() }
-  val more = 12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 })
+  val rows = this.cp.typed && this.cp.sent > 0u64
+  val check = if (rows) { this.chkText() } else { Bytes() }
+  // (2) of typecheck.clvr: no lock of the COPY holds an ALTER of a composite back, so what the rows were written by is compared when the server has taken them all
+  val last = if (rows) { this.lastNow() } else { pairNone() }
+  val more =
+    12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 }) + pairRoom(last)
   if (COPY_HEAD + this.cp.fill + more > COPY_ROOM && !this.cpFlush(net, clock)) {
     this.cpFailed(net, clock)
     this.cp.phase = CP_NONE
@@ -581,6 +610,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val at = n
   n = pgwire_put_copy_done(out, n)
   if (check.len > 0u64) { n = checkPut(out, n, check) }
+  if (last.types.len > 0u64) { n = pairPut(out, n, last, b"") }
   n = pgwire_put_sync(out, n)
   this.out = out
   if (!this.cpTrack(at, n, false)) {
@@ -589,6 +619,7 @@ fun Core.cpEnd(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     return false
   }
   this.chkGoes(check.len > 0u64, 1u64)
+  this.pairEnds(last.types.len > 0u64, check.len > 0u64)
   this.cp.endAt = at
   this.cp.phase = CP_ENDING
   // the end is a flight of its own for the last look at the limit
@@ -968,8 +999,12 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     return false
   }
   // the rows were written by what learnTypes() found; bytes of the program (copyFrom) are its own, and no row is no value
-  val check = if (this.cp.typed && this.cp.sent > 0u64) { this.chkText() } else { Bytes() }
-  val more = 12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 })
+  val rows = this.cp.typed && this.cp.sent > 0u64
+  val check = if (rows) { this.chkText() } else { Bytes() }
+  // (2) of typecheck.clvr: no lock of the COPY holds an ALTER of a composite back, so what the rows were written by is compared when the server has taken them all
+  val last = if (rows) { this.lastNow() } else { pairNone() }
+  val more =
+    12u64 + (if (check.len > 0u64) { check.len + CHECK_ROOM } else { 0u64 }) + pairRoom(last)
   if (COPY_HEAD + this.cp.fill + more > COPY_ROOM && !this.cpFlushAsync(net, clock)) {
     this.cpFailedAsync(net, clock)
     this.cp.phase = CP_NONE
@@ -994,6 +1029,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val at = n
   n = pgwire_put_copy_done(out, n)
   if (check.len > 0u64) { n = checkPut(out, n, check) }
+  if (last.types.len > 0u64) { n = pairPut(out, n, last, b"") }
   n = pgwire_put_sync(out, n)
   this.out = out
   if (!this.cpTrack(at, n, false)) {
@@ -1002,6 +1038,7 @@ suspend fun Core.cpEndAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     return false
   }
   this.chkGoes(check.len > 0u64, 1u64)
+  this.pairEnds(last.types.len > 0u64, check.len > 0u64)
   this.cp.endAt = at
   this.cp.phase = CP_ENDING
   // the end is a flight of its own for the last look at the limit

@@ -7,6 +7,10 @@ CREATE TYPE five AS (a int8, b text, c int4, d float8, e bool);
 CREATE TYPE nest AS (x p, l p[], n int4);
 CREATE TYPE pr AS RANGE (subtype = p);
 CREATE TYPE bare AS ();
+-- int2 and oid, which no function of params() has as its own type, in every sort of place
+CREATE DOMAIN ds AS int2;
+CREATE TYPE sr AS RANGE (subtype = int2, multirange_type_name = srm);
+CREATE TYPE small AS (s int2, o oid, d ds, l int2[], ol oid[], r sr, m srm, rr sr[]);
 CREATE DOMAIN dp AS p;
 CREATE TABLE o (g int8, v text);
 CREATE TABLE flat (a int8, b text);

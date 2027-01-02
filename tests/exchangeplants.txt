@@ -17,7 +17,7 @@ the words are the same in a transaction|typecheck.clvr|exchange:cases|s/if \(kin
 a kept statement does not note the types of its places|core.clvr|exchange:cases|s/          this\.chkNote\(t\)\n//
 a kept statement in a batch does not note the types of its places|typecheck.clvr|exchange:cases|s/\{ this\.chkNote\(pts\.loadBe32\(j \* 4u64\)\.toU64\(\)\) \}/{ this.chkNote(0u64) }/
 only the first statement of a pipeline has a check|typecheck.clvr|exchange:cases|s/  i < this\.chk\.which\.len && |= i < this\.chk\.which\.len && /= i == 0u64 && i < this.chk.which.len && /
-a COPY without a row has a check|copy.clvr|exchange:cases|s/if \(this\.cp\.typed && this\.cp\.sent > 0u64\)/if (this.cp.typed)/
+a COPY without a row has a check|copy.clvr|exchange:cases|s/val rows = this\.cp\.typed && this\.cp\.sent > 0u64/val rows = this.cp.typed/
 the option behindPooler() does nothing|typecheck.clvr|exchange:cases|s/ \|\| this\.chk\.forced//
 a pooler that says so is not believed|typecheck.clvr|exchange:cases|s/ \|\| this\.poolKnown//
 a direct connection has checks|typecheck.clvr|exchange:cases|s/= !this\.chk\.direct \|\| /= true || /

@@ -117,13 +117,70 @@ private fun partPlaceKind(r: &Row, t: U32): U8 {
   if (k == KC_NONE) { KC_NONE } else if (span != 0u64) { KC_RANGE | KC_SPANS | k } else { KC_RANGE | k }
 }
 private fun oneKind(r: &Row, t: U32): U8 =
-  if (rowTextOf(r, t)) { KC_TEXT } else { colKind(rowScalarOf(r, t)) }
+  if (rowTextOf(r, t)) { KC_TEXT } else if (rowFieldsAt(
+    r,
+    rowScalarOf(r, t).toU64()
+  ) != NONE) { KC_FIELDS } else { colKind(rowScalarOf(r, t)) }
+
+// What a row knows of a place, a column or a field of a composite: its kind; with: the oid that goes with it (of a list that of its elements, of a multirange that of its ranges, else its own);
+// inside: the composite that is in it, 1 for the first one of CopyComp, 0 for none
+internal data CopyPlace(val kind: U8, val with: U32, val inside: U32)
+// comps: the composites that were met so far, each once; a new one is put behind them
+internal fun copyPlace(r: &Row, t: U32, comps: &mut Buf<U32>): CopyPlace {
+  // (the server says of a column what its domain is over; a field is named by the domain)
+  val place = rowReadAs(r, t.toU64())
+  val el = rowPartOf(r, place.toU64()).truncU32()
+  val k = placeKind(r, place, el)
+  val one = if (el != 0u32) { el } else { place }
+  val span = rowSpanOf(r, one.toU64()).truncU32()
+  val with = if (span != 0u32) { span } else { one }
+  if (boundKind(k) != KC_FIELDS) { return CopyPlace(k, with, 0u32) }
+  val bound = rowBoundOf(r, with.toU64()).truncU32()
+  val o = rowScalarOf(r, if (bound != 0u32) { bound } else { one })
+  for (i in 0u64 until comps.len) { if (comps[i] == o) { return CopyPlace(
+    k,
+    with,
+    (i + 1u64).truncU32()
+  ) } }
+  comps.push(o)
+  CopyPlace(k, with, comps.len.truncU32())
+}
+// A composite that the columns of a COPY reach. Of each field the kind, the oid that goes with it and the composite that is in it, as of a column, and sent: the oid that stands in front of its value (sentAs, records.clvr).
+// A row has no connection that it could ask, so copyRows() makes one list of these, and all its rows share it
+internal data CopyComp(
+  val kinds: Buf<U8>,
+  val types: Buf<U32>,
+  val inside: Buf<U32>,
+  val sent: Buf<U32>
+)
+// All of them: those of the columns, and behind them what is met in their fields. fl: the fields of the composites (Core.fields)
+internal fun copyComps(r: &Row, fl: &Bytes, comps: &mut Buf<U32>): Buf<CopyComp> {
+  var all = Buf<CopyComp>()
+  for (i in 0u64 until FOREVER) {
+    if (i >= comps.len) { break }
+    val at = rowFieldsAt(r, comps[i].toU64())
+    var kinds = Buf<U8>()
+    var types = Buf<U32>()
+    var inside = Buf<U32>()
+    var sent = Buf<U32>()
+    for (j in 0u64 until fl.loadBe32(at).toU64()) {
+      val t = fl.loadBe32(at + FIELDS_HEAD + FIELDS_STEP * j)
+      val p = copyPlace(r, t, comps)
+      kinds.push(if (p.kind == KC_NONE) { KC_ONLYNULL } else { p.kind })
+      types.push(if (p.kind == KC_NONE) { rowReadAs(r, t.toU64()) } else { p.with })
+      inside.push(p.inside)
+      sent.push(sentAs(r, t))
+    }
+    all.push(CopyComp(kinds, types, inside, sent))
+  }
+  all
+}
 // a built-in type of that kind, for the texts
 private fun kindOid(k: U8): U32 =
   if (k == KC_INT2) { OID_INT2 } else if (k == KC_INT4) { OID_INT4 } else if (k == KC_INT8) { OID_INT8 } else if (k == KC_OID) { OID_OID } else if (k == KC_NUMERIC) { OID_NUMERIC } else if (k == KC_FLOAT4) { OID_FLOAT4 } else if (k == KC_FLOAT8) { OID_FLOAT8 } else if (k == KC_BOOL) { OID_BOOL } else if (k == KC_TEXT) { OID_TEXT } else if (k == KC_JSONB) { OID_JSONB } else if (k == KC_BYTEA) { OID_BYTEA } else if (k == KC_UUID) { OID_UUID } else if (k == KC_DATE) { OID_DATE } else if (k == KC_TIME) { OID_TIME } else if (k == KC_TIMESTAMP) { OID_TIMESTAMP } else if (k == KC_TIMESTAMPTZ) { OID_TIMESTAMPTZ } else { OID_INTERVAL }
 // the function of the row for a value of that kind, for the texts
 internal fun kindCall(k: U8): String =
-  if (k >= KC_RANGE) { "range()" } else if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
+  if (k >= KC_RANGE) { "range()" } else if (k == KC_FIELDS) { "composite()" } else if (k <= KC_OID) { "int8()" } else if (k == KC_NUMERIC) { "numeric()" } else if (k == KC_FLOAT4) { "float4()" } else if (k == KC_FLOAT8) { "float8()" } else if (k == KC_BOOL) { "bool()" } else if (k == KC_TEXT || k == KC_JSONB) { "text()" } else if (k == KC_BYTEA) { "bytea()" } else if (k == KC_UUID) { "uuid()" } else if (k == KC_DATE) { "date()" } else if (k == KC_TIME) { "time()" } else if (k == KC_TIMESTAMP) { "timestamp()" } else if (k == KC_TIMESTAMPTZ) { "timestamptz()" } else { "interval()" }
 
 private fun givenName(g: U8): String {
   if (g == GV_WHOLE) { return "a whole number" }
@@ -144,6 +201,8 @@ private fun givenName(g: U8): String {
   if (g == GV_UUIDS) { return "uuidArray()" }
   if (g == GV_LIST) { return "list()" }
   if (g == GV_RANGE) { return "range()" }
+  if (g == GV_FIELDS) { return "composite()" }
+  if (g == GV_FIELDSA) { return "compositeList()" }
   "sqlNull()"
 }
 
@@ -157,13 +216,18 @@ private fun givenName(g: U8): String {
 //   part   0 for a row of a COPY. A row that list() lends to its block, for one element at a time, has PART_ASKED (the first call, with null) or PART_ELEM, and nth is the number of the element.
 //          Its kinds are that of the elements and two times KC_NONE, which takes nothing: so it is never whole, and col says what was written, 1 a value or a NULL, 2 a line (a list in the list).
 //          A row that range() lends for one bound has ENDS_ASKED, ENDS_LOWER or ENDS_UPPER, and takes no line.
+//          A row that composite() lends has PART_FIELDS: its columns are the fields of the composite nth of `comps`. Its buf has the value with its length in front, and in front of each field the oid of `sent`.
+//   inside, comps  the composite that is in each column, and all that the columns of the COPY reach (CopyPlace, CopyComp)
+// A lent row has the atomic of the one that it was lent for, but it is no row of the COPY (copyRowOf)
 data PgCopyRow(private val buf: Bytes, private val at: U64, private val col: U64, private val kinds: Buf<U8>, private val types: Buf<U32>,
-  private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>, private val part: U8, private val nth: U64)
+  private val names: Buf<Bytes>, private val broken: Bool, private val why: PgError, private val mine: Atomic<U64>, private val part: U8, private val nth: U64,
+  private val inside: Buf<U32>, private val sent: Buf<U32>, private val comps: Buf<CopyComp>)
 private const PART_ASKED: U8 = 1u8
 private const PART_ELEM: U8 = 2u8
 private const ENDS_ASKED: U8 = 3u8
 private const ENDS_LOWER: U8 = 4u8
 private const ENDS_UPPER: U8 = 5u8
+private const PART_FIELDS: U8 = 6u8
 
 private const ROW_START: U64 = 256u64
 private const ROW_SPARE: U64 = 32u64
@@ -176,20 +240,39 @@ internal fun copyRowNew(
   kinds: Buf<U8>,
   types: Buf<U32>,
   names: Buf<Bytes>,
-  mine: Atomic<U64>
+  mine: Atomic<U64>,
+  inside: Buf<U32>,
+  comps: Buf<CopyComp>
 ): PgCopyRow {
   var b = Bytes.zeros(ROW_START)
   b.storeBe16(0u64, kinds.len.truncU16())
-  PgCopyRow(b, 2u64, 0u64, kinds, types, names, false, noError(), mine, 0u8, 0u64)
+  PgCopyRow(
+    b,
+    2u64,
+    0u64,
+    kinds,
+    types,
+    names,
+    false,
+    noError(),
+    mine,
+    0u8,
+    0u64,
+    inside,
+    Buf<U32>(),
+    comps
+  )
 }
-// the row that the block of a list gets, for elements of the kind k and the type t
-private fun partRowNew(k: U8, t: U32): PgCopyRow {
+// the row that the block of a list gets, for elements of the kind k and the type t, for the next value of r
+private fun partRowNew(r: &PgCopyRow, k: U8, t: U32): PgCopyRow {
   var kinds = Buf<U8>()
   kinds.push(k)
   kinds.push(KC_NONE)
   kinds.push(KC_NONE)
   var types = Buf<U32>()
   types.push(t)
+  var inside = Buf<U32>()
+  inside.push(r.inside[r.col])
   PgCopyRow(
     Bytes.zeros(PART_START),
     2u64,
@@ -199,10 +282,48 @@ private fun partRowNew(k: U8, t: U32): PgCopyRow {
     Buf<Bytes>(),
     false,
     noError(),
-    Atomic<U64>(0u64),
+    r.mine.share(),
     PART_ASKED,
-    0u64
+    0u64,
+    inside,
+    Buf<U32>(),
+    r.comps.share()
   )
+}
+// the row that the block of a composite gets, for the next value of r
+private fun fieldsRowNew(r: &PgCopyRow): PgCopyRow {
+  val nth = r.inside[r.col].toU64()
+  val c = r.comps[nth - 1u64].share()
+  var e = PgCopyRow(
+    Bytes.zeros(PART_START),
+    2u64,
+    0u64,
+    c.kinds.share(),
+    c.types.share(),
+    Buf<Bytes>(),
+    false,
+    noError(),
+    r.mine.share(),
+    PART_FIELDS,
+    nth,
+    c.inside.share(),
+    c.sent.share(),
+    r.comps.share()
+  )
+  fieldsHead(e)
+  e
+}
+// behind the place of the length: how many fields, and the oid of the first one
+private fun fieldsHead(e: &mut PgCopyRow) {
+  e.buf.storeBe32(6u64, e.kinds.len.truncU32())
+  e.at = 10u64
+  fieldNext(e)
+}
+// the oid of the next field, in front of its value
+private fun fieldNext(e: &mut PgCopyRow) {
+  if (e.col >= e.kinds.len) { return }
+  e.buf.storeBe32(e.at, e.sent[e.col])
+  e.at = e.at + 4u64
 }
 
 // empty again, its memory kept; what did not fit is forgotten
@@ -213,15 +334,23 @@ fun PgCopyRow.clear(&mut this) {
     this.broken = false
     this.why = noError()
   }
+  if (this.part == PART_FIELDS) { fieldsHead(this) }
 }
 // What putRow() would say to the row as it is now: nothing has failed, or a value did not fit, or there are not as many values as columns.
 fun PgCopyRow.err(&this): PgError {
-  if (this.kinds.len == 0u64) { return failed(
+  if (this.kinds.len == 0u64 && this.part == 0u8) { return failed(
     Fail.State,
     "the row is of no COPY: newRow() was called without an open copyRows()",
     false
   ) }
   if (this.broken) { return this.why.share() }
+  if (this.part == PART_FIELDS) {
+    return if (this.col != this.kinds.len) { failed(
+      Fail.Config,
+      fieldsShort(this),
+      false
+    ) } else { noError() }
+  }
   if (this.part != 0u8) {
     return if (this.col == 0u64) { failed(
       Fail.Config,
@@ -239,7 +368,8 @@ fun PgCopyRow.err(&this): PgError {
 
 internal fun copyRowWhole(r: &PgCopyRow): Bool = !r.broken && r.col == r.kinds.len && r.col != 0u64
 internal fun copyRowSize(r: &PgCopyRow): U64 = r.at
-internal fun copyRowOf(r: &PgCopyRow, mine: &Atomic<U64>): Bool = sameConn(mine, r.mine)
+internal fun copyRowOf(r: &PgCopyRow, mine: &Atomic<U64>): Bool =
+  r.part == 0u8 && sameConn(mine, r.mine)
 // writes the row to out[to ..), which has the room
 internal fun copyRowInto(r: &PgCopyRow, out: &mut Bytes, to: U64) {
   out.sub(to, r.at).copyFrom(r.buf.sub(0u64, r.at))
@@ -262,7 +392,16 @@ private const PART_ONE: String =
   "the block of a list must write exactly one value into the row that it is given, not"
 private const ENDS_ONE: String =
   "the block of a range must write exactly one value into the row that it is given, not"
+private const FIELDS_ONE: String =
+  "the block of a composite must write the fields into the row that it is given, not"
+private fun fieldsHave(e: &PgCopyRow): String {
+  val n = e.kinds.len
+  if (n == 1u64) { "the composite has 1 field" } else { "the composite has $n fields" }
+}
+private fun fieldsShort(e: &PgCopyRow): String = "${fieldsHave(e)}, and its block wrote ${e.col}"
 private fun isAsked(r: &PgCopyRow): Bool = r.part == PART_ASKED || r.part == ENDS_ASKED
+// was the row lent for one element or one bound, and not for the fields of a composite?
+private fun isPart(r: &PgCopyRow): Bool = r.part != 0u8 && r.part != PART_FIELDS
 private fun notOne(e: &PgCopyRow, how: &String): String {
   val at = placeText(e)
   val what = if (e.part >= ENDS_ASKED) { ENDS_ONE } else { PART_ONE }
@@ -274,7 +413,8 @@ private fun placeText(r: &PgCopyRow): String {
   if (r.part == ENDS_LOWER) { return "the lower bound" }
   if (r.part == ENDS_UPPER) { return "the upper bound" }
   val nth = r.nth
-  if (r.part != 0u8) { return "the element $nth" }
+  if (r.part == PART_ELEM) { return "the element $nth" }
+  if (r.part == PART_FIELDS) { return "the field ${r.col + 1u64}" }
   val n = String.fromUtf8(copyOf(r.names[r.col])) ?: "?"
   val c = r.col + 1u64
   "column $c ($n)"
@@ -287,8 +427,12 @@ private fun placeIs(r: &PgCopyRow): String {
 private fun misfit(r: &mut PgCopyRow, g: U8) {
   if (r.broken) { return }
   val what = givenName(g)
-  if (r.part != 0u8 && r.col > 0u64) {
+  if (isPart(r) && r.col > 0u64) {
     rowRefuse(r, Fail.Config, notOne(r, "two"))
+    return
+  }
+  if (r.part == PART_FIELDS && r.col >= r.kinds.len) {
+    rowRefuse(r, Fail.Config, "${fieldsHave(r)}, and its block writes more")
     return
   }
   if (r.col >= r.kinds.len) {
@@ -299,9 +443,17 @@ private fun misfit(r: &mut PgCopyRow, g: U8) {
   val k = r.kinds[r.col]
   val ty = kindName2(k, r.types[r.col])
   val at = placeIs(r)
+  if (k == KC_ONLYNULL) {
+    rowRefuse(
+      r,
+      Fail.Untyped,
+      "$at $ty, which typed rows cannot write: $what does not go there, only sqlNull(); for another value load the column as text with copyFrom()"
+    )
+    return
+  }
   // the way, where one of the two is a list and the other is not, or both are lists of something else
   val way =
-    if (listKind(k)) { "; give list() a block with ${kindCall(partKind(k))}" } else if (k >= KC_RANGE) { "; give a range with range()" } else if (g < GV_WHOLES) { "" } else { "; give one value with ${kindCall(k)}" }
+    if (listKind(k)) { "; give list() a block with ${kindCall(partKind(k))}" } else if (k >= KC_RANGE) { "; give a range with range()" } else if (g < GV_WHOLES && k != KC_FIELDS) { "" } else { "; give one value with ${kindCall(k)}" }
   rowRefuse(r, Fail.Untyped, "$at $ty: $what does not go there$way")
 }
 internal fun kindName2(k: U8, t: U32): String {
@@ -309,6 +461,8 @@ internal fun kindName2(k: U8, t: U32): String {
   if ((k & KC_LIST) != 0u8) { "a list of $e" } else if (listKind(k)) { "a multirange of $e" } else { e }
 }
 private fun singleName(k: U8, t: U32): String {
+  if (boundKind(k) == KC_FIELDS) { return if (k >= KC_RANGE) { "a range of a composite" } else { "a composite" } }
+  if (k == KC_ONLYNULL) { return typeNameOf(t.toU64()) }
   if (t < 16384u32) { return typeNameOf(t.toU64()) }
   if (k == KC_TEXT) { return "a text type or an enum of the database" }
   val b = typeNameOf(kindOid(boundKind(k)).toU64())
@@ -323,9 +477,9 @@ private inline fun comes(r: &mut PgCopyRow, g: U8): Bool {
 }
 // May a list of the sort g come next? In the row of a block it is a line of the list, and the kind of its elements is that of all. KC_NONE: no, and the row is marked.
 private fun listComes(r: &mut PgCopyRow, g: U8): U8 {
-  if (!r.broken && r.col < r.kinds.len && !(r.part != 0u8 && r.col > 0u64)) {
+  if (!r.broken && r.col < r.kinds.len && !(isPart(r) && r.col > 0u64)) {
     val k =
-      if (r.part != 0u8 && r.part < ENDS_ASKED) { r.kinds[r.col] | KC_LIST } else { r.kinds[r.col] }
+      if (r.part == PART_ASKED || r.part == PART_ELEM) { r.kinds[r.col] | KC_LIST } else { r.kinds[r.col] }
     if (colTakes(k, g)) { return k }
   }
   misfit(r, g)
@@ -334,12 +488,14 @@ private fun listComes(r: &mut PgCopyRow, g: U8): U8 {
 // a list of n bytes (with its length word) was written
 private fun wroteList(r: &mut PgCopyRow, n: U64) {
   wrote(r, n)
-  if (r.part != 0u8) { r.col = 2u64 }
+  if (isPart(r)) { r.col = 2u64 }
 }
 // the value of n bytes (with its length word) was written
 private inline fun wrote(r: &mut PgCopyRow, n: U64) {
   r.at = r.at + n
   r.col = r.col + 1u64
+  // (4 bytes of the spare ones: no value that is written into them has more than 28)
+  if (r.part == PART_FIELDS) { fieldNext(r) }
   if (r.buf.len - r.at < ROW_SPARE) { widen(r, ROW_SPARE) }
 }
 // Room for n more bytes. Only what is needed: a Buf that grows doubles its memory by itself, so many small values cost few copies
@@ -641,7 +797,7 @@ fun <PgT: Share> PgCopyRow.listOrNull(&mut this, v: &Buf<PgT>?, f: (&mut PgCopyR
     val k = listComes(this, GV_LIST)
     if (k == KC_NONE) { return }
     var d = draftNew(1i64, 0u64)
-    var e = partRowNew(partKind(k), this.types[this.col])
+    var e = partRowNew(this, partKind(k), this.types[this.col])
     f(e, null)
     partAdd(d, e, this, true)
     if (this.broken) { return }
@@ -662,7 +818,7 @@ fun <PgT: Share> PgCopyRow.listFrom(
   val k = listComes(this, GV_LIST)
   if (k == KC_NONE) { return }
   var d = draftNew(first, v.len)
-  var e = partRowNew(partKind(k), this.types[this.col])
+  var e = partRowNew(this, partKind(k), this.types[this.col])
   if ((k & KC_SPANS) != 0u8) { draftSpans(d) }
   f(e, null)
   partAdd(d, e, this, true)
@@ -680,10 +836,14 @@ private fun partNext(e: &mut PgCopyRow, nth: U64) {
   e.part = PART_ELEM
   e.nth = nth
 }
+// Is e a row that was lent for one value of the kind k, and for the composite that is in the next place of r when k has one? That one is known by its number, which says something only among the rows of one COPY
+private fun ownPart(e: &PgCopyRow, r: &PgCopyRow, k: U8): Bool =
+  isPart(e) && e.kinds[0u64] == k &&
+  (boundKind(k) != KC_FIELDS || (e.inside[0u64] == r.inside[r.col] && sameConn(r.mine, e.mine)))
 // what the block wrote for one element, or for null (asked); what is wrong marks the row `r` that the list is for. The block can put another row in the place of its
 // own: one that was lent for a list of the same kind holds one value of that kind, whichever block wrote it, and any other is refused
 private fun partAdd(d: &mut Draft, e: &PgCopyRow, r: &mut PgCopyRow, asked: Bool) {
-  val own = e.part != 0u8 && e.kinds[0u64] == partKind(r.kinds[r.col])
+  val own = ownPart(e, r, partKind(r.kinds[r.col]))
   if (e.broken || !own || e.col == 0u64) {
     val at = partPlace(r)
     val k = if (own && e.broken) { e.why.kind } else { Fail.Config }
@@ -713,7 +873,7 @@ private fun partWhy(d: &Draft, r: &mut PgCopyRow) {
 private fun partPlace(r: &PgCopyRow): String {
   if (r.part == PART_ASKED) { return "" }
   val nth = r.nth
-  if (r.part != 0u8) { return "the line $nth: " }
+  if (isPart(r)) { return "the line $nth: " }
   val at = placeText(r)
   "$at: "
 }
@@ -736,7 +896,7 @@ fun <PgT: Share> PgCopyRow.range(
     return
   }
   val k = boundKind(this.kinds[this.col])
-  var e = partRowNew(k, kindOid(k))
+  var e = partRowNew(this, k, kindOid(k))
   e.part = ENDS_ASKED
   f(e, null)
   endsTake(e, this, 0u64)
@@ -768,7 +928,7 @@ fun <PgT: Share> PgCopyRow.rangeOrNull(
   if (o == null) {
     if (!comes(this, GV_RANGE)) { return }
     val k = boundKind(this.kinds[this.col])
-    var e = partRowNew(k, kindOid(k))
+    var e = partRowNew(this, k, kindOid(k))
     e.part = ENDS_ASKED
     f(e, null)
     endsTake(e, this, 0u64)
@@ -782,7 +942,7 @@ fun <PgT: Share> PgCopyRow.rangeOrNull(
 }
 // What the block wrote for one bound goes behind the n bytes that the range `r.buf[r.at + 4 ..)` has so far: how many it has then. For null (n is 0) only what is wrong counts; it marks the row that the range is for.
 private fun endsTake(e: &PgCopyRow, r: &mut PgCopyRow, n: U64): U64 {
-  val own = e.part != 0u8 && e.kinds[0u64] == boundKind(r.kinds[r.col])
+  val own = ownPart(e, r, boundKind(r.kinds[r.col]))
   val none = own && !e.broken && e.col == 1u64 && n > 0u64 && e.buf.loadBe32(2u64) == 0xFFFF_FFFFu32
   if (e.broken || !own || e.col == 0u64 || none) {
     val at = endsPlace(r)
@@ -808,11 +968,89 @@ private fun endsTake(e: &PgCopyRow, r: &mut PgCopyRow, n: U64): U64 {
   r.buf.sub(r.at + 4u64 + n, l).copyFrom(e.buf.sub(2u64, l))
   n + l
 }
-// what stands in front of the reason of a range that is for `r`
+// what stands in front of the reason of a range or a composite that is for `r`
 private fun endsPlace(r: &PgCopyRow): String {
   if (isAsked(r)) { return "" }
   val at = placeText(r)
   "$at: "
+}
+
+// ---- composites ------------------------------------------------------------------------------
+
+// A composite, for a column of a composite type of the database (learnTypes() first): f gets a row of its own and writes one value for each field into it, in the order of the type's fields, by the rules of a column of
+// the field's type, `{ w -> w.int8(1i64); w.text("x") }`. It stands in the blocks of list(), of range() and of another composite() as well. A field whose type a row does not write takes sqlNull()
+fun PgCopyRow.composite(&mut this, f: (&mut PgCopyRow) -> Unit) {
+  if (!comes(this, GV_FIELDS)) { return }
+  var e = fieldsRowNew(this)
+  f(e)
+  fieldsPut(e, this)
+}
+// a NULL in place of a whole composite, which is another value than one whose fields are all NULL
+fun PgCopyRow.compositeNull(&mut this) { putNone(this, GV_FIELDS) }
+// null is compositeNull(); else f gets the row and the value
+fun <PgT: Share> PgCopyRow.compositeOrNull(&mut this, v: &PgT?, f: (&mut PgCopyRow, PgT) -> Unit) {
+  val o = v.share()
+  if (o == null) {
+    this.compositeNull()
+    return
+  }
+  if (!comes(this, GV_FIELDS)) { return }
+  val w = o
+  var e = fieldsRowNew(this)
+  f(e, w)
+  fieldsPut(e, this)
+}
+// A list of composites, none of them NULL. f is called for the elements only, not with null first as the block of list() is. For a list with NULL in it: list(), with compositeOrNull() in its block
+fun <PgT: Share> PgCopyRow.compositeList(
+  &mut this,
+  v: &Buf<PgT>,
+  f: (&mut PgCopyRow, PgT) -> Unit
+) {
+  if (listComes(this, GV_FIELDSA) == KC_NONE) { return }
+  var d = draftNew(1i64, v.len)
+  draftSort(d, this.types[this.col])
+  partWhy(d, this)
+  var e = fieldsRowNew(this)
+  for (i in 0u64 until v.len) {
+    if (this.broken) { break }
+    if (i > 0u64) { e.clear() }
+    f(e, v[i].share())
+    val at = partPlace(this)
+    if (fieldsTake(e, this, "${at}the element ${i + 1u64}: ")) {
+      draftValue(d, e.buf, 2u64, e.at, false, false)
+      partWhy(d, this)
+    }
+  }
+  partsEnd(d, this)
+}
+// Is what the block wrote a whole composite of the next place of r? Then its length is written in front of it; else r is marked, with `at` in front of the reason.
+// The block can put another row in the place of its own: one that was lent for the same composite of this COPY holds a value of it, whichever block wrote it, and any other is refused
+private fun fieldsTake(e: &mut PgCopyRow, r: &mut PgCopyRow, at: &String): Bool {
+  val own =
+    e.part == PART_FIELDS && e.nth == r.inside[r.col].toU64() && sameConn(r.mine, e.mine)
+  if (e.broken || !own || e.col != e.kinds.len) {
+    val k = if (own && e.broken) { e.why.kind } else { Fail.Config }
+    val why =
+      if (!own) { "$FIELDS_ONE into another one" } else if (e.broken) { e.why.message.share() } else { fieldsShort(e) }
+    rowRefuse(r, k, "$at$why")
+    return false
+  }
+  val n = e.at - 6u64
+  if (n >= VALUE_MAX) {
+    rowRefuse(r, Fail.TooLarge, "${at}a composite of $n bytes is longer than the server takes")
+    return false
+  }
+  e.buf.storeBe32(2u64, n.truncU32())
+  true
+}
+// the composite becomes the next value of the row
+private fun fieldsPut(e: &mut PgCopyRow, r: &mut PgCopyRow) {
+  val at = endsPlace(r)
+  if (!fieldsTake(e, r, at)) { return }
+  val n = e.at - 2u64
+  widen(r, n + ROW_SPARE)
+  r.buf.sub(r.at, n).copyFrom(e.buf.sub(2u64, n))
+  wrote(r, n)
 }
 
 // the list becomes the next value of the row

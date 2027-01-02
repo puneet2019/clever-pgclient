@@ -1,0 +1,9 @@
+[package]
+name = "copycomp"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "copycomp"
+entry = "main.clvr"

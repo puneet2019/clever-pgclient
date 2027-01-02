@@ -85,7 +85,7 @@ fun PgError.describe(&this): String {
 // the name of a type by its number, for the text of Untyped (a type made in the database has none here: its number)
 internal fun typeNameOf(oid: U64): String =
   if (oid == 16u64) { "boolean" } else if (oid == 17u64) { "bytea" } else if (oid == 19u64) { "name" } else if (oid == 20u64) { "bigint" } else if (oid == 21u64) { "smallint" }
-else if (oid == 23u64) { "integer" } else if (oid == 25u64) { "text" } else if (oid == 114u64) { "json" } else if (oid == 700u64) { "real" }
+else if (oid == 23u64) { "integer" } else if (oid == 26u64) { "oid" } else if (oid == 25u64) { "text" } else if (oid == 114u64) { "json" } else if (oid == 700u64) { "real" }
 else if (oid == 701u64) { "double precision" } else if (oid == 705u64) { "unknown" } else if (oid == 1042u64) { "character" }
 else if (oid == 1043u64) { "character varying" } else if (oid == 1082u64) { "date" } else if (oid == 1083u64) { "time" } else if (oid == 1266u64) { "timetz" }
 else if (oid == 1114u64) { "timestamp" } else if (oid == 1184u64) { "timestamptz" } else if (oid == 1186u64) { "interval" }

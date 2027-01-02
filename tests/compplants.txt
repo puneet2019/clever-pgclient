@@ -7,11 +7,15 @@ the way for the row of a table is not named|row.clvr|composites|s/; the row of a
 the text does not say that a type can be made later|row.clvr|composites|s/: a type made later is found by calling it again\$more//
 an unknown field is one of a known type|row.clvr|composites|s/\(a type of the database that learnTypes\(\) did not find\)/(a type of the database)/
 the text before learnTypes() does not name the composites|row.clvr|composites|s/it finds the composites, /it finds /
-the advice to learn stands beside a type that is known|copy.clvr|composites|s/rowMissing\(\s*this\.row,\s*t\.toU64\(\)\s*\) ==\s*0u64/false/
+the advice to learn stands beside a type that is known|copy.clvr|ranges|s/rowMissing\(\s*this\.row,\s*t\.toU64\(\)\s*\) ==\s*0u64/false/
 a dropped field is learned|typecheck.clvr|typeslearn|s/ AND NOT a\.attisdropped UNION ALL/ UNION ALL/
-the fields are learned in another order|typecheck.clvr|typeslearn|s/\(15 \+ a\.attnum\)/(2000 - a.attnum)/
+the fields are learned in another order|typecheck.clvr|typeslearn|s/\(15 OPERATOR\(pg_catalog\.\+\) a\.attnum\)/(2000 OPERATOR(pg_catalog.-) a.attnum)/
 the row types of tables are learned|typecheck.clvr|typeslearn|s{  b\.append\(b"t\.typrelid AND c\.relkind"\)\n  b\.append\(EQ\)\n  b\.append\(b"'c'\)"\)\n}{  b.append(b"t.typrelid)")\n}
 the fields are counted, not numbered as in pg_attribute|api.clvr|typeslearn|s/\(kd - LEARN_FIELD\)\.truncU64\(\)\.truncU32\(\)/f.fields.loadBe32(f.head) + 1u32/g
-a composite stands with its oid in pg_type|typecheck.clvr|typeslearn|s/\| cp\.typrelid::int8 FROM cp/| cp.oid::int8 FROM cp/
+a composite stands with its oid in pg_type|typecheck.clvr|typeslearn|s/ cp\.typrelid::pg_catalog\.int8 FROM cp/ cp.oid::pg_catalog.int8 FROM cp/
 a list of composites is not learned|typecheck.clvr|composites|s/ UNION ALL SELECT oid FROM cp\) ORDER/) ORDER/
 the fields of all composites are taken for one|api.clvr|typeslearn|s/        f\.head = f\.fields\.len\n/        if (f.fields.len == 0u64) { f.head = 0u64 }\n/g
+learnTypes() takes a type by the search path|typecheck.clvr|typeslearn|s/THEN 1 ELSE 5 END, 0::pg_catalog\.oid FROM/THEN 1 ELSE 5 END, 0::oid FROM/
+learnTypes() takes an operator by the search path|typecheck.clvr|typeslearn|s/32\) OPERATOR\(pg_catalog\.\|\) cp\.typrelid/32) | cp.typrelid/
+learnTypes() looks for lists by the search path|typecheck.clvr|typeslearn|s/t\.typelem OPERATOR\(pg_catalog\.=\) ANY \(/t.typelem IN (/
+notify() takes its function by the search path|api.clvr|typeslearn|s/SELECT pg_catalog\.pg_notify/SELECT pg_notify/g

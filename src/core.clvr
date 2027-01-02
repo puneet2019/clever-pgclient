@@ -1155,9 +1155,8 @@ fun Core.parse0(&mut this, most: U64) {
       // mayHaveRun as the single flight works it out: once the tag COMMIT has been seen, whatever follows says nothing of what the COMMIT did
       val stepE = ev[EV_STEP]
       val earlyE = stepE == 80u64 || stepE == 66u64 || stepE == 68u64
-      // a FATAL behind an error that has undone the COPY says nothing more about it
-      val undone =
-        this.cp.phase != CP_NONE && this.pend.kind == Fail.Server && !this.pend.mayHaveRun
+      // a FATAL behind a failure that says that nothing was kept (the server's error, or the refusal of a check) says nothing more about it, as in noteLost
+      val undone = this.pend.kind != Fail.None && !this.pend.mayHaveRun
       val ranE = (!undone && this.mayRunNow(ev[EV_C] != 1u64, earlyE)) || this.committed
       // the COPY takes no more data: it can have come in one piece with the CopyInResponse
       if (this.cp.phase == CP_DATA) { this.cp.phase = CP_ASKED }
@@ -1171,7 +1170,10 @@ fun Core.parse0(&mut this, most: U64) {
       ) } else if (this.pairErred()) { e = this.pairError(
         e,
         ev[EV_C] == 1u64
-      ) } else if (this.chk.step == PAIR_ROW && earlyE) { e = this.pairHint(e) }
+      ) } else if (ev[EV_C] != 1u64 && ((this.chk.step == PAIR_ROW && earlyE) || (this.cp.typed && this.cp.phase != CP_NONE && this.chk.comps.len > 0u64))) {
+        // (typed rows go without a Bind: the server reads their composites while the COPY runs, and often refuses an altered one before the check behind it. A FATAL can be a pooler's own)
+        e = this.pairHint(e)
+      }
       // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
       if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }
       // an error while a DISCARD or DEALLOCATE is in the flight or the series: it may have failed half way, so every entry is forgotten before the next call

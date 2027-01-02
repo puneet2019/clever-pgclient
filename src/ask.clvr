@@ -85,6 +85,13 @@ private fun heldInto(
       if (none) { deepNone(r, t, form, w) } else { deepInto(r, fl, t, form, v, from, n, out, w) }
     return if (goes) { tooLong(out.len, num) } else { deepWhy(w, form, num) }
   }
+  if (!none && narrowEnds(r, t)) {
+    val n = v.loadBe32(at + 4u64).toU64()
+    return if (deepInto(r, fl, t, form, v, from, n, out, w)) { tooLong(
+      out.len,
+      num
+    ) } else { deepWhy(w, form, num) }
+  }
   // a parameter for a column whose type is a domain is described as the domain, where a column of a result is described as what it is over
   val place = rowReadAs(r, t.toU64())
   val span = rowSpanOf(r, place.toU64())
@@ -145,6 +152,13 @@ private fun heldInto(
   }
   out.storeBe32(to + 8u64, el)
   ""
+}
+// Is the place a range over int2 or oid, a multirange or a list of such? Its bounds are not copied, they are written in another width (records.clvr, wholeGoes)
+private fun narrowEnds(r: &Row, t: U32): Bool {
+  val place = rowReadAs(r, t.toU64())
+  val k = placeKind(r, place, rowPartOf(r, place.toU64()).truncU32())
+  val b = boundKind(k)
+  (k & KC_RANGE) != 0u8 && (b == KC_INT2 || b == KC_OID)
 }
 private fun tooLong(n: U64, num: U64): String =
   if (n >= LIST_MAX) { "the value for \$$num has 1 GiB or more, which is longer than the server takes" } else { "" }
@@ -250,7 +264,7 @@ private fun rangeWhy(
   if (!inside && (el != 0u64 || span != 0u64)) { return "$took: give list() a block with range()" }
   val k = placeKind(r, place, el.truncU32())
   val b = boundKind(k)
-  if (k == KC_NONE || b == KC_INT2 || b == KC_OID) {
+  if (k == KC_NONE) {
     return if (inside && el != 0u64) { "$took, and $own does not go there: give the texts of the ranges to textArray(), with the cast of the column's own type behind the parameter" } else { "$took, and $own does not go there: give the text of the whole to text(), with the cast of the column's own type behind the parameter" }
   }
   val call = if (b == KC_INT4) { "int4()" } else { kindCall(b) }
@@ -319,6 +333,7 @@ fun Core.askWrite(
       var b = Buf<U8>()
       val why = heldInto(this.row, this.fields, t, vals, here, i + 1u64, b, deep)
       if (why != "") {
+        if (deep.large) { return Written(w, Fail.Config, why) }
         rowStrange(this.row, t.toU64())
         return Written(w, Fail.Untyped, why)
       }

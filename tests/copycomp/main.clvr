@@ -1,0 +1,1460 @@
+package copycomp
+
+// Composites in typed rows of COPY, against PostgreSQL 17: what is stored is what INSERT stores for the same values, or nothing, also when the type changes before the COPY or between its rows.
+//   copycomp values: a field of every sort, in composites, lists, domains, ranges and composites of them, by copyRows() and by INSERT with params()
+//   copycomp words: what does not fit, each by its words, and nothing is stored
+//   copycomp limit: 200 composite types, and one more
+//   copycomp changes: another session alters the type before the COPY, between two rows and behind the last one
+//   copycomp view: a view whose composite no table uses, so that a field of it can be altered in place and back
+//   copycomp pool: a pool that learns
+//   copycomp blind: a server that does not let this role call currtid2()
+//   copycomp wire: one COPY of each sort, for tap.pl
+// Needs PGPORT. COPYCOMP_REAL: the port of the server itself, when PGPORT is that of a pooler: there the other session works.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun want(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun own(b: &Bytes): Bytes {
+  var o = Bytes()
+  o.append(b)
+  o
+}
+fun mix(a: U64, b: U64): U64 {
+  var x = a *% 0x9E37_79B9_7F4A_7C15u64 +% b *% 0xBF58_476D_1CE4_E5B9u64 +% 0x94D0_49BB_1331_11EBu64
+  x = (x ^ (x >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+  x = (x ^ (x >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+  x ^ (x >> 31u64)
+}
+fun textOf(net: &mut Net, clock: &mut Clock, db: &mut Pg, sql: &Bytes): String {
+  if (!db.one(net, clock, sql, params())) { return db.err().describe() }
+  db.textOrNull(0u64) ?: "NULL"
+}
+
+// ---- a value for each sort of field, from the number x, for a row and for params() -----------
+
+// a composite p from the number y: a grows with y
+fun aOf(y: U64): I64 = (y % 100000u64).truncI64() - 50i64
+fun bOf(y: U64): String? = if (y % 7u64 == 0u64) { null } else { "b, \"$y\"" }
+fun fieldsR(q: &mut PgCopyRow, y: U64) {
+  q.int8(aOf(y))
+  q.textOrNull(bOf(y))
+}
+fun fieldsP(q: Params, y: U64): Params = q.int8(aOf(y)).textOrNull(bOf(y))
+fun some(x: U64): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 0u64 until x % 4u64) { b.push(mix(x, i)) }
+  b
+}
+fun span(lo: U64, x: U64): PgRange<U64> {
+  val r = pgRange<U64>(lo, lo + 5u64)
+  if (x % 2u64 == 0u64) { r.closed() } else { r }
+}
+fun spans(x: U64): Buf<PgRange<U64>> {
+  var b = Buf<PgRange<U64>>()
+  for (i in 0u64 until x % 4u64) { b.push(span(
+    100u64 * (i + 1u64) + (x >> 8u64) % 50u64,
+    x >> (i + 9u64)
+  )) }
+  b
+}
+fun whole(y: U64?): I64? {
+  if (y == null) { return null }
+  y.truncI64()
+}
+fun small(y: U64?): I32? {
+  if (y == null) { return null }
+  y.truncI32()
+}
+fun digits(y: U64?): String? {
+  val n = y ?: 0u64
+  if (y == null) { null } else { "$n.50" }
+}
+// an element of a list of texts, some of them NULL
+fun word(y: U64?): String? {
+  val n = y ?: 0u64
+  if (n % 5u64 == 0u64) { null } else { "$n" }
+}
+private const FIELDS: U64 = 45u64
+
+fun fieldR(w: &mut PgCopyRow, k: U64, x: U64) {
+  val no = x % 6u64 == 0u64
+  val y = x >> 3u64
+  val s = y.truncI64()
+  if (k == 34u64 || (no && y % 2u64 == 0u64)) {
+    w.sqlNull()
+    return
+  }
+  if (k == 0u64) { w.int8(if (no) { null } else { (y % 65536u64).truncI64() - 32768i64 }) }
+  if (k == 1u64) { w.int4(if (no) { null } else { y.truncI32() }) }
+  if (k == 2u64) { w.int8(if (no) { null } else { s }) }
+  if (k == 3u64) { w.int8(if (no) { null } else { (y & 0xFFFF_FFFFu64).truncI64() }) }
+  if (k == 4u64) { w.numericOrNull(if (no) { null } else { "${y % 100000u64}.${y % 977u64}" }) }
+  if (k == 5u64) { w.float4(if (no) { null } else { 0.1f32 }) }
+  if (k == 6u64) { w.float8(if (no) { null } else { -0.1f64 }) }
+  if (k == 7u64) { w.bool(if (no) { null } else { y % 2u64 == 0u64 }) }
+  if (k == 8u64 || k == 9u64 || k == 11u64 || k == 22u64) { w.textOrNull(if (no) { null } else { "t, (${y % 10000u64})" }) }
+  if (k == 10u64) { w.textOrNull(if (no) { null } else { "${y % 1000u64}" }) }
+  if (k == 12u64 || k == 13u64) { w.textOrNull(if (no) { null } else { "{\"a\": ${y % 10000u64}}" }) }
+  if (k == 14u64) { w.byteaOrNull(if (no) { null } else { own("b$y".utf8) }) }
+  if (k == 15u64) { w.uuid(if (no) { null } else { PgUuid(x, y) }) }
+  if (k == 16u64) { w.date(if (no) { null } else { PgDate((y % 90000u64).truncI32()) }) }
+  if (k == 17u64) { w.time(if (no) { null } else { PgTime((y % 86400000000u64).truncI64()) }) }
+  if (k == 18u64) { w.timestamp(if (no) { null } else { PgTimestamp((y % 0xFFFF_FFFF_FFFFu64).truncI64()) }) }
+  if (k == 19u64) { w.timestamptz(if (no) { null } else { PgTimestamptz((y % 0xFFFF_FFFF_FFFFu64).truncI64()) }) }
+  if (k == 20u64) { w.interval(if (no) { null } else { PgInterval(
+    (y % 100u64).truncI32(),
+    (y % 31u64).truncI32(),
+    (y % 1000000007u64).truncI64()
+  ) }) }
+  if (k == 21u64) { w.textOrNull(if (no) { null } else if (y % 2u64 == 0u64) { "ok" } else { "so \"so\"" }) }
+  if (k == 23u64) { w.int4(if (no) { null } else { (y % 1000u64).truncI32() + 1i32 }) }
+  if (k >= 24u64) { partsR(w, k, if (no) { null } else { y }) }
+}
+// those with parts; null: a NULL by the call of the type
+fun partsR(w: &mut PgCopyRow, k: U64, o: U64?) {
+  val y = o ?: 0u64
+  val l: Buf<U64>? = if (o == null) { null } else { some(y) }
+  val r: PgRange<U64>? = if (o == null) { null } else { span(y % 1000u64, y) }
+  val m: Buf<PgRange<U64>>? = if (o == null) { null } else { spans(y) }
+  if (k == 24u64 || k == 30u64) { w.listOrNull(l) { q, v -> q.int8(if (v == null) { null } else { (v % 30000u64).truncI64() - 15000i64 }) } }
+  if (k == 25u64) { w.listOrNull(l) { q, v -> q.textOrNull(word(v)) } }
+  if (k == 26u64) { w.listOrNull(l) { q, v -> q.uuid(if (v == null) { null } else { PgUuid(
+    v,
+    7u64
+  ) }) } }
+  if (k == 31u64) { w.listOrNull(l) { q, v -> q.int8(if (v == null) { null } else { (v & 0xFFFF_FFFFu64).truncI64() }) } }
+  if (k == 27u64 || k == 32u64 || k == 33u64) { w.rangeOrNull(r) { q, v -> q.int8(whole(v)) } }
+  if (k == 28u64 || k == 43u64 || k == 44u64) { w.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.int8(whole(b)) } } }
+  if (k == 29u64) { w.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.numericOrNull(digits(b)) } } }
+  if (k == 35u64 || k == 37u64) { w.compositeOrNull(o) { q, v -> fieldsR(q, v) } }
+  if (k == 36u64 || k == 41u64) {
+    val n = l.share()
+    if (n == null) { w.sqlNull() } else { w.compositeList(n) { q, v -> fieldsR(q, v) } }
+  }
+  if (k == 38u64) { w.rangeOrNull(r) { q, v -> q.compositeOrNull(v) { z, b -> fieldsR(z, b) } } }
+  if (k == 39u64 || k == 40u64) { w.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.compositeOrNull(b) { a, c -> fieldsR(
+    a,
+    c
+  ) } } } }
+  if (k == 42u64) { w.listOrNull(l) { q, v -> if (v == null || v % 5u64 == 0u64) { q.compositeNull() } else { q.composite { z -> fieldsR(
+    z,
+    v
+  ) } } } }
+}
+fun fieldP(p: Params, k: U64, x: U64): Params {
+  val no = x % 6u64 == 0u64
+  val y = x >> 3u64
+  val s = y.truncI64()
+  if (k == 34u64) { return p.textOrNull(null) }
+  // (int2 and oid: by both functions)
+  if (k == 0u64) { return if (y % 3u64 == 0u64) { p.int8(if (no) { null } else { (y % 65536u64).truncI64() - 32768i64 }) } else { p.int4(if (no) { null } else { (y % 65536u64).truncI32() - 32768i32 }) } }
+  if (k == 1u64) { return p.int4(if (no) { null } else { y.truncI32() }) }
+  if (k == 2u64) { return p.int8(if (no) { null } else { s }) }
+  if (k == 3u64) { return p.int8(if (no) { null } else { (y & 0xFFFF_FFFFu64).truncI64() }) }
+  if (k == 4u64) { return p.numericOrNull(if (no) { null } else { "${y % 100000u64}.${y % 977u64}" }) }
+  if (k == 5u64) { return p.float4(if (no) { null } else { 0.1f32 }) }
+  if (k == 6u64) { return p.float8(if (no) { null } else { -0.1f64 }) }
+  if (k == 7u64) { return p.bool(if (no) { null } else { y % 2u64 == 0u64 }) }
+  if (k == 8u64 || k == 9u64 || k == 11u64 || k == 22u64) { return p.textOrNull(if (no) { null } else { "t, (${y % 10000u64})" }) }
+  if (k == 10u64) { return p.textOrNull(if (no) { null } else { "${y % 1000u64}" }) }
+  if (k == 12u64 || k == 13u64) { return p.textOrNull(if (no) { null } else { "{\"a\": ${y % 10000u64}}" }) }
+  if (k == 14u64) { return p.byteaOrNull(if (no) { null } else { own("b$y".utf8) }) }
+  if (k == 15u64) { return p.uuid(if (no) { null } else { PgUuid(x, y) }) }
+  if (k == 16u64) { return p.date(if (no) { null } else { PgDate((y % 90000u64).truncI32()) }) }
+  if (k == 17u64) { return p.time(if (no) { null } else { PgTime((y % 86400000000u64).truncI64()) }) }
+  if (k == 18u64) { return p.timestamp(if (no) { null } else { PgTimestamp((y % 0xFFFF_FFFF_FFFFu64).truncI64()) }) }
+  if (k == 19u64) { return p.timestamptz(if (no) { null } else { PgTimestamptz((y % 0xFFFF_FFFF_FFFFu64).truncI64()) }) }
+  if (k == 20u64) { return p.interval(if (no) { null } else { PgInterval(
+    (y % 100u64).truncI32(),
+    (y % 31u64).truncI32(),
+    (y % 1000000007u64).truncI64()
+  ) }) }
+  if (k == 21u64) { return p.textOrNull(if (no) { null } else if (y % 2u64 == 0u64) { "ok" } else { "so \"so\"" }) }
+  if (k == 23u64) { return p.int4(if (no) { null } else { (y % 1000u64).truncI32() + 1i32 }) }
+  partsP(p, k, if (no) { null } else { y })
+}
+fun partsP(p: Params, k: U64, o: U64?): Params {
+  val y = o ?: 0u64
+  val l: Buf<U64>? = if (o == null) { null } else { some(y) }
+  val r: PgRange<U64>? = if (o == null) { null } else { span(y % 1000u64, y) }
+  val m: Buf<PgRange<U64>>? = if (o == null) { null } else { spans(y) }
+  if (k == 24u64 || k == 30u64) { return p.listOrNull(l) { q, v -> q.int4(if (v == null) { null } else { (v % 30000u64).truncI32() - 15000i32 }) } }
+  if (k == 25u64) { return p.listOrNull(l) { q, v -> q.textOrNull(word(v)) } }
+  if (k == 26u64) { return p.listOrNull(l) { q, v -> q.uuid(if (v == null) { null } else { PgUuid(
+    v,
+    7u64
+  ) }) } }
+  if (k == 31u64) { return p.listOrNull(l) { q, v -> q.int8(if (v == null) { null } else { (v & 0xFFFF_FFFFu64).truncI64() }) } }
+  if (k == 27u64 || k == 32u64) { return p.rangeOrNull(r) { q, v -> q.int4(small(v)) } }
+  if (k == 33u64) { return p.rangeOrNull(r) { q, v -> q.int8(whole(v)) } }
+  if (k == 28u64) { return p.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.int4(small(b)) } } }
+  if (k == 43u64 || k == 44u64) { return p.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.int8(whole(b)) } } }
+  if (k == 29u64) { return p.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.numericOrNull(digits(b)) } } }
+  if (k == 35u64 || k == 37u64) { return p.compositeOrNull(o) { q, v -> fieldsP(q, v) } }
+  if (k == 36u64 || k == 41u64) { return p.listOrNull(l) { q, v -> q.compositeOrNull(v) { z, b -> fieldsP(
+    z,
+    b
+  ) } } }
+  if (k == 38u64) { return p.rangeOrNull(r) { q, v -> q.compositeOrNull(v) { z, b -> fieldsP(
+    z,
+    b
+  ) } } }
+  if (k == 39u64 || k == 40u64) { return p.listOrNull(m) { q, v -> q.rangeOrNull(v) { z, b -> z.compositeOrNull(b) { a, c -> fieldsP(
+    a,
+    c
+  ) } } } }
+  p.listOrNull(l) { q, v -> if (v == null || v % 5u64 == 0u64) { q.compositeNull() } else { q.composite { z -> fieldsP(
+    z,
+    v
+  ) } } }
+}
+// a composite with a field of every sort
+fun bigR(w: &mut PgCopyRow, x: U64) { for (k in 0u64 until FIELDS) { fieldR(w, k, mix(x, k)) } }
+fun bigP(p: Params, x: U64): Params {
+  var q = p
+  for (k in 0u64 until FIELDS) { q = fieldP(q, k, mix(x, k)) }
+  q
+}
+
+private const ROWS: U64 = 150u64
+fun values(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  db.exec(net, clock, b"DELETE FROM v0", params())
+  db.exec(net, clock, b"DELETE FROM v1", params())
+  db.exec(net, clock, b"DELETE FROM v0_one", params())
+  db.exec(net, clock, b"DELETE FROM v1_one", params())
+  db.exec(net, clock, b"DELETE FROM lines", params())
+  // ---- every sort of field
+  val tb = pgTable(b"v0").column(b"i").column(b"c").column(b"l").column(b"d")
+  want(out, t, "values: copyRows()", db.copyRows(net, clock, tb), db.err().describe())
+  var r = db.newRow()
+  for (i in 0u64 until ROWS) {
+    val x = mix(i, 1000u64)
+    r.int8(i.truncI64())
+    r.composite { q -> bigR(q, x) }
+    r.compositeList(some(x)) { q, y -> bigR(q, y) }
+    r.composite { q ->
+        q.composite { z -> bigR(z, x +% 1u64) }
+      q.compositeList(some(x >> 2u64)) { z, y -> bigR(z, y) }
+      q.int4(7i32)
+    }
+    val e = r.err()
+    want(out, t, "values: row $i", !e.failed(), e.describe())
+    if (!db.putRow(net, clock, r)) { break }
+  }
+  want(out, t, "values: copyEnd()", db.copyEnd(net, clock), db.err().describe())
+  db.exec(net, clock, b"BEGIN", params())
+  for (i in 0u64 until ROWS) {
+    val x = mix(i, 1000u64)
+    val p =
+      params().int4(i.truncI32()).composite { q -> bigP(
+        q,
+        x
+      ) }.compositeList(some(x)) { q, y -> bigP(q, y) }.composite { q -> q.composite { z -> bigP(
+        z,
+        x +% 1u64
+      ) }.compositeList(some(x >> 2u64)) { z, y -> bigP(z, y) }.int4(7i32) }
+    val ok = db.exec(net, clock, b"INSERT INTO v1 VALUES ($1, $2, $3, $4)", p)
+    want(out, t, "values: INSERT $i", ok, db.err().describe())
+    if (!ok) { break }
+  }
+  db.exec(net, clock, b"COMMIT", params())
+  same(out, net, clock, db, t, "every sort of field", "v0", "v1", ROWS)
+  val seen =
+    textOf(
+      net,
+      clock,
+      db,
+      b"SELECT (count((c).f0) > 100 AND count((c).f3) > 100 AND count((c).f35) > 100 AND count((c).f39) > 100 AND count((c).f34) = 0 AND sum(cardinality(l)) > 100 AND count(((d).x).f42) > 100 AND min((c).f0) < -20000 AND max((c).f3::int8) > 3000000000)::text FROM v0"
+    )
+  want(out, t, "values: what was tried", seen == "true", seen)
+  // ---- as columns of their own
+  var one = pgTable(b"v0_one").column(b"i")
+  for (k in 35u64 until 43u64) { one = one.column("f$k".utf8) }
+  db.copyRows(net, clock, one)
+  r = db.newRow()
+  for (i in 0u64 until 2u64 * ROWS) {
+    r.int8(i.truncI64())
+    for (k in 35u64 until 43u64) { fieldR(r, k, mix(i, k)) }
+    val e = r.err()
+    want(out, t, "columns: row $i", !e.failed(), e.describe())
+    if (!db.putRow(net, clock, r)) { break }
+  }
+  want(out, t, "columns: copyEnd()", db.copyEnd(net, clock), db.err().describe())
+  db.exec(net, clock, b"BEGIN", params())
+  for (i in 0u64 until 2u64 * ROWS) {
+    var p = params().int4(i.truncI32())
+    for (k in 35u64 until 43u64) { p = fieldP(p, k, mix(i, k)) }
+    val ok =
+      db.exec(net, clock, b"INSERT INTO v1_one VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", p)
+    want(out, t, "columns: INSERT $i", ok, db.err().describe())
+    if (!ok) { break }
+  }
+  db.exec(net, clock, b"COMMIT", params())
+  same(out, net, clock, db, t, "columns of composites", "v0_one", "v1_one", 2u64 * ROWS)
+  // ---- two dimensions, a composite without fields, and a list longer than a row's buffer
+  db.copyRows(net, clock, pgTable(b"lines").column(b"i").column(b"c").column(b"e").column(b"z"))
+  r = db.newRow()
+  var two = Buf<Buf<U64>>()
+  for (i in 0u64 until 2u64) {
+    var l = Buf<U64>()
+    l.push(8u64 + i)
+    l.push(10u64 + i)
+    two.push(l)
+  }
+  var long = Buf<U64>()
+  for (i in 0u64 until 5000u64) { long.push(i) }
+  r.int4(1i32)
+  r.list(two) { w, l -> w.compositeList(l ?: Buf<U64>()) { q, y -> fieldsR(q, y) } }
+  r.composite { q -> q.clear() }
+  r.compositeList(long) { q, y -> q.int8(y.truncI64()) }
+  val e = r.err()
+  want(out, t, "lines: the row", !e.failed(), e.describe())
+  db.putRow(net, clock, r)
+  // what was written before clear() is gone, and a composite of NULLs is no NULL
+  r.int4(2i32)
+  r.list(two) { w, l -> w.list(l ?: Buf<U64>()) { q, y -> if (y == null) { q.sqlNull() } else { q.composite { z ->
+      z.text("no such field")
+    z.clear()
+    z.sqlNull()
+    val half = z.err()
+    z.sqlNull()
+    if (!half.failed() || z.err().failed()) { z.sqlNull() }
+  } } } }
+  r.compositeNull()
+  r.sqlNull()
+  val e2 = r.err()
+  want(out, t, "lines: the second row", !e2.failed(), e2.describe())
+  db.putRow(net, clock, r)
+  want(out, t, "lines: copyEnd()", db.copyEnd(net, clock), db.err().describe())
+  val s1 =
+    textOf(
+      net,
+      clock,
+      db,
+      b"SELECT (c = ARRAY[ARRAY[ROW(-42, 'b, \"8\"')::p, ROW(-40, 'b, \"10\"')::p], ARRAY[ROW(-41, 'b, \"9\"')::p, ROW(-39, 'b, \"11\"')::p]])::text || e::text || cardinality(z) || (SELECT bool_and((z[g + 1]).a = g)::text FROM generate_series(0, 4999) g) FROM lines WHERE i = 1"
+    )
+  want(out, t, "lines: what is stored", s1 == "true()5000true", s1)
+  val s2 =
+    textOf(
+      net,
+      clock,
+      db,
+      b"SELECT c::text || (e::text IS NULL)::text || (z IS NULL)::text FROM lines WHERE i = 2"
+    )
+  want(
+    out,
+    t,
+    "lines: what is stored in the second row",
+    s2 == "{{\"(,)\",\"(,)\"},{\"(,)\",\"(,)\"}}truetrue",
+    s2
+  )
+}
+// Do two tables hold the same rows, by their text and by their bytes?
+fun same(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  what: &String,
+  a: &String,
+  b: &String,
+  rows: U64
+) {
+  val n =
+    textOf(
+      net,
+      clock,
+      db,
+      "SELECT count(*) FILTER (WHERE x::text = y::text AND x *= y)::text FROM $a x JOIN $b y USING (i)".utf8
+    )
+  if (n == "$rows") {
+    want(out, t, what, true, "")
+    return
+  }
+  val one =
+    textOf(
+      net,
+      clock,
+      db,
+      "SELECT x::text || ' | ' || y::text FROM $a x JOIN $b y USING (i) WHERE x::text <> y::text OR NOT x *= y ORDER BY i LIMIT 1".utf8
+    )
+  want(out, t, what, false, "$n of $rows rows are the same: $one")
+}
+
+// ---- what does not fit -----------------------------------------------------------------------
+
+fun three(): Buf<U64> {
+  var b = Buf<U64>()
+  for (i in 1u64 until 4u64) { b.push(i) }
+  b
+}
+// the value number k that is wrong: its column of w, and the words that are due
+fun wrongAt(k: U64, r: &mut PgCopyRow): String {
+  val l = three()
+  if (k == 0u64) {
+    r.composite { q -> q.text("1"); q.text("x") }
+    return "column 1 (c): the field 1 is bigint: text() does not go there"
+  }
+  if (k == 1u64) {
+    r.composite { q -> q.int8(1i64) }
+    return "column 1 (c): the composite has 2 fields, and its block wrote 1"
+  }
+  if (k == 2u64) {
+    r.composite { q -> fieldsR(q, 1u64); q.int8(1i64) }
+    return "column 1 (c): the composite has 2 fields, and its block writes more"
+  }
+  if (k == 3u64) {
+    r.composite { q -> q.int8(32768i64) }
+    return "column 1 (s): the field 1 is smallint: the number does not fit it"
+  }
+  if (k == 4u64) {
+    r.compositeList(l) { q, y -> if (y == 2u64) { q.bool(true) } else { q.int8(1i64) }; q.text("x") }
+    return "column 1 (l): the element 2: the field 1 is bigint: bool() does not go there"
+  }
+  if (k == 5u64) {
+    r.composite { q -> q.int8(1i64) }
+    return "column 1 (i) is integer: composite() does not go there; give one value with int8()"
+  }
+  if (k == 6u64) {
+    r.int8(1i64)
+    return "column 1 (c) is a composite: a whole number does not go there; give one value with composite()"
+  }
+  if (k == 7u64) {
+    r.list(l) { q, y -> q.int8(whole(y)) }
+    return "column 1 (l): the elements are a composite: a whole number does not go there; give one value with composite() (for null, with which it is called first)"
+  }
+  if (k == 8u64) {
+    r.composite { q -> q.int8(1i64); q.text("::1"); q.sqlNull() }
+    return "column 1 (o): the field 2 is the type with oid 869, which typed rows cannot write: text() does not go there, only sqlNull(); for another value load the column as text with copyFrom()"
+  }
+  if (k == 9u64) {
+    r.compositeList(l) { q, y -> fieldsR(q, y) }
+    return "column 1 (c) is a composite: compositeList() does not go there; give one value with composite()"
+  }
+  if (k == 10u64) {
+    r.composite { q -> fieldsR(q, 1u64) }
+    return "column 1 (l) is a list of a composite: composite() does not go there; give list() a block with composite()"
+  }
+  if (k == 11u64) {
+    r.composite { q -> q.composite { z -> z.text("1") }; q.sqlNull(); q.sqlNull() }
+    return "column 1 (n): the field 1: the field 1 is bigint: text() does not go there"
+  }
+  if (k == 12u64) {
+    r.composite { q ->
+        q.composite { z -> fieldsR(z, 1u64) }
+      q.compositeList(l) { z, y -> if (y == 2u64) { z.int8(1i64) } else { fieldsR(z, y) } }
+      q.int8(1i64)
+    }
+    return "column 1 (n): the field 2: the element 2: the composite has 2 fields, and its block wrote 1"
+  }
+  if (k == 13u64) {
+    r.range(pgRange<U64>(
+      1u64,
+      5u64
+    )) { q, y -> q.compositeOrNull(y) { z, v -> z.int8(1i64); z.int8(1i64) } }
+    return "column 1 (r): the lower bound: the field 2 is text: a whole number does not go there"
+  }
+  if (k == 14u64) {
+    r.range(pgRange<U64>(1u64, 5u64)) { q, y -> q.compositeNull() }
+    return "column 1 (r): the lower bound: the block of a range writes NULL for a bound that is there: a range without the bound is another one"
+  }
+  if (k == 15u64) {
+    r.composite { q -> q.sqlNull(); q.sqlNull(); q.sqlNull(); q.sqlNull() }
+    return "column 1 (o): the composite has 3 fields, and its block writes more"
+  }
+  if (k == 16u64) {
+    r.composite { q -> q.sqlNull(); q.sqlNull(); q.list(l) { z, y -> z.text("x") } }
+    return "column 1 (o): the field 3 is the type with oid 1020, which typed rows cannot write: list() does not go there, only sqlNull(); for another value load the column as text with copyFrom()"
+  }
+  if (k == 17u64) {
+    r.list(l) { q, y -> q.int8Array(Buf<I64>()) }
+    return "column 1 (l): the elements are a composite: int8Array() does not go there; give one value with composite() (for null, with which it is called first)"
+  }
+  if (k == 18u64) {
+    r.compositeList(l) { q, y -> fieldsR(q, y) }
+    return "column 1 (q) is a list of integer: compositeList() does not go there; give list() a block with int8()"
+  }
+  if (k == 19u64) {
+    r.composite { q -> fieldsR(q, 1u64) }
+    return "column 1 (r) is a range of a composite: composite() does not go there; give a range with range()"
+  }
+  if (k == 20u64) {
+    r.list(l) { q, n -> if (n == null || n == 1u64) { q.compositeList(l) { z, y -> fieldsR(
+      z,
+      y
+    ) } } else { q.compositeList(l) { z, y -> z.int8(1i64) } } }
+    return "column 1 (l): the line 2: the element 1: the composite has 2 fields, and its block wrote 1"
+  }
+  if (k == 21u64) {
+    r.composite { q -> q.int8(-32769i64) }
+    return "column 1 (s): the field 1 is smallint: the number does not fit it"
+  }
+  if (k == 22u64) {
+    r.list(l) { q, y -> if (y == 2u64) { q.composite { z -> z.int8(1i64) } } else { q.compositeNull() } }
+    return "column 1 (l): the element 2: the composite has 2 fields, and its block wrote 1"
+  }
+  if (k == 23u64) {
+    r.compositeNull()
+    return "column 1 (q) is a list of integer: composite() does not go there; give list() a block with int8()"
+  }
+  // two values of one element
+  r.list(l) { q, y -> q.compositeNull(); q.compositeNull() }
+  "column 1 (l): the block of a list must write exactly one value into the row that it is given, not two (for null, with which it is called first)"
+}
+private const WRONGS: U64 = 25u64
+fun wrongIn(k: U64): Bytes =
+  if (k == 3u64 || k == 21u64) { b"s" } else if (k == 4u64 || k == 7u64 || k == 10u64 || k == 17u64 || k == 20u64 || k == 22u64 || k == 24u64) { b"l" } else if (k == 5u64) { b"i" } else if (k == 8u64 || k == 15u64 || k == 16u64) { b"o" } else if (k == 11u64 || k == 12u64) { b"n" } else if (k == 13u64 || k == 14u64 || k == 19u64) { b"r" } else if (k == 18u64 || k == 23u64) { b"q" } else { b"c" }
+
+fun words(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  for (k in 0u64 until WRONGS) {
+    want(
+      out,
+      t,
+      "words $k: copyRows()",
+      db.copyRows(net, clock, pgTable(b"w").column(wrongIn(k))),
+      db.err().describe()
+    )
+    var r = db.newRow()
+    r.sqlNull()
+    db.putRow(net, clock, r)
+    val due = wrongAt(k, r)
+    val e = r.err()
+    val config =
+      k == 1u64 || k == 2u64 || k == 3u64 || k == 12u64 || k == 14u64 || k == 15u64 || k == 20u64 ||
+      k == 21u64 || k == 22u64 || k == 24u64
+    want(
+      out,
+      t,
+      "words $k",
+      e.message == due && e.kind == (if (config) { Fail.Config } else { Fail.Untyped }),
+      "${e.describe()} (due: $due)"
+    )
+    val sent = db.putRow(net, clock, r)
+    val ended = db.copyEnd(net, clock)
+    val held = textOf(net, clock, near, b"SELECT count(*)::text FROM w")
+    want(
+      out,
+      t,
+      "words $k: nothing is stored",
+      !sent && !ended && held == "0",
+      "$sent $ended $held"
+    )
+    db.err()
+  }
+  // ---- rows that are not the block's own
+  db.copyRows(net, clock, pgTable(b"w").column(b"n").column(b"s").column(b"l"))
+  var r = db.newRow()
+  val whole = db.newRow()
+  var kept = db.newRow()
+  r.composite { q -> q = whole.share() }
+  val e1 = r.err()
+  want(
+    out,
+    t,
+    "a row of the COPY in a block",
+    e1.message ==
+      "column 1 (n): the block of a composite must write the fields into the row that it is given, not into another one" &&
+      e1.kind == Fail.Config,
+    e1.describe()
+  )
+  r.clear()
+  r.composite { q ->
+      q.composite { z -> fieldsR(z, 8u64); kept = z.share() }
+    q.sqlNull()
+    q.sqlNull()
+  }
+  // one that was lent for the same type holds a value of it: as the element of a list
+  r.composite { q -> q.int8(1i64) }
+  r.compositeList(three()) { q, y -> q = kept.share() }
+  val e2 = r.err()
+  want(out, t, "a row lent for the same type", !e2.failed(), e2.describe())
+  db.putRow(net, clock, r)
+  r.sqlNull()
+  r.composite { q -> q = kept.share() }
+  val e3 = r.err()
+  want(
+    out,
+    t,
+    "a row lent for another type",
+    e3.message ==
+      "column 2 (s): the block of a composite must write the fields into the row that it is given, not into another one",
+    e3.describe()
+  )
+  r.clear()
+  r.sqlNull()
+  r.sqlNull()
+  r.list(three()) { q, y -> q = kept.share() }
+  val e4 = r.err()
+  want(
+    out,
+    t,
+    "the fields in the place of an element",
+    has(
+      e4.message,
+      "column 3 (l): the block of a list must write exactly one value into the row that it is given, not into another one"
+    ),
+    e4.describe()
+  )
+  r.clear()
+  val ended = db.copyEnd(net, clock)
+  val rows = textOf(
+    net,
+    clock,
+    near,
+    b"SELECT (count(*) = 1 AND bool_and((n).x = v AND (n).l IS NULL AND (n).n IS NULL AND (s).a = 1 AND l = ARRAY[v, v, v]))::text FROM w, (SELECT ROW(-42, 'b, \"8\"')::p AS v) x"
+  )
+  want(
+    out,
+    t,
+    "the rows that were right",
+    ended && rows == "true",
+    "$rows ${db.err().describe()}"
+  )
+  near.exec(net, clock, b"DELETE FROM w", params())
+  // the row of an element, for an element that is another composite
+  db.copyRows(net, clock, pgTable(b"w").column(b"l").column(b"m"))
+  r = db.newRow()
+  var said = noWords()
+  r.list(three()) { q, y -> q.composite { z -> z.int8(1i64); said = z.err().message.share(); z.text("x") }; kept = q.share() }
+  want(
+    out,
+    t,
+    "err() in a block",
+    said == "the composite has 2 fields, and its block wrote 1",
+    said
+  )
+  want(
+    out,
+    t,
+    "the row of an element",
+    has(r.err().message, "the row has 1 of 2 values"),
+    r.err().describe()
+  )
+  r.list(three()) { q, y -> if (y == null) { q.compositeNull() } else { q = kept.share() } }
+  val e7 = r.err()
+  want(
+    out,
+    t,
+    "the row of an element of another composite",
+    e7.message ==
+      "column 2 (m): the block of a list must write exactly one value into the row that it is given, not into another one",
+    e7.describe()
+  )
+  db.copyStop(net, clock)
+  db.err()
+  // a lent row is no row of a COPY, and the row of another COPY is none of this one
+  db.copyRows(net, clock, pgTable(b"w").column(b"c"))
+  r = db.newRow()
+  r.composite { q -> fieldsR(q, 8u64); kept = q.share() }
+  want(out, t, "a lent row is whole", !kept.err().failed(), kept.err().describe())
+  db.putRow(net, clock, r)
+  val sent = db.putRow(net, clock, kept)
+  val e5 = db.err()
+  want(
+    out,
+    t,
+    "a lent row is no row",
+    !sent && e5.kind == Fail.State && has(e5.message, "the row is not of this COPY"),
+    "$sent ${e5.describe()}"
+  )
+  db.copyEnd(net, clock)
+  db.err()
+  db.copyRows(net, clock, pgTable(b"w").column(b"c"))
+  r = db.newRow()
+  r.composite { q -> q = kept.share() }
+  val e6 = r.err()
+  want(out, t, "a lent row of another COPY", has(e6.message, "not into another one"), e6.describe())
+  db.copyStop(net, clock)
+  db.err()
+  val held = textOf(net, clock, near, b"SELECT count(*)::text FROM w")
+  want(out, t, "nothing of them is stored", held == "0", held)
+}
+// a connection that has not learned the types
+fun unlearned(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally
+) {
+  val ok = db.copyRows(net, clock, pgTable(b"w").column(b"i").column(b"c"))
+  val e = db.err()
+  want(
+    out,
+    t,
+    "without learnTypes()",
+    !ok && e.kind == Fail.Untyped && has(
+      e.message,
+      "column 2 (c) is the type with oid"
+    ) && has(
+      e.message,
+      "call learnTypes() first when it is an enum, a text type, a range, a composite,"
+    ),
+    e.describe()
+  )
+  db.copyEnd(net, clock)
+  db.err()
+}
+
+// ---- how many types --------------------------------------------------------------------------
+
+fun noWords(): String = ""
+// one row that fills the buffer of the COPY nearly, or just, or just not: the check behind it has its room
+fun nearlyFull(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally
+) {
+  for (d in 0u64 until 50u64) {
+    db.exec(net, clock, b"DELETE FROM w", params())
+    val n = 65560u64 - d * 83u64
+    var b = Buf<U8>()
+    for (i in 0u64 until n) { b.push(120u8) }
+    val long = String.fromUtf8(own(b.sub(0u64, n))) ?: ""
+    db.copyRows(net, clock, pgTable(b"w").column(b"c"))
+    var r = db.newRow()
+    r.composite { q -> q.int8(1i64); q.text(long) }
+    db.putRow(net, clock, r)
+    val ended = db.copyEnd(net, clock)
+    val e = db.err().describe()
+    val s = textOf(net, clock, db, b"SELECT string_agg(length((c).b)::text, ',') FROM w")
+    want(out, t, "a row with a text of $n", ended && s == "$n", "$ended $s $e")
+  }
+  db.exec(net, clock, b"DELETE FROM w", params())
+}
+fun limit(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  nearlyFull(out, net, clock, db, t)
+  db.exec(net, clock, b"DELETE FROM many200", params())
+  db.copyRows(net, clock, pgTable(b"many200").column(b"c"))
+  var r = db.newRow()
+  r.composite { q -> for (i in 1u64 until 200u64) { q.composite { z -> z.int8(i.truncI64()) } } }
+  db.putRow(net, clock, r)
+  want(out, t, "200 types", db.copyEnd(net, clock), db.err().describe())
+  val s = textOf(net, clock, db, b"SELECT ((c).f199).a::text FROM many200")
+  want(out, t, "200 types, what is stored", s == "199", s)
+  val ok = db.copyRows(net, clock, pgTable(b"many201").column(b"c"))
+  val e = db.err()
+  want(
+    out,
+    t,
+    "201 types",
+    !ok &&
+      e.kind == Fail.Config &&
+      !e.mayHaveRun &&
+      e.message ==
+      "the rows of a COPY take 200 different composite types at the most, and the columns of this one reach 201: load some of the columns as text with copyFrom()",
+    e.describe()
+  )
+  db.copyEnd(net, clock)
+  db.err()
+  want(
+    out,
+    t,
+    "201 types, and behind them",
+    textOf(net, clock, db, b"SELECT count(*)::text FROM many201") == "0",
+    db.err().describe()
+  )
+}
+
+// ---- a type that changes ---------------------------------------------------------------------
+
+private const SHAPES: U64 = 6u64
+fun shapeOf(k: U64): String =
+  if (k == 0u64) { "z" } else if (k == 1u64 || k == 8u64) { "z[]" } else if (k == 2u64) { "zn" } else if (k == 3u64) { "zr" } else if (k == 4u64) { "dz" } else { "zn[]" }
+fun xy(q: &mut PgCopyRow) {
+  q.int8(1i64)
+  q.text("xy")
+}
+fun shaped(w: &mut PgCopyRow, k: U64) {
+  val l = three()
+  if (k == 0u64 || k == 4u64) { w.composite { q -> xy(q) } }
+  if (k == 1u64) { w.compositeList(l) { q, y -> xy(q) } }
+  if (k == 2u64) { w.composite { q -> q.composite { z -> xy(z) }; q.compositeList(l) { z, y -> xy(z) } } }
+  if (k == 3u64) { w.range(pgRange<U64>(
+    1u64,
+    null
+  )) { q, y -> if (y == null) { q.compositeNull() } else { q.composite { z -> xy(z) } } } }
+  if (k == 5u64) { w.compositeList(l) { q, y -> q.composite { z -> xy(z) }; q.sqlNull() } }
+}
+fun shapeText(k: U64): String =
+  if (k == 0u64 || k == 4u64) { "(1,xy)" } else if (k == 1u64) { "{\"(1,xy)\",\"(1,xy)\",\"(1,xy)\"}" } else if (k == 2u64) { "(\"(1,xy)\",\"{\"\"(1,xy)\"\",\"\"(1,xy)\"\",\"\"(1,xy)\"\"}\")" } else if (k == 3u64) { "[\"(1,xy)\",)" } else { "{\"(\\\"(1,xy)\\\",)\",\"(\\\"(1,xy)\\\",)\",\"(\\\"(1,xy)\\\",)\"}" }
+// so much text in a row that it leaves at once
+fun pad(): String {
+  var b = Buf<U8>()
+  for (i in 0u64 until 70000u64) { b.push(120u8) }
+  String.fromUtf8(b) ?: ""
+}
+fun alter(what: U64): String =
+  if (what == 0u64) { "SELECT alt('z', 'df')" } else if (what == 1u64) { "SELECT alt('z', 'int8')" } else if (what == 2u64) { "ALTER TYPE z ADD ATTRIBUTE c int4" } else if (what == 3u64) { "ALTER TYPE z DROP ATTRIBUTE b" } else { "ALTER TYPE z RENAME ATTRIBUTE b TO bb" }
+private const ENDS: String =
+  "was altered after learnTypes() had found it, perhaps only for a moment or in the name of a field: no row was stored"
+
+fun changes(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  val much = pad()
+  var ours = 0u64
+  var theirs = 0u64
+  for (k in 0u64 until SHAPES) { for (rings in 0u64 until 2u64) { for (inTx in 0u64 until 2u64) { for (c in 0u64 until 16u64) {
+    // c 0: nothing changes; else what changes, and when: before the COPY, between two rows, behind the last one
+    val kind = if (c == 0u64) { 9u64 } else { (c - 1u64) / 3u64 }
+    val at = if (c == 0u64) { 9u64 } else { (c - 1u64) % 3u64 }
+    val name = if (rings == 1u64) { "t_${shapeOf(k)}" } else { "c_${shapeOf(k)}" }
+    val w = "${shapeOf(k)}, rings $rings, transaction $inTx, change $kind at $at"
+    near.exec(net, clock, b"DELETE FROM seen", params())
+    near.exec(net, clock, "DELETE FROM \"$name\"".utf8, params())
+    near.exec(net, clock, b"SELECT again()", params())
+    want(out, t, "$w, learnTypes()", db.learnTypes(net, clock), db.err().describe())
+    if (inTx == 1u64) { db.begin() }
+    if (at == 0u64) { near.exec(net, clock, alter(kind).utf8, params()) }
+    if (db.copyRows(net, clock, pgTable(name.utf8).column(b"i").column(b"pad").column(b"c"))) {
+      var r = db.newRow()
+      for (i in 1u64 until 7u64) {
+        r.int8(i.truncI64())
+        r.text(if (i == 2u64 || i == 5u64) { much.share() } else { "" })
+        if (i == 3u64) { r.sqlNull() } else { shaped(r, k) }
+        if (!db.putRow(net, clock, r)) { break }
+        if (at == 1u64 && i == 2u64) { near.exec(net, clock, alter(kind).utf8, params()) }
+      }
+      if (at == 2u64) { near.exec(net, clock, alter(kind).utf8, params()) }
+    }
+    val ended = db.copyEnd(net, clock)
+    val e = db.err()
+    val done = if (inTx == 1u64) { db.commit(net, clock) } else { ended }
+    db.err()
+    if (inTx == 1u64 && !done) { db.rollback(net, clock) }
+    val held =
+      textOf(
+        net,
+        clock,
+        near,
+        "SELECT count(*) || coalesce(' ' || string_agg(DISTINCT c::text, '|'), '') FROM \"$name\"".utf8
+      )
+    val seen = textOf(net, clock, near, b"SELECT count(*)::text FROM seen")
+    if (c == 0u64) {
+      want(
+        out,
+        t,
+        w,
+        ended && done && held == "6 ${shapeText(k)}" &&
+          seen == (if (rings == 1u64) { "6" } else { "0" }),
+        "$ended $done $held $seen ${e.describe()}"
+      )
+    } else {
+      val word = has(e.message, ENDS)
+      if (word) { ours = ours + 1u64 } else { theirs = theirs + 1u64 }
+      want(
+        out,
+        t,
+        w,
+        !ended && !done && held == "0" && seen == "0" && !e.mayHaveRun,
+        "$ended $done $held $seen ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+      )
+      want(
+        out,
+        t,
+        "$w, the words",
+        if (word) { e.kind == Fail.Untyped && has(
+          e.message,
+          if (inTx == 1u64) { "; the transaction has failed: rollback(), learnTypes(), and repeat the transaction" } else { ": call learnTypes() and repeat the COPY" }
+        ) } else { e.kind == Fail.Server && (e.sqlstate == "22P04" || e.sqlstate == "XX000" || ((e.sqlstate == "42804" || e.sqlstate == "22P03") && has(
+          e.message,
+          "if it was the type, learnTypes() finds it as it is now)"
+        ))) },
+        e.describe()
+      )
+    }
+  } } } }
+  out.println("copycomp: changes: $ours refused by the client's check, $theirs by the server itself")
+  want(out, t, "the client's check refuses most of them", ours > 200u64, "$ours")
+  // rows whose composites are all NULL are refused as well, since the check follows from the columns; a COPY without a row passes
+  for (rows in 0u64 until 2u64) {
+    near.exec(net, clock, b"DELETE FROM c_z", params())
+    near.exec(net, clock, b"SELECT again()", params())
+    db.learnTypes(net, clock)
+    near.exec(net, clock, alter(0u64).utf8, params())
+    db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))
+    var r = db.newRow()
+    if (rows == 1u64) {
+      r.int4(1i32)
+      r.compositeNull()
+      db.putRow(net, clock, r)
+    }
+    val ended = db.copyEnd(net, clock)
+    val e = db.err()
+    want(
+      out,
+      t,
+      "altered, with $rows rows of NULL",
+      if (rows == 0u64) { ended } else { !ended && has(e.message, ENDS) },
+      "$ended ${e.describe()}"
+    )
+    want(
+      out,
+      t,
+      "altered, with $rows rows of NULL, affected",
+      db.affected() == 0u64,
+      "${db.affected()}"
+    )
+  }
+  // and after learnTypes() the connection knows the new one
+  db.learnTypes(net, clock)
+  db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))
+  var r = db.newRow()
+  r.int4(1i32)
+  r.composite { q -> q.float8(1.5f64); q.text("new") }
+  db.putRow(net, clock, r)
+  want(out, t, "learned again", db.copyEnd(net, clock), db.err().describe())
+  val held = textOf(net, clock, near, b"SELECT c::text FROM c_z")
+  want(out, t, "learned again, what is stored", held == "(1.5,new)", held)
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+  near.exec(net, clock, b"SELECT again()", params())
+}
+
+// A view whose composite comes from a function: no table uses the type, so the server lets its field be altered in place, and back. Each change comes before a row whose composite is NULL, at which the session hears of it
+fun view(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  val much = pad()
+  for (iso in 0u64 until 3u64) { for (c in 0u64 until 7u64) {
+    // c 0: nothing changes; else before the COPY (1 to 3) or between two rows (4 to 6), and back between two rows, behind the last one, or never
+    val before = c >= 1u64 && c <= 3u64
+    val back = if (c == 0u64) { 9u64 } else { (c - 1u64) % 3u64 }
+    val w = "a view, isolation $iso, case $c"
+    near.exec(net, clock, b"DELETE FROM seen", params())
+    near.exec(net, clock, b"ALTER TYPE y ALTER ATTRIBUTE a TYPE int8", params())
+    want(out, t, "$w, learnTypes()", db.learnTypes(net, clock), db.err().describe())
+    if (iso == 1u64) { db.exec(net, clock, b"BEGIN", params()) }
+    if (iso == 2u64) { db.exec(net, clock, b"BEGIN ISOLATION LEVEL REPEATABLE READ", params()) }
+    if (iso > 0u64) { db.exec(net, clock, b"SELECT count(*) FROM bell40", params()) }
+    if (before) { near.exec(net, clock, b"ALTER TYPE y ALTER ATTRIBUTE a TYPE df", params()) }
+    val started =
+      db.copyRows(net, clock, pgTable(b"c_y").column(b"i").column(b"pad").column(b"c"))
+    want(out, t, "$w, copyRows()", started, db.err().describe())
+    var r = db.newRow()
+    for (i in 1u64 until 8u64) {
+      r.int8(i.truncI64())
+      r.text(much)
+      if (i % 2u64 == 1u64 && i > 1u64) { r.compositeNull() } else { r.composite { q -> xy(q) } }
+      if (!db.putRow(net, clock, r)) { break }
+      // (the end of this row, whose composite is NULL, is still with the client. The change comes when the server has read the one before, and it hears of it at this one)
+      if (i % 2u64 == 1u64 && i > 1u64) { want(
+        out,
+        t,
+        "$w, the row ${i - 1u64} is read",
+        textOf(net, clock, near, "SELECT reached(${i - 1u64})::text".utf8) == "true",
+        "no"
+      ) }
+      if (c > 3u64 && i == 3u64) { near.exec(
+        net,
+        clock,
+        b"ALTER TYPE y ALTER ATTRIBUTE a TYPE df",
+        params()
+      ) }
+      if (back == 0u64 && i == 5u64) { near.exec(
+        net,
+        clock,
+        b"ALTER TYPE y ALTER ATTRIBUTE a TYPE int8",
+        params()
+      ) }
+    }
+    if (back == 1u64) { near.exec(
+      net,
+      clock,
+      b"ALTER TYPE y ALTER ATTRIBUTE a TYPE int8",
+      params()
+    ) }
+    val ended = db.copyEnd(net, clock)
+    val e = db.err()
+    if (iso > 0u64) { db.exec(net, clock, b"COMMIT", params()) }
+    db.err()
+    val seen =
+      textOf(
+        net,
+        clock,
+        near,
+        b"SELECT count(*) || coalesce(' ' || string_agg(DISTINCT v, '|'), '') FROM seen"
+      )
+    want(
+      out,
+      t,
+      w,
+      if (c == 0u64) { ended && seen == "7 (1,xy)" } else { !ended && seen == "0" && !e.mayHaveRun && has(
+        e.message,
+        ENDS
+      ) },
+      "$ended $seen ${e.describe()}"
+    )
+  } }
+  near.exec(net, clock, b"ALTER TYPE y ALTER ATTRIBUTE a TYPE int8", params())
+}
+
+// ---- a pool that learns ----------------------------------------------------------------------
+
+fun zRow(net: &mut Net, clock: &mut Clock, db: &mut Pg): Bool {
+  if (!db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))) { return false }
+  var r = db.newRow()
+  r.int4(1i32)
+  r.composite { q -> xy(q) }
+  db.putRow(net, clock, r)
+  db.copyEnd(net, clock)
+}
+// what is altered under the pool, and a row as the type was (now false) and as it is then. how 0: the client's check finds it, 1 to 3: the server refuses the value itself, before the check comes
+fun under(how: U64): String =
+  if (how == 0u64) { "SELECT alt('z', 'int8')" } else if (how == 1u64) { "ALTER TYPE z ADD ATTRIBUTE c int4" } else if (how == 2u64) { "SELECT alt('z', 'text')" } else { "SELECT alt('z', 'di')" }
+fun underRow(net: &mut Net, clock: &mut Clock, db: &mut Pg, how: U64, now: Bool): Bool {
+  if (!db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))) { return false }
+  var r = db.newRow()
+  r.int4(1i32)
+  r.composite { q ->
+      if (how >= 2u64 && now) {
+        if (how == 2u64) { q.text("7") } else { q.sqlNull() }
+        q.text("z")
+      } else {
+        xy(q)
+        if (how == 1u64 && now) { q.int4(3i32) }
+      }
+  }
+  db.putRow(net, clock, r)
+  db.copyEnd(net, clock)
+}
+fun pooled(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  for (how in 0u64 until 4u64) {
+    near.exec(net, clock, b"DELETE FROM c_z", params())
+    near.exec(net, clock, b"SELECT again()", params())
+    val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+    for (n in 0u64 until 3u64) {
+      var db: Pg = pool.take(net, clock)
+      if (n == 1u64) { near.exec(net, clock, under(how).utf8, params()) }
+      val ok = underRow(net, clock, db, how, n == 2u64)
+      val e = db.err()
+      val code = if (how == 3u64) { "08P01" } else { "42804" }
+      want(
+        out,
+        t,
+        "a pool, change $how, COPY $n",
+        if (n != 1u64) { ok } else if (how == 0u64) { !ok && e.kind == Fail.Untyped && has(
+          e.message,
+          "no row was stored: give the connection back, and repeat the COPY on the next one, for which the pool learns the types again"
+        ) } else { !ok && e.kind == Fail.Server && e.sqlstate == code && !e.mayHaveRun && has(
+          e.message,
+          " may have been altered; if it was the type, the pool learns it again at a later take())"
+        ) },
+        "$ok ${e.describe()}"
+      )
+      pool.give(net, clock, db)
+      if (n == 1u64) { near.exec(net, clock, b"SELECT pg_sleep(1.1)", params()) }
+    }
+    val held = textOf(net, clock, near, b"SELECT count(*)::text FROM c_z")
+    want(
+      out,
+      t,
+      "a pool, change $how, what is stored",
+      held == "2",
+      held
+    )
+    pool.shut(net, clock, 1000u64)
+  }
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+  // the same at the Bind of a statement and of a batch: the server refuses the value before the check in front of the statement comes
+  for (k in 0u64 until 2u64) {
+    near.exec(net, clock, b"SELECT again()", params())
+    val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+    for (n in 0u64 until 3u64) {
+      var db: Pg = pool.take(net, clock)
+      if (n == 1u64) { near.exec(net, clock, under(3u64).utf8, params()) }
+      val p =
+        params().composite { q -> if (n == 2u64) { q.interval(null).text("z") } else { q.int8(7i64).text("z") } }
+      if (k == 0u64) { db.exec(net, clock, ZIN, p) } else {
+        var qs = queries()
+        qs.add(ZIN, p)
+        db.batch(net, clock, qs)
+        db.nextResult(net, clock)
+        db.endResult(net, clock)
+        db.finish(net, clock)
+      }
+      val e = db.err()
+      want(
+        out,
+        t,
+        "a pool, a field too short at a Bind, way $k, $n",
+        if (n != 1u64) { !e.failed() } else { e.kind == Fail.Server && e.sqlstate == "08P01" && !e.mayHaveRun && has(
+          e.message,
+          " may have been altered; if it was the type, the pool learns it again at a later take())"
+        ) },
+        e.describe()
+      )
+      pool.give(net, clock, db)
+      if (n == 1u64) { near.exec(net, clock, b"SELECT pg_sleep(1.1)", params()) }
+    }
+    pool.shut(net, clock, 1000u64)
+  }
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+}
+
+// ---- the session ends behind the refusal of a check ------------------------------------------
+
+// Through tap.pl, which ends the session at the error 22012 and before the ReadyForQuery. What pool.use() says of it: nothing that the check has refused is kept, and a FATAL behind the refusal says nothing else.
+// case 0: a COPY, and the check behind its last row; 1: a statement, and the check in front of it; 2: the one behind it; 3 and 4: the same in a batch and in a pipeline; 5: a CALL, which can commit by itself: that one may
+// have kept something; 6: an error of the server's own; 7: behind a pooler the check of the types of a COPY; 8: the server refuses the value of a statement at its Bind (08P01); 9: a CALL that has committed a row and then fails with an error of the server's own
+const ZIN: Bytes = b"INSERT INTO c_z (i, c) VALUES (1, $1)"
+const YTEXT: Bytes = b"SELECT ($1::y)::text || chg()"
+fun seven(p: Params): Params = p.composite { q -> q.int8(7i64).text("z") }
+// looked: the block asks for the failure itself and calls again. That call finds the session ended, and what use() says of it is what the connection has counted
+fun lostRun(d: &mut Pg, n: &mut Net, c: &mut Clock, k: U64, looked: Bool) {
+  if (k == 0u64) {
+    d.copyRows(n, c, pgTable(b"c_z").column(b"i").column(b"c"))
+    var r = d.newRow()
+    r.int4(1i32)
+    r.composite { q -> xy(q) }
+    d.putRow(n, c, r)
+    d.copyEnd(n, c)
+  } else if (k == 1u64 || k == 8u64) { d.exec(
+    n,
+    c,
+    ZIN,
+    seven(params())
+  ) } else if (k == 2u64) { d.one(n, c, YTEXT, seven(params())) } else if (k == 3u64 || k == 4u64) {
+    var qs = queries()
+    qs.add(YTEXT, seven(params()))
+    if (k == 3u64) { d.batch(n, c, qs) } else { d.pipeline(n, c, qs) }
+    d.nextResult(n, c)
+    d.endResult(n, c)
+    d.finish(n, c)
+  } else if (k == 9u64) { d.exec(n, c, b"CALL keeps()", params()) } else if (k == 5u64) { d.exec(
+    n,
+    c,
+    b"CALL does($1)",
+    seven(params())
+  ) } else if (k == 6u64) { d.exec(
+    n,
+    c,
+    b"INSERT INTO plain SELECT 1 / (random() * 0)::int4, 'x'",
+    params()
+  ) } else {
+    d.copyRows(n, c, pgTable(b"c_w").column(b"i").column(b"w"))
+    var r = d.newRow()
+    r.int4(1i32)
+    r.textArray(oneWord())
+    d.putRow(n, c, r)
+    d.copyEnd(n, c)
+  }
+  if (looked) {
+    d.err()
+    d.exec(n, c, b"SELECT 1", params())
+  }
+}
+fun oneWord(): Buf<String> {
+  var w = Buf<String>()
+  w.push("b")
+  w
+}
+fun lost(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions,
+  how: &String,
+  through: &String
+) {
+  for (both in 0u64 until 20u64) {
+    val k = both / 2u64
+    val looked = both % 2u64 == 1u64
+    if (how == "crash" && k != 0u64 && k != 8u64) { continue }
+    if (k == 7u64 && through != "pooled") { continue }
+    near.exec(net, clock, b"DELETE FROM c_z", params())
+    near.exec(net, clock, b"SELECT again()", params())
+    val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+    // the pool learns the types, and then one is altered
+    var db: Pg = pool.take(net, clock)
+    want(out, t, "the session ends, $how, $k, looked $looked: take()", db.ok(), db.err().describe())
+    pool.give(net, clock, db)
+    if (k < 2u64) { near.exec(net, clock, b"SELECT alt('z', 'int8')", params()) }
+    if (k == 7u64) { near.exec(net, clock, b"SELECT other(true)", params()) }
+    if (k == 8u64) { near.exec(net, clock, under(3u64).utf8, params()) }
+    val e = pool.use(net, clock) { d, n, c -> lostRun(d, n, c, k, looked) }
+    if (k == 7u64) { near.exec(net, clock, b"SELECT other(false)", params()) }
+    want(
+      out,
+      t,
+      "the session ends, $how, $k, looked $looked",
+      if (looked) { e.failed() && e.mayHaveRun == (how == "crash" || k == 5u64 || k == 9u64) } else if (how == "crash") { e.sqlstate == "08P01" && e.mayHaveRun && !has(
+        e.message,
+        "may have been altered"
+      ) } else { e.failed() && e.kind == (if (k == 6u64 || k >= 8u64) { Fail.Server } else { Fail.Untyped }) && e.mayHaveRun == (k == 5u64 || k == 9u64) },
+      "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+    )
+    pool.shut(net, clock, 1000u64)
+  }
+  // and the same CALL with nothing behind its error
+  near.exec(net, clock, b"DELETE FROM plain", params())
+  near.exec(net, clock, b"CALL keeps()", params())
+  val e = near.err()
+  val kept = textOf(net, clock, near, b"SELECT count(*)::text FROM plain WHERE t = 'kept'")
+  want(
+    out,
+    t,
+    "the session goes on, $how, 9",
+    e.sqlstate == "22012" && e.mayHaveRun && kept == "1",
+    "$kept ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+  val held =
+    textOf(
+      net,
+      clock,
+      near,
+      b"SELECT ((SELECT count(*) FROM c_z) + (SELECT count(*) FROM c_w) + (SELECT count(*) FROM plain WHERE t = 'x' AND i IS NULL))::text"
+    )
+  want(out, t, "the session ends, $how: what is stored", held == "0", held)
+}
+
+// ---- a server without currtid2() for this role -----------------------------------------------
+
+fun blind(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+  near.exec(net, clock, b"SELECT again()", params())
+  val away = b"REVOKE EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) FROM PUBLIC"
+  val there = b"GRANT EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) TO PUBLIC"
+  near.exec(net, clock, away, params())
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  want(out, t, "blind: learnTypes()", db.learnTypes(net, clock), db.err().describe())
+  val ok = db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))
+  val e = db.err()
+  want(
+    out,
+    t,
+    "blind: a composite",
+    !ok && e.kind == Fail.Untyped && !e.mayHaveRun && has(
+      e.message,
+      "column 2 (c) has a composite, and this connection cannot send one: behind each COPY of such rows the client checks with the server's function currtid2()"
+    ) && has(e.message, "Load the column as text with copyFrom()"),
+    e.describe()
+  )
+  db.copyEnd(net, clock)
+  db.err()
+  db.copyRows(net, clock, pgTable(b"plain").column(b"i").column(b"t"))
+  var r = db.newRow()
+  r.int4(1i32)
+  r.text("x")
+  db.putRow(net, clock, r)
+  want(out, t, "blind: no composite", db.copyEnd(net, clock), db.err().describe())
+  // the right is there again; and it goes after learnTypes()
+  near.exec(net, clock, there, params())
+  db.learnTypes(net, clock)
+  want(out, t, "blind: with the right", zRow(net, clock, db), db.err().describe())
+  near.exec(net, clock, away, params())
+  val late = zRow(net, clock, db)
+  val e2 = db.err()
+  want(
+    out,
+    t,
+    "blind: the right is taken away",
+    !late && e2.sqlstate == "42501" && !e2.mayHaveRun && has(e2.message, "call learnTypes() again"),
+    "$late ${e2.describe()}, mayHaveRun ${e2.mayHaveRun}"
+  )
+  near.exec(net, clock, there, params())
+  val held = textOf(net, clock, near, b"SELECT count(*)::text FROM c_z")
+  want(out, t, "blind: what is stored", held == "1", held)
+  db.close(net)
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+}
+
+// ---- the messages ----------------------------------------------------------------------------
+
+fun mark(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  name: &String
+) { db.one(net, clock, "SELECT 'mark $name'".utf8, params()) }
+fun wire(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  mark(net, clock, db, "learnTypes()")
+  near.exec(net, clock, b"DELETE FROM c_z", params())
+  near.exec(net, clock, b"SELECT again()", params())
+  db.learnTypes(net, clock)
+  mark(net, clock, db, "no composite")
+  db.copyRows(net, clock, pgTable(b"plain").column(b"i").column(b"t"))
+  var r = db.newRow()
+  r.int4(1i32)
+  r.text("x")
+  db.putRow(net, clock, r)
+  want(out, t, "wire: no composite", db.copyEnd(net, clock), db.err().describe())
+  mark(net, clock, db, "a composite")
+  want(out, t, "wire: a composite", zRow(net, clock, db), db.err().describe())
+  mark(net, clock, db, "without a row")
+  db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))
+  want(out, t, "wire: without a row", db.copyEnd(net, clock), db.err().describe())
+  mark(net, clock, db, "behind begin()")
+  db.begin()
+  want(out, t, "wire: behind begin()", zRow(net, clock, db), db.err().describe())
+  want(out, t, "wire: commit()", db.commit(net, clock), db.err().describe())
+  mark(net, clock, db, "given up")
+  db.copyRows(net, clock, pgTable(b"c_z").column(b"i").column(b"c"))
+  want(out, t, "wire: given up", db.copyStop(net, clock), db.err().describe())
+  mark(net, clock, db, "too many types")
+  want(
+    out,
+    t,
+    "wire: too many types",
+    !db.copyRows(net, clock, pgTable(b"many201").column(b"c")),
+    db.err().describe()
+  )
+  db.copyEnd(net, clock)
+  db.err()
+  mark(net, clock, db, "a statement behind it")
+  want(out, t, "wire: a statement", db.exec(net, clock, b"SELECT 1", params()), db.err().describe())
+}
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val real = num(args.env(b"COPYCOMP_REAL") ?: b"0")
+  val part = String.fromUtf8(own(args.bytes(0u64))) ?: ""
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(0u64)
+  var db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  var near: Pg = pgConnect(
+    net,
+    rng,
+    clock,
+    o.share().port(if (real == 0u64) { port } else { real }),
+    b""
+  )
+  if (!db.ok() || !near.ok()) {
+    out.println("WRONG no server ${db.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  if (part == "words") { unlearned(out, net, clock, db, t) }
+  want(out, t, "learnTypes()", db.learnTypes(net, clock), db.err().describe())
+  if (part == "values") { values(out, net, clock, db, t) } else if (part == "words") { words(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t
+  ) } else if (part == "limit") { limit(
+    out,
+    net,
+    clock,
+    db,
+    t
+  ) } else if (part == "changes") { changes(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t
+  ) } else if (part == "view") { view(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t
+  ) } else if (part == "pool") { pooled(
+    out,
+    net,
+    clock,
+    rng,
+    near,
+    t,
+    o
+  ) } else if (part == "blind") { blind(
+    out,
+    net,
+    clock,
+    rng,
+    near,
+    t,
+    pgOptions(
+      b"127.0.0.1",
+      b"poor"
+    ).database(b"postgres").port(port).plaintext().trust().timeout(60000u64)
+  ) } else if (part == "lost") { lost(
+    out,
+    net,
+    clock,
+    rng,
+    near,
+    t,
+    o,
+    String.fromUtf8(own(args.bytes(1u64))) ?: "",
+    String.fromUtf8(own(args.bytes(2u64))) ?: ""
+  ) } else { wire(out, net, clock, db, near, t) }
+  want(out, t, "the end", db.close(net) && near.close(net), db.err().describe())
+  out.println("copycomp: $part: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

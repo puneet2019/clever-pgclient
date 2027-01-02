@@ -59,7 +59,7 @@ a bound of a jsonb has no version|ask.clvr|ranges|s/  if \(boundKind\(k\) != KC_
 the input function of the bounds is not looked at|row.clvr|ranges|s/(fun rowOwnInput.*?) && c != 6u64 && c != 7u64\) \{ return 0u64 \}/$1 \&\& c != 7u64) { return 0u64 }/s
 the input function of the ranges of a multirange is not looked at|row.clvr|ranges|s/(fun rowOwnInput.*?) && c != 6u64 && c != 7u64\) \{ return 0u64 \}/$1 \&\& c != 6u64) { return 0u64 }/s
 a list of multiranges is one of ranges|rows.clvr|ranges|s/if \(one == KC_NONE \|\| listKind\(one\)\)/if (one == KC_NONE)/
-a bound has its own width in a row|rows.clvr|ranges|s/  val k = boundKind\(this\.kinds\[this\.col\]\)\n(  var e = partRowNew\()k, /  val k = boundKind(this.kinds[this.col])\n$1if (k == KC_INT4) { KC_INT8 } else { k }, /
+a bound has its own width in a row|rows.clvr|ranges|s/  val k = boundKind\(this\.kinds\[this\.col\]\)\n(  var e = partRowNew\(this, )k, /  val k = boundKind(this.kinds[this.col])\n$1if (k == KC_INT4) { KC_INT8 } else { k }, /
 the row goes though a bound does not fit|rows.clvr|ranges|s/    rowRefuse\(r, k, "\$at\$why\$note"\)\n    return n/    return n/
 a row takes NULL for a bound that is there|rows.clvr|ranges|s/ \|\| e\.col == 0u64 \|\| none\) \{/ || e.col == 0u64) {/
 the block of a row is not called with null first|rows.clvr|ranges|s/  f\(e, null\)\n  endsTake\(e, this, 0u64\)\n  this\.buf/  this.buf/
@@ -69,7 +69,7 @@ a multirange of a row takes a NULL|lists.clvr|ranges|s/  if \(line \|\| v\.loadB
 a multirange of a row takes lines|lists.clvr|ranges|s/  if \(line \|\| v\.loadBe32\(at\) == 0xFFFF_FFFFu32\) \{/  if (v.loadBe32(at) == 0xFFFF_FFFFu32) {/
 a multirange of a row takes a first index|lists.clvr|ranges|s/  if \(d\.first != 1i64\) \{ draftBad\(d, SPAN_FIRST\) \}\n//
 a range goes into a column of a multirange|rules.clvr|ranges|s/ \{ k >= KC_RANGE && !listKind\(k\) \}/ { k >= KC_RANGE }/
-a column of a multirange is named by its own oid|copy.clvr|ranges|s/with\.push\(if \(span != 0u32\) \{ span \} else \{ one \}\)/with.push(one)/
+a column of a multirange is named by its own oid|rows.clvr|ranges|s/val with = if \(span != 0u32\) \{ span \} else \{ one \}/val with = one/
 learnTypes() takes a range for a multirange|typecheck.clvr|ranges|s/rngtypid AS oid, 6 AS c/rngtypid AS oid, 7 AS c/
-learnTypes() has no multirange|typecheck.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid, 7, r\.rngtypid FROM pg_catalog\.pg_range r WHERE \(pg_catalog\.to_jsonb\(r\)->>'rngmultitypid'\)::oid >= 16384//
+learnTypes() has no multirange|typecheck.clvr|ranges|s/ UNION ALL SELECT \(pg_catalog\.to_jsonb\(r\) OPERATOR\(pg_catalog\.->>\) 'rngmultitypid'\)::pg_catalog\.oid, 7, .*? 16384\), sc AS/), sc AS/
 learnTypes() has no list of ranges|typecheck.clvr|ranges|s/ UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp\) ORDER/ UNION ALL SELECT oid FROM cp) ORDER/

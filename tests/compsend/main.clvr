@@ -311,6 +311,135 @@ fun forms(
   )
 }
 
+// ---- int2 and oid ----------------------------------------------------------------------------
+
+fun whole(q: Params, way: U64, v: I64?): Params {
+  if (v == null) { return if (way == 0u64) { q.int8(null) } else { q.int4(null) } }
+  val x = v
+  if (way == 0u64) { q.int8(x) } else { q.int4(x.truncI32()) }
+}
+// a value of the type small whose place `at` holds x, and the others 3
+fun smallVal(way: U64, at: U64, x: I64): Params {
+  var v = Buf<I64>()
+  for (i in 0u64 until 8u64) { v.push(if (i == at) { x } else { 3i64 }) }
+  var l = Buf<I64?>()
+  l.push(1i64)
+  l.push(null)
+  l.push(v[3u64])
+  var ol = Buf<I64>()
+  ol.push(1i64)
+  ol.push(v[4u64])
+  var m = Buf<PgRange<I64>>()
+  m.push(pgRange<I64>(v[6u64], null))
+  var rr = Buf<PgRange<I64>>()
+  rr.push(pgRange<I64>(v[7u64], null))
+  val r = pgRange<I64>(v[5u64], null)
+  params().composite { q ->
+      whole(
+        whole(whole(q, way, v[0u64]), way, v[1u64]),
+        way,
+        v[2u64]
+      ).list(l) { z, a -> whole(z, way, a ?: null) }
+      .list(ol) { z, a -> whole(z, way, a) }.range(r) { z, a -> whole(z, way, a) }
+      .list(m) { z, a -> z.rangeOrNull(a) { y, b -> whole(y, way, b) } }
+      .list(rr) { z, a -> z.rangeOrNull(a) { y, b -> whole(y, way, b) } }
+  }
+}
+// NULL for the fields of small from number `from` on
+fun rest(p: Params, from: U64): Params {
+  val l: Buf<I64>? = null
+  val r: PgRange<I64>? = null
+  val m: Buf<PgRange<I64>>? = null
+  var q = p
+  if (from <= 1u64) { q = q.int8(null).int8(null) }
+  q.listOrNull(l) { z, a -> z.int8(a) }.listOrNull(l) { z, a -> z.int8(a) }.rangeOrNull(r) { z, a -> z.int8(a) }
+    .listOrNull(m) { z, a -> z.rangeOrNull(a) { y, b -> y.int8(b) } }.listOrNull(m) { z, a -> z.rangeOrNull(a) { y, b -> y.int8(b) } }
+}
+fun placeOf(at: U64): String =
+  if (at < 3u64) { "the field ${at + 1u64} of the composite" } else if (at == 3u64) { "the element 3 of the field 4 of the composite" } else if (at == 4u64) { "the element 2 of the field 5 of the composite" } else if (at == 5u64) { "a bound of the field 6 of the composite" } else { "a bound of the element 1 of the field ${at + 1u64} of the composite" }
+fun wholes(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (way in 0u64 until 2u64) { for (at in 0u64 until 8u64) {
+    val oid = at == 1u64 || at == 4u64
+    val low = if (oid) { 0i64 } else { -32768i64 }
+    val high = if (!oid) { 32767i64 } else if (way == 0u64) { 4294967295i64 } else { 2147483647i64 }
+    for (k in 0u64 until 4u64) {
+      val x =
+        if (k == 0u64) { low } else if (k == 1u64) { high } else if (k == 2u64) { low - 1i64 } else { high + 1i64 }
+      // (above 2147483647 no int4 is left to try)
+      if (k == 3u64 && oid && way == 1u64) { continue }
+      val w = "int2 and oid, way $way, place $at, $x"
+      var v = Buf<String>()
+      for (i in 0u64 until 8u64) { v.push(if (i == at) { "($x)" } else { "3" }) }
+      val sql =
+        "SELECT (\$1::small *= ROW(${v[0u64]}, ${v[1u64]}, ${v[2u64]}, ARRAY[1, NULL, ${v[3u64]}], ARRAY[1, ${v[4u64]}], sr(${v[5u64]}::int2, NULL), srm(sr(${v[6u64]}::int2, NULL)), ARRAY[sr(${v[7u64]}::int2, NULL)])::small)::text || (\$1::small)::text"
+      val ok = db.one(
+        net,
+        clock,
+        (if (k < 2u64) { sql } else { "SELECT (\$1::small)::text" }).utf8,
+        smallVal(way, at, x)
+      )
+      val e = db.err()
+      val got = if (ok) { db.textOrNull(0u64) ?: "" } else { "" }
+      if (k < 2u64) { want(out, t, w, ok && has(got, "true("), "$ok $got ${e.describe()}") } else {
+        val ends =
+          if (oid) { "oid, from 0 to 4294967295" } else { "smallint, from -32768 to 32767" }
+        val due = "${placeOf(at)} for \$1 is $ends, and the number does not fit it"
+        want(
+          out,
+          t,
+          w,
+          !ok && e.kind == Fail.Config && !e.mayHaveRun && has(e.message, due),
+          "$ok ${e.describe()} (due: $due)"
+        )
+        db.err()
+      }
+    }
+  } }
+  // NULL goes by both, and a whole number goes to no other place than these and its own
+  val none = params().composite { q -> rest(q.int4(null).int8(null).int4(null), 3u64) }
+  want(
+    out,
+    t,
+    "int2 and oid, NULL",
+    db.one(net, clock, b"SELECT ($1::small)::text", none) && db.text(0u64) == "(,,,,,,,)",
+    db.err().describe()
+  )
+  val wide = db.exec(
+    net,
+    clock,
+    b"SELECT ($1::five)::text",
+    params().composite { q -> q.int8(1i64).text("b").int8(7i64).float8(1.5f64).bool(true) }
+  )
+  val e1 = db.err()
+  want(
+    out,
+    t,
+    "an int8 for an int4 field",
+    !wide && e1.kind == Fail.Untyped && has(
+      e1.message,
+      "the field 3 of the composite for \$1 is integer, and a value of int8 does not go there: give int4()"
+    ),
+    "$wide ${e1.describe()}"
+  )
+  val real = db.exec(
+    net,
+    clock,
+    b"SELECT ($1::small)::text",
+    params().composite { q -> rest(q.float8(1.5f64), 1u64) }
+  )
+  val e2 = db.err()
+  want(
+    out,
+    t,
+    "a float8 for an int2 field",
+    !real && e2.kind == Fail.Untyped && has(
+      e2.message,
+      "the field 1 of the composite for \$1 is smallint, and a value of float8 does not go there: give int8()"
+    ),
+    "$real ${e2.describe()}"
+  )
+}
+
 // ---- a type that changes ---------------------------------------------------------------------
 
 // stores its value, and changes the type p before it reads it
@@ -2410,6 +2539,7 @@ fun main(io: Io): U8 {
   var t = Tally(0u64, 0u64)
   if (part == "forms") {
     forms(out, net, clock, db, near, t)
+    wholes(out, net, clock, db, t)
     stale(out, net, clock, db, t)
     many(out, net, clock, db, near, t)
     if (real == 0u64) {

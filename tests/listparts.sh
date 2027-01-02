@@ -24,5 +24,5 @@ name = "listparts"
 entry = "src/listparts.clvr"
 TOML
 (cd "$D" && clever build --no-lock "$@" -o "$D/out" > "$D/build.log" 2>&1) || { cat "$D/build.log"; exit 1; }
-psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PGPORT" -U postgres -c "CREATE TYPE inn AS (x int4, during int4range)" -c "CREATE TYPE addr AS (street text, no int4, since date, days daterange, ids int8[], spans int4range[], deep inn, price numeric(9,2), more daterange)" || exit 1
+psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PGPORT" -U postgres -c "CREATE TYPE wr AS RANGE (subtype = int2)" -c "CREATE TYPE wee AS (s int2, o oid, l oid[], r wr)" -c "CREATE TYPE inn AS (x int4, during int4range)" -c "CREATE TYPE addr AS (street text, no int4, since date, days daterange, ids int8[], spans int4range[], deep inn, price numeric(9,2), more daterange)" || exit 1
 tmo 200 "$D/out/listparts" "$PGPORT"

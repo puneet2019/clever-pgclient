@@ -11,6 +11,7 @@
 #   5563 susp (PostgreSQL), 5763 its proxy tests/susp/slow.pl, 5863 its server on ::1 tests/susp/six.pl, 5764 and 5864 (the program and its control) tests/susp/hold.pl
 #   5525 listgate (6150 its proxy tests/listgate/gate.pl), 5599 listask (6599 its PgBouncer), 5597 askplants (6152 the proxy)
 #   5540 compsend (6540 its PgBouncer, 6640 tests/compsend/keep.pl), 5541 compsendplants (6541, 6641; 6177 and 6178 its proxies), 5542 compgate (6542 its PgBouncer, 6175 and 6176 its proxies tests/compgate/gate.pl)
+#   5549 copycomp (6549 its PgBouncer, 6649 tests/copycomp/tap.pl), 5548 copycompplants (6548, 6648)
 #   5614 exchange (6614 its PgBouncer), 5612 and 5613 exchangeplants (6612, 6613); 5640 to 5663 faults (one scripted server for each mode, counts up from 5640)
 #   5575 copycut (6130 its proxy, 6131 its PgBouncer, 6132 a proxy in front of it), 5576 copycalls, 5577 copyfake (6133 the scripted server), 5578 poolcopy, 5582 copyout (6142 its proxy), 5583 copyrows, 5584 copyrules, 5589 copyask, 5590 loopend, 5579 copymem, 5585 copywide, 5587 copytx (6160 its PgBouncer), 5588 copyto (6161 to 6167 its proxy tests/copyto/px.pl; 5720, 5727 and 5734 and the six behind each: the same in copyplants1 to 3), 5580, 5581 and 5586 copyplants1 to 3 (their proxies 6134 to 6136, 6138 to 6140 and 6146 to 6148, the scripted servers 6137, 6141 and 6149)
 #   5499 and 5799 the second server and proxy of seriesd2 (phase 6)

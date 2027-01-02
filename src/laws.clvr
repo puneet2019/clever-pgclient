@@ -153,8 +153,33 @@ law a_range_and_another_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g
 
 // a list goes only where a list is, and a list takes no single value: only lists and NULL
 law a_list_and_a_single_value_never_share_a_column(k: U8, g: U8): !colTakes(k, g) || g == GV_NULL ||
-  ((!listKind(k) || g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS) &&
-      (listKind(k) || !(g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS)))
+  ((!listKind(k) || g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS || g == GV_FIELDSA) &&
+      (listKind(k) || !(g == GV_LIST || g == GV_WHOLES || g == GV_TEXTS || g == GV_UUIDS || g == GV_FIELDSA)))
+  proof by bv
+
+// The fields of a composite go only where a composite is, a list of composites only where such a list is, and a composite takes nothing else, only NULL. And a field whose type is not written here takes no value of any function.
+// (With one g for all functions CleverLang 0.5.0 needs more than 4 GB for each of the last two. So g is split by its bits, and the parts are every g there is: below 16, from 16 to 31, and with one of the three bits above set)
+law the_fields_of_a_composite_go_only_into_a_composite(k: U8): !colTakes(k, GV_FIELDS) ||
+  k == KC_FIELDS
+  proof by bv
+
+law a_list_of_composites_goes_only_into_such_a_list(k: U8): !colTakes(k, GV_FIELDSA) ||
+  k == KC_FIELDSA
+  proof by bv
+
+law a_composite_takes_only_its_fields_and_null(g: U8): !colTakes(KC_FIELDS, g & 15u8) &&
+  (!colTakes(
+    KC_FIELDS,
+    (g & 15u8) | 16u8
+  ) || ((g & 15u8) | 16u8) == GV_NULL || ((g & 15u8) | 16u8) == GV_FIELDS) &&
+  !colTakes(KC_FIELDS, g | 32u8) && !colTakes(KC_FIELDS, g | 64u8) &&
+  !colTakes(KC_FIELDS, g | 128u8)
+  proof by bv
+
+law a_field_of_an_unknown_type_takes_no_value(g: U8): !colTakes(KC_ONLYNULL, g & 15u8) &&
+  (!colTakes(KC_ONLYNULL, (g & 15u8) | 16u8) || ((g & 15u8) | 16u8) == GV_NULL) &&
+  !colTakes(KC_ONLYNULL, g | 32u8) && !colTakes(KC_ONLYNULL, g | 64u8) &&
+  !colTakes(KC_ONLYNULL, g | 128u8)
   proof by bv
 
 // what is written into two or four bytes reads back as the number itself: the bytes, with the sign put in front again, are its 64 bits

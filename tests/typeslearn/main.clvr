@@ -795,6 +795,45 @@ partial fun real(
     oncemore && pgLearned(dk) == countk,
     "$countk, then ${pgLearned(dk)}"
   )
+  // a schema in front of pg_catalog with types and operators of the same names
+  df.script(
+    net,
+    clock,
+    b"CREATE SCHEMA front; CREATE DOMAIN front.oid AS pg_catalog.text; CREATE DOMAIN front.int8 AS pg_catalog.text; CREATE DOMAIN front.text AS pg_catalog.int4; CREATE FUNCTION front.no(pg_catalog.oid, pg_catalog.oid) RETURNS pg_catalog.bool LANGUAGE sql AS 'SELECT false'; CREATE FUNCTION front.nil(pg_catalog.int8, pg_catalog.int8) RETURNS pg_catalog.int8 LANGUAGE sql AS 'SELECT 0::pg_catalog.int8'; CREATE FUNCTION front.nil(pg_catalog.int8, pg_catalog.int4) RETURNS pg_catalog.int8 LANGUAGE sql AS 'SELECT 0::pg_catalog.int8'; CREATE OPERATOR front.= (LEFTARG = pg_catalog.oid, RIGHTARG = pg_catalog.oid, FUNCTION = front.no); CREATE OPERATOR front.>= (LEFTARG = pg_catalog.oid, RIGHTARG = pg_catalog.oid, FUNCTION = front.no); CREATE OPERATOR front.| (LEFTARG = pg_catalog.int8, RIGHTARG = pg_catalog.int8, FUNCTION = front.nil); CREATE OPERATOR front.<< (LEFTARG = pg_catalog.int8, RIGHTARG = pg_catalog.int4, FUNCTION = front.nil); CREATE FUNCTION front.pg_notify(pg_catalog.text, pg_catalog.text) RETURNS pg_catalog.void LANGUAGE sql AS 'SELECT'"
+  )
+  val made = df.finish(net, clock)
+  val plainly = dk.learnTypes(net, clock)
+  var ds = open(net, rng, clock, port)
+  ds.exec(net, clock, b"SET search_path = front, pg_catalog", params())
+  val front = ds.learnTypes(net, clock)
+  val es = ds.err()
+  df.one(net, clock, b"SELECT 'cf1'::regtype::oid::int8", params())
+  val both = df.int8(0u64).truncU64()
+  val fs = pgFields(ds, both)
+  val fk = pgFields(dk, both)
+  val ps = pgPlaces(ds, both)
+  val pk = pgPlaces(dk, both)
+  var alike = fs.len == 5u64 && fk.len == 5u64 && ps.len == pk.len
+  for (i in 0u64 until fs.len) { if (i < fk.len && fs[i] != fk[i]) { alike = false } }
+  for (i in 0u64 until ps.len) { if (i < pk.len && ps[i] != pk[i]) { alike = false } }
+  t.want(
+    out,
+    "types and operators with the names of the server's own in front of pg_catalog: as much is learned as without them",
+    made && plainly && front && alike && pgLearned(ds) == pgLearned(dk),
+    "$made ${pgLearned(dk)}, ${pgLearned(ds)} with them, ${es.sqlstate} ${es.message}"
+  )
+  // notify() calls the server's own function there, and not that of the schema, which does nothing
+  val hears = ds.listen(net, clock, "front")
+  val told = ds.notify(net, clock, "front", "x")
+  val came = ds.notification(net, clock, 2000u64)
+  val payload = if (came == null) { "none" } else { came.payload.share() }
+  t.want(
+    out,
+    "a function pg_notify() in front of pg_catalog: notify() calls the server's own",
+    hears && told && payload == "x",
+    "$hears $told, came: $payload ${ds.err().describe()}"
+  )
+  ds.close(net)
   // a call that fails leaves no fields behind either
   df.one(net, clock, b"SELECT 'cf1'::regtype::oid::int8", params())
   val cf1 = df.int8(0u64).truncU64()
