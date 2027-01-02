@@ -11,7 +11,7 @@ the advice to learn stands beside a type that is known|copy.clvr|composites|s/ro
 a dropped field is learned|typecheck.clvr|typeslearn|s/ AND NOT a\.attisdropped UNION ALL/ UNION ALL/
 the fields are learned in another order|typecheck.clvr|typeslearn|s/\(15 \+ a\.attnum\)/(2000 - a.attnum)/
 the row types of tables are learned|typecheck.clvr|typeslearn|s{  b\.append\(b"t\.typrelid AND c\.relkind"\)\n  b\.append\(EQ\)\n  b\.append\(b"'c'\)"\)\n}{  b.append(b"t.typrelid)")\n}
-the fields are counted, not numbered as in pg_attribute|api.clvr|typeslearn|s/\(kd - LEARN_FIELD\)\.truncU64\(\)\.truncU32\(\)/fields.loadBe32(head) + 1u32/g
-a composite stands with its oid in pg_type|typecheck.clvr|typeslearn|s/8::int8, typrelid::int8 FROM cp/8::int8, oid::int8 FROM cp/
+the fields are counted, not numbered as in pg_attribute|api.clvr|typeslearn|s/\(kd - LEARN_FIELD\)\.truncU64\(\)\.truncU32\(\)/f.fields.loadBe32(f.head) + 1u32/g
+a composite stands with its oid in pg_type|typecheck.clvr|typeslearn|s/\| cp\.typrelid::int8 FROM cp/| cp.oid::int8 FROM cp/
 a list of composites is not learned|typecheck.clvr|composites|s/ UNION ALL SELECT oid FROM cp\) ORDER/) ORDER/
-the fields of all composites are taken for one|api.clvr|typeslearn|s/          head = fields\.len\n/          if (fields.len == 0u64) { head = 0u64 }\n/g
+the fields of all composites are taken for one|api.clvr|typeslearn|s/        f\.head = f\.fields\.len\n/        if (f.fields.len == 0u64) { f.head = 0u64 }\n/g

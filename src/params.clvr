@@ -39,6 +39,14 @@ internal const CK_LATE: U8 = 9u8
 internal const CK_BLOCK: U8 = 10u8
 // what stands in the place of the type of a held value: no type has this oid, so the key of the cache tells it from a value whose type goes open
 internal const TYPE_HELD: U32 = 1u32
+// the same for a value with a composite in it, at any depth, a NULL one too (addHeld, lists.clvr). A statement with such a value never has a name. The server keeps of `($1::p).a` the number of the field and not its name: when the
+// field is dropped and added again, the kept statement gives NULL for it without an error, whatever the value says. The checks of typecheck.clvr see the type and not what the statement makes of it, so its Parse goes in the flight
+// of its checks each time. Nothing enters the cache under such a key (Core.build), so nothing finds an entry by it either
+internal const TYPE_FIELDS: U32 = 2u32
+internal fun carriesFields(types: &Slice<U32>): Bool {
+  for (t in types) { if (t == TYPE_FIELDS) { return true } }
+  false
+}
 
 fun params(): Params = Params(Bytes(), Buf<U32>(), Buf<U16>(), Buf<U8>())
 
@@ -49,6 +57,7 @@ internal fun blockParams(): Params {
   Params(Bytes(), Buf<U32>(), Buf<U16>(), c)
 }
 private inline fun inBlock(p: &Params): Bool = p.checks.len > p.types.len
+internal fun isBlock(p: &Params): Bool = inBlock(p)
 
 // one value of `oid`, in format 0 (text) or 1 (binary); check: what is demanded of the described type (CK_*)
 internal fun addValue(p: Params, oid: U32, format: U16, check: U8, v: &Bytes): Params {
@@ -149,7 +158,7 @@ fun Params.interval(this, v: PgInterval?): Params {
     if (w.isInfinite()) {
       return addBad(
         this,
-        "a list sends no infinite interval: give the text() of the intervals to textArray(), with ::interval[] behind the parameter (and a range sends none: give the text of the range to text(), with the cast of the column's own type)"
+        "an infinite interval does not go into a list, a range or a composite: for a list give the text() of the intervals to textArray(), with ::interval[] behind the parameter; for a range or a composite the text of the whole to text(), with ::text and the cast of the column's own type"
       )
     }
     var b = Bytes()

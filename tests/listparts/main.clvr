@@ -1,8 +1,7 @@
 package pgclient
 
-// The inner form of a value with parts (src/lists.clvr), before there is a public call that needs all of it. What a program will write for a list of composites with ranges is built here from stand-ins on the
-// real Params and the real list(), range() and rangeOrNull(): composite, compositeNull, compositeList. A stand-in for the question knows the types of the place and turns the parts into the server's form
-// (`fit`), and PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
+// The inner form of a value with parts (src/lists.clvr), as the calls make it: a list of composites with ranges, and what is in them. A stand-in for the question knows the types of the place and turns the parts into the server's form
+// (`fit`, written without the one of src/records.clvr), and PostgreSQL says what it has read. `listparts PORT`. Exits 1 on a wrong case.
 
 data Tally(val right: U64, val wrong: U64)
 fun has(s: &String, w: &String): Bool {
@@ -27,50 +26,6 @@ fun num(b: &Bytes): U64 {
   var x = 0u64
   for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
   x
-}
-
-// ---- stand-ins of the calls to come ----------------------------------------------------------
-
-// the value `i` of p as a part: a declared type is its sort, an open text is text
-fun fieldInto(b: &mut Buf<U8>, sort: U32, check: U8, v: &Bytes) {
-  if (check == CK_LATE) {
-    b.append(v.sub(4u64, v.len - 4u64))
-    return
-  }
-  b.pushBe32(if (sort == 0u32) { 25u32 } else { sort })
-  if (sort == OID_NUMERIC && v.loadBe32(0u64) != 0xFFFF_FFFFu32) {
-    var w = Bytes.zeros(numWireRoom(v.len))
-    val n = numWireText(v.sub(4u64, v.len - 4u64), w, 0u64)
-    b.pushBe32(n.truncU32())
-    b.append(w.sub(0u64, n))
-    return
-  }
-  b.append(v)
-}
-fun Params.composite(this, f: (Params) -> Params): Params {
-  val e = f(params())
-  var b = Bytes()
-  b.pushBe32(parCount(e).truncU32())
-  val v = parValues(e)
-  var at = 0u64
-  for (i in 0u64 until parCount(e)) {
-    val l = v.loadBe32(at).toU64()
-    val n = 4u64 + (if (l == 0xFFFF_FFFFu64) { 0u64 } else { l })
-    fieldInto(b, parTypeAt(e, i), parCheckAt(e, i), v.sub(at, n))
-    at = at + n
-  }
-  addPart(this, PART_RECORD, b)
-}
-fun Params.compositeNull(this): Params = addPartNull(this, PART_RECORD)
-// a list of records: f gets the element itself, and an empty list needs nobody to ask
-fun <PgT> Params.compositeList(this, v: &Buf<PgT>, f: (Params, &PgT) -> Params): Params {
-  var d = draftNew(1i64, v.len)
-  if (v.len == 0u64) { draftAdd(d, params().compositeNull(), true) }
-  for (x in v) {
-    val e = params().composite { q -> f(q, x) }
-    draftAdd(d, e, false)
-  }
-  draftEnd(this, d)
 }
 
 // ---- a stand-in for the question: the types of the place -------------------------------------
@@ -287,6 +242,78 @@ fun fields(q: Params, a: &Address): Params =
   .composite { r -> r.int8(a.deep.x).range(a.deep.during) { z, x -> z.int8(x) } }
   .numeric(a.price)
   .rangeOrNull(a.more) { r, x -> r.date(x) }
+
+// the same with the very type of each place, as the client wants it: the stand-in above puts an int8 into an int4
+fun strict(q: Params, a: &Address): Params {
+  val during = pgRange<I32>(1i32, 5i32)
+  var spans = Buf<PgRange<I32>>()
+  spans.push(during.share())
+  spans.push(during.share())
+  q.text(a.street)
+    .int4(a.no)
+    .date(a.since)
+    .range(a.days) { r, x -> r.date(x) }
+    .list(a.ids) { r, x -> r.int8(x) }
+    .list(spans) { r, s -> r.rangeOrNull(s) { z, x -> z.int4(x) } }
+    .composite { r -> r.int4(3i32).range(during) { z, x -> z.int4(x) } }
+    .numeric(a.price)
+    .rangeOrNull(a.more) { r, x -> r.date(x) }
+}
+
+// What no call makes, and the writing for the place (src/ask.clvr, src/records.clvr) has to refuse all the same: a value that ends before its parts do, at each of its bytes, with the rest of it still behind; and one of another sort
+partial fun cuts(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  y: &mut Tally,
+  types: &Buf<Type>,
+  what: &String,
+  p: &Params,
+  t: U64
+) {
+  val v = parValues(p)
+  val sort = v.loadBe32(4u64)
+  val n = v.len - 12u64
+  val oid = types[t].oid
+  // where a list or a range may end and be read without a step behind it: the server counts the elements and the bounds itself
+  var ends = Buf<U64>()
+  if (sort != PART_RECORD) {
+    var at = if (sort == PART_RANGE) { 17u64 } else { 24u64 + 8u64 * v.loadBe32(12u64).toU64() }
+    for (i in 0u64 until n) {
+      if (at >= v.len) { break }
+      ends.push(at - 12u64)
+      at = arrEl(v, at, v.len).next
+    }
+  }
+  var whole = false
+  var taken = ""
+  var behind = false
+  var why = ""
+  insideOf(db) { c ->
+      var w = deepNew()
+    var b = Buf<U8>()
+    whole = deepInto(c.row, c.fields, oid, sort, v, 12u64, n, b, w)
+    why = deepWhy(w, sort, 1u64)
+    for (i in 0u64 until n) {
+      var may = false
+      for (e in ends) { if (e == i) { may = true } }
+      var w1 = deepNew()
+      var b1 = Buf<U8>()
+      if (deepInto(c.row, c.fields, oid, sort, v, 12u64, i, b1, w1) && !may) { taken = "$taken $i" }
+    }
+    var w2 = deepNew()
+    var b2 = Buf<U8>()
+    behind = deepInto(c.row, c.fields, oid, sort, v, 12u64, n + 1u64, b2, w2)
+  }
+  check(
+    out,
+    y,
+    "$what, cut off",
+    whole && taken == "" && !behind,
+    "whole $whole ($why), taken with$taken bytes of $n, behind its end $behind"
+  )
+}
 
 @limits(heap = 3072 MiB)
 partial fun main(io: Io): U8 {
@@ -582,7 +609,7 @@ partial fun main(io: Io): U8 {
         mixed,
         0u64
       ) ==
-      "the lambda of a list gives int8 for null, with which it is called first, and record for an element: it must be one type",
+      "the lambda of a list gives int8 for null, with which it is called first, and composites for an element: it must be one type",
     parWhy(mixed, 0u64)
   )
   // the flag for NULL, which the server does not read, is set as the server sets it: from the elements and from the lines
@@ -669,18 +696,85 @@ partial fun main(io: Io): U8 {
     check(out, y, "the flags of a range $k", v[16u64] == l + u, "${v[16u64]}, not ${l + u}")
   }
   // 70 composites in one another: the walk of the question stops, it does not run away
-  var deep = params().int8(1i64)
+  var body = Bytes()
+  body.pushBe64(1u64)
+  var sort = OID_INT8
   for (i in 0u64 until 70u64) {
-    val inner = deep.share()
-    deep = params().composite { q -> inner.share() }
+    var b = Bytes()
+    b.pushBe32(1u32)
+    b.pushBe32(sort)
+    b.pushBe32(body.len.truncU32())
+    b.append(body)
+    body = b
+    sort = PART_RECORD
   }
   var self = Buf<Type>()
   self.push(Type(1u32, 2u64, one0()))
   var o = Fit(Bytes(), "")
-  val v = parValues(deep)
-  fit(self, 0u64, v.loadBe32(4u64), false, v.sub(12u64, v.len - 12u64), 0u64, o)
+  fit(self, 0u64, PART_RECORD, false, body, 0u64, o)
   val why = o.why.share()
   check(out, y, "70 levels", why == "nested over 64 levels", why)
+  // values that no call makes
+  check(out, y, "the types are learned", db.learnTypes(net, clock), db.err().describe())
+  cuts(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a composite",
+    params().composite { q -> strict(q, rows[0u64]) },
+    10u64
+  )
+  cuts(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a list of composites",
+    params().compositeList(rows) { q, a -> strict(q, a) },
+    11u64
+  )
+  cuts(
+    out,
+    net,
+    clock,
+    db,
+    y,
+    types,
+    "a range",
+    params().range(span) { p, x -> p.date(x) },
+    3u64
+  )
+  cuts(out, net, clock, db, y, types, "a list of ranges", list, 12u64)
+  cuts(out, net, clock, db, y, types, "a multirange", list, 13u64)
+  // the bytes of a list of float8 that says it is a float8, and so for a composite: no part of that sort is a parameter
+  val some8 = params().list(two) { p, x -> p.float8(1.5f64) }
+  val b8 = parValues(some8)
+  val good =
+    db.one(net, clock, b"SELECT ($1::float8[])::text", some8) && db.text(0u64) == "{1.5,1.5}"
+  check(out, y, "a list of float8", good, db.err().describe())
+  for (k in 0u64 until 2u64) {
+    val odd = addHeld(params(), TYPE_HELD, OID_FLOAT8, b8.sub(12u64, b8.len - 12u64))
+    val sent = if (k == 0u64) { db.one(
+      net,
+      clock,
+      b"SELECT $1::float8[]",
+      odd
+    ) } else { db.one(net, clock, b"SELECT $1::inn", odd) }
+    val e = db.err()
+    check(
+      out,
+      y,
+      "a float8 that is a parameter with parts, $k",
+      !sent && e.kind == Fail.Untyped && !e.mayHaveRun &&
+        has(e.message, "\$1 is no list, no range and no composite"),
+      "$sent ${e.describe()}"
+    )
+  }
   db.close(net)
   out.println("listparts: ${y.right} right, ${y.wrong} wrong")
   if (y.wrong == 0u64) { 0u8 } else { 1u8 }

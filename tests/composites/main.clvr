@@ -574,7 +574,7 @@ fun refused(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mu
   for (k in 0u64 until 3u64) {
     val col = if (k == 0u64) { "c" } else if (k == 1u64) { "l" } else { "r" }
     val words =
-      if (k == 0u64) { "which is no list" } else if (k == 1u64) { "give the texts of the values to textArray(), with the cast of the column's own type behind the parameter" } else { "give the text of the whole to text(), with the cast of the column's own type behind the parameter" }
+      if (k == 0u64) { "give composite()" } else if (k == 1u64) { "give list() with composite()" } else { "give range() with composite()" }
     val p =
       if (k == 2u64) { params().range(pgRange<I64>(
         1i64,

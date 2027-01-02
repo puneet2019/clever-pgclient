@@ -1,0 +1,2528 @@
+package compsend
+
+// Composite types of the database as parameters, against PostgreSQL 17: what is stored is what was given, or nothing, also when the type changes before, between and while the statements run.
+//   compsend forms: every form of a value, one by one, in a batch and in a pipeline, and what is refused
+//   compsend changes: a type that changes at a place that the statement itself chooses (the functions chg() and home() of types.sql), and what the failure says
+//   compsend pool: a pool that learns
+//   compsend first: a type that learnTypes() finds for the first time, and what this session, or one before it, had planned with it
+//   compsend rests: the same in a pool whose connection rested in between
+//   compsend back: a type that another session changes for a moment, or drops, or gives a field more, at a place that the statement chooses; the same in the middle of learnTypes(); what else counts as altered
+//   compsend blind: a server without currtid2(), or that does not let this role call it
+//   compsend storm: another session changes the type for a moment, over and over
+//   compsend kept: statements that name a field of the value or of a column, in every way to send, when the field is dropped and made again
+// Needs PGPORT. COMPSEND_CACHE: the entries of the statement cache. COMPSEND_REAL: the port of the server itself, when PGPORT is that of a pooler: there the other session works. COMPSEND_KEEP: the port of keep.pl, COMPSEND_CUT: that of cut.pl.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64)
+fun want(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+data Pt(val x: I64, val name: String)
+fun points(): Buf<Pt> {
+  var l = Buf<Pt>()
+  l.push(Pt(1i64, "a"))
+  l.push(Pt(2i64, "b, \"c\""))
+  l
+}
+fun pt(p: Params, i: I64): Params = p.composite { q -> q.int8(i).text("xy") }
+
+// what stands in o: how many rows, and their different texts
+fun stored(net: &mut Net, clock: &mut Clock, near: &mut Pg): String {
+  if (!near.one(
+    net,
+    clock,
+    b"SELECT count(*) || ' ' || coalesce(string_agg(DISTINCT v, ' '), '') FROM o",
+    params()
+  )) { return near.err().describe() }
+  near.text(0u64)
+}
+// the types as they were at first, learned anew, and no row
+fun fresh(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  if (!near.script(
+    net,
+    clock,
+    b"SELECT home('p'); SELECT home('q'); DELETE FROM o; DELETE FROM u"
+  ) || !near.finish(net, clock)) { want(out, t, "fresh", false, near.err().describe()) }
+  if (!db.learnTypes(net, clock)) { want(out, t, "learnTypes()", false, db.err().describe()) }
+}
+// The call has failed as it should: Untyped, with these words, mayHaveRun as said, and this stands in the table
+fun refused(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  near: &mut Pg,
+  t: &mut Tally,
+  what: &String,
+  e: &PgError,
+  ran: Bool,
+  words: &String,
+  rows: &String
+) {
+  want(
+    out,
+    t,
+    what,
+    e.kind == Fail.Untyped && e.mayHaveRun == ran && has(e.message, words),
+    "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+  val now = stored(net, clock, near)
+  want(out, t, "$what, what is stored", now == rows, now)
+}
+
+// ---- every form ------------------------------------------------------------------------------
+
+// the value of the form k, and the text that the server makes of it
+fun form(p: Params, k: U64): Params {
+  val l = points()
+  if (k == 0u64) { return pt(p, 1i64) }
+  if (k == 1u64) { return p.composite { q -> q.int8(null).textOrNull(null) } }
+  if (k == 2u64) { return p.compositeNull() }
+  if (k == 3u64) { return p.compositeList(l) { q, a -> q.int8(a.x).text(a.name) } }
+  if (k == 4u64) { return p.range(pgRange<I64>(
+    1i64,
+    5i64
+  )) { q, a -> q.composite { r -> r.int8(a).text("b") } } }
+  if (k == 5u64) { return p.composite { q ->
+      q.composite { r -> r.int8(5i64).text("in") }.compositeList(l) { r, a -> r.int8(a.x).text(a.name) }.int4(7i32)
+  } }
+  if (k == 6u64) { return pt(p, 3i64) }
+  if (k == 7u64) { return p.composite { q -> q.int8(9i64).text("some name").int4(7i32).float8(1.5f64).bool(true) } }
+  p.composite { q -> q.compositeNull().compositeList(l) { r, a -> r.int8(null).text(a.name) }.int4(null) }
+}
+private const FORMS: U64 = 9u64
+fun formType(k: U64): String =
+  if (k == 3u64) { "p[]" } else if (k == 4u64) { "pr" } else if (k == 5u64 || k == 8u64) { "nest" } else if (k == 6u64) { "dp" } else if (k == 7u64) { "five" } else { "p" }
+fun formText(k: U64): String =
+  if (k == 0u64) { "(1,xy)" } else if (k == 1u64) { "(,)" } else if (k == 2u64) { "null" } else if (k == 3u64) { "{\"(1,a)\",\"(2,\\\"b, \\\"\\\"c\\\"\\\"\\\")\"}" } else if (k == 4u64) { "[\"(1,b)\",\"(5,b)\")" } else if (k == 6u64) { "(3,xy)" } else if (k == 7u64) { "(9,\"some name\",7,1.5,t)" } else { "" }
+
+fun forms(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  fresh(out, net, clock, db, near, t)
+  // each alone, three times: the second and the third with a kept statement
+  for (k in 0u64 until FORMS) {
+    val ty = formType(k)
+    val sql = "INSERT INTO o SELECT \$1::int8, coalesce((\$2::$ty)::text, 'null')"
+    for (n in 0u64 until 3u64) {
+      want(
+        out,
+        t,
+        "form $k, call $n",
+        db.exec(net, clock, sql.utf8, form(params().int8(k.truncI64()), k)) &&
+          db.affected() == 1u64,
+        "${db.affected()} ${db.err().describe()}"
+      )
+    }
+  }
+  // all in one batch and one pipeline, twice, and plain statements between them
+  for (way in 0u64 until 4u64) {
+    var q = queries()
+    for (k in 0u64 until FORMS) {
+      val ty = formType(k)
+      val sql = "INSERT INTO o SELECT \$1::int8, coalesce((\$2::$ty)::text, 'null')"
+      q.add(sql.utf8, form(params().int8(k.truncI64()), k))
+      if (k % 3u64 == 0u64) { q.add(b"SELECT 1", params()) }
+    }
+    if (way % 2u64 == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    want(out, t, "all forms, way $way", db.finish(net, clock), db.err().describe())
+  }
+  for (k in 0u64 until FORMS) {
+    near.one(
+      net,
+      clock,
+      b"SELECT count(*) || ' ' || count(DISTINCT v) || ' ' || min(v) FROM o WHERE g = $1",
+      params().int8(k.truncI64())
+    )
+    val seen = near.text(0u64)
+    val due = formText(k)
+    want(
+      out,
+      t,
+      "form $k is stored",
+      if (due == "") { has(seen, "7 1 (") } else { seen == "7 1 $due" },
+      seen
+    )
+  }
+  near.one(
+    net,
+    clock,
+    b"SELECT min(v) = ROW(ROW(5, 'in')::p, ARRAY[ROW(1, 'a')::p, ROW(2, 'b, \"c\"')::p], 7)::nest::text FROM o WHERE g = 5",
+    params()
+  )
+  want(out, t, "the nested one", near.bool(0u64), near.err().describe())
+  near.one(
+    net,
+    clock,
+    b"SELECT min(v) = ROW(NULL, ARRAY[ROW(NULL, 'a')::p, ROW(NULL, 'b, \"c\"')::p], NULL)::nest::text FROM o WHERE g = 8",
+    params()
+  )
+  want(out, t, "the nested one with NULL", near.bool(0u64), near.err().describe())
+  // a list into the columns of a table, and into a column of the type
+  // (a table with a column of the type stands in the way of ALTER TYPE: it goes again)
+  near.exec(net, clock, b"TRUNCATE flat", params())
+  near.exec(net, clock, b"CREATE TABLE col (c p)", params())
+  val rows = points()
+  val both =
+    db.exec(net, clock, b"INSERT INTO flat SELECT * FROM unnest($1::p[])", form(params(), 3u64)) &&
+    db.affected() == rows.len &&
+    db.exec(net, clock, b"INSERT INTO col (c) SELECT unnest($1::p[])", form(params(), 3u64)) &&
+    db.affected() == rows.len
+  want(out, t, "a list as rows", both, db.err().describe())
+  near.one(
+    net,
+    clock,
+    b"SELECT (SELECT string_agg(a || b, ' ' ORDER BY a) FROM flat) || ' ' || (SELECT string_agg((c).a || (c).b, ' ' ORDER BY (c).a) FROM col)",
+    params()
+  )
+  val lines = near.text(0u64)
+  want(
+    out,
+    t,
+    "a list as rows is stored",
+    lines == "1a 2b, \"c\" 1a 2b, \"c\"",
+    lines
+  )
+  near.exec(net, clock, b"DROP TABLE col", params())
+  // many, more than a piece and the window take
+  for (way in 0u64 until 2u64) {
+    near.exec(net, clock, b"TRUNCATE o", params())
+    var q = queries()
+    for (i in 0u64 until 2500u64) { q.add(
+      b"INSERT INTO o SELECT ($1::p).a, ($1::p)::text",
+      pt(params(), i.truncI64())
+    ) }
+    if (way == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    want(out, t, "2500, way $way", db.finish(net, clock), db.err().describe())
+    near.one(
+      net,
+      clock,
+      b"SELECT count(*) || ' ' || count(DISTINCT g) || ' ' || bool_and(v = '(' || g || ',xy)') FROM o",
+      params()
+    )
+    val seen = near.text(0u64)
+    want(out, t, "2500 are stored, way $way", seen == "2500 2500 true", seen)
+  }
+  // rows of each statement
+  for (way in 0u64 until 2u64) {
+    var q = queries()
+    for (i in 0u64 until 5u64) { q.add(
+      b"SELECT ($1::p).a + g FROM generate_series(1, 3) g",
+      pt(params(), (10u64 * i).truncI64())
+    ) }
+    if (way == 0u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    var sum = 0i64
+    var rows = 0u64
+    for (i in 0u64 until 5u64) {
+      if (!db.nextResult(net, clock)) { break }
+      for (r in 0u64 until 1000u64) {
+        if (!db.next(net, clock)) { break }
+        sum = sum + db.int8(0u64)
+        rows = rows + 1u64
+      }
+      db.endResult(net, clock)
+    }
+    want(
+      out,
+      t,
+      "rows, way $way",
+      db.finish(net, clock) && rows == 15u64 && sum == 330i64,
+      "$rows rows, $sum, ${db.err().describe()}"
+    )
+  }
+  // with the BEGIN of begin() in front
+  for (way in 0u64 until 3u64) {
+    near.exec(net, clock, b"TRUNCATE o", params())
+    db.begin()
+    if (way == 0u64) { db.exec(net, clock, PLAIN, pt(params(), 1i64)) } else {
+      var q = queries()
+      q.add(PLAIN, pt(params(), 1i64))
+      if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      db.finish(net, clock)
+    }
+    want(out, t, "behind begin(), way $way", db.commit(net, clock), db.err().describe())
+    val seen = stored(net, clock, near)
+    want(out, t, "behind begin(), way $way, stored", seen == "1 (1,xy)", seen)
+  }
+  // what does not go there, and where
+  for (k in 0u64 until 9u64) {
+    val l = points()
+    val sql =
+      if (k == 3u64) { b"SELECT $1::int8" } else if (k == 2u64 || k == 4u64) { b"SELECT $1::p[]" } else if (k == 5u64) { b"SELECT $1::nest" } else if (k == 7u64) { b"SELECT $1::o" } else if (k == 8u64) { b"SELECT count(*) FROM o WHERE ROW(g, v) = $1" } else { b"SELECT $1::p" }
+    val p = params()
+    val v =
+      if (k == 0u64) { p.composite { q -> q.int8(1i64) } } else if (k == 1u64) { p.composite { q -> q.int4(1i32).text("x") } } else if (k == 2u64) { p.compositeList(l) { q, a -> q.int8(a.x).int8(a.x) } } else if (k == 5u64) { p.composite { q -> pt(
+        q,
+        1i64
+      ).compositeList(l) { r, a -> r.text(a.name).text(a.name) }.int4(1i32) } } else if (k == 6u64) { p.composite { q -> q.int8(1i64).text("x").bool(true) } } else { pt(
+        p,
+        1i64
+      ) }
+    val due =
+      if (k == 0u64) { "the place of the composite for \$1 is a composite of 2 fields, and composite() was given 1" } else if (k == 1u64) { "the field 1 of the composite for \$1 is bigint, and a value of int4 does not go there: give int8()" } else if (k == 2u64) { "the field 2 of the element 1 of the list for \$1 is text, and a value of int8 does not go there: give text()" } else if (k == 3u64) { "the place of the composite for \$1 is bigint, and a composite does not go there: give int8()" } else if (k == 4u64) { "is a list of a composite, and a composite does not go there: give list() with composite()" } else if (k == 5u64) { "the field 1 of the element 1 of the field 2 of the composite for \$1 is bigint" } else if (k == 6u64) { "is a composite of 2 fields, and composite() was given 3" } else if (k == 7u64) { "which learnTypes() did not find" } else { "of the type record, which does not say what its fields are" }
+    db.one(net, clock, sql, v)
+    val e = db.err()
+    want(
+      out,
+      t,
+      "does not go there, $k",
+      e.kind == Fail.Untyped && !e.mayHaveRun && has(e.message, due),
+      e.describe()
+    )
+  }
+  // a type without fields, and the program's own portal beside ours
+  want(
+    out,
+    t,
+    "no fields",
+    db.one(net, clock, b"SELECT ($1::bare)::text", params().composite { q -> q }) &&
+      db.text(0u64) == "()",
+    db.err().describe()
+  )
+}
+
+// ---- a type that changes ---------------------------------------------------------------------
+
+// stores its value, and changes the type p before it reads it
+private const TURN: Bytes = b"INSERT INTO o SELECT 1, ($1::p)::text WHERE chg('p') = 1"
+private const PLAIN: Bytes = b"INSERT INTO o SELECT 1, ($1::p)::text"
+private const OTHER: Bytes = b"INSERT INTO o SELECT 1, ($1::q)::text"
+private const WHILE: String =
+  "was altered after learnTypes() had found it, perhaps only for a moment or in the name of a field: nothing of the statement was kept"
+private const BEFORE: String =
+  "is not as learnTypes() found it: it was altered before the statement ran, which was not run"
+private const BATCH: String =
+  "was altered after learnTypes() had found it, perhaps only for a moment or in the name of a field: nothing of the batch was kept"
+
+// The failure of this statement: alone (way 0), or as the second one of a batch (1) or a pipeline (2), read result by result
+fun second(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  way: U64,
+  sql: &Bytes,
+  p: &Params
+): PgError {
+  if (way == 0u64) { db.exec(net, clock, sql, p) } else {
+    var q = queries()
+    q.add(b"SELECT 1", params())
+    q.add(sql, p)
+    if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+    for (i in 0u64 until 2u64) {
+      if (!db.nextResult(net, clock)) { break }
+      if (!db.endResult(net, clock)) { break }
+    }
+  }
+  val e = db.err()
+  db.finish(net, clock)
+  db.err()
+  e
+}
+fun changes(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  // ---- one statement
+  for (n in 0u64 until 2u64) {
+    fresh(out, net, clock, db, near, t)
+    db.exec(net, clock, TURN, pt(params(), 1i64))
+    refused(out, net, clock, near, t, "while it runs, $n", db.err(), false, WHILE, "0 ")
+    want(out, t, "no row is affected, $n", db.affected() == 0u64, "${db.affected()}")
+  }
+  fresh(out, net, clock, db, near, t)
+  db.exec(net, clock, PLAIN, pt(params(), 1i64))
+  near.exec(net, clock, b"SELECT chg('p')", params())
+  db.exec(net, clock, PLAIN, pt(params(), 2i64))
+  refused(out, net, clock, near, t, "changed before", db.err(), false, BEFORE, "1 (1,xy)")
+  db.exec(net, clock, PLAIN, pt(params(), 2i64))
+  refused(
+    out,
+    net,
+    clock,
+    near,
+    t,
+    "changed before, again",
+    db.err(),
+    false,
+    "call learnTypes() and repeat the statement",
+    "1 (1,xy)"
+  )
+  db.learnTypes(net, clock)
+  db.exec(net, clock, PLAIN, pt(params(), 2i64))
+  refused(
+    out,
+    net,
+    clock,
+    near,
+    t,
+    "learned again",
+    db.err(),
+    false,
+    "a value of int8 does not go there: give float8()",
+    "1 (1,xy)"
+  )
+  // its fields are dropped and made again, the same by their names and types: the first check says so, before the statement runs
+  fresh(out, net, clock, db, near, t)
+  near.exec(net, clock, b"SELECT home('p')", params())
+  db.exec(net, clock, PLAIN, pt(params(), 2i64))
+  refused(out, net, clock, near, t, "dropped and made again before", db.err(), false, BEFORE, "0 ")
+  // the type that changed stands inside of another one
+  for (k in 3u64 until 7u64) {
+    fresh(out, net, clock, db, near, t)
+    near.exec(net, clock, b"SELECT chg('p')", params())
+    val ty = formType(k)
+    val sql = "INSERT INTO o SELECT \$1::int8, (\$2::$ty)::text"
+    db.exec(net, clock, sql.utf8, form(params().int8(1i64), k))
+    refused(
+      out,
+      net,
+      clock,
+      near,
+      t,
+      "changed inside, $k",
+      db.err(),
+      false,
+      "it was altered before the statement ran, which was not run",
+      "0 "
+    )
+  }
+  // in a transaction
+  fresh(out, net, clock, db, near, t)
+  db.begin()
+  db.exec(net, clock, PLAIN, pt(params(), 1i64))
+  db.exec(net, clock, TURN, pt(params(), 2i64))
+  val tx = db.err()
+  want(out, t, "the transaction has failed", db.status() == Tx.Failed, "it has not")
+  db.rollback(net, clock)
+  refused(
+    out,
+    net,
+    clock,
+    near,
+    t,
+    "in a transaction",
+    tx,
+    false,
+    "; the transaction has failed: rollback(), learnTypes(), and repeat the transaction",
+    "0 "
+  )
+  // a procedure that commits
+  fresh(out, net, clock, db, near, t)
+  db.exec(net, clock, b"CALL keep($1)", pt(params(), 1i64))
+  refused(
+    out,
+    net,
+    clock,
+    near,
+    t,
+    "a CALL that commits",
+    db.err(),
+    true,
+    "in the name of a field: what the statement committed by itself stays",
+    "1 (1,xy)"
+  )
+  // rows that were read already do not count
+  fresh(out, net, clock, db, near, t)
+  var rows = 0u64
+  if (db.query(
+    net,
+    clock,
+    b"SELECT ($1::p).b, CASE WHEN g = 3 THEN chg('p') END FROM generate_series(1, 3) g",
+    pt(params(), 1i64)
+  )) {
+    for (r in 0u64 until 1000u64) {
+      if (!db.next(net, clock)) { break }
+      rows = rows + 1u64
+    }
+  }
+  val er = db.err()
+  want(
+    out,
+    t,
+    "rows in front of the failure",
+    rows == 3u64 && er.kind == Fail.Untyped && !er.mayHaveRun,
+    "$rows rows, ${er.describe()}"
+  )
+  // ---- a batch
+  fresh(out, net, clock, db, near, t)
+  var q1 = queries()
+  q1.add(b"SELECT 1", params())
+  q1.add(PLAIN, pt(params(), 1i64))
+  q1.add(OTHER, pt(params(), 2i64))
+  q1.add(b"SELECT chg('p')", params())
+  db.batch(net, clock, q1)
+  want(out, t, "a batch whose last check fails is not finished", !db.finish(net, clock), "it is")
+  val e1 = db.err()
+  want(out, t, "the first statement with such a value", e1.query == 1u64, "${e1.query}")
+  refused(out, net, clock, near, t, "a batch", e1, false, BATCH, "0 ")
+  // (each commits what came before it, had the check not stood in front of it)
+  for (k in 0u64 until 7u64) {
+    fresh(out, net, clock, db, near, t)
+    val what =
+      if (k == 0u64) { "COMMIT" } else if (k == 1u64) { "CALL done()" } else if (k == 2u64) { "/* a */ COMMIT" } else if (k == 4u64) { "/* SELECT /* a */ SELECT */ ; COMMIT" } else if (k == 5u64) { "-- SELECT\nCOMMIT" } else if (k == 6u64) { "-- /* \r COMMIT" } else { "PREPARE TRANSACTION 'x'" }
+    var q2 = queries()
+    if (k != 1u64) { q2.add(b"BEGIN", params()) }
+    q2.add(TURN, pt(params(), 1i64))
+    q2.add(what.utf8, params())
+    q2.add(b"SELECT 1", params())
+    db.batch(net, clock, q2)
+    db.finish(net, clock)
+    refused(
+      out,
+      net,
+      clock,
+      near,
+      t,
+      "a batch with $what",
+      db.err(),
+      false,
+      "nothing of the batch was kept",
+      "0 "
+    )
+    if (db.status() != Tx.None) { db.rollback(net, clock) }
+  }
+  fresh(out, net, clock, db, near, t)
+  var q9 = queries()
+  q9.add(PLAIN, pt(params(), 1i64))
+  q9.add(b"/* SELECT /* */ 1", params())
+  db.batch(net, clock, q9)
+  db.finish(net, clock)
+  val e9 = db.err()
+  want(
+    out,
+    t,
+    "a comment that is not closed",
+    e9.sqlstate == "42601" && e9.query == 1u64,
+    e9.describe()
+  )
+  val s9 = stored(net, clock, near)
+  want(out, t, "a comment that is not closed, nothing is stored", s9 == "0 ", s9)
+  // what a CALL of the batch committed stays, and nothing of what comes behind it
+  // (k 3: the statement that alters the type is the last one, and only the check behind it can see that)
+  for (k in 0u64 until 4u64) {
+    fresh(out, net, clock, db, near, t)
+    var q3 = queries()
+    if (k == 0u64) { q3.add(b"CALL keep($1)", pt(params(), 1i64)) } else {
+      q3.add(PLAIN, pt(params(), 1i64))
+      q3.add(b"CALL done()", params())
+      q3.add(
+        if (k != 2u64) { TURN } else { b"SELECT chg('p')" },
+        if (k != 2u64) { pt(params(), 2i64) } else { params() }
+      )
+    }
+    if (k != 3u64) { q3.add(PLAIN, pt(params(), 3i64)) }
+    db.batch(net, clock, q3)
+    db.finish(net, clock)
+    val e3 = db.err()
+    want(
+      out,
+      t,
+      "the place, $k",
+      e3.query == (if (k == 0u64) { 0u64 } else if (k == 3u64) { 2u64 } else { 3u64 }),
+      "${e3.query}"
+    )
+    refused(
+      out,
+      net,
+      clock,
+      near,
+      t,
+      "a batch that commits, $k",
+      e3,
+      true,
+      if (k == 1u64 || k == 2u64) { "what the batch committed before stays" } else { "committed by itself stays" },
+      "1 (1,xy)"
+    )
+  }
+  // the type is altered by the batch itself behind the last use: no refusal, for the check stands in front
+  fresh(out, net, clock, db, near, t)
+  var q4 = queries()
+  q4.add(PLAIN, pt(params(), 1i64))
+  q4.add(b"ALTER TYPE p DROP ATTRIBUTE b", params())
+  q4.add(b"ALTER TYPE p ADD ATTRIBUTE b text", params())
+  db.batch(net, clock, q4)
+  want(out, t, "a batch that alters the type itself", db.finish(net, clock), db.err().describe())
+  val s4 = stored(net, clock, near)
+  want(out, t, "and is stored", s4 == "1 (1,xy)", s4)
+  // ---- a pipeline
+  fresh(out, net, clock, db, near, t)
+  var q5 = queries()
+  q5.add(PLAIN, pt(params(), 1i64))
+  q5.add(TURN, pt(params(), 1i64))
+  q5.add(PLAIN, pt(params(), 1i64))
+  db.pipeline(net, clock, q5)
+  for (i in 0u64 until 3u64) {
+    db.nextResult(net, clock)
+    val ok = db.endResult(net, clock)
+    val e5 = db.err()
+    if (i == 1u64) { want(
+      out,
+      t,
+      "the second of a pipeline",
+      !ok && e5.kind == Fail.Untyped && !e5.mayHaveRun && has(e5.message, WHILE) &&
+        e5.query == 1u64,
+      e5.describe()
+    ) } else { want(out, t, "the others of a pipeline, $i", ok, e5.describe()) }
+  }
+  db.finish(net, clock)
+  db.err()
+  val s5 = stored(net, clock, near)
+  want(out, t, "the others are stored", s5 == "2 (1,xy)", s5)
+  // (WITH is plain, a CALL is not, also behind comments)
+  for (k in 0u64 until 4u64) {
+    fresh(out, net, clock, db, near, t)
+    val plain = k % 2u64 == 0u64
+    var q6 = queries()
+    q6.add(
+      if (k == 0u64) { TURN } else if (k == 1u64) { b"CALL keep($1)" } else if (k == 2u64) { b"WITH x AS (SELECT chg('p') AS c) INSERT INTO o SELECT 1, ($1::p)::text FROM x WHERE c = 1" } else { b"/* WITH /* a */ b */ -- SELECT\nCALL keep($1)" },
+      pt(params(), 1i64)
+    )
+    db.pipeline(net, clock, q6)
+    db.finish(net, clock)
+    refused(
+      out,
+      net,
+      clock,
+      near,
+      t,
+      "a pipeline of one, $k",
+      db.err(),
+      !plain,
+      if (plain) { WHILE } else { "committed by itself stays" },
+      if (plain) { "0 " } else { "1 (1,xy)" }
+    )
+  }
+  // ---- the failures of the statement itself stay what they are
+  for (k in 0u64 until 2u64) {
+    for (way in 0u64 until 3u64) {
+      fresh(out, net, clock, db, near, t)
+      val sql =
+        if (k == 0u64) { b"SELECT 1 / (($1::p).a)" } else { b"INSERT INTO u SELECT ($1::p).a FROM generate_series(1, 2)" }
+      if (way == 0u64) { db.exec(net, clock, sql, pt(params(), 0i64)) } else {
+        var q7 = queries()
+        q7.add(sql, pt(params(), 0i64))
+        if (way == 1u64) { db.batch(net, clock, q7) } else { db.pipeline(net, clock, q7) }
+        db.finish(net, clock)
+      }
+      val e7 = db.err()
+      val flat =
+        if (k == 0u64) { b"SELECT 1 / $1::int8" } else { b"INSERT INTO u SELECT $1::int8 FROM generate_series(1, 2)" }
+      if (way == 0u64) { db.exec(net, clock, flat, params().int8(0i64)) } else {
+        var q0 = queries()
+        q0.add(flat, params().int8(0i64))
+        if (way == 1u64) { db.batch(net, clock, q0) } else { db.pipeline(net, clock, q0) }
+        db.finish(net, clock)
+      }
+      val e0 = db.err()
+      val due = if (k == 0u64) { "22012" } else { "23505" }
+      want(
+        out,
+        t,
+        "$due of the statement, way $way",
+        e7.kind == Fail.Server && e7.sqlstate == due && e7.mayHaveRun == e0.mayHaveRun &&
+          e7.message == e0.message &&
+          !has(e7.message, "learnTypes"),
+        "${e7.describe()}, mayHaveRun ${e7.mayHaveRun}"
+      )
+    }
+  }
+  // ---- what the server says itself: the text stays, and the way out comes behind it
+  for (k in 0u64 until 4u64) {
+    for (way in 0u64 until 3u64) {
+      fresh(out, net, clock, db, near, t)
+      val change =
+        if (k == 0u64) { "ALTER TYPE p ALTER ATTRIBUTE a TYPE text" } else if (k == 1u64) { "ALTER TYPE p DROP ATTRIBUTE b" } else if (k == 2u64) { "ALTER TYPE p ALTER ATTRIBUTE a TYPE df" } else { "ALTER TYPE p ADD ATTRIBUTE c int4" }
+      near.exec(net, clock, change.utf8, params())
+      val e8 = second(net, clock, db, way, PLAIN, pt(params(), 1i64))
+      val e9 = second(net, clock, db, way, b"SELECT 1 / $1::int8", params().int8(0i64))
+      want(
+        out,
+        t,
+        "a change of kind $k, way $way",
+        e9.sqlstate == "22012" && e8.mayHaveRun == e9.mayHaveRun &&
+          (way == 2u64 || !e8.mayHaveRun) &&
+          has(e8.message, "learnTypes()") &&
+          (if (k == 2u64) { e8.kind == Fail.Untyped } else { e8.sqlstate == "42804" }),
+        "${e8.describe()}, mayHaveRun ${e8.mayHaveRun}, a plain one ${e9.mayHaveRun}"
+      )
+      val s8 = stored(net, clock, near)
+      want(out, t, "a change of kind $k, way $way, nothing is stored", s8 == "0 ", s8)
+      if (k == 0u64) { near.exec(
+        net,
+        clock,
+        b"ALTER TYPE p ALTER ATTRIBUTE a TYPE df USING NULL",
+        params()
+      ) }
+      near.err()
+      if (k == 1u64) { near.exec(net, clock, b"ALTER TYPE p ADD ATTRIBUTE b text", params()) }
+      if (k == 3u64) { near.exec(net, clock, b"ALTER TYPE p DROP ATTRIBUTE c", params()) }
+    }
+  }
+}
+
+// ---- a pool ----------------------------------------------------------------------------------
+
+fun pooled(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  near.script(net, clock, b"SELECT home('p'); SELECT home('q'); TRUNCATE o, u")
+  near.finish(net, clock)
+  val pool: PgPool = pgPool(net, rng, poolOptions(o).max(1u64).learnTypes(), b"")
+  var a: Pg = pool.exec(net, clock, PLAIN, pt(params(), 1i64))
+  want(out, t, "a pool", a.ok(), "${a.err().describe()}")
+  // a new int8 in the place of the old one: the next connection that is lent knows it
+  near.exec(net, clock, b"SELECT home('p')", params())
+  var b: Pg = pool.exec(net, clock, PLAIN, pt(params(), 1i64))
+  refused(
+    out,
+    net,
+    clock,
+    near,
+    t,
+    "a pool whose type changed",
+    b.err(),
+    false,
+    "give the connection back, and repeat the statement on the next one, for which the pool learns the types again",
+    "1 (1,xy)"
+  )
+  near.exec(net, clock, b"SELECT pg_sleep(1.1)", params())
+  var c: Pg = pool.exec(net, clock, PLAIN, pt(params(), 1i64))
+  want(out, t, "the next one", c.ok(), "${c.err().describe()}")
+  val s = stored(net, clock, near)
+  want(out, t, "what the pool stored", s == "2 (1,xy)", s)
+  pool.shut(net, clock, 1000u64)
+}
+
+// ---- statements that are kept ----------------------------------------------------------------
+
+// Each names a field of its value in the SQL itself: a statement that the server kept from before the type was altered asks for the field by its old number, and gives NULL for it without an error
+private const FIELD: Bytes = b"INSERT INTO o SELECT 1, coalesce((($1::p).a)::text, 'none')"
+fun fieldSql(k: U64): Bytes =
+  if (k == 0u64) { FIELD } else if (k == 1u64) { b"INSERT INTO o SELECT 1, coalesce((SELECT max((x).a) FROM unnest($1::p[]) x)::text, 'none')" } else if (k == 2u64) { b"INSERT INTO o SELECT 1, coalesce((lower($1::pr)).a::text, 'none')" } else if (k == 3u64) { b"INSERT INTO o SELECT 1, coalesce((($1::nest).x).a::text, 'none')" } else if (k == 4u64) { b"INSERT INTO o SELECT 1, coalesce(par($1::p)::text, 'none')" } else if (k == 5u64) { b"INSERT INTO o SELECT 1, coalesce(ins($1::p)::text, 'none')" } else if (k == 6u64) { b"INSERT INTO o SELECT 1, coalesce((ROW($1, $2)::p).a::text, 'none')" } else { b"INSERT INTO o SELECT 1, coalesce((($1::text)::p).a::text, 'none')" }
+fun fieldVal(k: U64, i: I64): Params {
+  var l = Buf<I64>()
+  l.push(i)
+  if (k == 0u64 || k == 4u64 || k == 5u64) { return pt(params(), i) }
+  if (k == 6u64) { return params().int8(i).text("xy") }
+  if (k == 7u64) { return params().text("($i,xy)") }
+  if (k == 1u64) { return params().compositeList(l) { q, a -> q.int8(a).text("xy") } }
+  if (k == 2u64) { return params().range(pgRange<I64>(
+    i,
+    null
+  )) { q, a -> q.composite { r -> r.int8(a).text("b") } } }
+  params().composite { q -> q.composite { r -> r.int8(i).text("in") }.compositeNull().int4(7i32) }
+}
+// one call (0), twice in a batch (1) or in a pipeline (2), or as a statement that was prepared (3)
+fun sendField(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  way: U64,
+  ready: &Prepared?,
+  sql: &Bytes,
+  p: &Params
+): Bool {
+  if (way == 0u64) { return db.exec(net, clock, sql, p) }
+  if (way == 3u64) {
+    val r = ready.share()
+    if (r == null) { return false }
+    if (!db.queryPrepared(net, clock, r, p)) { return false }
+    return db.skip(net, clock)
+  }
+  var q = queries()
+  q.add(sql, p)
+  q.add(sql, p)
+  if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+  db.finish(net, clock)
+}
+private const MADE: String = "SELECT home('p')"
+fun kept(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions,
+  cache: U64,
+  direct: Bool
+) {
+  // both fields are dropped and made again, the same by their names and types. first: the call is refused, and then the types are learned; else they are learned before it
+  // (behind a pooler learnTypes() reaches the plans of one server only: what a function keeps is looked at directly. ROW(..)::p and a text are not checked: nothing refuses them)
+  for (k in 0u64 until (if (direct) { 8u64 } else { 4u64 })) {
+    for (way in 0u64 until (if (cache > 0u64) { 4u64 } else { 3u64 })) {
+      for (first in 0u64 until (if (k < 6u64) { 2u64 } else { 1u64 })) {
+        val how = if (first == 1u64) { "refused first" } else { "learned first" }
+        val what = "form $k, way $way, $how"
+        fresh(out, net, clock, db, near, t)
+        val sql = fieldSql(k)
+        var ready: Prepared? = null
+        if (way == 3u64) {
+          ready = db.prepare(net, clock, sql, fieldVal(k, 1i64))
+          want(out, t, "$what, prepare()", db.ok(), db.err().describe())
+        }
+        for (i in 0u64 until 3u64) { db.exec(net, clock, sql, fieldVal(k, 5i64)) }
+        want(out, t, "$what, before", sendField(
+          net,
+          clock,
+          db,
+          way,
+          ready,
+          sql,
+          fieldVal(k, 5i64)
+        ), db.err().describe())
+        near.exec(net, clock, MADE.utf8, params())
+        if (first == 1u64) {
+          val went = sendField(net, clock, db, way, ready, sql, fieldVal(k, 6i64))
+          val e = db.err()
+          want(out, t, "$what, the refusal", !went && e.kind == Fail.Untyped, e.describe())
+        }
+        db.learnTypes(net, clock)
+        for (i in 0u64 until 3u64) {
+          want(
+            out,
+            t,
+            "$what, again $i",
+            sendField(net, clock, db, way, ready, sql, fieldVal(k, 7i64)),
+            db.err().describe()
+          )
+        }
+        val s = stored(net, clock, near)
+        want(
+          out,
+          t,
+          "$what, what is stored",
+          s == (if (way == 1u64 || way == 2u64) { "11 5 7" } else { "7 5 7" }),
+          s
+        )
+        val done = ready.share()
+        if (done != null) { db.closePrepared(done) }
+      }
+    }
+  }
+  // a connection that comes later, also behind a pooler that keeps the statements itself
+  fresh(out, net, clock, db, near, t)
+  for (i in 0u64 until 3u64) { db.exec(net, clock, FIELD, pt(params(), 5i64)) }
+  near.exec(net, clock, MADE.utf8, params())
+  var later: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  later.learnTypes(net, clock)
+  for (i in 0u64 until 3u64) { later.exec(net, clock, FIELD, pt(params(), 7i64)) }
+  val s1 = stored(net, clock, near)
+  want(out, t, "a connection that comes later", later.ok() && s1 == "6 5 7", s1)
+  later.close(net)
+  // a pool that learns again, whose connections keep their statements: because of another type that it does not know (0), for the next one behind a refusal (1), and behind a check of the types that failed, after which nothing is left to compare with (2, directly: a function keeps its plans there, while the entries of the cache go; 3: the same with the reset, which has thrown the plans away, but behind a pooler nobody knows where)
+  for (first in 0u64 until (if (direct) { 4u64 } else { 2u64 })) {
+    val use = if (first >= 2u64) { fieldSql(4u64) } else { FIELD }
+    fresh(out, net, clock, db, near, t)
+    near.script(
+      net,
+      clock,
+      b"DROP TYPE IF EXISTS later; DROP TYPE IF EXISTS has; DROP TYPE IF EXISTS gone; CREATE TYPE gone AS ENUM ('x'); CREATE TYPE has AS (a gone); CREATE TABLE IF NOT EXISTS rc (c p); DELETE FROM rc; INSERT INTO rc VALUES ((5, 'xy'))"
+    )
+    near.finish(net, clock)
+    val pool: PgPool = pgPool(
+      net,
+      rng,
+      poolOptions(if (first >= 2u64) { o.share().behindPooler().set(
+        b"application_name",
+        "pool$first".utf8
+      ) } else { o.share() }).max(1u64).learnTypes().reset(if (first == 3u64) { PgReset.Always } else { PgReset.Never }),
+      b""
+    )
+    for (i in 0u64 until 3u64) {
+      var a: Pg = pool.exec(net, clock, use, pt(params(), 5i64))
+      want(out, t, "a pool, $first, before", a.ok(), a.err().describe())
+      a = pool.exec(net, clock, READS, params())
+      want(out, t, "a pool, $first, a read before", a.ok(), a.err().describe())
+    }
+    val pid0 = sessionOf(net, clock, pool)
+    near.exec(net, clock, MADE.utf8, params())
+    near.uncached()
+    near.exec(net, clock, b"INSERT INTO rc VALUES ((7, 'xy'))", params())
+    near.exec(net, clock, b"CREATE TYPE later AS (a int8)", params())
+    if (first >= 2u64) {
+      near.script(
+        net,
+        clock,
+        b"ALTER TYPE has DROP ATTRIBUTE a, ADD ATTRIBUTE a text; DROP TYPE gone"
+      )
+      near.finish(net, clock)
+    }
+    var b: Pg = pool.exec(
+      net,
+      clock,
+      if (first == 1u64) { FIELD } else if (first == 0u64) { b"SELECT $1::later" } else { b"SELECT $1::has" },
+      if (first == 1u64) { pt(
+        params(),
+        6i64
+      ) } else if (first == 0u64) { params().composite { q -> q.int8(1i64) } } else { params().composite { q -> q.text("x") } }
+    )
+    want(
+      out,
+      t,
+      "a pool, $first, the refusal",
+      b.err().kind == Fail.Untyped && (first < 2u64 || has(
+        b.err().message,
+        "the server does not know the types of this statement"
+      )),
+      b.err().describe()
+    )
+    near.exec(net, clock, b"SELECT pg_sleep(1.1)", params())
+    if (first >= 2u64) {
+      // it learns at the take, and knows of nothing what it was
+      b = pool.take(net, clock)
+      val last = lastOf(net, clock, near, "pool$first")
+      want(
+        out,
+        t,
+        "a pool, $first, DISCARD PLANS",
+        b.ok() && last == "DISCARD PLANS",
+        "$last ${b.err().describe()}"
+      )
+      pool.give(net, clock, b)
+    }
+    for (i in 0u64 until 3u64) {
+      b = pool.exec(net, clock, use, pt(params(), 7i64))
+      want(out, t, "a pool, $first, again $i", b.ok(), b.err().describe())
+    }
+    val pid1 = sessionOf(net, clock, pool)
+    want(out, t, "a pool, $first, the same session", pid0 == pid1 && pid0 > 0i64, "$pid0 $pid1")
+    val s2 = stored(net, clock, near)
+    want(out, t, "a pool, $first, what is stored", s2 == "6 5 7", s2)
+    b = pool.one(net, clock, READS, params())
+    want(
+      out,
+      t,
+      "a pool, $first, a read",
+      b.ok() && (b.textOrNull(0u64) ?: "NULL") == "7",
+      b.err().describe()
+    )
+    pool.shut(net, clock, 1000u64)
+  }
+  // the check of the types in front of a flight takes away what was known, so the next learnTypes() has nothing to compare with: what the session has kept goes all the same
+  fresh(out, net, clock, db, near, t)
+  near.script(
+    net,
+    clock,
+    b"DROP TYPE IF EXISTS has; DROP TYPE IF EXISTS gone; CREATE TYPE gone AS ENUM ('x'); CREATE TYPE has AS (a gone)"
+  )
+  near.finish(net, clock)
+  var far: Pg = pgConnect(net, rng, clock, o.share().behindPooler(), b"")
+  want(out, t, "learnTypes() behind a pooler", far.learnTypes(net, clock), far.err().describe())
+  val asks = params().composite { q -> q.text("x") }
+  for (i in 0u64 until 3u64) { far.exec(net, clock, fieldSql(4u64), pt(params(), 5i64)) }
+  want(
+    out,
+    t,
+    "a type with an enum",
+    far.exec(net, clock, b"SELECT $1::has", asks),
+    far.err().describe()
+  )
+  near.script(
+    net,
+    clock,
+    b"ALTER TYPE has DROP ATTRIBUTE a, ADD ATTRIBUTE a text; DROP TYPE gone; SELECT home('p')"
+  )
+  near.finish(net, clock)
+  far.exec(net, clock, b"SELECT $1::has", asks)
+  val lost = far.err()
+  want(
+    out,
+    t,
+    "the check of the types refuses",
+    lost.kind == Fail.Untyped &&
+      has(lost.message, "the server does not know the types of this statement"),
+    lost.describe()
+  )
+  far.learnTypes(net, clock)
+  far.exec(net, clock, fieldSql(4u64), pt(params(), 7i64))
+  val s5 = stored(net, clock, near)
+  want(out, t, "a function after that", far.ok() && s5 == "4 5 7", "$s5 ${far.err().describe()}")
+  far.close(net)
+  // ---- what is read: the server's own rule for a statement that it kept, until learnTypes() has seen the other fields
+  fresh(out, net, clock, db, near, t)
+  near.exec(net, clock, b"DELETE FROM rc", params())
+  db.learnTypes(net, clock)
+  val pinned = if (cache > 0u64) { db.prepare(net, clock, READS, params()) } else { null }
+  for (i in 0u64 until 3u64) { db.one(net, clock, READS, params()) }
+  near.exec(net, clock, MADE.utf8, params())
+  near.uncached()
+  near.exec(net, clock, b"INSERT INTO rc VALUES ((7, 'xy'))", params())
+  db.one(net, clock, READS, params())
+  val r0 = db.textOrNull(0u64) ?: "NULL"
+  want(
+    out,
+    t,
+    "a field read by a kept statement",
+    db.ok() && (if (cache > 0u64) { r0 == "NULL" } else { r0 == "7" }),
+    "$r0"
+  )
+  db.uncached()
+  db.one(net, clock, READS, params())
+  want(
+    out,
+    t,
+    "a field read past the cache",
+    (db.textOrNull(0u64) ?: "NULL") == "7",
+    db.textOrNull(0u64) ?: "NULL"
+  )
+  db.learnTypes(net, clock)
+  for (i in 0u64 until 3u64) {
+    db.one(net, clock, READS, params())
+    want(
+      out,
+      t,
+      "a field read after learnTypes(), $i",
+      (db.textOrNull(0u64) ?: "NULL") == "7",
+      db.textOrNull(0u64) ?: "NULL"
+    )
+  }
+  if (pinned != null) { db.closePrepared(pinned) }
+  // ---- the row of a table, which learnTypes() leaves out: nothing of ours looks at it
+  fresh(out, net, clock, db, near, t)
+  for (i in 0u64 until 3u64) { db.exec(net, clock, ROWED, params().int8(5i64).text("xy")) }
+  near.exec(net, clock, b"SELECT afresh()", params())
+  db.learnTypes(net, clock)
+  val went = db.exec(net, clock, ROWED, params().int8(7i64).text("xy"))
+  val s3 = stored(net, clock, near)
+  want(
+    out,
+    t,
+    "the row of a table in a kept statement",
+    went && s3 == (if (cache > 0u64) { "4 5 none" } else { "4 5 7" }),
+    "$s3 ${db.err().describe()}"
+  )
+  near.exec(net, clock, b"DELETE FROM o", params())
+  db.uncached()
+  db.exec(net, clock, ROWED, params().int8(7i64).text("xy"))
+  val s4 = stored(net, clock, near)
+  want(out, t, "the row of a table past the cache", s4 == "1 7", s4)
+  near.exec(net, clock, b"DROP TABLE rc", params())
+  near.exec(net, clock, b"DROP TYPE later", params())
+  if (direct && cache > 0u64) { named(out, net, clock, db, near, t) }
+}
+fun sessionOf(net: &mut Net, clock: &mut Clock, pool: &PgPool): I64 {
+  var a: Pg = pool.one(net, clock, b"SELECT pg_backend_pid()", params())
+  if (a.ok()) { a.int8(0u64) } else { -1i64 }
+}
+private const READS: Bytes = b"SELECT max((c).a)::text FROM rc"
+private const ROWED: Bytes =
+  b"INSERT INTO o SELECT 1, coalesce((ROW($1, $2)::flat).a::text, 'none')"
+
+// What the server has kept by a name: nothing that had a composite in its values, and an entry that the same text has without one stays as it is
+// (and nothing of the client's own)
+fun names(net: &mut Net, clock: &mut Clock, db: &mut Pg): I64 {
+  db.uncached()
+  if (!db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%named%' AND statement NOT LIKE '%pg_prep%' OR statement LIKE 'DISCARD%'",
+    params()
+  )) { return -1i64 }
+  db.int8(0u64)
+}
+fun named(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  fresh(out, net, clock, db, near, t)
+  val sql: Bytes = b"SELECT 'named', ($1::p).a"
+  for (k in 0u64 until 3u64) {
+    for (i in 0u64 until 3u64) { db.exec(
+      net,
+      clock,
+      sql,
+      if (k == 0u64) { pt(
+        params(),
+        1i64
+      ) } else if (k == 1u64) { params().compositeNull() } else { params().composite { q -> q.int8(null).textOrNull(null) } }
+    ) }
+    val n = names(net, clock, db)
+    want(out, t, "no name, $k", db.ok() && n == 0i64, "$n ${db.err().describe()}")
+  }
+  var none = Buf<I64>()
+  val noRange: PgRange<I64>? = null
+  for (k in 0u64 until 3u64) {
+    for (i in 0u64 until 3u64) { db.exec(
+      net,
+      clock,
+      b"SELECT 'named', $1::p[], $2::pr",
+      if (k == 0u64) { params().compositeList(none) { q, a -> q.int8(a).text("x") }.rangeOrNull(noRange) { q, a -> q.composite { r -> r.int8(a).text("b") } } } else if (k == 1u64) { params().compositeList(none) { q, a -> q.int8(a).text("x") }.text("empty") } else { params().textArray(Buf<String>()).range(pgEmpty<I64>()) { q, a -> q.composite { r -> r.int8(a).text("b") } } }
+    ) }
+    val n = names(net, clock, db)
+    want(out, t, "no name for an empty one, $k", db.ok() && n == 0i64, "$n ${db.err().describe()}")
+  }
+  for (i in 0u64 until 3u64) { db.exec(net, clock, sql, params().text("(1,x)")) }
+  db.exec(net, clock, sql, pt(params(), 1i64))
+  val one = names(net, clock, db)
+  want(out, t, "the entry of the text stays", db.ok() && one == 1i64, "$one ${db.err().describe()}")
+  val had = db.prepare(net, clock, sql, params().text("(1,x)"))
+  val two = db.prepare(net, clock, sql, pt(params(), 1i64))
+  val n2 = names(net, clock, db)
+  want(
+    out,
+    t,
+    "prepare() with a composite",
+    had != null && two != null && n2 == 1i64,
+    "$n2 ${db.err().describe()}"
+  )
+  val bad = db.prepare(net, clock, b"SELECT 'named', ($1::p).zz", pt(params(), 1i64))
+  val e = db.err()
+  want(
+    out,
+    t,
+    "prepare() with a composite of a text that is wrong",
+    bad == null && e.sqlstate == "42703" && !e.mayHaveRun,
+    e.describe()
+  )
+  db.begin()
+  val three = db.prepare(net, clock, sql, pt(params(), 1i64))
+  want(
+    out,
+    t,
+    "prepare() with a composite in a transaction",
+    three != null && db.status() == Tx.Open && db.commit(net, clock),
+    db.err().describe()
+  )
+}
+// ---- what an entry knows of its places -------------------------------------------------------
+
+private const PUT: Bytes = b"INSERT INTO kt (c) VALUES ($1)"
+private const PUT2: Bytes = b"INSERT INTO kt (c, f) VALUES ($1, $2)"
+fun inKt(net: &mut Net, clock: &mut Clock, near: &mut Pg): String {
+  near.uncached()
+  if (!near.one(
+    net,
+    clock,
+    b"SELECT count(*) || ' ' || coalesce(string_agg(DISTINCT c::text, ' '), '') FROM kt",
+    params()
+  )) { return near.err().describe() }
+  near.text(0u64)
+}
+// what the column becomes, and what is due for a value that is sent by the types of its entry: 0 it is stored, 1 the server refuses and the place takes the value when it is asked, 2 it refuses and the place does not take it
+fun colOf(to: U64): String =
+  if (to == 0u64) { "text" } else if (to == 1u64) { "varchar" } else if (to == 2u64) { "dp" } else if (to == 3u64) { "q" } else if (to == 4u64) { "int8" } else if (to == 5u64) { "bytea" } else { "timetz" }
+fun dueOf(to: U64): U64 = if (to <= 2u64) { 0u64 } else if (to == 3u64) { 1u64 } else { 2u64 }
+// one call (0), a batch (1), a pipeline (2), prepared (3), or one call in a transaction (4)
+fun sendKnown(
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  way: U64,
+  ready: &Prepared?,
+  i: I64
+): PgError {
+  val p = pt(params(), i)
+  if (way < 4u64) {
+    sendField(net, clock, db, way, ready, PUT, p)
+    return db.err()
+  }
+  db.begin()
+  val ok = db.exec(net, clock, PUT, p)
+  val e = db.err()
+  if (ok) { db.commit(net, clock) } else { db.rollback(net, clock) }
+  db.err()
+  e
+}
+fun known(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally,
+  cache: U64,
+  direct: Bool
+) {
+  val kept = cache > 0u64
+  fresh(out, net, clock, db, near, t)
+  near.script(net, clock, b"CREATE TABLE kt (c p, f float8[]); CREATE TYPE z AS (a int8, b text)")
+  near.finish(net, clock)
+  db.learnTypes(net, clock)
+  // the first two uses ask, and no later one; without a cache each does. The types are altered between, and learned: the entry stays, and the field is the new one
+  for (k in 0u64 until 5u64) {
+    for (i in 0u64 until 6u64) {
+      if (i == 4u64) {
+        near.exec(net, clock, MADE.utf8, params())
+        db.learnTypes(net, clock)
+        near.exec(net, clock, b"DELETE FROM o", params())
+      }
+      val q0 = db.typeQuestions()
+      db.exec(net, clock, fieldSql(k), fieldVal(k, 7i64))
+      val n = db.typeQuestions() - q0
+      want(
+        out,
+        t,
+        "form $k, use $i, the questions",
+        db.ok() && n == (if (i < 2u64 || !kept) { 1u64 } else { 0u64 }),
+        "$n ${db.err().describe()}"
+      )
+    }
+    val s = stored(net, clock, near)
+    want(out, t, "form $k, what is stored behind the change", s == "2 7", s)
+  }
+  // the column gets another type behind the back of an entry
+  for (way in 0u64 until 5u64) {
+    if (way != 3u64 || kept) {
+      for (to in 0u64 until 7u64) {
+        val what = "way $way, the column becomes ${colOf(to)}"
+        near.script(net, clock, b"ALTER TABLE kt ALTER c TYPE p USING NULL; DELETE FROM kt")
+        near.finish(net, clock)
+        var ready: Prepared? = null
+        if (way == 3u64) {
+          ready = db.prepare(net, clock, PUT, pt(params(), 5i64))
+          want(out, t, "$what, prepare()", db.ok(), db.err().describe())
+        } else { for (i in 0u64 until 3u64) { db.exec(net, clock, PUT, pt(params(), 5i64)) } }
+        val q0 = db.typeQuestions()
+        val e0 = sendKnown(net, clock, db, way, ready, 5i64)
+        val n0 = db.typeQuestions() - q0
+        // (the entry can be one of the column before: then the first use above has found out)
+        want(
+          out,
+          t,
+          "$what, before",
+          !e0.failed() && n0 == (if (kept) { 0u64 } else { 1u64 }),
+          "$n0 ${e0.describe()}"
+        )
+        val ddl = "DELETE FROM kt; ALTER TABLE kt ALTER c TYPE ${colOf(to)} USING NULL"
+        near.script(net, clock, ddl.utf8)
+        near.finish(net, clock)
+        val q1 = db.typeQuestions()
+        val r1 = db.cacheRepeats()
+        val e1 = sendKnown(net, clock, db, way, ready, 7i64)
+        val n1 = db.typeQuestions() - q1
+        val reps = db.cacheRepeats() - r1
+        val s1 = inKt(net, clock, near)
+        val rows = if (way == 1u64 || way == 2u64) { "2 (7,xy)" } else { "1 (7,xy)" }
+        val seen =
+          "$n1 questions, $reps repeats, ${e1.describe()}, mayHaveRun ${e1.mayHaveRun}, $s1"
+        val due = if (kept) { dueOf(to) } else if (to == 2u64 || to == 3u64) { 3u64 } else { 4u64 }
+        val again = way == 0u64 || way == 3u64
+        if (due == 0u64) {
+          want(out, t, what, !e1.failed() && n1 == 0u64 && s1 == rows, seen)
+        } else if (due == 3u64) {
+          want(out, t, what, !e1.failed() && n1 == 1u64 && s1 == rows, seen)
+        } else if (due == 4u64) {
+          want(
+            out,
+            t,
+            what,
+            e1.kind == Fail.Untyped && !e1.mayHaveRun && n1 == 1u64 && s1 == "0 ",
+            seen
+          )
+        } else if (again) {
+          // (the repeat has asked)
+          want(
+            out,
+            t,
+            what,
+            n1 == 1u64 &&
+              reps == 1u64 &&
+              !e1.mayHaveRun &&
+              (if (due == 1u64) { !e1.failed() && s1 == rows } else { e1.kind == Fail.Untyped && s1 == "0 " }),
+            seen
+          )
+        } else {
+          want(
+            out,
+            t,
+            what,
+            n1 == 0u64 && reps == 0u64 && e1.sqlstate == "42804" && !e1.mayHaveRun && s1 == "0 ",
+            seen
+          )
+        }
+        // the next one: a series and a transaction ask now, and a prepared statement is one still
+        val q2 = db.typeQuestions()
+        val e2 = sendKnown(net, clock, db, way, ready, 7i64)
+        val n2 = db.typeQuestions() - q2
+        val asks = !kept || due == 2u64 || (due == 1u64 && !again)
+        want(
+          out,
+          t,
+          "$what, the next one",
+          e2.failed() == (due == 2u64 || due == 4u64) &&
+            (!e2.failed() || (e2.kind == Fail.Untyped && !e2.mayHaveRun)) &&
+            n2 == (if (asks) { 1u64 } else { 0u64 }),
+          "$n2 questions, ${e2.describe()}"
+        )
+        val done = ready.share()
+        if (done != null) { db.closePrepared(done) }
+      }
+    }
+  }
+  // a list of a built-in type beside the composite: its bytes are no value of another type either
+  near.script(net, clock, b"DROP TABLE kt; CREATE TABLE kt (c p, f float8[])")
+  near.finish(net, clock)
+  var fl = Buf<F64>()
+  fl.push(1.5f64)
+  for (way in 0u64 until 2u64) {
+    near.script(net, clock, b"DELETE FROM kt; ALTER TABLE kt DROP f, ADD f float8[]")
+    near.finish(net, clock)
+    for (i in 0u64 until 3u64) { db.exec(
+      net,
+      clock,
+      PUT2,
+      pt(params(), 5i64).list(fl) { q, x -> q.float8(x) }
+    ) }
+    want(out, t, "a list beside it, $way, before", db.ok(), db.err().describe())
+    near.script(net, clock, b"DELETE FROM kt; ALTER TABLE kt DROP f, ADD f bytea")
+    near.finish(net, clock)
+    sendField(net, clock, db, way, null, PUT2, pt(params(), 7i64).list(fl) { q, x -> q.float8(x) })
+    val e = db.err()
+    val s = inKt(net, clock, near)
+    want(
+      out,
+      t,
+      "a list beside it, $way",
+      (if (kept && way == 1u64) { e.sqlstate == "42804" } else { e.kind == Fail.Untyped }) &&
+        !e.mayHaveRun && s == "0 ",
+      "${e.describe()} $s"
+    )
+  }
+  // another type of the same name: its entry goes, and with it nothing that has a name
+  val zed: Bytes = b"SELECT ($1::z).a"
+  for (i in 0u64 until 3u64) { db.one(net, clock, zed, pt(params(), 5i64)) }
+  near.script(net, clock, b"DROP TYPE z; CREATE TYPE z AS (a int8, b text)")
+  near.finish(net, clock)
+  db.learnTypes(net, clock)
+  for (i in 0u64 until 3u64) {
+    val q0 = db.typeQuestions()
+    db.one(net, clock, zed, pt(params(), 7i64))
+    val n = db.typeQuestions() - q0
+    want(
+      out,
+      t,
+      "another type of the same name, $i",
+      db.ok() && db.int8(0u64) == 7i64 && n == (if (i == 0u64 || !kept) { 1u64 } else { 0u64 }),
+      "$n ${db.err().describe()}"
+    )
+  }
+  // a full cache: what was prepared stays, as new as it is, and the types of another one are asked for again; the same after its type was made anew, when only the mark knows that it was prepared
+  if (kept) {
+    val fresh: Bytes = b"SELECT ($1::z).a, 1"
+    val had = db.prepare(net, clock, fresh, pt(params(), 1i64))
+    for (again in 0u64 until 2u64) {
+      if (again == 1u64) {
+        near.script(net, clock, b"DROP TYPE z; CREATE TYPE z AS (a int8, b text)")
+        near.finish(net, clock)
+        db.learnTypes(net, clock)
+        db.exec(net, clock, fresh, pt(params(), 1i64))
+      }
+      for (i in 0u64 until 3u64) { db.exec(net, clock, FIELD, pt(params(), 7i64)) }
+      for (i in 0u64 until 80u64) {
+        val s = "SELECT ${i / 2u64}"
+        db.exec(net, clock, s.utf8, params())
+      }
+      val q0 = db.typeQuestions()
+      db.exec(net, clock, fresh, pt(params(), 1i64))
+      val n0 = db.typeQuestions() - q0
+      db.exec(net, clock, FIELD, pt(params(), 7i64))
+      val n1 = db.typeQuestions() - q0
+      want(
+        out,
+        t,
+        "a full cache, $again",
+        had != null && db.ok() && n0 == 0u64 && n1 == 1u64,
+        "$n0 $n1 ${db.err().describe()}"
+      )
+    }
+    val done = had.share()
+    if (done != null) { db.closePrepared(done) }
+  }
+  if (direct && kept) {
+    db.uncached()
+    db.one(
+      net,
+      clock,
+      b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%INTO kt%' OR statement LIKE '%::z)%' OR statement LIKE '%INTO o %'",
+      params()
+    )
+    want(out, t, "no name", db.ok() && db.int8(0u64) == 0i64, "${db.int8(0u64)}")
+    for (i in 0u64 until 3u64) { db.exec(
+      net,
+      clock,
+      b"SELECT 'a plain one', $1::int8",
+      params().int8(1i64)
+    ) }
+    db.uncached()
+    db.one(
+      net,
+      clock,
+      b"SELECT count(*), count(*) FILTER (WHERE statement LIKE '%-- r%') FROM pg_prepared_statements WHERE statement LIKE '%a plain one%' AND statement NOT LIKE '%pg_prep%'",
+      params()
+    )
+    want(
+      out,
+      t,
+      "a named one has its own text still",
+      db.int8(0u64) == 1i64 && db.int8(1u64) == 0i64,
+      "${db.int8(0u64)} ${db.int8(1u64)}"
+    )
+  }
+  near.script(net, clock, b"DROP TABLE kt; DROP TYPE z")
+  near.finish(net, clock)
+}
+
+fun broad(): Params {
+  var p = params()
+  for (w in 0u64 until 4u64) {
+    p = p.composite { q ->
+        var r = q
+      for (i in 0u64 until 1500u64) { r = r.int8(1i64) }
+      r
+    }
+  }
+  p
+}
+// The connection ends in the second check: nobody can know whether the statement was kept. way 0 a single call, 1 a batch, 2 a pipeline
+fun ended(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  for (way in 0u64 until 3u64) {
+    near.exec(net, clock, b"TRUNCATE o", params())
+    var db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    db.learnTypes(net, clock)
+    val sql =
+      b"INSERT INTO o SELECT 1, wides($1, $2, $3, $4) || set_config('transaction_timeout', '1', false)"
+    if (way == 0u64) { db.exec(net, clock, sql, broad()) } else {
+      var q = queries()
+      q.add(sql, broad())
+      if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      db.finish(net, clock)
+    }
+    val e = db.err()
+    want(
+      out,
+      t,
+      "a connection that ends in the second check, way $way",
+      e.sqlstate == "25P04" && e.mayHaveRun && e.position == 0u64 && !db.alive(),
+      "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+    )
+    db.close(net)
+    val s = stored(net, clock, near)
+    want(
+      out,
+      t,
+      "a connection that ends in the second check, way $way, nothing is stored",
+      s == "0 ",
+      s
+    )
+  }
+}
+
+// A composite that the server refuses at its Bind has checks whose answers never come. What fails afterwards fails as without it: the same place, position and step. front 0: nothing in front, 1: a call, 2: a pipeline, 3: a batch
+fun stale(out: &mut Out, net: &mut Net, clock: &mut Clock, db: &mut Pg, t: &mut Tally) {
+  for (bad in 0u64 until 2u64) {
+    for (way in 1u64 until 3u64) {
+      var first = ""
+      for (front in 0u64 until 4u64) {
+        val no = params().composite { q -> q.int8(-1i64) }
+        if (front == 1u64) { db.exec(
+          net,
+          clock,
+          b"SELECT ($1::chk)::text",
+          no
+        ) } else if (front > 1u64) {
+          var f = queries()
+          f.add(b"SELECT 1", params())
+          f.add(b"SELECT ($1::chk)::text", no)
+          if (front == 2u64) { db.pipeline(net, clock, f) } else { db.batch(net, clock, f) }
+          db.finish(net, clock)
+        }
+        val fe = db.err()
+        want(
+          out,
+          t,
+          "what fails in front, $front",
+          front == 0u64 || fe.sqlstate == "23514",
+          fe.describe()
+        )
+        var q = queries()
+        q.add(PLAIN, pt(params(), 1i64))
+        q.add(
+          if (bad == 0u64) { b"SELECT $1::p !!" } else { b"SELECT $1::p, 1 / 0" },
+          pt(params(), 1i64)
+        )
+        if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+        db.finish(net, clock)
+        val e = db.err()
+        val seen = "${e.sqlstate} ${e.query} ${e.position} ${e.step} ${e.mayHaveRun} ${e.message}"
+        if (front == 0u64) { first = seen.share() }
+        want(
+          out,
+          t,
+          "an error of kind $bad behind one of $front, way $way",
+          seen == first && e.query == 1u64,
+          "$seen, and without it $first"
+        )
+      }
+    }
+  }
+}
+// One statement with the types m(from) .. m(to): its text, and its values
+fun manySql(from: U64, to: U64): Bytes {
+  var b = Bytes()
+  b.append(b"INSERT INTO o SELECT 1, ''")
+  for (i in from until to) {
+    val one = " || (\$${i - from + 1u64}::m$i)::text"
+    b.append(one.utf8)
+  }
+  b
+}
+fun manyVal(n: U64): Params {
+  var p = params()
+  for (i in 0u64 until n) { p = p.composite { q -> q.int8(1i64) } }
+  p
+}
+// Many composite types: 200 in one check, and no more
+fun many(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  for (n in 200u64 until 202u64) {
+    for (way in 0u64 until 3u64) {
+      fresh(out, net, clock, db, near, t)
+      val b = manySql(1u64, n + 1u64)
+      if (way == 0u64) { db.exec(net, clock, b, manyVal(n)) } else {
+        var q = queries()
+        q.add(b, manyVal(n))
+        if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+        db.finish(net, clock)
+      }
+      val e = db.err()
+      val s = stored(net, clock, near)
+      if (n == 200u64) {
+        want(
+          out,
+          t,
+          "200 types, way $way",
+          !e.failed() && s.utf8.len == 602u64,
+          "$s ${e.describe()}"
+        )
+      } else {
+        want(
+          out,
+          t,
+          "201 types, way $way",
+          e.kind == Fail.Config && !e.mayHaveRun && has(
+            e.message,
+            "200 different composite types at the most, and this one has 201"
+          ) && s == "0 ",
+          "$s ${e.describe()}"
+        )
+      }
+    }
+  }
+  // two statements of 150 types: others (0), the same (1), others with one between them that could commit (2), others in a pipeline (3), and others behind begin() (4)
+  for (k in 0u64 until 5u64) {
+    fresh(out, net, clock, db, near, t)
+    var q = queries()
+    q.add(manySql(1u64, 151u64), manyVal(150u64))
+    if (k == 2u64) { q.add(b"CALL done()", params()) }
+    q.add(
+      if (k == 1u64) { manySql(1u64, 151u64) } else { manySql(151u64, 301u64) },
+      manyVal(150u64)
+    )
+    if (k == 4u64) { db.begin() }
+    if (k == 3u64) { db.pipeline(net, clock, q) } else { db.batch(net, clock, q) }
+    db.finish(net, clock)
+    val e = db.err()
+    val done = if (k == 4u64) { db.commit(net, clock) } else { true }
+    val s = stored(net, clock, near)
+    want(
+      out,
+      t,
+      "two of 150 types, $k",
+      done && !e.failed() && s.utf8.len == 452u64,
+      "$s ${e.describe()}"
+    )
+    if (k == 0u64) {
+      // one of the second statement is altered: the check of all 300 finds it
+      near.exec(net, clock, b"SELECT chgm(300)", params())
+      db.batch(net, clock, q.share())
+      db.finish(net, clock)
+      val late = db.err()
+      want(
+        out,
+        t,
+        "one of 300 types in a batch is altered",
+        late.kind == Fail.Untyped && !late.mayHaveRun,
+        late.describe()
+      )
+    }
+  }
+}
+
+// Another error in the place of a check goes on as it is: here the server's own time limit, which the statement sets, strikes the second one
+fun limited(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  fresh(out, net, clock, db, near, t)
+  db.exec(
+    net,
+    clock,
+    b"INSERT INTO o SELECT 1, wides($1, $2, $3, $4) || set_config('statement_timeout', '1', false)",
+    broad()
+  )
+  val e = db.err()
+  want(
+    out,
+    t,
+    "a limit in the second check",
+    e.sqlstate == "57014" && !e.mayHaveRun && e.position == 0u64 && !has(e.message, "learnTypes"),
+    e.describe()
+  )
+  val s = stored(net, clock, near)
+  want(out, t, "a limit in the second check, nothing is stored", s == "0 ", s)
+  // (in a batch: behind the last statement, and not that of the value)
+  db.exec(net, clock, b"SET statement_timeout = 0", params())
+  var q = queries()
+  q.add(b"INSERT INTO o SELECT 1, wides($1, $2, $3, $4)", broad())
+  q.add(b"SELECT 1", params())
+  q.add(b"SELECT set_config('statement_timeout', '1', false)", params())
+  db.batch(net, clock, q)
+  db.finish(net, clock)
+  val e2 = db.err()
+  want(
+    out,
+    t,
+    "a limit in the check of a batch",
+    e2.sqlstate == "57014" && !e2.mayHaveRun && e2.query == 2u64,
+    "${e2.query} ${e2.describe()}"
+  )
+  db.exec(net, clock, b"SET statement_timeout = 0", params())
+}
+
+@limits(heap = 1024 MiB)
+// ---- a composite that learnTypes() finds for the first time ----------------------------------
+
+fun firstSql(k: U64, ty: &String): String {
+  if (k == 0u64) { return "SELECT par_$ty(\$1::$ty)" }
+  if (k == 1u64) { return "SELECT par_$ty(ROW(1, 'xy')::$ty)" }
+  if (k == 2u64) { return "SELECT (mk_$ty()).a" }
+  if (k == 3u64) { return "SELECT (ROW(\$1, \$2)::$ty).a" }
+  "SELECT (\$1::text::$ty).a"
+}
+fun firstVal(k: U64): Params {
+  if (k == 0u64) { return pt(params(), 1i64) }
+  if (k == 3u64) { return params().int8(1i64).text("xy") }
+  if (k == 4u64) { return params().text("(1,xy)") }
+  params()
+}
+// three uses, so that what can be kept is kept; way 0 without a composite of ours, which the client does not know yet
+fun warm(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64, ty: &String): PgError {
+  val sql = firstSql(if (k == 0u64) { 1u64 } else { k }, ty)
+  for (i in 0u64 until 3u64) { db.exec(
+    net,
+    clock,
+    sql.utf8,
+    firstVal(if (k == 0u64) { 1u64 } else { k })
+  ) }
+  db.err()
+}
+// the field that the value has now: 1, NULL by an old plan, or what was refused
+fun seenOf(net: &mut Net, clock: &mut Clock, db: &mut Pg, k: U64, ty: &String): String {
+  if (!db.one(net, clock, firstSql(k, ty).utf8, firstVal(k))) { return db.err().describe() }
+  val x = db.int8OrNull(0u64)
+  val n = x ?: 0i64
+  if (x == null) { "NULL" } else { "$n" }
+}
+// what the session of this name did last, as the server says it
+fun lastOf(net: &mut Net, clock: &mut Clock, near: &mut Pg, name: &String): String {
+  near.one(
+    net,
+    clock,
+    b"SELECT coalesce((SELECT left(query, 13) FROM pg_stat_activity WHERE application_name = $1), 'no session')",
+    params().text(name)
+  )
+  near.text(0u64)
+}
+// order 0: learned, used, altered, learned. 1: used, altered, learned for the first time. 2: learned, then the type is made, used, altered, learned. 3: as 1, and nobody used it before. 4: a client that has gone used it, and
+// this one is new (behind a pooler it finds his session)
+fun first(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions,
+  tag: &String,
+  direct: Bool
+) {
+  for (order in 0u64 until 5u64) {
+    for (k in 0u64 until 5u64) {
+      val ty = "u${tag}_${order}_$k"
+      val what = "order $order, form $k"
+      if (order != 2u64) { near.exec(net, clock, "SELECT made('$ty')".utf8, params()) }
+      var db: Pg = pgConnect(net, rng, clock, o.share().set(b"application_name", ty.utf8), b"")
+      if (order == 0u64 || order == 2u64) {
+        want(out, t, "$what, learned before", db.learnTypes(net, clock), db.err().describe())
+      }
+      if (order == 2u64) { near.exec(net, clock, "SELECT made('$ty')".utf8, params()) }
+      if (order == 4u64) {
+        var was: Pg = pgConnect(net, rng, clock, o.share(), b"")
+        val e = warm(net, clock, was, k, ty)
+        want(out, t, "$what, used", !e.failed(), e.describe())
+        was.close(net)
+      } else if (order < 3u64) {
+        val e = warm(net, clock, db, k, ty)
+        want(out, t, "$what, used", !e.failed(), e.describe())
+      }
+      near.exec(net, clock, "SELECT home('$ty')".utf8, params())
+      want(out, t, "$what, altered", near.ok(), near.err().describe())
+      want(out, t, "$what, learned", db.learnTypes(net, clock), db.err().describe())
+      // a session that has planned nothing is spared the round trip, and so is one in which nothing has changed since
+      if (direct) {
+        val last = lastOf(net, clock, near, ty)
+        want(
+          out,
+          t,
+          "$what, DISCARD PLANS",
+          (last == "DISCARD PLANS") == (order < 3u64) && last != "no session",
+          last
+        )
+        db.learnTypes(net, clock)
+        val again = lastOf(net, clock, near, ty)
+        want(
+          out,
+          t,
+          "$what, learned again",
+          db.ok() && again != "DISCARD PLANS" && again != "no session",
+          again
+        )
+      }
+      val seen = seenOf(net, clock, db, k, ty)
+      want(out, t, "$what, the field", seen == "1", seen)
+      db.close(net)
+    }
+  }
+}
+// A pooler that hands on the number of the server's own process and says nothing (keep.pl): a new client takes it for the server, and a function that a client before him has called gives NULL. The option behindPooler() says what he cannot see
+private const PID: Bytes = b"SELECT pg_backend_pid()::int8"
+fun handed(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions,
+  tag: &String
+) {
+  for (said in 0u64 until 2u64) {
+    val ty = "h${tag}_$said"
+    val what = if (said == 1u64) { "a silent pooler, behindPooler()" } else { "a silent pooler" }
+    near.exec(net, clock, "SELECT made('$ty')".utf8, params())
+    var was: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    val e = warm(net, clock, was, 0u64, ty)
+    want(out, t, "$what, used", !e.failed(), e.describe())
+    was.one(net, clock, PID, params())
+    val pid = was.int8(0u64)
+    was.close(net)
+    near.exec(net, clock, "SELECT home('$ty')".utf8, params())
+    var db: Pg =
+      pgConnect(
+        net,
+        rng,
+        clock,
+        if (said == 1u64) { o.share().behindPooler() } else { o.share() },
+        b""
+      )
+    want(
+      out,
+      t,
+      "$what, learned",
+      db.learnTypes(net, clock),
+      db.err().describe()
+    )
+    val seen = seenOf(net, clock, db, 0u64, ty)
+    want(out, t, "$what, the field", seen == (if (said == 1u64) { "1" } else { "NULL" }), seen)
+    db.one(net, clock, PID, params())
+    val now = db.int8(0u64)
+    want(out, t, "$what, the same session", now == pid && pid > 0i64, "$pid, then $now")
+    db.close(net)
+  }
+}
+// The pool has learned, and then the type is made. A function keeps its plan in the only session of the pool, the type is altered, a value of it is refused as not known, and the pool learns again
+fun rests(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions,
+  tag: &String
+) {
+  for (never in 0u64 until 2u64) {
+    val ty = "w${tag}_$never"
+    val what = if (never == 1u64) { "a pool without a reset" } else { "a pool" }
+    val po = poolOptions(o.share()).max(1u64).learnTypes()
+    val pool: PgPool =
+      pgPool(net, rng, if (never == 1u64) { po.reset(PgReset.Never) } else { po }, b"")
+    var a: Pg = pool.exec(net, clock, b"SELECT 1", params())
+    near.exec(net, clock, "SELECT made('$ty')".utf8, params())
+    for (i in 0u64 until 3u64) {
+      a = pool.exec(net, clock, firstSql(1u64, ty).utf8, params())
+      want(out, t, "$what, used", a.ok(), a.err().describe())
+    }
+    near.exec(net, clock, "SELECT home('$ty')".utf8, params())
+    a = pool.one(net, clock, firstSql(0u64, ty).utf8, firstVal(0u64))
+    want(
+      out,
+      t,
+      "$what, a type that it does not know",
+      a.err().kind == Fail.Untyped,
+      a.err().describe()
+    )
+    near.exec(net, clock, b"SELECT pg_sleep(1.1)", params())
+    a = pool.one(net, clock, firstSql(0u64, ty).utf8, firstVal(0u64))
+    val x = a.int8OrNull(0u64)
+    val n = x ?: 0i64
+    want(
+      out,
+      t,
+      "$what, the field when it has learned again",
+      a.ok() && n == 1i64,
+      if (!a.ok()) { a.err().describe() } else if (x == null) { "NULL" } else { "$n" }
+    )
+    pool.shut(net, clock, 1000u64)
+  }
+}
+
+// ---- a type that another session changes -----------------------------------------------------
+
+// zz as it was at first, learned, and no row
+fun newZ(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  if (!near.script(
+    net,
+    clock,
+    b"DROP TYPE IF EXISTS zz CASCADE; CREATE TYPE zz AS (a int8, b text); DELETE FROM o"
+  ) || !near.finish(net, clock)) { want(out, t, "a new zz", false, near.err().describe()) }
+  if (!db.learnTypes(net, clock)) { want(out, t, "learnTypes()", false, db.err().describe()) }
+}
+private const TODF: Bytes = b"ALTER TYPE zz ALTER ATTRIBUTE a TYPE df"
+// (a pipeline outside a transaction says mayHaveRun, whatever fails in it: its other statement was kept)
+// what the other session does, and where: the field is a float8 when the server reads the value, and an int8 again before the first check. k 1, 2: then the type is dropped, or dropped and made again, behind the first check. 3: only a field more, there
+fun backSql(k: U64): Bytes =
+  if (k == 0u64) { b"INSERT INTO o SELECT 1, (($1::zz).a)::text || late(1)" } else if (k == 1u64) { b"INSERT INTO o SELECT 1, (($1::zz).a)::text || late(1) || soon(2)" } else if (k == 2u64) { b"INSERT INTO o SELECT 1, (($1::zz).a)::text || late(1) || soon(3)" } else { b"INSERT INTO o SELECT 1, soon(4) || ($1::zz)::text" }
+fun back(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  // level 0: no transaction, 1: READ COMMITTED, 2: REPEATABLE READ, 3: SERIALIZABLE, whose snapshots are from before the change
+  for (k in 0u64 until 4u64) {
+    for (level in 0u64 until 4u64) {
+      for (way in 0u64 until 3u64) {
+        // (beside an old snapshot a field that was added is not seen: README says so)
+        if (k == 3u64 && level > 1u64) { continue }
+        val what = "change $k, level $level, way $way"
+        newZ(out, net, clock, db, near, t)
+        if (level > 0u64) {
+          val name =
+            if (level == 1u64) { "READ COMMITTED" } else if (level == 2u64) { "REPEATABLE READ" } else { "SERIALIZABLE" }
+          db.begin()
+          db.exec(net, clock, "SET TRANSACTION ISOLATION LEVEL $name".utf8, params())
+          db.one(net, clock, b"SELECT count(*) FROM flat", params())
+          want(out, t, "$what, a transaction", db.ok(), db.err().describe())
+        }
+        if (k < 3u64) { near.exec(net, clock, TODF, params()) }
+        val e = second(net, clock, db, way, backSql(k), pt(params(), 1i64))
+        want(
+          out,
+          t,
+          what,
+          e.kind == Fail.Untyped && e.mayHaveRun == (way == 2u64 && level == 0u64) && has(
+            e.message,
+            "was altered after learnTypes() had found it, perhaps only for a moment"
+          ),
+          "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+        )
+        if (level > 0u64) {
+          db.commit(net, clock)
+          db.err()
+        }
+        val s = stored(net, clock, near)
+        want(out, t, "$what, what is stored", s == "0 ", s)
+      }
+    }
+  }
+  // what alters no value and is refused all the same, until learnTypes() is called again
+  for (k in 0u64 until 4u64) {
+    newZ(out, net, clock, db, near, t)
+    val ddl =
+      if (k == 0u64) { b"ALTER TYPE zz RENAME ATTRIBUTE a TO a2" } else if (k == 1u64) { b"ALTER TYPE zz ALTER ATTRIBUTE a TYPE int8" } else if (k == 2u64) { b"ALTER TYPE zz ALTER ATTRIBUTE b TYPE text COLLATE \"C\"" } else { b"ALTER TYPE zz RENAME TO zz9" }
+    near.exec(net, clock, ddl, params())
+    val sql =
+      if (k == 3u64) { b"INSERT INTO o SELECT 1, ($1::zz9)::text" } else { b"INSERT INTO o SELECT 1, ($1::zz)::text" }
+    db.exec(net, clock, sql, pt(params(), 1i64))
+    if (k < 3u64) { refused(
+      out,
+      net,
+      clock,
+      near,
+      t,
+      "altered without an effect, $k",
+      db.err(),
+      false,
+      WHILE,
+      "0 "
+    ) } else { want(out, t, "the type has another name", db.ok(), db.err().describe()) }
+    db.learnTypes(net, clock)
+    db.exec(net, clock, sql, pt(params(), 1i64))
+    want(out, t, "altered without an effect, $k, learned", db.ok(), db.err().describe())
+    if (k == 3u64) { near.exec(net, clock, b"DROP TYPE zz9 CASCADE", params()) }
+  }
+  // fields whose domain has no NULL, and nothing was altered
+  db.one(
+    net,
+    clock,
+    b"SELECT ($1::nn)::text",
+    params().composite { q -> q.text("x").int8(2i64) }
+  )
+  val full = db.text(0u64)
+  want(out, t, "domains without NULL", db.ok() && full == "(x,2)", "$full ${db.err().describe()}")
+  // the question of learnTypes() is never a statement that the session keeps
+  db.begin()
+  for (i in 0u64 until 4u64) { db.learnTypes(net, clock) }
+  db.one(
+    net,
+    clock,
+    b"SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%typrelid%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    params()
+  )
+  val kept = db.int8(0u64)
+  want(
+    out,
+    t,
+    "learnTypes() is no kept statement",
+    db.commit(net, clock) && kept == 0i64,
+    "$kept ${db.err().describe()}"
+  )
+}
+// The transaction that made the types, or altered one of them, learns them and alters one itself while a statement runs: all that it writes has one number. k 0: the first field of ya becomes what that of yb is, 1: the same behind a savepoint,
+// 2: in a block with EXCEPTION, 3: ya is older, and is altered and altered back. The values are read before: behind a change by its own session the server refuses them itself (22P07, 42804)
+fun ownChange(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  for (k in 0u64 until 4u64) {
+    for (way in 0u64 until 3u64) {
+      val what = "in its own transaction, change $k, way $way"
+      near.exec(net, clock, b"DELETE FROM o", params())
+      val older = b"CREATE TYPE ya AS (a int8, b text)"
+      if (k == 3u64) { near.exec(net, clock, older, params()) }
+      db.begin()
+      if (k != 3u64) { db.exec(net, clock, older, params()) }
+      db.exec(net, clock, b"CREATE TYPE yb AS (a df, b text)", params())
+      db.learnTypes(net, clock)
+      if (k == 1u64) { db.exec(net, clock, b"SAVEPOINT s", params()) }
+      want(out, t, "$what, the types", db.ok(), db.err().describe())
+      val sql =
+        if (k == 2u64) { b"INSERT INTO o SELECT 1, ($1::ya)::text || ($2::yb)::text || inblock('ya', 'df')" } else if (k == 3u64) { b"INSERT INTO o SELECT 1, ($1::ya)::text || ($2::yb)::text || inplace('ya', 'df') || inplace('ya', 'int8')" } else { b"INSERT INTO o SELECT 1, ($1::ya)::text || ($2::yb)::text || inplace('ya', 'df')" }
+      val e =
+        second(
+          net,
+          clock,
+          db,
+          way,
+          sql,
+          pt(params(), 1i64).composite { q -> q.float8(2.5f64).text("z") }
+        )
+      want(
+        out,
+        t,
+        what,
+        e.kind == Fail.Untyped && !e.mayHaveRun && has(
+          e.message,
+          "was altered after learnTypes() had found it, perhaps only for a moment"
+        ),
+        "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+      )
+      db.commit(net, clock)
+      db.err()
+      val s = stored(net, clock, near)
+      want(out, t, "$what, what is stored", s == "0 ", s)
+      near.exec(net, clock, b"DROP TYPE IF EXISTS ya, yb CASCADE", params())
+    }
+  }
+}
+// learnTypes() in a transaction that has used the type before, through cut.pl: the type is changed back after the question was parsed and before it runs. The session must not be behind what it learns: the next statement names no table and hears only while
+// it is planned, too late for the value
+fun behind(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  for (n in 1u64 until 6u64) {
+    newZ(out, net, clock, db, near, t)
+    db.begin()
+    db.learnTypes(net, clock)
+    db.one(net, clock, b"SELECT (($1::zz).a)::text", pt(params(), 1i64))
+    near.exec(net, clock, TODF, params())
+    db.one(net, clock, "SELECT count(*) FROM bell$n".utf8, params())
+    db.learnTypes(net, clock)
+    db.one(
+      net,
+      clock,
+      b"SELECT (($1::zz).a)::text",
+      params().composite { q -> q.float8(2.5f64).text("xy") }
+    )
+    val was = db.text(0u64)
+    want(out, t, "in a transaction, $n", db.ok() && was == "2.5", "$was ${db.err().describe()}")
+    near.exec(
+      net,
+      clock,
+      b"INSERT INTO nexts VALUES ('ALTER TYPE zz ALTER ATTRIBUTE a TYPE int8')",
+      params()
+    )
+    want(
+      out,
+      t,
+      "changed in the middle of learnTypes(), $n",
+      db.learnTypes(net, clock),
+      db.err().describe()
+    )
+    val ok =
+      db.one(
+        net,
+        clock,
+        "SELECT ((\$1::zz).a)::text || bell(${n + 10u64})".utf8,
+        pt(params(), 1i64)
+      )
+    val got = if (ok) { db.text(0u64) } else { db.err().describe() }
+    want(out, t, "the value behind it, $n", got == "1", got)
+    db.rollback(net, clock)
+    db.err()
+    near.one(net, clock, b"SELECT count(*) FROM nexts", params())
+    want(
+      out,
+      t,
+      "it was changed there, $n",
+      near.int8(0u64) == 0i64,
+      near.err().describe()
+    )
+  }
+  db.close(net)
+}
+// what sending says on a connection that could not learn with currtid2()
+private const BLIND: String = "has a composite, and this connection cannot send one"
+// how 0: the role may not call the function. 1: the server has none
+fun blind(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  near.exec(net, clock, b"DELETE FROM o", params())
+  for (how in 0u64 until 2u64) {
+    val away =
+      if (how == 0u64) { b"REVOKE EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) FROM PUBLIC" } else { b"ALTER FUNCTION pg_catalog.currtid2(text, tid) RENAME TO currtid9" }
+    val again =
+      if (how == 0u64) { b"GRANT EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) TO PUBLIC" } else { b"ALTER FUNCTION pg_catalog.currtid9(text, tid) RENAME TO currtid2" }
+    for (inTx in 0u64 until 2u64) {
+      val what = "without currtid2(), $how, in a transaction $inTx"
+      want(out, t, "$what, away", near.exec(net, clock, away, params()), near.err().describe())
+      var db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+      if (inTx == 1u64) { db.begin() }
+      want(out, t, "$what, learnTypes()", db.learnTypes(net, clock), db.err().describe())
+      want(out, t, "$what, no failure is left", db.ok() && !db.err().failed(), db.err().describe())
+      if (inTx == 0u64) {
+        // a failure that nobody has looked at is not taken for that of the question: the call is refused, as every other one
+        db.exec(net, clock, b"SELECT count(*) FROM u", params())
+        val early = db.learnTypes(net, clock)
+        val e = db.err()
+        want(
+          out,
+          t,
+          "$what, behind a failure that was not looked at",
+          !early && e.sqlstate == "42501" && has(e.message, "table u"),
+          "$early ${e.describe()}"
+        )
+      }
+      var two = Buf<String>()
+      two.push("a")
+      two.push("b")
+      // a domain, a list of one, a range over a composite, and a composite are read, and the first two sent
+      db.one(
+        net,
+        clock,
+        b"SELECT $1::pos, $2::nnt[], ROW(1, 'xy')::p, ARRAY[ROW(2, 'z')::p]",
+        params().int8(5i64).textArray(two)
+      )
+      val a = db.int8(0u64)
+      val b = db.textArray(1u64)
+      val c: I64 = db.inside(2u64) { q -> q.int8(0u64) }
+      val d: Buf<I64> = db.list(3u64) { l -> l.inside(0u64) { q -> q.int8(0u64) } }
+      want(
+        out,
+        t,
+        "$what, what is read",
+        db.ok() && a == 5i64 && b.len == 2u64 && c == 1i64 && d.len == 1u64 && d[0u64] == 2i64,
+        "$a ${b.len} $c ${d.len} ${db.err().describe()}"
+      )
+      // and no composite goes, in no form and by no way; nothing was sent, so the transaction goes on
+      for (way in 0u64 until 3u64) {
+        for (k in 0u64 until 5u64) {
+          val ty = formType(k)
+          val e = second(net, clock, db, way, "SELECT (\$1::$ty)::text".utf8, form(params(), k))
+          want(
+            out,
+            t,
+            "$what, way $way, form $k",
+            if (k == 2u64) { !e.failed() } else { e.kind == Fail.Untyped && e.mayHaveRun == (way == 2u64 && inTx == 0u64) && has(
+              e.message,
+              BLIND
+            ) && has(e.message, "text(), with the cast \$1::text::t") },
+            e.describe()
+          )
+        }
+      }
+      want(
+        out,
+        t,
+        "$what, and behind it",
+        db.one(net, clock, b"SELECT ($1::text::p)::text", params().text("(1,xy)")) &&
+          db.text(0u64) == "(1,xy)",
+        db.err().describe()
+      )
+      // the function is there again, and the next learnTypes() finds it
+      near.exec(net, clock, again, params())
+      db.learnTypes(net, clock)
+      val ok = db.one(net, clock, b"SELECT ($1::p)::text", pt(params(), 1i64))
+      want(out, t, "$what, and with it", ok && db.text(0u64) == "(1,xy)", db.err().describe())
+      if (inTx == 1u64) { want(
+        out,
+        t,
+        "$what, the end of it",
+        db.commit(net, clock),
+        db.err().describe()
+      ) }
+      db.close(net)
+    }
+    // a pool that learns: the next one that gets the connection finds the same
+    near.exec(net, clock, away, params())
+    val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+    for (n in 0u64 until 3u64) {
+      var a: Pg = pool.one(net, clock, b"SELECT $1::pos", params().int8(5i64))
+      want(out, t, "without currtid2(), $how, a pool, $n", a.ok(), a.err().describe())
+      var b: Pg = pool.one(net, clock, b"SELECT ($1::p)::text", pt(params(), 1i64))
+      val e = b.err()
+      want(
+        out,
+        t,
+        "without currtid2(), $how, a pool, a composite, $n",
+        e.kind == Fail.Untyped && has(e.message, BLIND),
+        e.describe()
+      )
+    }
+    pool.shut(net, clock, 1000u64)
+    near.exec(net, clock, again, params())
+  }
+  // the right goes after learnTypes(): the error of the server with words that say whose statement it was, and nothing is stored
+  near.exec(net, clock, b"GRANT INSERT ON o TO poor", params())
+  for (way in 0u64 until 3u64) {
+    var db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+    db.learnTypes(net, clock)
+    val e =
+      second(
+        net,
+        clock,
+        db,
+        way,
+        b"INSERT INTO o SELECT 1, soon(5) || ($1::p)::text",
+        pt(params(), 1i64)
+      )
+    want(
+      out,
+      t,
+      "the right is taken away, way $way",
+      e.sqlstate == "42501" && e.mayHaveRun == (way == 2u64) && has(
+        e.message,
+        "the client's own check behind a statement with a composite"
+      ),
+      "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+    )
+    db.close(net)
+    val s = stored(net, clock, near)
+    want(out, t, "the right is taken away, way $way, what is stored", s == "0 ", s)
+    near.exec(
+      net,
+      clock,
+      b"GRANT EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) TO PUBLIC",
+      params()
+    )
+  }
+}
+// The right goes while connections stand that have learned with it: a pool that learns finds out behind the first failure, and sends nothing then; learnTypes() in a transaction asks again whether it may, once it has failed
+private const TAKE: Bytes =
+  b"REVOKE EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) FROM PUBLIC"
+private const GIVE: Bytes =
+  b"GRANT EXECUTE ON FUNCTION pg_catalog.currtid2(text, tid) TO PUBLIC"
+fun goes(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  near.exec(net, clock, b"DELETE FROM o", params())
+  val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).learnTypes(), b"")
+  var a: Pg = pool.exec(net, clock, PLAIN, pt(params(), 1i64))
+  want(out, t, "a pool with the right", a.ok(), a.err().describe())
+  near.exec(net, clock, TAKE, params())
+  a = pool.exec(net, clock, PLAIN, pt(params(), 2i64))
+  val e1 = a.err()
+  want(
+    out,
+    t,
+    "a pool, the right goes",
+    e1.sqlstate == "42501" && !e1.mayHaveRun && has(
+      e1.message,
+      "give the connection back: the pool learns the types again for the next one"
+    ),
+    "${e1.describe()}, mayHaveRun ${e1.mayHaveRun}"
+  )
+  near.exec(net, clock, b"SELECT pg_sleep(1.1)", params())
+  a = pool.exec(net, clock, PLAIN, pt(params(), 3i64))
+  val e2 = a.err()
+  want(
+    out,
+    t,
+    "a pool, the right has gone",
+    e2.kind == Fail.Untyped && !e2.mayHaveRun && has(e2.message, BLIND),
+    e2.describe()
+  )
+  val s = stored(net, clock, near)
+  want(out, t, "a pool, the right has gone, what is stored", s == "1 (1,xy)", s)
+  pool.shut(net, clock, 1000u64)
+  near.exec(net, clock, GIVE, params())
+  var db: Pg = pgConnect(net, rng, clock, o, b"")
+  want(out, t, "learned with the right", db.learnTypes(net, clock), db.err().describe())
+  near.exec(net, clock, TAKE, params())
+  db.begin()
+  val first = db.learnTypes(net, clock)
+  val e3 = db.err()
+  want(
+    out,
+    t,
+    "in a transaction, the right has gone",
+    !first && e3.sqlstate == "42501",
+    "$first ${e3.describe()}"
+  )
+  db.rollback(net, clock)
+  db.err()
+  db.begin()
+  want(out, t, "in the next transaction", db.learnTypes(net, clock), db.err().describe())
+  want(
+    out,
+    t,
+    "in the next transaction, a domain",
+    db.one(net, clock, b"SELECT $1::pos", params().int8(5i64)),
+    db.err().describe()
+  )
+  db.one(net, clock, b"SELECT ($1::p)::text", pt(params(), 1i64))
+  val e4 = db.err()
+  want(
+    out,
+    t,
+    "in the next transaction, a composite",
+    e4.kind == Fail.Untyped && has(e4.message, BLIND),
+    e4.describe()
+  )
+  want(out, t, "the end of the next transaction", db.commit(net, clock), db.err().describe())
+  db.close(net)
+  near.exec(net, clock, GIVE, params())
+}
+// Another session changes the type for a moment, over and over, and the statement reads the field where it is planned. What is stored is the number that was given, or nothing
+private const STORM: Bytes = b"INSERT INTO o SELECT $1::int8, (($2::zz).a)::text || hold()"
+private const ROUNDS: U64 = 800u64
+fun storm(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  near.exec(net, clock, b"DELETE FROM o", params())
+  var g = 0u64
+  var good = 0u64
+  var hit = 0u64
+  var stale = true
+  for (n in 0u64 until ROUNDS) {
+    val way = n % 4u64
+    if (stale) { db.learnTypes(net, clock) }
+    if (way == 3u64) {
+      db.begin()
+      db.exec(net, clock, b"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", params())
+      db.one(net, clock, b"SELECT count(*) FROM flat", params())
+    }
+    if (way == 1u64 || way == 2u64) {
+      var q = queries()
+      for (i in 0u64 until 3u64) { q.add(
+        STORM,
+        pt(params().int8((g + i).truncI64()), (g + i).truncI64())
+      ) }
+      if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
+      db.finish(net, clock)
+      g = g + 3u64
+    } else {
+      db.exec(net, clock, STORM, pt(params().int8(g.truncI64()), g.truncI64()))
+      g = g + 1u64
+    }
+    val e = db.err()
+    if (way == 3u64) {
+      db.commit(net, clock)
+      db.err()
+    }
+    if (!e.failed()) { good = good + 1u64 } else if (has(
+      e.message,
+      "learnTypes() had found it"
+    )) { hit = hit + 1u64 }
+  }
+  near.one(
+    net,
+    clock,
+    b"SELECT count(*), count(*) || ' of ' || (SELECT count(*) FROM o) || coalesce(', ' || min(g || ' as ' || v), '') FROM o WHERE v <> g::text OR v IS NULL",
+    params()
+  )
+  val s = near.text(1u64)
+  want(out, t, "a storm: what is stored is what was given", near.ok() && near.int8(0u64) == 0i64, s)
+  want(
+    out,
+    t,
+    "a storm: the other session hit, and not always",
+    hit >= 20u64 && good >= 20u64,
+    "$hit refused behind the statement, $good went, of $ROUNDS"
+  )
+  out.println("  a storm: $ROUNDS flights, $good went, $hit refused behind the statement; wrong $s")
+}
+
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val real = num(args.env(b"COMPSEND_REAL") ?: b"0")
+  val cache = num(args.env(b"COMPSEND_CACHE") ?: b"0")
+  val part = String.fromUtf8(own(args.bytes(0u64))) ?: ""
+  val o = pgOptions(
+    b"127.0.0.1",
+    b"postgres"
+  ).port(port).plaintext().trust().timeout(60000u64).statementCache(cache)
+  var db: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  var near: Pg = pgConnect(
+    net,
+    rng,
+    clock,
+    o.share().port(if (real == 0u64) { port } else { real }),
+    b""
+  )
+  if (!db.ok() || !near.ok()) {
+    out.println("WRONG no server ${db.err().describe()}")
+    return 1u8
+  }
+  var t = Tally(0u64, 0u64)
+  if (part == "forms") {
+    forms(out, net, clock, db, near, t)
+    stale(out, net, clock, db, t)
+    many(out, net, clock, db, near, t)
+    if (real == 0u64) {
+      limited(out, net, clock, db, near, t)
+      ended(out, net, clock, rng, near, t, o.share())
+    }
+  } else if (part == "first") {
+    first(out, net, clock, rng, near, t, o.share(), "${port}_$cache", real == 0u64)
+    if (real == 0u64) { handed(
+      out,
+      net,
+      clock,
+      rng,
+      near,
+      t,
+      o.share().port(num(args.env(b"COMPSEND_KEEP") ?: b"0")),
+      "${port}_$cache"
+    ) }
+  } else if (part == "rests") { rests(
+    out,
+    net,
+    clock,
+    rng,
+    near,
+    t,
+    o.share(),
+    "${port}_$cache"
+  ) } else if (part == "changes") { changes(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t
+  ) } else if (part == "known") { known(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t,
+    cache,
+    real == 0u64
+  ) } else if (part == "back") {
+    back(out, net, clock, db, near, t)
+    ownChange(out, net, clock, db, near, t)
+    if (real == 0u64) { behind(
+      out,
+      net,
+      clock,
+      rng,
+      near,
+      t,
+      o.share().port(num(args.env(b"COMPSEND_CUT") ?: b"0"))
+    ) }
+  } else if (part == "blind") {
+    blind(
+      out,
+      net,
+      clock,
+      rng,
+      near,
+      t,
+      pgOptions(
+        b"127.0.0.1",
+        b"poor"
+      ).database(b"postgres").port(port).plaintext().trust().timeout(60000u64).statementCache(cache)
+    )
+    goes(
+      out,
+      net,
+      clock,
+      rng,
+      near,
+      t,
+      pgOptions(
+        b"127.0.0.1",
+        b"poor"
+      ).database(b"postgres").port(port).plaintext().trust().timeout(60000u64).statementCache(cache)
+    )
+  } else if (part == "storm") { storm(
+    out,
+    net,
+    clock,
+    db,
+    near,
+    t
+  ) } else if (part == "kept") { kept(
+    out,
+    net,
+    clock,
+    rng,
+    db,
+    near,
+    t,
+    o.share(),
+    cache,
+    real == 0u64
+  ) } else { pooled(
+    out,
+    net,
+    clock,
+    rng,
+    near,
+    t,
+    o
+  ) }
+  want(out, t, "the end", db.close(net) && near.close(net), db.err().describe())
+  out.println("compsend: $part, cache $cache: ${t.right} right, ${t.wrong} wrong")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}
+fun own(b: &Bytes): Bytes {
+  var o = Bytes()
+  o.append(b)
+  o
+}

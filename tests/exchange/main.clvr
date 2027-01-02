@@ -554,7 +554,7 @@ fun cases(
       for (o in oids) {
         var one = Buf<U32>()
         one.push(o.truncU32())
-        texts.push(checkText(c.row, one))
+        texts.push(checkText(c.row, c.fields, one))
         val class = rowClassOf(c.row, o)
         classes[class] = classes[class] + 1u64
       }
@@ -1012,8 +1012,9 @@ fun cases(
     )
     db.close(net)
   }
-  // ---- a connection that ends while the check waits: the position in the check's text is not shown. way 0 a single call, 1 a batch
-  for (way in 0u64 until 2u64) {
+  // ---- a connection that ends while the check waits: the position in the check's text is not shown. The statement may have
+  // run for all that the client can know: a pooler ends a connection in these words too. way 0 a single call, 1 a batch, 2 a pipeline
+  for (way in 0u64 until 3u64) {
     var db: Pg = pgConnect(net, rng, clock, options(lab.port, b"shop").behindPooler(), b"")
     db.learnTypes(net, clock)
     db.exec(net, clock, b"SET transaction_timeout = 400", params())
@@ -1024,15 +1025,15 @@ fun cases(
     } else {
       var q = queries()
       q.add(insU, range4(params().int8(95i64)))
-      db.batch(net, clock, q)
+      if (way == 1u64) { db.batch(net, clock, q) } else { db.pipeline(net, clock, q) }
       db.finish(net, clock)
     }
     val e = db.err()
     t.want(
       out,
       "a FATAL in a check, way $way",
-      e.sqlstate == "25P04" && e.position == 0u64,
-      "${e.describe()}"
+      e.sqlstate == "25P04" && e.position == 0u64 && e.mayHaveRun,
+      "${e.describe()}, mayHaveRun ${e.mayHaveRun}"
     )
     near.rollback(net, clock)
     db.close(net)
@@ -1050,6 +1051,24 @@ fun cases(
       db.one(net, clock, b"SELECT 1::int8", params()) && pgTypeChecks(db) == was,
       "${pgTypeChecks(db) - was}, ${db.err().describe()}"
     )
+    db.close(net)
+  }
+  // ---- a statement of a pipeline is not refused for a type of its neighbour
+  {
+    wipe(near, far, net, clock)
+    var db = learned(lab, out, net, clock, rng, ctl, eye, 20u64, false)
+    bring(ctl, eye, net, clock, out, 2u64)
+    var q = queries()
+    q.add(insS, range8(params().int8(72i64)))
+    q.add(b"INSERT INTO log (k) VALUES ($1)", params().int8(73i64))
+    db.pipeline(net, clock, q)
+    db.nextResult(net, clock)
+    db.endResult(net, clock)
+    refusedWell(t, out, "the one with the other type", db.err(), "it was not run")
+    db.nextResult(net, clock)
+    t.want(out, "its neighbour", db.endResult(net, clock), "${db.err().describe()}")
+    db.finish(net, clock)
+    db.err()
     db.close(net)
   }
   // ---- a pipeline that is read with finish() alone speaks for the whole of it: the other statement was kept
@@ -1566,8 +1585,51 @@ fun inPool(
       has(again.message, "give the connection back") && !has(again.message, "call learnTypes()"),
     "${again.describe()}"
   )
+  for (k in 0u64 until 3u64) {
+    if (k == 0u64) { o1.copyRows(
+      net,
+      clock,
+      pgTable(b"s").column(b"k").column(b"r")
+    ) } else if (o1.one(
+      net,
+      clock,
+      b"SELECT '[1,2)'::r",
+      params()
+    )) { if (k == 1u64) { o1.text(0u64) } else { val x: I64 = o1.inside(0u64) { p -> p.int8(0u64) } } }
+    val more = o1.err()
+    t.want(
+      out,
+      "the same connection, call $k: the same way out",
+      has(more.message, "give the connection back") && !has(more.message, "call learnTypes()"),
+      "${more.describe()}"
+    )
+  }
   own.give(net, clock, o1)
   own.shut(net, clock, 1000u64)
+  // a pool without the option, in which a user learned for himself
+  bring(ctl, eye, net, clock, out, 1u64)
+  val plain: PgPool = pgPool(net, rng, poolOptions(options(lab.pooler, b"shop")).max(1u64), b"")
+  var p1: Pg = plain.take(net, clock)
+  p1.learnTypes(net, clock)
+  bring(ctl, eye, net, clock, out, 2u64)
+  p1.exec(net, clock, insS, range8(params().int8(6i64)))
+  refusedWell(
+    t,
+    out,
+    "a pool without the option",
+    p1.err(),
+    "call learnTypes() and repeat the statement"
+  )
+  p1.exec(net, clock, insS, range8(params().int8(6i64)))
+  val p2 = p1.err()
+  t.want(
+    out,
+    "a pool without the option, again",
+    has(p2.message, "call learnTypes() first, or give the pool the option learnTypes()"),
+    "${p2.describe()}"
+  )
+  plain.give(net, clock, p1)
+  plain.shut(net, clock, 1000u64)
   val bad = count(near, net, clock, b"SELECT count(*) FROM s WHERE r <> '[1,9)'") +
     count(far, net, clock, b"SELECT count(*) FROM s WHERE r <> '[1.5,2.5)'")
   t.want(out, "all that is stored is right", bad == 0i64, "$bad are not")

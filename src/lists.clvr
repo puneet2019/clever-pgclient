@@ -23,12 +23,13 @@ internal const LIST_MAX: U64 = 0x3FFF_FFFFu64  // the server takes no value of 1
 //   nd    the dimensions of the whole, 0 until an element is there
 //   why   the first reason why it cannot be sent
 //   spans it is a multirange (rows.clvr): how many ranges, then the length and the bytes of each
+//   held  what the whole has in the place of its type when it is held: TYPE_FIELDS when an element has a composite in it
 internal data Draft(private val b: Bytes, private val elem: U32, private val nd: U64, private val n: U64, private val first: I64,
   private val nulls: Bool, private val late: Bool, private val none: Bool, val bad: Bool, private val why: String,
-  private val spans: Bool)
+  private val spans: Bool, private val held: U32)
 
 internal fun draftNew(first: I64, count: U64): Draft {
-  var d = Draft(Bytes(), 0u32, 0u64, 0u64, first, false, false, false, false, "", false)
+  var d = Draft(Bytes(), 0u32, 0u64, 0u64, first, false, false, false, false, "", false, TYPE_HELD)
   // the server counts the index behind the last one too
   if (first < -0x8000_0000i64 || first > 0x7FFF_FFFFi64 || count > 0x7FFF_FFFFu64 ||
       !boundFits(first.truncU64() & 0xFFFF_FFFFu64, count)) {
@@ -68,7 +69,7 @@ private fun draftBad(d: &mut Draft, why: &String) {
   d.why = why.share()
 }
 internal fun sortName(o: U32): String =
-  if (o == OID_INT8) { "int8" } else if (o == OID_INT4) { "int4" } else if (o == OID_BOOL) { "bool" } else if (o == OID_DATE) { "date" } else if (o == OID_TIME) { "time" } else if (o == OID_UUID) { "uuid" } else if (o == OID_BYTEA) { "bytea" } else if (o == OID_NUMERIC) { "numeric" } else if (o == OID_FLOAT4) { "float4" } else if (o == OID_FLOAT8) { "float8" } else if (o == OID_TEXT) { "text" } else if (o == OID_TIMESTAMP) { "timestamp" } else if (o == OID_TIMESTAMPTZ) { "timestamptz" } else if (o == OID_INTERVAL) { "interval" } else if (o == PART_RECORD) { "record" } else if (o == PART_RANGE) { "range" } else { "the type with oid $o" }
+  if (o == PART_RECORD) { "composites" } else if (o == OID_INT8) { "int8" } else if (o == OID_INT4) { "int4" } else if (o == OID_BOOL) { "bool" } else if (o == OID_DATE) { "date" } else if (o == OID_TIME) { "time" } else if (o == OID_UUID) { "uuid" } else if (o == OID_BYTEA) { "bytea" } else if (o == OID_NUMERIC) { "numeric" } else if (o == OID_FLOAT4) { "float4" } else if (o == OID_FLOAT8) { "float8" } else if (o == OID_TEXT) { "text" } else if (o == OID_TIMESTAMP) { "timestamp" } else if (o == OID_TIMESTAMPTZ) { "timestamptz" } else if (o == OID_INTERVAL) { "interval" } else if (o == PART_RECORD) { "record" } else if (o == PART_RANGE) { "range" } else { "the type with oid $o" }
 // the list of `o`, for the types that a list declares; 0 for another
 internal fun listOf(o: U32): U32 =
   if (o == OID_INT8) { 1016u32 } else if (o == OID_INT4) { 1007u32 } else if (o == OID_BOOL) { 1000u32 } else if (o == OID_DATE) { 1182u32 } else if (o == OID_TIME) { 1183u32 } else if (o == OID_UUID) { 2951u32 } else if (o == OID_BYTEA) { 1001u32 } else if (o == OID_NUMERIC) { 1231u32 } else { 0u32 }
@@ -93,6 +94,7 @@ internal fun draftAdd(d: &mut Draft, e: &Params, asked: Bool) {
   }
   val late = check == CK_LATE
   val t = parTypeAt(e, 0u64)
+  if (t == TYPE_FIELDS) { d.held = t }
   if (t == 0u32 && !late) {
     draftBad(
       d,
@@ -246,27 +248,31 @@ internal fun draftSeal(d: &mut Draft): Bytes {
 internal fun draftEnd(p: Params, d: &mut Draft): Params {
   if (d.bad) { return addBad(p, d.why) }
   val b = draftSeal(d)
-  if (d.late) { return addPart(p, PART_LIST, b) }
+  if (d.late) { return addHeld(p, d.held, PART_LIST, b) }
   addValue(p, listOf(d.elem), 1u16, CK_NONE, b)
 }
 internal fun draftNull(p: Params, d: &mut Draft): Params {
   if (d.bad) { return addBad(p, d.why) }
-  if (d.late) { return addPartNull(p, PART_LIST) }
+  if (d.late) { return addHeldNull(p, d.held, PART_LIST) }
   addNull(p, listOf(d.elem), CK_NONE)
 }
 // a value that is held until its place is known
-internal fun addPart(p: Params, sort: U32, v: &Bytes): Params {
+internal fun addPart(p: Params, sort: U32, v: &Bytes): Params = addHeld(p, heldAs(sort), sort, v)
+internal fun addPartNull(p: Params, sort: U32): Params = addHeldNull(p, heldAs(sort), sort)
+private fun heldAs(sort: U32): U32 = if (sort == PART_RECORD) { TYPE_FIELDS } else { TYPE_HELD }
+// t: TYPE_HELD, or TYPE_FIELDS when there is a composite in it
+internal fun addHeld(p: Params, t: U32, sort: U32, v: &Bytes): Params {
   var b = Bytes()
   b.pushBe32(sort)
   b.pushBe32(v.len.truncU32())
   b.append(v)
-  addValue(p, TYPE_HELD, 1u16, CK_LATE, b)
+  addValue(p, t, 1u16, CK_LATE, b)
 }
-internal fun addPartNull(p: Params, sort: U32): Params {
+internal fun addHeldNull(p: Params, t: U32, sort: U32): Params {
   var b = Bytes()
   b.pushBe32(sort)
   b.pushBe32(0xFFFF_FFFFu32)
-  addValue(p, TYPE_HELD, 1u16, CK_LATE, b)
+  addValue(p, t, 1u16, CK_LATE, b)
 }
 
 // A list: f is given an empty Params and one element, and returns the Params with exactly one value, `{ p, x -> p.date(x) }`; list() in it makes one more dimension. f is called

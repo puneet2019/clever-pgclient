@@ -1,0 +1,9 @@
+[package]
+name = "compgate"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "compgate"
+entry = "main.clvr"

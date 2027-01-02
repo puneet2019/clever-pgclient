@@ -1,6 +1,6 @@
 # One broken rule of the lists that are asked for (src/ask.clvr) per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
 the statement goes without a question|ask.clvr|listask|s/(  val known = types\.len > 0u64\n)/  for (i in types.len until parCount(p)) { types.push(1022u32) }\n$1/
-the list of an enum stays open in the second flight|ask.clvr|listgate|s/val declared = if \(t < 16384u32 && !builtinRange\(t\.toU64\(\)\)\) \{ 0u32 \} else \{ t \}/val declared = 0u32/
+the list of an enum stays open in the second flight|ask.clvr|listgate|s/val declared = if \(t < 16384u32 && !builtinRange\(t\.toU64\(\)\) && !all\) \{ 0u32 \} else \{ t \}/val declared = 0u32/
 the head of the list keeps the type that was given|ask.clvr|listask|s/  out\.storeBe32\(to \+ 8u64, el\)\n//
 an element of a jsonb has no version|ask.clvr|listask|s/else if \(partKind\(k\) != KC_JSONB\)/else if (true)/
 a sort goes to every list|ask.clvr|listask|s/ && !sortFits\(partKind\(k\), sort\)/ \&\& false/
@@ -18,10 +18,10 @@ the types in the cache refuse a value|ask.clvr|listask|s/  if \(!known \|\| w\.k
 the types in the cache refuse a value of a series|ask.clvr|listask|s/ else if \(first && a\.entry\[j\] == ENTRY_USED\)/ else if (first \&\& a.entry[j] == 77u8)/
 a single value on a hit is not looked at|core.clvr|listask|s/            this\.ask\.due = true\n            return 0u64\n          \}/          }/
 an old entry stays|ask.clvr|listask|s/    if \(old != NONE\) \{ this\.askForget\(old\) \}\n//
-an entry goes before the answer|ask.clvr|listask|s/(  if \(known\) \{ w = this\.askWrite\(p, types, 0u64\) \}\n)/$1  if (w.kind != Fail.None) { this.askForget(ix) }\n/
+an entry goes before the answer|ask.clvr|listask|s/(  if \(known\) \{ w = this\.askWrite\(p, types, 0u64, true\) \}\n)/$1  if (w.kind != Fail.None) { this.askForget(ix) }\n/
 an old entry stays behind a series|ask.clvr|listask|s/        if \(ix != NONE\) \{ this\.askForget\(ix\) \}\n//
 an entry goes though its series is refused|ask.clvr|listask|s/a\.entry\[j\] = ENTRY_ASKED\n(\s*)a\.count/a.entry[j] = ENTRY_ASKED\n$1val gone = this.cache.find(cacheHash(qaKey(q, i), this.cache.hmask), qaKey(q, i))\n$1if (gone != NONE) { this.askForget(gone) }\n$1a.count/
-the text of an old entry comes again|ask.clvr|listask:pooled|s/(  this\.cache\.forget\(ix\)\n)  this\.cache\.last = this\.cache\.last \+ 1u64\n  this\.cache\.cur = this\.cache\.last\n/$1/
+the text of an old entry comes again|ask.clvr|listask:pooled|s/(  if \(!named\) \{ return \}\n)  this\.cache\.last = this\.cache\.last \+ 1u64\n  this\.cache\.cur = this\.cache\.last\n/$1/
 the ReadyForQuery of a question is a statement that was kept|core.clvr|listask|s/if \(!ran \|\| this\.ask\.on\)/if (!ran)/
 the writing of the values counts against the limit|ask.clvr|listparts|s/(\(`leaving`: the statement, or the Sync of askStop\)\n)  this\.mark = 0u64\n/$1/
 the time is not looked at between the flights|ask.clvr|listgate|s/if \(this\.timeLeft\(this\.mark\) == 0u64\)/if (false)/

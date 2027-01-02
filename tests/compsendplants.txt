@@ -1,0 +1,75 @@
+# One broken rule of sending composites per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
+the first check says nothing|typecheck.clvr|compsend|s{  var n = pgwire_put_parse\(out, at, b"", p\.text, parTypes\(v\)\)}{  val z = if (portal.len > 0u64) { b"SELECT" } else { p.text.share() }\n  var n = pgwire_put_parse(out, at, b"", z, parTypes(v))}
+the second check says nothing|typecheck.clvr|compsend|s{  var n = pgwire_put_parse\(out, at, b"", p\.text, parTypes\(v\)\)}{  val z = if (portal.len == 0u64) { b"SELECT" } else { p.text.share() }\n  var n = pgwire_put_parse(out, at, b"", z, parTypes(v))}
+a field that was dropped and made again is the same|typecheck.clvr|compsend|s{ a WHERE pg_catalog\.has_column}{ a WHERE false AND pg_catalog.has_column}
+a type inside another one is not checked|records.clvr|compsend|s/    if \(!had\) \{ w\.types\.push\(place\) \}/    if (!had && was == NONE) { w.types.push(place) }/
+the check at the end of a batch speaks for its last statement|typecheck.clvr|compsend|s/this\.pairSet\(sets, since, true\)/this.pairSet(sets, own, true)/
+no check in front of what commits|typecheck.clvr|compsend|s/ \|\| !plainWord\(q\.sqlOf\(i \+ 1u64\)\)//
+a CALL of a batch has no check behind it|typecheck.clvr|compsend|s/\(own && !plainWord/(false && !plainWord/
+a statement of a pipeline is kept before its check has answered|typecheck.clvr|compsend|s/Bool = this\.chk\.step == PAIR_TWO && this\.pairHeld\(cls\)/Bool = false && this.pairHeld(cls)/
+a CALL that committed has not run|typecheck.clvr|compsend|s/  var ran = two && !inside\n/  var ran = false\n/
+every error in the place of a check is an alteration|typecheck.clvr|compsend|s/  if \(!altered\(e\)\) \{ return e \}\n//
+a division by zero of the statement is taken for the check's|typecheck.clvr|compsend|s/\(this\.chk\.step == PAIR_ONE \|\| this\.chk\.step == PAIR_TWO\) &&/this.chk.step != PAIR_NONE \&\&/
+the pool is not told|typecheck.clvr|compsend|s/(e\.query = q\n)  this\.chk\.failed = true\n(  e\n\}\n\/\/ the types by their oids)/$1$2/
+the way out is not said|typecheck.clvr|compsend|s/  val more = "\$\{e\.message\} \(the place or \$which[^\n]*/  val more = "\${e.message}"/
+the failure of a batch names its last statement|typecheck.clvr|compsend|s/      if \(since\.len == 0u64\) \{ head = i \}/      head = i/
+what stands in front is no request of its own|series.clvr|compsend:pooled|s/\{ n \} else \{ at0 \}/{ at0 } else { at0 }/
+the window does not know the second request|typecheck.clvr|compsend:pooled|s/\{ WINDOW \/ 2u64 \} else/{ WINDOW } else/
+a connection that ends in the second check has kept nothing|typecheck.clvr|compsend|s{(  var e = inOurText\(e0\)\n)  if \(fatal\) \{ return e \}\n(  val two)}{$1$2}
+a statement with a composite has a name|core.clvr|compsend|s/!carriesFields\(parTypes\(given\)\) &&\s*//
+a statement with a composite has a name, behind a pooler|core.clvr|compsend:pooled|s/!carriesFields\(parTypes\(given\)\) &&\s*//
+a list does not say that it has composites|lists.clvr|compsend|s/  if \(t == TYPE_FIELDS\) \{ d\.held = t \}\n//
+a range does not say that it has composites|ranges.clvr|compsend|s/    if \(t == TYPE_FIELDS\) \{ o\.held = t \}\n//
+prepare() of a statement without a name is none|ask.clvr|compsend|s/    if \(this\.cache\.prep && carriesFields\(parTypes\(p\)\)\) \{[^}]*\}\n//
+learnTypes() leaves the old plans|api.clvr|compsend|s/ && rowDiffers\(\s*this\.row,\s*this\.fields,\s*f\.lt,\s*f\.lc,\s*f\.lr,\s*f\.fields\s*\)/ \&\& false/
+learnTypes() throws the plans away though nothing differs|api.clvr|compsend|s/\(started != 0u64 \|\| this\.chk\.old \|\| this\.chkPooled\(\)\) && rowDiffers\(\s*this\.row,\s*this\.fields,\s*f\.lt,\s*f\.lc,\s*f\.lr,\s*f\.fields\s*\)/true/
+a composite that was not known counts as the same|row.clvr|compsend|s/  there != known\n/  false\n/
+a session that rested without a reset counts as new|rest.clvr|compsend|s/c\.chk\.old = w\[RW_SENT\] == 0u64/c.chk.old = false/
+a session behind a pooler counts as new|api.clvr|compsend:pooled|s/ \|\| this\.chkPooled\(\)\) &&/) \&\&/
+the option behindPooler() does not count there|api.clvr|compsend|s/ \|\| this\.chkPooled\(\)\) &&/ || !f.direct) \&\&/
+learnTypes() throws the plans of a new session away|api.clvr|compsend|s/\(started != 0u64 \|\| this\.chk\.old \|\| this\.chkPooled\(\)\) &&//
+what was forgotten counts as the same|row.clvr|compgate|s/  there != known\n/  false\n/
+the old map stays when DISCARD PLANS has failed|api.clvr|compgate|s/(!this\.replan\(net, clock\)\) \{\n)    this\.unlearn\(\)\n/$1/
+a field that was made again counts as the same|row.clvr|compsend|s/        if \(was\.loadBe32\(a \+ 4u64 \* z\)/        if ((z < 2u64 || z > 2u64 \&\& z % 3u64 == 0u64) \&\& was.loadBe32(a + 4u64 * z)/
+DISCARD PLANS that failed is no failure|api.clvr|compgate|s/ &&\n\s*!this\.replan\(net, clock\)\) \{/) {\n    this.replan(net, clock)\n    this.errNow()\n  }\n  if (false) {/
+DISCARD PLANS can have run|api.clvr|compgate|s/(    var e = this\.failure\.share\(\)\n)    e\.mayHaveRun = false\n/$1/
+DISCARD PLANS becomes an entry|api.clvr|compsend|s/(Core\.replan\(.*\n)  this\.callUnc = true\n/$1/
+DISCARD PLANS throws the entries away|pump.clvr|compgate|s/ && sql != REPLAN\)/)/
+a composite refused at its Bind leaves its checks behind|ask.clvr|compsend|s/(  this\.chkGoes\(false, 0u64\)\n[^\n]*\n)  this\.pairGoes\(0u64\)\n/$1/
+too little room for many types|typecheck.clvr|compsend|s/10u64 \* p\.types\.len/0u64 * p.types.len/
+every error of a batch's check has the place of a value|typecheck.clvr|compsend|s/if \(altered\(e\)\) \{ this\.chk\.head/if (true) { this.chk.head/
+the entry of a statement with a composite has a name|cache.clvr|compsend|s/  this\.insert\(h, key, b"", pin\)/  val nm = this.fresh()\n  this.insert(h, key, nm, pin)/
+the entry of a statement with a composite has a name, behind a pooler|cache.clvr|compsend:pooled|s/  this\.insert\(h, key, b"", pin\)/  val nm = this.fresh()\n  this.insert(h, key, nm, pin)/
+a hit leaves the type of its composite open|ask.clvr|compsend|s/ && !all\) \{ 0u32 \}/ || all) { 0u32 }/
+a hit leaves the type of a list beside it open|ask.clvr|compsend|s/ && !all\) \{ 0u32 \}/) { 0u32 }/
+the server's answer to a question is not kept|ask.clvr|compsend|s/    this\.askKeep\(sql, p, types\)\n//
+what the server refuses by the types of an entry is not asked for again|pump.clvr|compsend|s/ \|\| \(m == 4u64 && says\)//
+the entry stays when the server has refused its types|pump.clvr|compsend|s/\{ this\.cache\.find\(\s*this\.cache\.fhash,\s*this\.cache\.fkey\s*\) \}/{ NONE }/
+the entry stays when a series was refused by its types|core.clvr|compsend|s/\{ this\.serTypesGo\(si\) \}/{ }/
+an entry without a name owes a Close|cache.clvr|compgate|s/  if \(nm\.len > 0u64\) \{ this\.closing\.push\(nm\) \}/  this.closing.push(nm)/
+an entry without a name gives the others a new text|ask.clvr|compsend|s/  if \(!named\) \{ return \}\n//
+a prepared statement with a composite has no place of its own|ask.clvr|compsend|s/this\.cache\.pin \|\| marked/marked/
+a prepared statement with a composite loses its place with its type|ask.clvr|compsend|s/this\.cache\.pin \|\| marked/this.cache.pin/
+any number of types in one statement|ask.clvr|compsend|s/  if \(deep\.types\.len > PAIRS_MAX\) \{[^\n]*\n//
+a value of any sort is a parameter with parts|ask.clvr|listparts|s/  if \(form != PART_LIST && form != PART_RANGE && form != PART_RECORD\) \{[^\n]*\n//
+a part is longer than the value around it|records.clvr|listparts|s/val x = arrEl\(v, at, o\.end\)/val x = arrEl(v, at, v.len)/
+a composite has fewer fields than it says|records.clvr|listparts|s/      if \(o\.kind == OPEN_FIELDS && o\.n < o\.sort\.toU64\(\)\) \{ return cut\(w\) \}\n//
+the head of a list ends where it likes|records.clvr|listparts|s/  if \(n < 12u64\) \{ return cut\(w\) \}\n(.*\n)  if \(\(n - 12u64\)[^\n]*\n/$1/
+the head of a range ends where it likes|records.clvr|listparts|s/    if \(n < 5u64\) \{ return cut\(w\) \}\n//
+the version of a field is not asked for|typecheck.clvr|compsend|s/atttypid, xmin\) OPERATOR/atttypid) OPERATOR/; s/_\$\{fl\.loadBe32\(f \+ 8u64\)\}"/"/
+the last check goes by sets and not by rows|typecheck.clvr|compsend|s/pg_catalog\.text, attrelid, attnum, atttypid, xmin\) OPERATOR/pg_catalog.text, attnum, atttypid, xmin) OPERATOR/; s/"\$\{rel\}_\$\{fl/"\${fl/
+a later version behind an old snapshot is not seen|typecheck.clvr|compsend|s/, ctid\) OPERATOR\(pg_catalog\.=\) ctid THEN/, ctid) IS NOT NULL THEN/
+a field that is gone counts as the last version|typecheck.clvr|compsend|s/THEN pg_catalog\.has_column_privilege\(attrelid, attnum, 'SELECT'::pg_catalog\.text\) IS NOT NULL ELSE/THEN true ELSE/
+a field that was added is not seen|typecheck.clvr|compsend|s/\(pg_catalog\.count\(\*\) OPERATOR\(pg_catalog\.=\) \$rows AND /(/
+the last check knows one type of several|typecheck.clvr|compsend|s{(pairLast\(.*?)(    val at = rowFieldsAt)}{$1    if (types.len > 0u64) { continue }\n$2}s
+learnTypes() does not hear what it reads|typecheck.clvr|compsend|s/  if \(hears\) \{ b\.append\(b"/  if (false) { b.append(b"/g
+the question of learnTypes() is kept|api.clvr|compsend|s/    this\.cache\.noCache = true\n(    return this\.runQuery\(net, clock, text)/$1/
+a composite goes though nobody can check it|ask.clvr|compsend|s/ && this\.chk\.blind\) \{ return/ \&\& false) { return/
+learnTypes() does not ask again without the function|api.clvr|compsend|s/    if \(hears && !inTx &&/    if (false \&\&/
+learnTypes() does not ask in a transaction whether it may|api.clvr|compsend|s/  if \(inTx && !this\.chk\.hears\) \{/  if (false) {/
+learnTypes() in a transaction does not hear of a right|typecheck.clvr|compsend|s/ FROM \(SELECT FROM pg_catalog\.pg_type LIMIT 1\) t"/"/
+learnTypes() takes an older failure for its own|api.clvr|compsend|s/ && this\.cancel\.calls\.load\(\) != started && cannotHear/ \&\& cannotHear/
+a pool forgets that composites cannot go|rest.clvr|compsend|s/c\.chk\.blind = \(f & RF_BLIND\) != 0u64/c.chk.blind = false/
+the failure of the last check does not say whose it is|typecheck.clvr|compsend|s/  if \(two && cannotHear\(e\)\) \{/  if (false) {/
+a pool does not hear that the right has gone|typecheck.clvr|compsend|s/    e\.message = more\n    this\.chk\.failed = true\n/    e.message = more\n/
+what was shown once is not asked again|api.clvr|compsend|s/  this\.chk\.hears = false\n//

@@ -219,45 +219,30 @@ fun Pg.each(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Params
 // before; a failed call leaves nothing learned (the program says ::text in the SQL, or calls it again). It works behind a pooler, where what it found is checked with each value that is sent by it (typecheck.clvr), and in a transaction. A type dropped and made again
 // has a new oid and is found by calling it again. docs/DESIGN.md "learnTypes".
 fun Pg.learnTypes(&mut this, net: &mut Net, clock: &mut Clock): Bool = this.core.learn(net, clock)
+// It calls currtid2(), so that the session is not behind what it learns (learnText). On a server without that function, or for a role that may not call it, it asks once more without it: all is learned, and composites are read but not sent
+// (Chk.blind). Inside a transaction the first error would fail the block: there it asks first whether it may, one round trip more, unless a call on this connection has shown it.
 fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
-  var lt = Buf<U64>()
-  var lc = Buf<U8>()
-  var lr = Buf<U64>()
-  var fields = Bytes()
-  // where the number of the fields of the last composite stands
-  var head = 0u64
-  // the server process that answers: is it the one of the login?
-  var direct = false
-  this.cache.noCache = true
+  var f = foundNone()
   val started = this.cancel.calls.load()
-  if (this.runQuery(net, clock, learnText(), params())) {
-    for (k in 0u64 until FOREVER) {
-      if (this.i < this.n && this.clean() && this.inside) {
-        rowAt(this.row, this.i)
-        this.i = this.i + 1u64
-      } else if (!this.step(net, clock)) {
-        break
+  val inTx = this.begun || this.txLive()
+  var hears = true
+  var first = true
+  if (inTx && !this.chk.hears) {
+    first = false
+    if (this.learnAsk(net, clock, CAN_HEAR, true)) {
+      for (k in 0u64 until FOREVER) {
+        if (!this.step(net, clock)) { break }
+        hears = this.row.int4(0u64) == 1i32
       }
-      val o = this.row.int8(0u64)
-      val kd = this.row.int8(1u64)
-      val r = this.row.int8(2u64)
-      if (kd == 0i64) {
-        direct = this.cancel.known && r.truncU64() == this.cancel.pid
-      } else if (kd > LEARN_FIELD) {
-        // a field of the composite whose row was the last one that is no field; they come in the order of their places
-        fields.pushBe32(r.truncU64().truncU32())
-        fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
-        fields.storeBe32(head, fields.loadBe32(head) + 1u32)
-      } else {
-        lt.push(o.truncU64())
-        lc.push(kd.truncU8())
-        lr.push(if (kd == 8i64) { fields.len } else { r.truncU64() })
-        if (kd == 8i64) {
-          head = fields.len
-          fields.pushBe32(0u32)
-          fields.pushBe32(r.truncU64().truncU32())
-        }
-      }
+    }
+  }
+  if (first || this.look()) {
+    if (this.learnAsk(net, clock, learnText(hears), first)) { this.learnRead(net, clock, f) }
+    // (only when it was sent: else the failure is an older one that the program has not looked at)
+    if (hears && !inTx && this.cancel.calls.load() != started && cannotHear(this.failure)) {
+      hears = false
+      f = foundNone()
+      if (this.learnAsk(net, clock, learnText(false), false)) { this.learnRead(net, clock, f) }
     }
   }
   // the user's own, until a pool learns again (poolLearn takes it back). A call that was refused before it sent anything (a result open, a failure not looked at, a closed connection) leaves what was known as it was
@@ -267,16 +252,118 @@ fun Core.learn(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (sent) { this.unlearn() }
     return false
   }
-  rowLearn(this.row, lt, lc, lr)
-  this.fields = fields
-  this.chk.direct = direct
+  this.chk.direct = f.direct
+  this.chk.hears = hears
+  this.chk.blind = !hears
+  if ((started != 0u64 || this.chk.old || this.chkPooled()) && rowDiffers(
+    this.row,
+    this.fields,
+    f.lt,
+    f.lc,
+    f.lr,
+    f.fields
+  ) &&
+      !this.replan(net, clock)) {
+    this.unlearn()
+    return false
+  }
+  rowLearn(this.row, f.lt.share(), f.lc.share(), f.lr.share())
+  this.fields = f.fields.share()
   this.chk.failed = false
   true
+}
+// what a question of learnTypes() has found so far. head: where the number of the fields of the last composite stands; direct: is the server process that answers the one of the login?
+private data Found(
+  val lt: Buf<U64>,
+  val lc: Buf<U8>,
+  val lr: Buf<U64>,
+  val fields: Bytes,
+  val head: U64,
+  val direct: Bool
+)
+private fun foundNone(): Found =
+  Found(Buf<U64>(), Buf<U8>(), Buf<U64>(), Bytes(), 0u64, false)
+// Sends one question of learnTypes(). The first is the call; another one is a part of it: what failed before it is forgotten, and its time and its number are the call's. None becomes a statement of the cache
+fun Core.learnAsk(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  text: &Bytes,
+  first: Bool
+): Bool {
+  if (first) {
+    this.cache.noCache = true
+    return this.runQuery(net, clock, text, params())
+  }
+  this.failure = noError()
+  rowForget(this.row)
+  this.seen = false
+  this.callUnc = true
+  this.cache.repeating = true
+  val ok = this.flight(net, clock, text, params())
+  this.cache.repeating = false
+  this.inside = ok
+  ok
+}
+// reads its rows into f
+fun Core.learnRead(&mut this, net: &mut Net, clock: &mut Clock, f: &mut Found) {
+  for (k in 0u64 until FOREVER) {
+    if (this.i < this.n && this.clean() && this.inside) {
+      rowAt(this.row, this.i)
+      this.i = this.i + 1u64
+    } else if (!this.step(net, clock)) {
+      break
+    }
+    val o = this.row.int8(0u64)
+    val kd = this.row.int8(1u64)
+    val r = this.row.int8(2u64).truncU64()
+    if (kd == 0i64) {
+      f.direct = this.cancel.known && r == this.cancel.pid
+    } else if (kd > LEARN_FIELD) {
+      // a field of the composite whose row was the last one that is no field; they come in the order of their places
+      f.fields.pushBe32(r.truncU32())
+      f.fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
+      f.fields.pushBe32((r >> 32u32).truncU32())
+      f.fields.storeBe32(f.head, f.fields.loadBe32(f.head) + 1u32)
+    } else {
+      f.lt.push(o.truncU64())
+      f.lc.push(kd.truncU8())
+      f.lr.push(if (kd == 8i64) { f.fields.len } else { r })
+      if (kd == 8i64) {
+        f.head = f.fields.len
+        f.fields.pushBe32(0u32)
+        f.fields.pushBe32(r.truncU32())
+        f.fields.pushBe32((r >> 32u32).truncU32())
+      }
+    }
+  }
+}
+// What the session has analysed before goes by the fields that a composite had then: `(c).a` is kept as the number of a field, and gives NULL without an error when that field was dropped, in the statements that have a
+// name and in the functions of PL/pgSQL. learnTypes() calls this when such plans can be there and can be old:
+//   the fields of a composite are not what the call before had found, or a composite is there that it had not found (rowDiffers), and the session can have planned something: this connection has sent a statement (started), or it
+//     rested in a pool without a reset (chk.old), or there is a pooler, whose server connection others have used (chkPooled). On a new direct connection nothing is planned, and nothing is sent.
+//   A map that was forgotten, by a learnTypes() that failed or a check that did, needs no mark of its own: the known list is empty then, so every composite that is there counts as not known.
+// It makes the server analyse all of it anew at its next use; the names stay, and so do the entries of the cache. It is a part of the call: its time is the call's, it is no use of the cache
+// (and no second of its kind becomes an entry), and nothing in it can have been kept
+internal const REPLAN: Bytes = b"DISCARD PLANS"
+fun Core.replan(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.callUnc = true
+  this.cache.repeating = true
+  if (this.flight(net, clock, REPLAN, params())) { this.drain(net, clock) }
+  this.cache.repeating = false
+  if (this.failure.kind != Fail.None) {
+    var e = this.failure.share()
+    e.mayHaveRun = false
+    this.failure = e
+  }
+  this.look()
 }
 fun Core.unlearn(&mut this) {
   rowUnlearn(this.row)
   this.fields = Bytes()
   this.chk.direct = false
+  // (and what was shown once is asked again: the right can have gone, or another server have come)
+  this.chk.hears = false
 }
 // the types of the fields of a composite, in the order of their places; none for a type that is none, or not known
 fun Core.fieldsOf(&this, oid: U64): Buf<U32> {
@@ -284,7 +371,7 @@ fun Core.fieldsOf(&this, oid: U64): Buf<U32> {
   val at = rowFieldsAt(this.row, oid)
   if (at == NONE) { return o }
   val n = this.fields.loadBe32(at).toU64()
-  for (i in 0u64 until n) { o.push(this.fields.loadBe32(at + 8u64 + 8u64 * i)) }
+  for (i in 0u64 until n) { o.push(this.fields.loadBe32(at + FIELDS_HEAD + FIELDS_STEP * i)) }
   o
 }
 fun Core.placesOf(&this, oid: U64): Buf<U32> {
@@ -292,7 +379,8 @@ fun Core.placesOf(&this, oid: U64): Buf<U32> {
   val at = rowFieldsAt(this.row, oid)
   if (at == NONE) { return o }
   val n = this.fields.loadBe32(at).toU64()
-  for (i in 0u64 until n + 1u64) { o.push(this.fields.loadBe32(at + 4u64 + 8u64 * i)) }
+  o.push(this.fields.loadBe32(at + 4u64))
+  for (i in 0u64 until n) { o.push(this.fields.loadBe32(at + FIELDS_HEAD + 4u64 + FIELDS_STEP * i)) }
   o
 }
 
@@ -540,11 +628,11 @@ fun Pg.closePrepared(&mut this, st: &Prepared) {
   // the flight of that statement is open (its entry is made when ParseComplete is read): it must not come in pinned
   if (this.core.open && this.core.cache.fkey == key) { this.core.cache.fpin = false }
 }
-// how many times this connection repeated a statement because the server said 0A000 or 26000 at Bind (the cache hides such errors: this
+// how many times this connection repeated a statement because the server said 0A000 or 26000 at Bind, or refused one with a composite by the types of its entry (the cache hides such errors: this
 // is the way to see how often they came; a pooler that does not track prepared statements makes many)
 fun Pg.cacheRepeats(&this): U64 = this.core.cache.repeats
 // How many times this connection asked the server for the types of parameters, one round trip each: a list of floats, timestamps, intervals or text is written for its place. An entry of the cache
-// knows the types, so a cached statement asks no more; a batch or a pipeline asks once for all its statements (for more than 64 different ones once for each 64).
+// knows the types, so a cached statement asks no more (the entry of one with a composite in its values is nothing but these types); a batch or a pipeline asks once for all its statements (for more than 64 different ones once for each 64).
 fun Pg.typeQuestions(&this): U64 = this.core.ask.trips
 
 // ---- batches, pipelines, scripts -----------------------------------------------------------------
@@ -647,44 +735,37 @@ suspend fun Pg.learnTypesAsync(&mut this, net: &mut Net, clock: &mut Clock): Boo
   this.core.learnAsync(net, clock)
 
 suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
-  var lt = Buf<U64>()
-  var lc = Buf<U8>()
-  var lr = Buf<U64>()
-  var fields = Bytes()
-  // where the number of the fields of the last composite stands
-  var head = 0u64
-  // the server process that answers: is it the one of the login?
-  var direct = false
-  this.cache.noCache = true
+  var f = foundNone()
   val started = this.cancel.calls.load()
-  if (this.runQueryAsync(net, clock, learnText(), params())) {
-    for (k in 0u64 until FOREVER) {
-      if (this.i < this.n && this.clean() && this.inside) {
-        rowAt(this.row, this.i)
-        this.i = this.i + 1u64
-      } else if (!this.stepAsync(net, clock)) {
-        break
+  val inTx = this.begun || this.txLive()
+  var hears = true
+  var first = true
+  if (inTx && !this.chk.hears) {
+    first = false
+    if (this.learnAskAsync(net, clock, CAN_HEAR, true)) {
+      for (k in 0u64 until FOREVER) {
+        if (!this.stepAsync(net, clock)) { break }
+        hears = this.row.int4(0u64) == 1i32
       }
-      val o = this.row.int8(0u64)
-      val kd = this.row.int8(1u64)
-      val r = this.row.int8(2u64)
-      if (kd == 0i64) {
-        direct = this.cancel.known && r.truncU64() == this.cancel.pid
-      } else if (kd > LEARN_FIELD) {
-        // a field of the composite whose row was the last one that is no field; they come in the order of their places
-        fields.pushBe32(r.truncU64().truncU32())
-        fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
-        fields.storeBe32(head, fields.loadBe32(head) + 1u32)
-      } else {
-        lt.push(o.truncU64())
-        lc.push(kd.truncU8())
-        lr.push(if (kd == 8i64) { fields.len } else { r.truncU64() })
-        if (kd == 8i64) {
-          head = fields.len
-          fields.pushBe32(0u32)
-          fields.pushBe32(r.truncU64().truncU32())
-        }
-      }
+    }
+  }
+  if (first || this.look()) {
+    if (this.learnAskAsync(
+      net,
+      clock,
+      learnText(hears),
+      first
+    )) { this.learnReadAsync(net, clock, f) }
+    // (only when it was sent: else the failure is an older one that the program has not looked at)
+    if (hears && !inTx && this.cancel.calls.load() != started && cannotHear(this.failure)) {
+      hears = false
+      f = foundNone()
+      if (this.learnAskAsync(
+        net,
+        clock,
+        learnText(false),
+        false
+      )) { this.learnReadAsync(net, clock, f) }
     }
   }
   // the user's own, until a pool learns again (poolLearn takes it back). A call that was refused before it sent anything (a result open, a failure not looked at, a closed connection) leaves what was known as it was
@@ -694,11 +775,93 @@ suspend fun Core.learnAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     if (sent) { this.unlearn() }
     return false
   }
-  rowLearn(this.row, lt, lc, lr)
-  this.fields = fields
-  this.chk.direct = direct
+  this.chk.direct = f.direct
+  this.chk.hears = hears
+  this.chk.blind = !hears
+  if ((started != 0u64 || this.chk.old || this.chkPooled()) && rowDiffers(
+    this.row,
+    this.fields,
+    f.lt,
+    f.lc,
+    f.lr,
+    f.fields
+  ) &&
+      !this.replanAsync(net, clock)) {
+    this.unlearn()
+    return false
+  }
+  rowLearn(this.row, f.lt.share(), f.lc.share(), f.lr.share())
+  this.fields = f.fields.share()
   this.chk.failed = false
   true
+}
+
+suspend fun Core.learnAskAsync(
+  &mut this,
+  net: &mut Net,
+  clock: &mut Clock,
+  text: &Bytes,
+  first: Bool
+): Bool {
+  if (first) {
+    this.cache.noCache = true
+    return this.runQueryAsync(net, clock, text, params())
+  }
+  this.failure = noError()
+  rowForget(this.row)
+  this.seen = false
+  this.callUnc = true
+  this.cache.repeating = true
+  val ok = this.flightAsync(net, clock, text, params())
+  this.cache.repeating = false
+  this.inside = ok
+  ok
+}
+
+suspend fun Core.learnReadAsync(&mut this, net: &mut Net, clock: &mut Clock, f: &mut Found) {
+  for (k in 0u64 until FOREVER) {
+    if (this.i < this.n && this.clean() && this.inside) {
+      rowAt(this.row, this.i)
+      this.i = this.i + 1u64
+    } else if (!this.stepAsync(net, clock)) {
+      break
+    }
+    val o = this.row.int8(0u64)
+    val kd = this.row.int8(1u64)
+    val r = this.row.int8(2u64).truncU64()
+    if (kd == 0i64) {
+      f.direct = this.cancel.known && r == this.cancel.pid
+    } else if (kd > LEARN_FIELD) {
+      // a field of the composite whose row was the last one that is no field; they come in the order of their places
+      f.fields.pushBe32(r.truncU32())
+      f.fields.pushBe32((kd - LEARN_FIELD).truncU64().truncU32())
+      f.fields.pushBe32((r >> 32u32).truncU32())
+      f.fields.storeBe32(f.head, f.fields.loadBe32(f.head) + 1u32)
+    } else {
+      f.lt.push(o.truncU64())
+      f.lc.push(kd.truncU8())
+      f.lr.push(if (kd == 8i64) { f.fields.len } else { r })
+      if (kd == 8i64) {
+        f.head = f.fields.len
+        f.fields.pushBe32(0u32)
+        f.fields.pushBe32(r.truncU32())
+        f.fields.pushBe32((r >> 32u32).truncU32())
+      }
+    }
+  }
+}
+
+suspend fun Core.replanAsync(&mut this, net: &mut Net, clock: &mut Clock): Bool {
+  this.callUnc = true
+  this.cache.repeating = true
+  if (this.flightAsync(net, clock, REPLAN, params())) { this.drainAsync(net, clock) }
+  this.cache.repeating = false
+  if (this.failure.kind != Fail.None) {
+    var e = this.failure.share()
+    e.mayHaveRun = false
+    this.failure = e
+  }
+  this.look()
 }
 
 suspend fun Pg.oneAsync(

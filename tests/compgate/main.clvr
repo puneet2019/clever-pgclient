@@ -1,0 +1,452 @@
+package compgate
+
+// A composite type that changes between any two messages of a flight, by tests/compgate/gate.pl: compgate WAY KIND. What is stored is the value that was given, or nothing, and what the call says of it is true.
+//   WAY   one, begin, repeatable (a transaction of that level with a snapshot), batch, pipeline, call (a procedure that commits); wire: each way once, unchanged, for the messages
+//   KIND  plain, nest (inside another composite), list, range
+// (A procedure that commits can keep what it read from a type that changed under it, which nobody can take back: there the call must fail, and say that something may have run.)
+// Every change stands in front of each message in turn: dropped and made again, or altered in place; alone, and taken back one, two or four messages later.
+// GATE: the port of the gate; PGPORT: the server itself, for a second connection. COMPGATE_CACHE: the entries of the statement cache.
+import pgclient.*
+
+data Tally(val right: U64, val wrong: U64, val stored: U64, val refused: U64)
+fun want(out: &mut Out, t: &mut Tally, what: &String, ok: Bool, seen: &String) {
+  if (ok) { t.right = t.right + 1u64 } else {
+    t.wrong = t.wrong + 1u64
+    if (t.wrong < 40u64) { out.println("WRONG $what: $seen") }
+  }
+}
+fun num(b: &Bytes): U64 {
+  var x = 0u64
+  for (c in b) { if (c >= 48u8 && c <= 57u8) { x = x * 10u64 + (c - 48u8).toU64() } }
+  x
+}
+fun has(s: &String, w: &String): Bool {
+  val b = s.utf8
+  val x = w.utf8
+  if (x.len > b.len) { return false }
+  for (i in 0u64 until b.len - x.len + 1u64) {
+    var all = true
+    for (j in 0u64 until x.len) { if (b[i + j] != x[j]) { all = false } }
+    if (all) { return true }
+  }
+  false
+}
+fun own(b: &Bytes): Bytes {
+  var o = Bytes()
+  o.append(b)
+  o
+}
+fun inner(p: Params): Params = p.composite { q -> q.int8(1i64).text("xy") }
+fun value(p: Params, kind: &String): Params {
+  if (kind == "nest") { return p.composite { q -> inner(q).int4(7i32) } }
+  if (kind == "list") {
+    var l = Buf<I64>()
+    l.push(1i64)
+    return p.compositeList(l) { q, x -> q.int8(x).text("xy") }
+  }
+  if (kind == "range") { return p.range(pgRange<I64>(
+    1i64,
+    null
+  )) { q, x -> q.composite { r -> r.int8(x).text("xy") } } }
+  inner(p)
+}
+fun typeOf(kind: &String): String =
+  if (kind == "nest") { "nest" } else if (kind == "list") { "p[]" } else if (kind == "range") { "pr" } else { "p" }
+fun textOf(kind: &String): String =
+  if (kind == "nest") { "(\"(1,xy)\",7)" } else if (kind == "list") { "{\"(1,xy)\"}" } else if (kind == "range") { "[\"(1,xy)\",)" } else { "(1,xy)" }
+// (of a composite also a field by its name, which a statement keeps by its number)
+fun sqlOf(ty: &String): String {
+  val v =
+    if (ty == "p" || ty == "q") { "CASE WHEN (\$1::$ty).a IS NULL THEN 'none' ELSE (\$1::$ty)::text END" } else { "(\$1::$ty)::text" }
+  "INSERT INTO o SELECT 1, $v WHERE look(1, 0) = 1 UNION ALL SELECT look(2, 0.01), $v"
+}
+
+// the statement or the series of this way. What it says: how many rows are due when it is believed, and the failure
+data Said(val due: U64, val e: PgError)
+fun go(net: &mut Net, clock: &mut Clock, db: &mut Pg, way: &String, kind: &String): Said {
+  val sql = sqlOf(typeOf(kind))
+  val p = value(params(), kind)
+  if (way == "one") {
+    val ok = db.exec(net, clock, sql.utf8, p)
+    return Said(if (ok) { 2u64 } else { 0u64 }, db.err())
+  }
+  if (way == "call") {
+    val ok = db.exec(net, clock, b"CALL putp($1)", p)
+    return Said(if (ok) { 2u64 } else { 0u64 }, db.err())
+  }
+  if (way == "begin" || way == "repeatable") {
+    // (the snapshot of repeatable was taken by start())
+    if (way == "begin") { db.begin() }
+    val ok = db.exec(net, clock, sql.utf8, p)
+    val e = db.err()
+    if (!ok) {
+      db.rollback(net, clock)
+      db.err()
+      return Said(0u64, e)
+    }
+    val kept = db.commit(net, clock)
+    return Said(if (kept) { 2u64 } else { 0u64 }, db.err())
+  }
+  // two statements with two types; only the first one changes
+  val other = sqlOf("q")
+  var q = queries()
+  q.add(sql.utf8, p)
+  q.add(other.utf8, inner(params()))
+  if (way == "batch") {
+    db.batch(net, clock, q)
+    val ok = db.finish(net, clock)
+    return Said(if (ok) { 4u64 } else { 0u64 }, db.err())
+  }
+  db.pipeline(net, clock, q)
+  var due = 0u64
+  var first = noFailure()
+  for (i in 0u64 until 2u64) {
+    db.nextResult(net, clock)
+    if (db.endResult(net, clock)) { due = due + 2u64 }
+    val e = db.err()
+    if (e.failed() && !first.failed()) { first = e }
+  }
+  db.finish(net, clock)
+  db.err()
+  Said(due, first)
+}
+// learnTypes(): its question alone when no composite has changed; behind a change DISCARD PLANS as well, in the same call. When that fails the call has failed, and the next one sends it again
+private const KEPT: Bytes = b"SELECT 'named', 1 + $1::int8"
+fun names(net: &mut Net, clock: &mut Clock, db: &mut Pg): String {
+  db.uncached()
+  db.one(
+    net,
+    clock,
+    b"SELECT count(*) || ' ' || coalesce(max(name), '') FROM pg_prepared_statements WHERE statement LIKE '%named%' AND statement NOT LIKE '%pg_prep%'",
+    params()
+  )
+  db.text(0u64)
+}
+fun dot(net: &mut Net, clock: &mut Clock, db: &mut Pg): I64 {
+  if (!db.one(net, clock, b"SELECT coalesce(dot($1::p), -1)", inner(params()))) { return -2i64 }
+  db.int8(0u64)
+}
+fun learned(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  for (k in 0u64 until 3u64) {
+    start(out, net, clock, db, near, t, "one", "plain", "", false)
+    db.uncached()
+    db.one(net, clock, b"SELECT 1 /*turn-*/", params())
+    for (i in 0u64 until 3u64) { db.exec(net, clock, KEPT, params().int8(1i64)) }
+    val d0 = dot(net, clock, db)
+    want(out, t, "learn $k, a function of PL/pgSQL", d0 == 1i64, "$d0 ${db.err().describe()}")
+    val was = names(net, clock, db)
+    if (k > 0u64) { near.exec(net, clock, b"SELECT again()", params()) }
+    val plan = if (k == 2u64) { "SELECT 1 /*turn:5:z*/" } else { "SELECT 1 /*turn*/" }
+    db.uncached()
+    db.one(net, clock, plan.utf8, params())
+    val ok = db.learnTypes(net, clock)
+    val e = db.err()
+    if (k == 2u64) {
+      want(
+        out,
+        t,
+        "learn $k, a DISCARD PLANS that fails",
+        !ok && e.sqlstate == "42601" && !e.mayHaveRun && db.status() == Tx.None,
+        "$ok ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+      )
+      empty(out, net, clock, db, t, "learn $k")
+      db.uncached()
+      db.one(net, clock, b"SELECT 1 /*turn*/", params())
+      val two = db.learnTypes(net, clock)
+      want(out, t, "learn $k, once more", two, db.err().describe())
+    } else { want(out, t, "learn $k", ok, e.describe()) }
+    db.uncached()
+    db.one(net, clock, b"SELECT 1 /*turn-*/", params())
+    db.exec(net, clock, KEPT, params().int8(1i64))
+    want(out, t, "learn $k, a statement that is kept", db.ok(), db.err().describe())
+    val now = names(net, clock, db)
+    want(out, t, "learn $k, the names stay", was == now && now.utf8.len > 3u64, "$was, then $now")
+    val d1 = dot(net, clock, db)
+    want(out, t, "learn $k, the function afterwards", d1 == 1i64, "$d1 ${db.err().describe()}")
+  }
+}
+// nothing is known, as after every learning that failed: the value is refused before it is sent
+fun empty(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  t: &mut Tally,
+  what: &String
+) {
+  val got = dot(net, clock, db)
+  val e = db.err()
+  want(
+    out,
+    t,
+    "$what, nothing is known after a failure",
+    got == -2i64 && e.kind == Fail.Untyped && !e.mayHaveRun &&
+      has(e.message, "call learnTypes() first"),
+    "$got ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+}
+// The first learning of a connection, behind a pooler by what the program says: its DISCARD PLANS fails. The function has an old plan, which only the next one takes away
+fun firstFails(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  near.exec(net, clock, b"SELECT afresh()", params())
+  var db: Pg = pgConnect(net, rng, clock, o.behindPooler(), b"")
+  for (i in 0u64 until 3u64) { db.exec(net, clock, b"SELECT dot(ROW(1, 'xy')::p)", params()) }
+  want(out, t, "first, used", db.ok(), db.err().describe())
+  near.exec(net, clock, b"SELECT again()", params())
+  db.uncached()
+  db.one(net, clock, b"SELECT 1 /*turn:5:z*/", params())
+  val ok = db.learnTypes(net, clock)
+  val e = db.err()
+  want(
+    out,
+    t,
+    "first, a DISCARD PLANS that fails",
+    !ok && e.sqlstate == "42601" && !e.mayHaveRun,
+    e.describe()
+  )
+  empty(out, net, clock, db, t, "first")
+  db.uncached()
+  db.one(net, clock, b"SELECT 1 /*turn*/", params())
+  want(out, t, "first, once more", db.learnTypes(net, clock), db.err().describe())
+  db.uncached()
+  db.one(net, clock, b"SELECT 1 /*turn-*/", params())
+  val d = dot(net, clock, db)
+  want(out, t, "first, the function afterwards", d == 1i64, "$d ${db.err().describe()}")
+  db.close(net)
+}
+// A connection of a pool without a reset: an earlier user has called the function, the next one learns as the first thing he does, and DISCARD PLANS fails. Then he learns once more (0), or the one after him does (1)
+fun restFails(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  rng: &mut Rng,
+  near: &mut Pg,
+  t: &mut Tally,
+  o: PgOptions
+) {
+  for (k in 0u64 until 2u64) {
+    val what = "rested $k"
+    near.exec(net, clock, b"SELECT afresh()", params())
+    val pool: PgPool = pgPool(net, rng, poolOptions(o.share()).max(1u64).reset(PgReset.Never), b"")
+    var db: Pg = pool.take(net, clock)
+    for (i in 0u64 until 3u64) { db.exec(net, clock, b"SELECT dot(ROW(1, 'xy')::p)", params()) }
+    want(out, t, "$what, used", db.ok(), db.err().describe())
+    near.exec(net, clock, b"SELECT again()", params())
+    db.uncached()
+    db.one(net, clock, b"SELECT 1 /*turn:5:z*/", params())
+    pool.give(net, clock, db)
+    db = pool.take(net, clock)
+    val ok = db.learnTypes(net, clock)
+    val e = db.err()
+    want(
+      out,
+      t,
+      "$what, a DISCARD PLANS that fails",
+      !ok && e.sqlstate == "42601" && !e.mayHaveRun,
+      e.describe()
+    )
+    if (k == 0u64) { empty(out, net, clock, db, t, what) } else {
+      pool.give(net, clock, db)
+      db = pool.take(net, clock)
+    }
+    want(out, t, "$what, once more", db.learnTypes(net, clock), db.err().describe())
+    val d = dot(net, clock, db)
+    want(out, t, "$what, the function afterwards", d == 1i64, "$d ${db.err().describe()}")
+    db.uncached()
+    db.one(net, clock, b"SELECT 1 /*turn-*/", params())
+    pool.give(net, clock, db)
+    pool.shut(net, clock, 1000u64)
+  }
+}
+// the connection ends there
+fun cutOff(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally
+) {
+  start(out, net, clock, db, near, t, "one", "plain", "", false)
+  near.exec(net, clock, b"SELECT again()", params())
+  db.uncached()
+  db.one(net, clock, b"SELECT 1 /*turn:5:x*/", params())
+  val ok = db.learnTypes(net, clock)
+  val e = db.err()
+  want(
+    out,
+    t,
+    "learnTypes() whose connection ends behind the question",
+    !ok && e.kind == Fail.Closed && !e.mayHaveRun && !db.alive(),
+    "$ok ${e.describe()}, mayHaveRun ${e.mayHaveRun}"
+  )
+}
+fun noFailure(): PgError = PgError(Fail.None, "", "", "", "", "", 0u64, 0u64, 0u64, false, "")
+
+// everything as at first, and the plan for the gate. In a transaction of `repeatable` the snapshot is taken in front of the plan
+fun start(
+  out: &mut Out,
+  net: &mut Net,
+  clock: &mut Clock,
+  db: &mut Pg,
+  near: &mut Pg,
+  t: &mut Tally,
+  way: &String,
+  kind: &String,
+  plan: &String,
+  warm: Bool
+) {
+  // (what is left of the plan before is not for the calls in between)
+  db.uncached()
+  db.one(net, clock, b"SELECT 1 /*turn-*/", params())
+  if (!near.script(
+    net,
+    clock,
+    b"SELECT afresh(); TRUNCATE o"
+  ) || !near.finish(net, clock)) { want(out, t, "start", false, near.err().describe()) }
+  if (!db.learnTypes(net, clock)) { want(out, t, "learnTypes()", false, db.err().describe()) }
+  // the statement is in the cache of the connection, and kept by the server, when the types change
+  if (warm) {
+    // (by single calls: a series uses what is kept and keeps nothing itself; twice, for an entry is made at the second use)
+    for (i in 0u64 until 2u64) {
+      val s = go(net, clock, db, if (way == "call") { "call" } else { "one" }, kind)
+      want(out, t, "the first uses", !s.e.failed(), s.e.describe())
+      if (way == "batch" || way == "pipeline") {
+        val other = sqlOf("q")
+        want(
+          out,
+          t,
+          "the first use of the other",
+          db.exec(net, clock, other.utf8, inner(params())),
+          db.err().describe()
+        )
+      }
+    }
+    near.exec(net, clock, b"TRUNCATE o", params())
+  }
+  if (way == "repeatable") { db.exec(
+    net,
+    clock,
+    b"BEGIN ISOLATION LEVEL REPEATABLE READ",
+    params()
+  ) }
+  val sql = "SELECT count(*) FROM pg_type /*turn$plan*/"
+  db.uncached()
+  if (!db.one(net, clock, sql.utf8, params())) { want(
+    out,
+    t,
+    "the plan",
+    false,
+    db.err().describe()
+  ) }
+}
+
+@limits(heap = 1024 MiB)
+fun main(io: Io): U8 {
+  val (out, _, _, _, clock, rng, net, args) = io
+  val port = num(args.env(b"PGPORT") ?: b"5432")
+  val gate = num(args.env(b"GATE") ?: b"0")
+  val cache = num(args.env(b"COMPGATE_CACHE") ?: b"0")
+  val way = String.fromUtf8(own(args.bytes(0u64))) ?: ""
+  val kind = String.fromUtf8(own(args.bytes(1u64))) ?: ""
+  val o = pgOptions(b"127.0.0.1", b"postgres").port(port).plaintext().trust().timeout(60000u64)
+  var db: Pg = pgConnect(net, rng, clock, o.share().port(gate).statementCache(cache), b"")
+  var near: Pg = pgConnect(net, rng, clock, o.share(), b"")
+  var t = Tally(0u64, 0u64, 0u64, 0u64)
+  if (!db.ok() || !near.ok()) {
+    out.println("WRONG no server ${db.err().describe()}")
+    return 1u8
+  }
+  if (way == "wire") {
+    for (k in 0u64 until 5u64) {
+      val w =
+        if (k == 0u64) { "one" } else if (k == 1u64) { "begin" } else if (k == 2u64) { "batch" } else if (k == 3u64) { "pipeline" } else { "call" }
+      // new, and kept
+      for (n in 0u64 until 2u64) {
+        start(out, net, clock, db, near, t, w, "plain", "", n == 1u64)
+        val s = go(net, clock, db, w, "plain")
+        want(out, t, "$w, $n", !s.e.failed(), s.e.describe())
+      }
+    }
+    learned(out, net, clock, db, near, t)
+    firstFails(out, net, clock, rng, near, t, o.share().port(gate).statementCache(cache))
+    restFails(out, net, clock, rng, near, t, o.share().port(gate).statementCache(cache))
+    // (the last flight is written down by the next plan)
+    start(out, net, clock, db, near, t, "one", "plain", "", false)
+    cutOff(out, net, clock, db, near, t)
+    db = pgConnect(net, rng, clock, o.share().port(gate).statementCache(cache), b"")
+  } else {
+    val right = textOf(kind)
+    // (up to behind the end of the flight, which is longer for two statements: there the values are stored)
+    val places =
+      if (way == "batch" || way == "pipeline") { if (cache > 0u64) { 25u64 } else { 38u64 } } else { 24u64 }
+    for (c in 0u64 until 2u64) {
+      for (k in 0u64 until places) {
+        for (b in 0u64 until 4u64) {
+          val to = if (c == 0u64) { "d" } else { "i" }
+          val home = if (c == 0u64) { "h" } else { "j" }
+          val back = k + (if (b == 3u64) { 4u64 } else { b })
+          val plan = if (b == 0u64) { ":$k:$to" } else { ":$k:$to:$back:$home" }
+          start(out, net, clock, db, near, t, way, kind, plan, cache > 0u64)
+          val s = go(net, clock, db, way, kind)
+          near.one(
+            net,
+            clock,
+            b"SELECT count(*), count(*) FILTER (WHERE v IS NULL OR v NOT IN ($1, '(1,xy)')), coalesce(string_agg(v, ' '), '') FROM o",
+            params().text(right)
+          )
+          val rows = near.int8(0u64).truncU64()
+          val bad = near.int8(1u64)
+          val seen = near.text(2u64)
+          if (args.env(b"COMPGATE_ALL") != null) { out.println("$way $kind, $plan: $rows rows ($seen), ${s.e.describe()}, mayHaveRun ${s.e.mayHaveRun}") }
+          val what = "$way $kind, $plan"
+          want(
+            out,
+            t,
+            "$what: a value that was not given",
+            (bad == 0i64 || (way == "call" && s.e.failed() && s.e.mayHaveRun)) && near.ok(),
+            "$bad of $rows rows: $seen"
+          )
+          // what the call said: with a success all rows are there; with a failure none, unless it says that something may have run
+          val fine = rows == s.due || (s.e.failed() && s.e.mayHaveRun)
+          want(
+            out,
+            t,
+            "$what: what the call says",
+            fine && (s.e.failed() || rows > 0u64),
+            "$rows rows, ${s.due} due, ${s.e.describe()}, mayHaveRun ${s.e.mayHaveRun}"
+          )
+          if (s.e.failed()) { t.refused = t.refused + 1u64 } else { t.stored = t.stored + 1u64 }
+          if (!db.alive()) {
+            want(out, t, "$what: the connection", false, "has ended")
+            db = pgConnect(net, rng, clock, o.share().port(gate).statementCache(cache), b"")
+          }
+        }
+      }
+    }
+    want(
+      out,
+      t,
+      "both happen",
+      t.refused > 5u64 && t.stored > 5u64,
+      "${t.stored} stored, ${t.refused} refused"
+    )
+  }
+  want(out, t, "the end", db.close(net) && near.close(net), db.err().describe())
+  out.println("compgate: $way $kind: ${t.right} right, ${t.wrong} wrong, ${t.stored} stored, ${t.refused} refused")
+  if (t.wrong == 0u64) { 0u8 } else { 1u8 }
+}

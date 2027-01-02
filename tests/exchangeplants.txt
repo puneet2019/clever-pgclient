@@ -1,11 +1,11 @@
 # One broken rule of the check of the learned types behind a pooler per line: NAME|FILE|SUITE|PERL CHANGE over the whole file (tests/copyplants.sh with PLANTFILE). The suite must turn red, by a WRONG line of its own.
-no check is sent|typecheck.clvr|exchange:matrix|s/if \(this\.chk\.types\.len == 0u64\) \{ Bytes\(\) \} else \{ checkText\(this\.row, this\.chk\.types\) \}/Bytes()/
+no check is sent|typecheck.clvr|exchange:matrix|s/if \(this\.chk\.types\.len == 0u64\) \{ Bytes\(\) \} else \{ checkText\([^)]*\) \}/Bytes()/
 what a domain is over is not compared|typecheck.clvr|exchange:matrix|s/    b\.append\(b" AND "\)\n    sqlIs\(b, b"t\.typbasetype", ref\)\n//
 the bounds of a range are not compared|typecheck.clvr|exchange:matrix|s/    b\.append\(b" AND "\)\n    sqlIs\(b, if \(class == 6u64\) \{ b"g\.rngsubtype" \} else \{ b"g\.rngtypid" \}, ref\)\n//
 a type that is gone lets the statement pass|typecheck.clvr|exchange:matrix|s/  b\.append\(b"EXISTS \(SELECT FROM pg_catalog\.pg_type t WHERE "\)\n  sqlIs/  b.append(b"(SELECT true FROM pg_catalog.pg_type t WHERE ")\n  sqlIs/
 the types of the columns of a COPY are not noted|copy.clvr|exchange:matrix|s/    this\.chkNote\(t\.toU64\(\)\)\n//
 the input function of a text type is not compared|typecheck.clvr|exchange:cases|s/    sqlText\(b, true\)\n    b\.append\(b" AND "\)\n    sqlPlain\(b, true\)\n/    sqlText(b, true)\n/
-the types below a type are not checked|typecheck.clvr|exchange:cases|s/if \(class != 3u64 && class != 4u64 && class != 6u64 && class != 7u64\) \{ break \}/break/
+the types below a type are not checked|typecheck.clvr|exchange:cases|s/if \(class == 3u64 \|\| class == 4u64 \|\| class == 6u64 \|\| class == 7u64\) \{/if (false) {/
 the CommandComplete of the check counts as the statement's|typecheck.clvr|exchange:cases|s/  this\.chk\.left = this\.chk\.left - 1u64\n  true\n/  this.chk.left = this.chk.left - 1u64\n  kind != MSG_COMPLETE\n/
 the CommandComplete of the BEGIN is taken for the check's|core.clvr|exchange:cases|s/this\.chkGoes\(check\.len > 0u64, if \(this\.begun\) \{ 1u64 \} else \{ 0u64 \}\)/this.chkGoes(check.len > 0u64, 0u64)/
 the CommandComplete of the COPY is taken for the check's|copy.clvr|exchange:cases|s/this\.chkGoes\(check\.len > 0u64, 1u64\)/this.chkGoes(check.len > 0u64, 0u64)/
@@ -21,13 +21,18 @@ a COPY without a row has a check|copy.clvr|exchange:cases|s/if \(this\.cp\.typed
 the option behindPooler() does nothing|typecheck.clvr|exchange:cases|s/ \|\| this\.chk\.forced//
 a pooler that says so is not believed|typecheck.clvr|exchange:cases|s/ \|\| this\.poolKnown//
 a direct connection has checks|typecheck.clvr|exchange:cases|s/= !this\.chk\.direct \|\| /= true || /
-another server process is taken for the same|api.clvr|exchange:cases|s/direct = this\.cancel\.known && r\.truncU64\(\) == this\.cancel\.pid/direct = this.cancel.known/
+another server process is taken for the same|api.clvr|exchange:cases|s/direct = this\.cancel\.known && r == this\.cancel\.pid/direct = this.cancel.known/
 the word of a direct connection does not rest in the pool|rest.clvr|exchange:pool|s/c\.chk\.direct = \(f & RF_DIRECT\) != 0u64/c.chk.direct = false/
 the pool does not learn again for a check that failed|pool.clvr|exchange:pool|s/if \(mine == number\) \{ again = true \}/if (mine != number) { again = true }/
 a connection whose check failed does not rest|pool.clvr|exchange:pool|s/ \|\| c\.chk\.failed\)/)/
 a check that is longer than the buffer of a COPY has no room|copy.clvr|exchange:cases|s/  if \(out\.len < COPY_HEAD \+ this\.cp\.fill \+ more\) \{ out\.resize\(\n    COPY_HEAD \+ this\.cp\.fill \+ more,\n    0u8\n  \) \}\n//
-the walk of the check ends after 17 types|typecheck.clvr|exchange:cases|s/until FOREVER\) \{\n      val class/until 17u64) {\n      val class/
+the walk of the check ends after 17 types|typecheck.clvr|exchange:cases|s{if \(k >= all\.len\)}{if (k >= all.len || k >= 17u64)}
 what an earlier flight noted stays noted|pump.clvr|exchange:cases|s/(  this\.trim\(\)\n)  this\.chkNone\(\)\n/$1/
-what the entry of a kept statement said stays noted|ask.clvr|exchange:cases|s/  this\.chk\.types = Buf<U32>\(\)\n  for \(i in 0u64 until parCount\(p\)\)/  for (i in 0u64 until parCount(p))/
-a FATAL shows a position in the check|typecheck.clvr|exchange:cases|s/  e\.position = 0u64\n  if \(fatal\) \{ return e \}/  if (fatal) { return e }\n  e.position = 0u64/
+what the entry of a kept statement said stays noted|ask.clvr|exchange:cases|s/  this\.chk\.types = Buf<U32>\(\)\n  var deep/  var deep/
+a FATAL shows a position in the check|typecheck.clvr|exchange:cases|s{  e\.position = 0u64\n  e\n}{  e\n}
 the second call says another way out than the first|typecheck.clvr|exchange:pool|s/  rowLost\(this\.row\)\n//
+what an earlier flight noted stays noted, suspended|pump.clvr|a-exchange:cases|s/(suspend fun Core\.flightStartAsync\([^\n]*\n  this\.trim\(\)\n)  this\.chkNone\(\)\n/$1/
+what a statement of a series noted stays noted for the next|ask.clvr|exchange:cases|s/    this\.chk\.types = Buf<U32>\(\)\n    this\.chk\.comps = Buf<U32>\(\)\n/    this.chk.comps = Buf<U32>()\n/
+a FATAL in a check says that nothing has run|typecheck.clvr|exchange:cases|s{(  if \(fatal\) \{ return e \}\n)(  this\.chk\.left)}{  e.mayHaveRun = false\n$1$2}
+text() and the lists name another way out than the check|row.clvr|exchange:pool|s/Bool = \(r\.learnt & \(LOST \| AGAIN\)\) == \(LOST \| AGAIN\)/Bool = false/
+the option is not named behind a check that failed|row.clvr|exchange:pool|s/\(r\.learnt & \(LEARNT \| POOLED \| AGAIN\)\) == POOLED/r.learnt == POOLED/

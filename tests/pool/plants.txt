@@ -152,7 +152,7 @@ an answer of the pool does not know its number|poolcalls.clvr|sought|s/  a\.lear
 what is met inside a value is forgotten|row.clvr|sought|s/  for \(i in 0u64 until e\.strange\.len\) \{ addStrange\(r, e\.strange\[i\]\) \}\n//
 a place that is not known is not told|ask.clvr|sought|s/        rowStrange\(this\.row, t\.toU64\(\)\)\n//g
 a column of a COPY that is not known is not told|copy.clvr|sought|s/      rowStrange\(this\.row, t\.toU64\(\)\)\n//
-the option of the pool is not named|row.clvr|sought|s/r\.learnt == POOLED/false/
+the option of the pool is not named|row.clvr|sought|s/\(r\.learnt & \(LEARNT \| POOLED \| AGAIN\)\) == POOLED/false/
 a NULL of a type that nobody has learned is not told|row.clvr|sought|s/  rowStrange\(r, t\.toU64\(\)\)\n  val m = /  val m = /
 a NULL of a type that is not read is to be read by the other form|row.clvr|sought|s/  if \(readsType\(r, t, k\)\) \{\n/  rowStrange(r, t.toU64())\n  if (r.width != 0u64) {\n/
 what is met with no place left takes the place of another|pool.clvr|sought|s/put < n && till\[k\] <= now/put < n/

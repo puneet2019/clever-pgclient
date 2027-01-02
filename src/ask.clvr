@@ -52,7 +52,7 @@ private fun sortGives(sort: U32): U8 =
   if (sort == OID_FLOAT4) { GV_FLOAT4 } else if (sort == OID_FLOAT8) { GV_FLOAT8 } else if (sort == OID_TEXT) { GV_TEXT } else if (sort == OID_TIMESTAMP) { GV_TIMESTAMP } else if (sort == OID_TIMESTAMPTZ) { GV_TIMESTAMPTZ } else if (sort == OID_INTERVAL) { GV_INTERVAL } else if (sort == OID_NUMERIC) { GV_NUMERIC } else if (sort == OID_DATE) { GV_DATE } else if (sort == OID_TIME) { GV_TIME } else if (sort == OID_BOOL) { GV_BOOL } else if (sort == OID_UUID) { GV_UUID } else if (sort == OID_BYTEA) { GV_BYTEA } else { 0u8 }
 
 // May a value of this sort be an element or a bound of the kind k? Whole numbers have the type of their function, and go only where that is the type of the place: they are not converted.
-private fun sortFits(k: U8, sort: U32): Bool =
+internal fun sortFits(k: U8, sort: U32): Bool =
   if (sort == OID_INT8) { k == KC_INT8 } else if (sort == OID_INT4) { k == KC_INT4 } else if (sort == PART_RANGE) { colTakes(
     k,
     GV_RANGE
@@ -62,11 +62,29 @@ private fun sortFits(k: U8, sort: U32): Bool =
   ) }
 
 // Writes the part at v[at ..) (lists.clvr, the inner form) for a place of the type t behind `out`; nothing for a NULL. The text is why it does not go there, "" when it does.
-private fun heldInto(r: &Row, t: U32, v: &Bytes, at: U64, num: U64, out: &mut Buf<U8>): String {
+// fl: the fields of the composites (Core.fields); w takes the composite types that it writes
+private fun heldInto(
+  r: &Row,
+  fl: &Bytes,
+  t: U32,
+  v: &Bytes,
+  at: U64,
+  num: U64,
+  out: &mut Buf<U8>,
+  w: &mut Deep
+): String {
   val form = v.loadBe32(at)
-  if (form != PART_LIST && form != PART_RANGE) { return "\$$num is no list and no range: this version sends no other value with parts" }
+  // (the single value of a block is a part of another sort; parHeld has refused it before)
+  if (form != PART_LIST && form != PART_RANGE && form != PART_RECORD) { return "\$$num is no list, no range and no composite: this version sends no other value with parts" }
   val none = v.loadBe32(at + 4u64) == 0xFFFF_FFFFu32
   val from = at + 8u64
+  // a composite, or a place that has one in it (records.clvr)
+  if (form == PART_RECORD || holdsFields(r, t)) {
+    val n = if (none) { 0u64 } else { v.loadBe32(at + 4u64).toU64() }
+    val goes =
+      if (none) { deepNone(r, t, form, w) } else { deepInto(r, fl, t, form, v, from, n, out, w) }
+    return if (goes) { tooLong(out.len, num) } else { deepWhy(w, form, num) }
+  }
   // a parameter for a column whose type is a domain is described as the domain, where a column of a result is described as what it is over
   val place = rowReadAs(r, t.toU64())
   val span = rowSpanOf(r, place.toU64())
@@ -274,12 +292,21 @@ private fun heldWhy(r: &Row, t: U32, el: U32, k: U8, sort: U32, num: U64): Strin
 // before the statement runs what it otherwise finds behind it.
 // A type of the database is declared (the server does not look at the head of its lists), and so is every range and multirange (their bytes do not name the type of the bounds); a built-in list stays open (there the
 // server compares its head). So a place that changes its type before the statement comes is an error and never another value.
-fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
+// known: the types are those of an entry that has no name, and may be old: the built-in lists are declared too. What the place has become by now then decides at the Parse, by the server's casts, and no bytes are read as a value of another type
+fun Core.askWrite(
+  &mut this,
+  p: &Params,
+  types: &Buf<U32>,
+  from: U64,
+  known: Bool
+): Written {
   var w = params()
+  val all = known && carriesFields(parTypes(p))
   val vals = parValues(p)
   var at = 0u64
   // the types that this answer has: what an entry of the cache said before does not count any more
   this.chk.types = Buf<U32>()
+  var deep = deepNew()
   for (i in 0u64 until parCount(p)) {
     val l = vals.loadBe32(at)
     val here = at + 4u64
@@ -290,12 +317,17 @@ fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
     if (ck != CK_NONE) { this.chkNote(t.toU64()) }
     if (ck == CK_LATE) {
       var b = Buf<U8>()
-      val why = heldInto(this.row, t, vals, here, i + 1u64, b)
+      val why = heldInto(this.row, this.fields, t, vals, here, i + 1u64, b, deep)
       if (why != "") {
         rowStrange(this.row, t.toU64())
         return Written(w, Fail.Untyped, why)
       }
-      val declared = if (t < 16384u32 && !builtinRange(t.toU64())) { 0u32 } else { t }
+      if (deep.types.len > 0u64 && this.chk.blind) { return Written(
+        w,
+        Fail.Untyped,
+        blindWords(i + 1u64)
+      ) }
+      val declared = if (t < 16384u32 && !builtinRange(t.toU64()) && !all) { 0u32 } else { t }
       w =
         if (vals.loadBe32(here + 4u64) == 0xFFFF_FFFFu32) { addNull(
           w,
@@ -327,6 +359,8 @@ fun Core.askWrite(&mut this, p: &Params, types: &Buf<U32>, from: U64): Written {
         ) }
     }
   }
+  this.chk.comps = deep.types.share()
+  if (deep.types.len > PAIRS_MAX) { return Written(w, Fail.Config, manyTypes(deep.types.len)) }
   Written(w, Fail.None, "")
 }
 // a description must have a type for each value: more is a mistake of the program (a \$2 without a value), fewer cannot be true, for the Parse had as many
@@ -340,7 +374,7 @@ private const FEWER: String =
 // Parse with the held types open, and Describe, at out[at ..): the new end, or an error code
 private fun askPut(out: &mut Bytes, at: U64, sql: &Bytes, types: &Slice<U32>): U64 {
   var open = Buf<U32>()
-  for (t in types) { open.push(if (t == TYPE_HELD) { 0u32 } else { t }) }
+  for (t in types) { open.push(if (t == TYPE_HELD || t == TYPE_FIELDS) { 0u32 } else { t }) }
   val n = pgwire_put_parse(out, at, b"", sql, open)
   if (isErr(n)) { return n }
   pgwire_put_describe(out, n, OF_STATEMENT, b"")
@@ -352,6 +386,8 @@ private fun putWhy(n: U64): String =
 fun Core.askBegins(&mut this, n: U64, left: U64, begin: Bool, synced: Bool) {
   // it runs nothing, so nothing is checked in front of it: the statement that follows can go to another server
   this.chkGoes(false, 0u64)
+  // (a statement with composites that failed before its checks has left their state)
+  this.pairGoes(0u64)
   // the cache makes no entry of it; `learn` leads the ParameterDescription to askNote()
   this.cache.mode = 0u64
   this.cache.learn = true
@@ -568,10 +604,28 @@ fun Core.askEntry(&this, sql: &Bytes, p: &Params): U64 {
 }
 // The entry's statement has other types than the server would give it now, or nobody knows which: it goes (a pinned one leaves its mark), and the next named Parse has a new text, as after a failed Bind
 // (tryRepeat): a pooler that keeps its statements by the text would answer with the old one
+// (one without a name has no text at a pooler)
 fun Core.askForget(&mut this, ix: U64) {
+  val named = this.cache.names[ix].len > 0u64
   this.cache.forget(ix)
+  if (!named) { return }
   this.cache.last = this.cache.last + 1u64
   this.cache.cur = this.cache.last
+}
+
+// The answer for a statement with a composite in its values becomes its entry, at the second use as for every other, at once for prepare() and for the repeat
+fun Core.askKeep(&mut this, sql: &Bytes, p: &Params, types: &Buf<U32>) {
+  if (!carriesFields(parTypes(p)) || this.cache.n == 0u64 || this.callUnc || sql.len > CACHE_TEXT_MAX || txControl(sql)) { return }
+  val key = cacheKey(sql, parTypes(p))
+  val h = cacheHash(key, this.cache.hmask)
+  val marked = this.cache.findMark(key) != NONE
+  if (!marked && !this.cache.force && !this.cache.seenBefore(h)) { return }
+  if (marked || this.cache.room(key.len)) { this.cache.insertTypes(
+    h,
+    key,
+    types,
+    this.cache.pin || marked
+  ) }
 }
 
 // `build` gave 0. False when it has failed; else a value needs the types of the statement, and this sends it: by those of its entry when all values fit them, or after the question.
@@ -584,7 +638,7 @@ fun Core.askGo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Par
   if (ix != NONE) { typesInto(this.cache.ptypes[ix], types) }
   val known = types.len > 0u64
   var w = Written(params(), Fail.None, "")
-  if (known) { w = this.askWrite(p, types, 0u64) }
+  if (known) { w = this.askWrite(p, types, 0u64, true) }
   if (!known || w.kind != Fail.None) {
     val m = this.askBuild(sql, p)
     if (m == 0u64) { return false }
@@ -609,10 +663,17 @@ fun Core.askGo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Par
       clock,
       failed(Fail.Config, "${moreText(have, want)}: nothing has run", false)
     ) }
-    w = this.askWrite(p, types, 0u64)
+    w = this.askWrite(p, types, 0u64, false)
     if (w.kind != Fail.None) { return this.askStop(net, clock, failed(w.kind, w.why, false)) }
     val old = this.askEntry(sql, p)
     if (old != NONE) { this.askForget(old) }
+    this.askKeep(sql, p, types)
+    // prepare() of a statement that has no name: the server has read it, and its types are kept
+    if (this.cache.prep && carriesFields(parTypes(p))) { return this.askStop(
+      net,
+      clock,
+      noError()
+    ) }
   }
   val n = this.build(sql, w.p, p)
   if (n == 0u64) { return this.askStop(net, clock, noError()) }
@@ -640,7 +701,7 @@ fun Core.askGo(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes, p: &Par
 private const ASK_ROUND: U64 = 64u64
 
 // What a series sends in place of what the program gave: the statements with their values written; keys: the types as the program gave them, for the key of the cache; refAt and refs: the statements of
-// a pipeline that were refused, and why. asked, askedAt: the types of the database that the learned map was asked about, one statement behind the other, and where each one's end (chkPlan). ok false: the series does not start, the failure is set. again: only a question can tell whether a value goes.
+// a pipeline that were refused, and why. asked, askedAt: the types of the database that the learned map was asked about, one statement behind the other, and where each one's end (chkPlan). comps, compsAt: so the composite types in their values (pairPlan). ok false: the series does not start, the failure is set. again: only a question can tell whether a value goes.
 internal data SerAsked(
   val ok: Bool,
   val again: Bool,
@@ -649,7 +710,9 @@ internal data SerAsked(
   val refAt: Buf<U64>,
   val refs: Buf<PgError>,
   val asked: Buf<U32>,
-  val askedAt: Buf<U64>
+  val askedAt: Buf<U64>,
+  val comps: Buf<U32>,
+  val compsAt: Buf<U64>
 )
 private fun serNot(): SerAsked =
   SerAsked(
@@ -659,6 +722,8 @@ private fun serNot(): SerAsked =
     Buf<U32>(),
     Buf<U64>(),
     Buf<PgError>(),
+    Buf<U32>(),
+    Buf<U64>(),
     Buf<U32>(),
     Buf<U64>()
   )
@@ -916,6 +981,8 @@ fun Core.askFill(
     Buf<U64>(),
     Buf<PgError>(),
     Buf<U32>(),
+    Buf<U64>(),
+    Buf<U32>(),
     Buf<U64>()
   )
   for (i in 0u64 until q.n) {
@@ -924,6 +991,7 @@ fun Core.askFill(
     var w = Written(p.share(), Fail.None, "")
     var e = noError()
     this.chk.types = Buf<U32>()
+    this.chk.comps = Buf<U32>()
     if (j != NONE) {
       e = a.err[j].share()
       if (e.kind == Fail.None && a.count[j] != NONE) {
@@ -934,7 +1002,7 @@ fun Core.askFill(
         if (a.count[j] > q.count(i)) {
           e = failed(Fail.Config, moreText(a.count[j], q.count(i)), false)
         } else {
-          w = this.askWrite(p, a.types, a.from[j])
+          w = this.askWrite(p, a.types, a.from[j], a.entry[j] == ENTRY_USED)
           if (w.kind == Fail.None) {
             a.goes[j] = true
           } else if (first && a.entry[j] == ENTRY_USED) {
@@ -966,7 +1034,11 @@ fun Core.askFill(
       for (k in q.parAt[i].toU64() until q.parAt[i + 1u64].toU64()) { r.keys.push(q.types[k]) }
       val noted = this.chk.types.share()
       for (t in noted) { r.asked.push(t) }
+      val inside = this.chk.comps.share()
+      for (t in inside) { r.comps.push(t) }
     }
+    val last = r.comps.len
+    r.compsAt.push(last)
     val end = r.asked.len
     r.askedAt.push(end)
   }
@@ -1082,7 +1154,7 @@ suspend fun Core.askGoAsync(
   if (ix != NONE) { typesInto(this.cache.ptypes[ix], types) }
   val known = types.len > 0u64
   var w = Written(params(), Fail.None, "")
-  if (known) { w = this.askWrite(p, types, 0u64) }
+  if (known) { w = this.askWrite(p, types, 0u64, true) }
   if (!known || w.kind != Fail.None) {
     val m = this.askBuild(sql, p)
     if (m == 0u64) { return false }
@@ -1107,10 +1179,17 @@ suspend fun Core.askGoAsync(
       clock,
       failed(Fail.Config, "${moreText(have, want)}: nothing has run", false)
     ) }
-    w = this.askWrite(p, types, 0u64)
+    w = this.askWrite(p, types, 0u64, false)
     if (w.kind != Fail.None) { return this.askStopAsync(net, clock, failed(w.kind, w.why, false)) }
     val old = this.askEntry(sql, p)
     if (old != NONE) { this.askForget(old) }
+    this.askKeep(sql, p, types)
+    // prepare() of a statement that has no name: the server has read it, and its types are kept
+    if (this.cache.prep && carriesFields(parTypes(p))) { return this.askStopAsync(
+      net,
+      clock,
+      noError()
+    ) }
   }
   val n = this.build(sql, w.p, p)
   if (n == 0u64) { return this.askStopAsync(net, clock, noError()) }

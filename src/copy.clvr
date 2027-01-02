@@ -347,7 +347,7 @@ fun Core.cpColumns(&mut this): Bool {
           this.row,
           t.toU64()
         ) ==
-            0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else { "call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or " }
+            0u64) { "" } else if (rowLearnt(this.row)) { "call learnTypes() again when the type was made after the last call, or " } else if (rowGoesBack(this.row)) { "this connection no longer knows the types of the database, $GIVE_BACK; or " } else { "call learnTypes() first when it is an enum, a text type, a range, or a list of one or of a domain, or " }
       this.fail(failed(
         Fail.Untyped,
         "column ${i + 1u64} ($name) is $what, which typed rows cannot write: ${more}load it as text with copyFrom()",

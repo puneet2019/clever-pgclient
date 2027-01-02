@@ -827,11 +827,12 @@ fun wrongs(
     u,
     "as daterange, and a range of int4 does not go there"
   )
-  // no function of params() gives an int2, a composite, a list or a range as a bound: the text is named, and it goes
+  // a bound that is a composite has a call
+  no(out, net, clock, db, t, into("pr"), i4, u, "give range() with composite()")
+  // no function of params() gives an int2, a list or a range as a bound: the text is named, and it goes
   val byText =
     "give the text of the whole to text(), with the cast of the column's own type behind the parameter"
   no(out, net, clock, db, t, into("sr"), i4, u, byText)
-  no(out, net, clock, db, t, into("pr"), i4, u, byText)
   no(out, net, clock, db, t, into("ar"), i4, u, byText)
   no(out, net, clock, db, t, into("rr"), i4, u, byText)
   // (a text type whose input function is its own: in binary the server would pass it by)
@@ -1076,7 +1077,7 @@ fun wrongs(
     into("r"),
     params().range(ints()) { p, x -> p.range(ints()) { q, z -> q.int4(z) } },
     c,
-    "a bound is one value, and no list, record or range"
+    "a bound is one value, and no list or range"
   )
   no(
     out,
@@ -1135,7 +1136,7 @@ fun wrongs(
       pgIntervalInfinity()
     )) { p, x -> p.interval(x) },
     c,
-    "and a range sends none: give the text of the range to text()"
+    "for a range or a composite the text of the whole to text(), with ::text and the cast"
   )
   no(
     out,

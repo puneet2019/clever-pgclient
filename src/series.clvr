@@ -329,6 +329,7 @@ fun Core.serStart0(&mut this, net: &mut Net, clock: &mut Clock, kind: U64, q: Qa
     Buf<U64>(),
     Buf<U32>()
   ) }
+  if (g2 != null) { this.pairPlan(todo, kind, g2.comps, g2.compsAt) }
   this.ser = serMake(kind, todo.share(), block, noHit || unc, pre, this.kept)
   if (g2 != null) {
     this.ser.keys = g2.keys.share()
@@ -422,7 +423,7 @@ fun Core.serTop(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       if (this.ser.kind == 1u64) { return this.serSendSync(net, clock) }
       return true
     }
-    if (outstanding >= WINDOW) { return true }
+    if (outstanding >= this.serWindow()) { return true }
     // statements are already out and will be answered (every piece ends in a Flush, a Sync or the Sync of a pipeline's statement): a piece is built only when it is worth a send
     if (outstanding > 0u64 && !this.serWorth(outstanding)) { return true }
     if (!this.serPiece(net, clock)) { return false }
@@ -435,8 +436,9 @@ fun Core.serTop(&mut this, net: &mut Net, clock: &mut Clock): Bool {
 // outstanding is answered without anything more being sent (each piece ends in a Flush or a Sync, a pipeline's statements each carry their Sync, a failed batch has its Sync sent before
 // this is asked), and when the answers have come `outstanding` is smaller, down to 0, where a piece is always built.
 fun Core.serWorth(&this, outstanding: U64): Bool {
-  val free = WINDOW - outstanding
-  if (outstanding * 2u64 <= WINDOW) { return true }
+  val most = this.serWindow()
+  val free = most - outstanding
+  if (outstanding * 2u64 <= most) { return true }
   val from = this.ser.sent
   val left = this.ser.total - from
   if (left <= free) { return true }
@@ -543,14 +545,18 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.out = Bytes()
   var at = 0u64
   for (k in 0u64 until FOREVER) {
-    if (this.ser.sent >= this.ser.total || at >= PIECE || this.ser.sent - this.ser.ends >= WINDOW) { break }
+    if (this.ser.sent >= this.ser.total || at >= PIECE || this.ser.sent - this.ser.ends >= this.serWindow()) { break }
     if (this.ser.kind == 1u64 && this.ser.srv) { break }
     val idx = this.ser.sent
     val startAt = at
     // room for this statement (the buffer is the owner's here: a view cannot grow)
     val check = this.chkSerText(idx)
     val need =
-      at + 800u64 + check.len + this.ser.q.sqlSize(idx) + this.ser.q.valSize(idx) +
+      at + 800u64 + check.len + pairRoom(this.pairSer(
+        this.chk.one,
+        idx
+      )) + pairRoom(this.pairSer(this.chk.two, idx)) + this.ser.q.sqlSize(idx) +
+      this.ser.q.valSize(idx) +
       8u64 * this.ser.q.count(idx)
     if (out.len < need) { out.resize(need, 0u8) }
     at = this.serBuild(idx, idx == 0u64 && this.ser.pre > 0u64, check, out, at)
@@ -562,7 +568,10 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     var st = this.st
     var q = this.q.share()
     this.q = Buf<U64>()
-    val t = pgwire_track(st, q, out, startAt, at)
+    // what stands in front of a statement with the checks of its composites is a request of its own: the statement has as many messages as one can
+    val own = this.chk.own
+    var t = if (own > startAt) { pgwire_track(st, q, out, startAt, own) } else { 0u64 }
+    if (!isErr(t)) { t = pgwire_track(st, q, out, own, at) }
     this.st = st
     this.q = q
     if (isErr(t)) {
@@ -571,7 +580,7 @@ fun Core.serPiece(&mut this, net: &mut Net, clock: &mut Clock): Bool {
       return false
     }
     this.ser.execEnd[idx % this.ser.ring] =
-      this.ser.base + (if (this.ser.kind == 2u64) { at - 5u64 } else { at })
+      this.ser.base + (if (this.ser.kind == 2u64) { at - 5u64 } else { at }) - this.chk.tail
     this.ser.sent = this.ser.sent + 1u64
   }
   var withSync = false
@@ -648,6 +657,10 @@ fun Core.serBuild(
     n = checkPut(out, n, check)
     this.chk.sent = this.chk.sent + 1u64
   }
+  val one = this.pairSer(this.chk.one, idx)
+  val two = this.pairSer(this.chk.two, idx)
+  this.chk.own = if (one.types.len > 0u64 || two.types.len > 0u64) { n } else { at0 }
+  this.chk.tail = 0u64
   var name = Bytes()
   var hit = false
   if (this.cache.n > 0u64 && !this.ser.noHit && sn <= CACHE_TEXT_MAX && !txControl(this.ser.q.sql.sub(
@@ -661,7 +674,8 @@ fun Core.serBuild(
       ) } else { cacheKey(this.ser.q.sql.sub(sa, sn), this.ser.keys.sub(ta, tn)) }
     val h = cacheHash(key, this.cache.hmask)
     val ix = this.cache.find(h, key)
-    if (ix != NONE) {
+    // (one without a name has given its types already, before the series began)
+    if (ix != NONE && this.cache.names[ix].len > 0u64) {
       // an entry is a hit when it knows the types of its parameters and no float meets a type that is not a number
       val pts = this.cache.ptypes[ix].share()
       var good = !(pts.len == 0u64 && tn > 0u64)
@@ -708,13 +722,30 @@ fun Core.serBuild(
     )
     n = pgwire_put_describe(out, n, OF_STATEMENT, b"")
   }
+  if (one.types.len > 0u64 && !isErr(n)) { n = pairPut(out, n, one, this.pairPortal()) }
   n = pgwire_put_execute(out, n, b"", 0u64)
+  if (two.types.len > 0u64 && !isErr(n)) {
+    val ran = n
+    n = pairPut(out, n, two, b"")
+    this.chk.tail = n - ran
+  }
   if (this.ser.kind == 2u64) {
     // of a statement that was refused only the Sync goes: the server answers it with one ReadyForQuery, and the places of the others stay
     if (this.ser.refAt.len > 0u64 && this.serRefused(idx) != NONE) { n = at0 }
     n = pgwire_put_sync(out, n)
   }
   n
+}
+
+// The entry without a name of the statement i goes, when it has one
+fun Core.serTypesGo(&mut this, i: U64) {
+  if (this.cache.n == 0u64 || this.ser.keys.len == 0u64) { return }
+  val ta = this.ser.q.parAt[i].toU64()
+  val n = this.ser.q.count(i)
+  if (!carriesFields(this.ser.keys.sub(ta, n))) { return }
+  val key = cacheKey(this.ser.q.sqlOf(i), this.ser.keys.sub(ta, n))
+  val ix = this.cache.find(cacheHash(key, this.cache.hmask), key)
+  if (ix != NONE) { this.cache.forget(ix) }
 }
 
 // ---- may it have run -------------------------------------------------------------------------

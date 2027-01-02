@@ -12,7 +12,8 @@
 # here that have a proof: Ord.leTransitive of the eleven built-in types, proven in tests/gate/ord.clvr
 # over the library's own functions, and three loop invariants of clever-pgwire, proven by its own suite.
 #
-# Memory: Lean runs once at a time (tools/onelean.pl), so 4 GB are enough; what is checked is the same.
+# Memory: Lean runs once at a time (tools/onelean.pl), and the files of the prover go to the disk, by TMPDIR: where /tmp is in
+# memory they count as well, 0.4 GB. So 4 GB are enough; what is checked is the same.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 d=$1
@@ -37,7 +38,8 @@ judge() { # LOG RECEIPT CODE
 if [[ ${2:-} != fakes ]]; then
   rm -f "$d/receipt.json"
   lean=$(perl tools/onelean.pl "$d/onelean") || exit 1
-  CLEVER_LEAN=$lean CLEVER_SIMP_BUDGET=15 tools/clever.sh gate src/api.clvr --declassify tests/declassify.expect \
+  rm -rf "$d/gatetmp" && mkdir -p "$d/gatetmp" || exit 1
+  TMPDIR=$(cd "$d/gatetmp" && pwd) CLEVER_LEAN=$lean CLEVER_SIMP_BUDGET=15 tools/clever.sh gate src/api.clvr --declassify tests/declassify.expect \
     -o "$d/receipt.json" > "$d/gate.log" 2>&1
   judge "$d/gate.log" "$d/receipt.json" $?
   exit

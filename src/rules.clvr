@@ -182,7 +182,8 @@ internal fun poolRefuses(s: &Bytes): Bool =
 internal fun executeSent(isCommit: Bool, flight: U64, pushed: U64): Bool =
   if (isCommit) { pushed > 0u64 } else { flight >= 5u64 && pushed >= flight - 5u64 }
 
-// Is the statement one that cannot commit by itself?
+// Is the statement one that cannot commit by itself? By its first word, behind white space, `;` and comments as the server reads them (skipFrom: `/* */` may nest, `--` goes to the end of the line). WITH leads nothing but
+// SELECT, INSERT, UPDATE, DELETE and MERGE, and none of them can commit. Everything else is not plain: a word that is not known, none at all, a comment that is not closed, a parenthesis
 internal fun plainWord(s: &Bytes): Bool =
   firstWord(s, b"SELECT") || firstWord(s, b"INSERT") || firstWord(s, b"UPDATE") ||
   firstWord(s, b"DELETE") || firstWord(s, b"MERGE") || firstWord(s, b"WITH") ||

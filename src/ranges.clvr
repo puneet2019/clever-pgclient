@@ -34,13 +34,13 @@ fun <PgT> pgEmpty(): PgRange<PgT> = PgRange<PgT>(null, null, false, false, true)
 
 internal const EMPTY_BOUND: String = "an empty range has no bounds"
 
-// a range while it is written: the inner form of lists.clvr (the sort of the bounds, the flags, each bound that is there with its length)
-private data EndsOut(val b: Bytes, val sort: U32, val bad: Bool, val why: String)
+// a range while it is written: the inner form of lists.clvr (the sort of the bounds, the flags, each bound that is there with its length); held: as in a list
+private data EndsOut(val b: Bytes, val sort: U32, val bad: Bool, val why: String, val held: U32)
 private fun endsNew(flags: U8, bounds: Bool): EndsOut {
   var b = Bytes()
   b.pushBe32(0u32)
   b.push(flags)
-  var o = EndsOut(b, 0u32, false, "")
+  var o = EndsOut(b, 0u32, false, "", TYPE_HELD)
   if (bounds && flags == RG_EMPTY) { endsBad(o, EMPTY_BOUND) }
   o
 }
@@ -67,8 +67,8 @@ private fun endsAdd(o: &mut EndsOut, e: &Params, asked: Bool) {
   val t = parTypeAt(e, 0u64)
   val v = parValues(e)
   val sort = if (late) { v.loadBe32(4u64) } else { t }
-  if (check == CK_LIST || sort == PART_LIST || sort == PART_RECORD || sort == PART_RANGE || builtinPart(sort.toU64()) != 0u64) {
-    endsBad(o, "a bound is one value, and no list, record or range")
+  if (check == CK_LIST || sort == PART_LIST || sort == PART_RANGE || builtinPart(sort.toU64()) != 0u64) {
+    endsBad(o, "a bound is one value, and no list or range")
     return
   }
   if (sort == 0u32) {
@@ -79,6 +79,7 @@ private fun endsAdd(o: &mut EndsOut, e: &Params, asked: Bool) {
     return
   }
   if (asked) {
+    if (t == TYPE_FIELDS) { o.held = t }
     o.sort = sort
     return
   }
@@ -124,7 +125,7 @@ private fun endsAdd(o: &mut EndsOut, e: &Params, asked: Bool) {
 private fun endsPart(p: Params, o: &mut EndsOut): Params {
   if (o.bad) { return addBad(p, o.why) }
   o.b.storeBe32(0u64, o.sort)
-  addPart(p, PART_RANGE, o.b)
+  addHeld(p, o.held, PART_RANGE, o.b)
 }
 
 // A range: f is given an empty Params and one bound, and returns the Params with exactly one value, `{ p, x -> p.date(x) }`. It is called with null first, to learn the type, and then for each bound that is
@@ -154,7 +155,7 @@ fun <PgT: Share> Params.rangeOrNull(this, v: &PgRange<PgT>?, f: (Params, PgT?) -
     var n = endsNew(RG_EMPTY, false)
     val e = f(blockParams(), null)
     endsAdd(n, e, true)
-    return if (n.bad) { addBad(this, n.why) } else { addPartNull(this, PART_RANGE) }
+    return if (n.bad) { addBad(this, n.why) } else { addHeldNull(this, n.held, PART_RANGE) }
   }
   val w = o
   this.range(w, f)

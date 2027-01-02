@@ -81,7 +81,7 @@ private fun sqlComposite(b: &mut Buf<U8>) {
 
 // The one query of learnTypes(): the types whose oid is from 16384 on. (0, 0, the server process that answers) first, then by oid: the oid, the class, and what it is over: 1 a text type by its receive and
 // send functions, 5 one whose input function is its own, 2 an enum, 3 a domain, 4 an array of any of these, 6 a range, 7 a multirange, 8 a composite of CREATE TYPE .. AS. Behind the row of a composite come its fields,
-// LEARN_FIELD + attnum each, without the dropped ones. The row types of tables are left out: a database has as many as tables, and ROW(t.*) reads them without any learning. to_jsonb(): a server before 14 has no multiranges
+// LEARN_FIELD + attnum each, without the dropped ones. The upper half of what a composite is over is the number of its rows in pg_attribute, dropped fields counted; that of a field is the version of its row there (xmin). The row types of tables are left out: a database has as many as tables, and ROW(t.*) reads them without any learning. to_jsonb(): a server before 14 has no multiranges
 internal const LEARN_FIELD: I64 = 15i64
 private fun learnPart(b: &mut Buf<U8>, class: &Bytes, ref: &Bytes) {
   b.append(b"SELECT t.oid, ")
@@ -90,7 +90,10 @@ private fun learnPart(b: &mut Buf<U8>, class: &Bytes, ref: &Bytes) {
   b.append(ref)
   b.append(b" AS ref FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
 }
-internal fun learnText(): Bytes {
+// hears: the question calls currtid2() for each field. A snapshot can show a change of which the session has not been told, when its transaction has used the type before: it would read the next value by the old fields, and the
+// checks find all as it was learned here. currtid2() opens the catalogue by its name, and there the session takes in what it was told: behind the snapshot of this question, so it is not behind what it learns.
+// And the question is never a kept statement: its Parse, where the session hears as well, goes each time. A server that has no such function, or does not let this role call it, is asked without it (Core.learn)
+internal fun learnText(hears: Bool): Bytes {
   var b = Buf<U8>()
   b.append(b"WITH cp AS (SELECT t.oid, t.typrelid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
   sqlComposite(b)
@@ -104,11 +107,24 @@ internal fun learnText(): Bytes {
   sqlPlain(b, false)
   b.append(b" THEN 1 ELSE 5 END, 0::oid FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
   sqlText(b, false)
-  b.append(b") SELECT 0::int8, 0::int8, pg_catalog.pg_backend_pid()::int8 UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT oid::int8, 8::int8, typrelid::int8 FROM cp UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, a.atttypid::int8 FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
+  b.append(b") SELECT 0::int8, 0::int8, pg_catalog.pg_backend_pid()::int8 UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM sc UNION ALL SELECT oid::int8, c::int8, ref::int8 FROM rg UNION ALL SELECT cp.oid::int8, 8::int8, (k.relnatts::int8 << 32) | cp.typrelid::int8 FROM cp JOIN pg_catalog.pg_class k ON k.oid = cp.typrelid UNION ALL SELECT cp.oid::int8, (15 + a.attnum)::int8, ")
+  if (hears) { b.append(b"CASE WHEN pg_catalog.currtid2('pg_catalog.pg_attribute'::pg_catalog.text, a.ctid) IS NULL THEN NULL ELSE ") }
+  b.append(b"(a.xmin::text::int8 << 32) | a.atttypid::int8")
+  if (hears) { b.append(b" END") }
+  b.append(b" FROM cp JOIN pg_catalog.pg_attribute a ON a.attrelid = cp.typrelid AND a.attnum > 0 AND NOT a.attisdropped UNION ALL SELECT t.oid::int8, 4::int8, t.typelem::int8 FROM pg_catalog.pg_type t WHERE t.oid >= 16384 AND ")
   sqlList(b, false)
   b.append(b" AND t.typelem IN (SELECT oid FROM sc UNION ALL SELECT oid FROM rg UNION ALL SELECT oid FROM cp) ORDER BY 1, 2")
   b
 }
+
+// May this role call currtid2(), and is it there? Asked first in a transaction, which an error would fail. It names a table that learnTypes() reads anyway: there the session hears of a right that was given since its transaction began
+internal const CAN_HEAR: Bytes =
+  b"SELECT COALESCE(pg_catalog.has_function_privilege(pg_catalog.to_regprocedure('pg_catalog.currtid2(pg_catalog.text,pg_catalog.tid)'::pg_catalog.text)::pg_catalog.oid, 'EXECUTE'::pg_catalog.text) AND pg_catalog.has_table_privilege('pg_catalog.pg_attribute'::pg_catalog.text, 'SELECT'::pg_catalog.text), false)::pg_catalog.int4 FROM (SELECT FROM pg_catalog.pg_type LIMIT 1) t"
+internal fun cannotHear(e: &PgError): Bool =
+  e.kind == Fail.Server && (e.sqlstate == "42883" || e.sqlstate == "42501")
+// what sending a composite says on a connection that learned its types without currtid2()
+internal fun blindWords(num: U64): String =
+  "the value for \$$num has a composite, and this connection cannot send one: behind each such statement the client checks with the server's function currtid2() that the type was not altered, and when learnTypes() was called the server had no such function, or this role had no right to it or to SELECT on pg_catalog.pg_attribute. Give the text of the value to text(), with the cast \$$num::text::t in the SQL; or grant the right and call learnTypes() again"
 
 // ---- the check -------------------------------------------------------------------------------
 
@@ -158,28 +174,38 @@ private fun condition(b: &mut Buf<U8>, oid: U64, class: U64, ref: U64) {
 }
 // The statement for these types and all that is below them, each once; empty when there is none. 1 / 0 is the failure (22012), and it gives no row
 // The walk has no number of steps: a type that was seen ends it, whatever the map holds. The writer takes the domains off a place and counts anew for what is in it, so a number here could be smaller than what it writes.
-// A type that the map does not have ends it too: over such a one the writer writes nothing in binary (the kind of the place is KC_NONE), and what goes as text is read by the server's own input function
-internal fun checkText(r: &Row, types: &Slice<U32>): Bytes {
+// A type that the map does not have ends it too: over such a one the writer writes nothing in binary (the kind of the place is KC_NONE), and what goes as text is read by the server's own input function.
+// It goes into the fields of a composite, those too that are given NULL: the two checks below compare which oid a field has, and not what that oid means on this server. fl: Core.fields
+internal fun checkText(r: &Row, fl: &Bytes, types: &Slice<U32>): Bytes {
   var b = Buf<U8>()
-  var seen = Buf<U64>()
-  for (t in types) {
-    var o = t.toU64()
-    for (i in 0u64 until FOREVER) {
-      val class = rowClassOf(r, o)
-      if (o < 16384u64 || class == 0u64) { break }
-      var had = false
-      for (s in seen) { if (s == o) { had = true } }
-      if (had) { break }
-      seen.push(o)
+  // every type once, in the order in which it was met: what is still to come, and what was seen
+  var all = Buf<U32>()
+  for (t in types) { later(all, t) }
+  for (k in 0u64 until FOREVER) {
+    if (k >= all.len) { break }
+    val o = all[k].toU64()
+    val class = rowClassOf(r, o)
+    if (class != 0u64) {
       val ref = rowRefOf(r, o)
       b.append(if (b.len == 0u64) { b"SELECT FROM (SELECT) x WHERE 1 OPERATOR(pg_catalog./) (" } else { b" AND " })
       condition(b, o, class, ref)
-      if (class != 3u64 && class != 4u64 && class != 6u64 && class != 7u64) { break }
-      o = ref
+      if (class == 3u64 || class == 4u64 || class == 6u64 || class == 7u64) {
+        later(all, ref.truncU32())
+      } else if (class == 8u64) {
+        for (i in 0u64 until fl.loadBe32(ref).toU64()) { later(
+          all,
+          fl.loadBe32(ref + FIELDS_HEAD + FIELDS_STEP * i)
+        ) }
+      }
     }
   }
   if (b.len > 0u64) { b.append(b")::pg_catalog.int4 OPERATOR(pg_catalog.=) 2") }
   b
+}
+private fun later(all: &mut Buf<U32>, o: U32) {
+  if (o < 16384u32) { return }
+  for (i in 0u64 until all.len) { if (all[i] == o) { return } }
+  all.push(o)
 }
 // The check at out[at ..), on the unnamed statement and portal; there must be room for the text and CHECK_ROOM. The new end, or an error code
 internal const CHECK_ROOM: U64 = 64u64
@@ -193,6 +219,148 @@ internal fun checkPut(out: &mut Bytes, at: U64, text: &Bytes): U64 {
   pgwire_put_execute(out, n, b"", 0u64)
 }
 
+// ---- the two checks of a statement with composites --------------------------------------------
+
+// The server looks the fields of a composite up when it reads the value, and again whenever the statement takes a field out of it; it does not notice that the type was altered in between, and the bytes of one type are
+// read as another. So a statement with a composite goes between two checks, always, on a direct connection too:
+//   (1)  between its Bind and its Execute. It asks the session itself what the types are, and stops one that was altered since learnTypes() before anything runs
+//   (2)  behind its Execute, in front of the Sync. It asks the catalogue whether any field was altered since learnTypes(), at any moment, also when that was taken back (pairLast). In a batch one for several statements (series.clvr)
+// (1): each composite type, at every depth of the values, has the fields that learnTypes() found. pg_typeof() of each field says what the server takes it for now; has_column_privilege() is NULL for a dropped
+// column, which an old snapshot of a transaction would still show; the numbers are asked for together, which for many fields takes half the time of a call for each. Each type is a select of its own, since a list of columns has at most 1,664.
+//   order   Parse, Bind, Describe of the statement, (1), its Execute, (2), Sync. (1) has a portal with a name, for that of the statement waits in the unnamed one; its Close follows at once
+//   answer  (1): ParseComplete, BindComplete, CommandComplete, CloseComplete behind the RowDescription or NoData of the statement; (2): the first three, behind its CommandComplete. Known by their place, like those of the check above
+private fun pairOne(b: &mut Buf<U8>, w: &mut Buf<U8>, fl: &Bytes, at: U64, num: U64) {
+  val n = fl.loadBe32(at).toU64()
+  val rel = fl.loadBe32(at + 4u64)
+  b.append(if (num == 1u64) { b"SELECT FROM (SELECT ($" } else { b", (SELECT ($" })
+  val k = "$num"
+  b.append(k.utf8)
+  b.append(b").*) v")
+  b.append(k.utf8)
+  var nums = Buf<U8>()
+  for (i in 0u64 until n) {
+    val c = "c${num}_${i + 1u64}"
+    val o = "${fl.loadBe32(at + FIELDS_HEAD + FIELDS_STEP * i)}"
+    val a = "${fl.loadBe32(at + FIELDS_HEAD + 4u64 + FIELDS_STEP * i)}"
+    if (i > 0u64) { nums.push(44u8) }
+    nums.append(a.utf8)
+    b.append(if (i == 0u64) { b"(" } else { b", " })
+    b.append(c.utf8)
+    w.append(if (w.len == 0u64) { b" WHERE 1 OPERATOR(pg_catalog./) (pg_catalog.pg_typeof(" } else { b" AND pg_catalog.pg_typeof(" })
+    w.append(c.utf8)
+    w.append(b") OPERATOR(pg_catalog.=) ")
+    w.append(o.utf8)
+  }
+  b.push(41u8)
+  w.append(b" AND NOT EXISTS (SELECT FROM pg_catalog.unnest('{")
+  w.append(nums)
+  val gone =
+    "}'::pg_catalog.int2[]) a WHERE pg_catalog.has_column_privilege($rel::pg_catalog.oid, a, 'SELECT'::pg_catalog.text) IS NULL)"
+  w.append(gone.utf8)
+}
+// A check of these composites, empty when none of them has a field. given: the types are those of its parameters, which are all NULL (1); else it has none, and they are there for the words of its failure (2)
+internal data Pair(val text: Bytes, val types: Buf<U32>, val given: Bool)
+internal fun pairNone(): Pair = Pair(Bytes(), Buf<U32>(), false)
+internal fun pairOf(r: &Row, fl: &Bytes, comps: &Slice<U32>): Pair {
+  var b = Buf<U8>()
+  var w = Buf<U8>()
+  var types = Buf<U32>()
+  for (t in comps) {
+    val at = rowFieldsAt(r, t.toU64())
+    if (at != NONE && fl.loadBe32(at) != 0u32) {
+      types.push(t)
+      pairOne(b, w, fl, at, types.len)
+    }
+  }
+  if (types.len > 0u64) {
+    b.append(w)
+    b.append(b")::pg_catalog.int4 OPERATOR(pg_catalog.=) 2")
+  }
+  Pair(b, types, true)
+}
+// (2) for these composites. An ALTER of a field, also one that is taken back, writes a new version of its row in pg_attribute, with the number of the transaction that did it (xmin). So when the learned versions are the last ones at the end, no other
+// transaction has altered a field since they were learned, and it does not matter when the server read the value, nor when the session heard of what. The session's own open transaction writes all its versions under one number: see what that leaves
+// below. What it demands, of each row by itself (docs/DESIGN.md "What (2) asks"):
+//   the type, the number, what it is of and the version of a field are, together, those of one that was learned
+//   currtid2() gives the row's own place: no later version is committed. It looks with a snapshot of its own, since that of a transaction can be old and show the learned version for ever
+//   has_column_privilege() is not NULL: the field is not gone. For a row of which every later version is gone too, currtid2() gives its own place. The CASE keeps the order: currtid2() makes the session hear of a DROP, and the other goes by what the session knows
+//   no row came: a field that was added. The rows of dropped fields stay; only DROP TYPE takes them, all rows of the type, and then its fields are missing in the count of those
+// Not seen: a statement that alters the type of its own parameter while it runs, and takes that back, in the transaction that had made or altered the type and learned it: one number for all of it
+internal fun pairLast(r: &Row, fl: &Bytes, comps: &Slice<U32>): Pair {
+  var types = Buf<U32>()
+  var rels = Buf<U8>()
+  var keys = Buf<U8>()
+  var fields = 0u64
+  var rows = 0u64
+  for (t in comps) {
+    val at = rowFieldsAt(r, t.toU64())
+    if (at != NONE && fl.loadBe32(at) != 0u32) {
+      val rel = fl.loadBe32(at + 4u64)
+      val one = if (types.len == 0u64) { "$rel" } else { ",$rel" }
+      rels.append(one.utf8)
+      types.push(t)
+      rows = rows + fl.loadBe32(at + 8u64).toU64()
+      val n = fl.loadBe32(at).toU64()
+      for (i in 0u64 until n) {
+        val f = at + FIELDS_HEAD + FIELDS_STEP * i
+        if (keys.len > 0u64) { keys.push(44u8) }
+        val key = "${rel}_${fl.loadBe32(f + 4u64)}_${fl.loadBe32(f)}_${fl.loadBe32(f + 8u64)}"
+        keys.append(key.utf8)
+      }
+      fields = fields + n
+    }
+  }
+  var b = Buf<U8>()
+  if (types.len > 0u64) {
+    b.append(b"SELECT FROM pg_catalog.pg_attribute WHERE attrelid OPERATOR(pg_catalog.=) ANY ('{")
+    b.append(rels)
+    val all =
+      "}'::pg_catalog.oid[]) AND attnum OPERATOR(pg_catalog.>) 0 HAVING 1 OPERATOR(pg_catalog./) (pg_catalog.count(*) OPERATOR(pg_catalog.=) $rows AND pg_catalog.count(*) FILTER (WHERE pg_catalog.concat_ws('_'::pg_catalog.text, attrelid, attnum, atttypid, xmin) OPERATOR(pg_catalog.=) ANY ('{"
+    b.append(all.utf8)
+    b.append(keys)
+    val end =
+      "}'::pg_catalog.text[]) AND CASE WHEN pg_catalog.currtid2('pg_catalog.pg_attribute'::pg_catalog.text, ctid) OPERATOR(pg_catalog.=) ctid THEN pg_catalog.has_column_privilege(attrelid, attnum, 'SELECT'::pg_catalog.text) IS NOT NULL ELSE false END) OPERATOR(pg_catalog.=) $fields)::pg_catalog.int4 OPERATOR(pg_catalog.=) 2"
+    b.append(end.utf8)
+  }
+  Pair(b, types, false)
+}
+// how many bytes it takes: for each type its oid, a length and a format
+internal fun pairRoom(p: &Pair): U64 =
+  if (p.types.len == 0u64) { 0u64 } else { p.text.len + 10u64 * p.types.len + 160u64 }
+// The check at out[at ..): on the unnamed portal, or on `portal`, which is closed again. The new end, or an error code
+internal fun pairPut(out: &mut Bytes, at: U64, p: &Pair, portal: &Bytes): U64 {
+  val bin: Array<U16, 1> = [1u16]
+  var v = params()
+  if (p.given) { for (i in 0u64 until p.types.len) { v = addNull(v, p.types[i], CK_NONE) } }
+  var n = pgwire_put_parse(out, at, b"", p.text, parTypes(v))
+  if (isErr(n)) { return n }
+  n = pgwire_put_bind(out, n, portal, b"", parFormats(v), parValues(v), parCount(v), bin)
+  if (isErr(n)) { return n }
+  n = pgwire_put_execute(out, n, portal, 0u64)
+  if (isErr(n) || portal.len == 0u64) { return n }
+  pgwire_put_close(out, n, OF_PORTAL, portal)
+}
+// The name of the portal of (1), with the connection's own prefix: no program has it by accident
+fun Core.pairPortal(&this): Bytes {
+  var b = Bytes()
+  b.push(107u8)
+  b.append(this.cache.prefix)
+  b
+}
+// the two checks for the composites of the flight that is being built
+fun Core.pairNow(&this): Pair =
+  if (this.chk.comps.len == 0u64) { pairNone() } else { pairOf(
+    this.row,
+    this.fields,
+    this.chk.comps
+  ) }
+fun Core.lastNow(&this): Pair =
+  if (this.chk.comps.len == 0u64) { pairNone() } else { pairLast(
+    this.row,
+    this.fields,
+    this.chk.comps
+  ) }
+
 // ---- its state -------------------------------------------------------------------------------
 
 //   direct  learnTypes() was answered by the server process that the login named: no pooler. It rests in a pool with the learned types; without it a pooler is assumed
@@ -202,7 +370,15 @@ internal fun checkPut(out: &mut Bytes, at: U64, text: &Bytes): U64 {
 //   texts, which  a series: its different checks, and for each statement which one goes in front of it (0: none, 1: texts[0]); a batch has one, at its first statement. They are made before the series starts: the first that
 //           fails takes the learned map away, and what goes later was written by it all the same. armed: the statement whose replies are read
 //   failed  a check has failed since the types were learned: the pool is told, and its connection learns again
+//   old     the session rested in a pool and was not reset: it can hold plans of an earlier user, though this value of the connection has sent nothing
 //   sent    how many checks were sent (pgTypeChecks)
+//   comps   the composite types in the values of the flight that is being built, each once
+//   step    where a statement between two checks stands: PAIR_NONE there are none, or both have answered; PAIR_ROW its description is to come; PAIR_ONE the answers of (1); PAIR_RUN its end; PAIR_TWO those of (2)
+//   pairs   a series: its different pairs of checks; one: for each statement which one stands between its Bind and its Execute, two: which one behind its Execute (0: none); head: the first statement whose values the
+//           latter speaks for. Made before the series starts, like texts. own: where the messages of a statement with such checks begin in the piece that is being built
+//   hears   learnTypes() has called currtid2() on this connection: in a transaction it need not ask first whether it may
+//   blind   the types were learned without currtid2(), which the server has not, or not for this role: no composite is sent, since (2) could not be run
+//   more    how many replies of that check are still to come; tail: how many bytes of the flight lie between its Execute and the Sync
 internal data Chk(
   val direct: Bool,
   val forced: Bool,
@@ -213,7 +389,19 @@ internal data Chk(
   val which: Buf<U32>,
   val armed: U64,
   val failed: Bool,
-  val sent: U64
+  val sent: U64,
+  val comps: Buf<U32>,
+  val step: U8,
+  val more: U64,
+  val tail: U64,
+  val pairs: Buf<Pair>,
+  val one: Buf<U32>,
+  val two: Buf<U32>,
+  val head: Buf<U32>,
+  val own: U64,
+  val old: Bool,
+  val hears: Bool,
+  val blind: Bool
 )
 internal fun chkNew(): Chk =
   Chk(
@@ -226,9 +414,26 @@ internal fun chkNew(): Chk =
     Buf<U32>(),
     NONE,
     false,
-    0u64
+    0u64,
+    Buf<U32>(),
+    PAIR_NONE,
+    0u64,
+    0u64,
+    Buf<Pair>(),
+    Buf<U32>(),
+    Buf<U32>(),
+    Buf<U32>(),
+    0u64,
+    false,
+    false,
+    false
   )
 private const CHECK_REPLIES: U64 = 3u64
+internal const PAIR_NONE: U8 = 0u8
+internal const PAIR_ROW: U8 = 1u8
+internal const PAIR_ONE: U8 = 2u8
+internal const PAIR_RUN: U8 = 3u8
+internal const PAIR_TWO: U8 = 4u8
 
 // a new flight: nothing was asked for it and no check is in it
 fun Core.chkNone(&mut this) {
@@ -238,6 +443,18 @@ fun Core.chkNone(&mut this) {
   this.chk.texts = Buf<Bytes>()
   this.chk.which = Buf<U32>()
   this.chk.armed = NONE
+  this.chk.comps = Buf<U32>()
+  this.chk.pairs = Buf<Pair>()
+  this.chk.one = Buf<U32>()
+  this.chk.two = Buf<U32>()
+  this.chk.head = Buf<U32>()
+  this.pairGoes(0u64)
+}
+// a statement between two checks goes out, with so many bytes behind its Execute; 0: none does
+fun Core.pairGoes(&mut this, tail: U64) {
+  this.chk.step = if (tail > 0u64) { PAIR_ROW } else { PAIR_NONE }
+  this.chk.more = 0u64
+  this.chk.tail = tail
 }
 // Can another server answer than the one that was asked for the types? PgBouncer says that it is there (1.26); for the rest the server process decides, and an option can only add to it
 fun Core.chkPooled(&this): Bool = !this.chk.direct || this.chk.forced || this.poolKnown
@@ -253,7 +470,11 @@ fun Core.chkNote(&mut this, oid: U64) {
 }
 // what a check of the types noted would say; empty: none is needed
 fun Core.chkText(&this): Bytes =
-  if (this.chk.types.len == 0u64) { Bytes() } else { checkText(this.row, this.chk.types) }
+  if (this.chk.types.len == 0u64) { Bytes() } else { checkText(
+    this.row,
+    this.fields,
+    this.chk.types
+  ) }
 // the flight has a check, behind `wait` CommandCompletes; or none
 fun Core.chkGoes(&mut this, there: Bool, wait: U64) {
   this.chk.left = if (there) { CHECK_REPLIES } else { 0u64 }
@@ -265,7 +486,7 @@ fun Core.chkGoes(&mut this, there: Bool, wait: U64) {
 
 // A message of the server came: is it the check's? Then nobody else looks at it
 fun Core.chkTook(&mut this, kind: U64): Bool {
-  if (this.chk.left == 0u64) { return false }
+  if (this.chk.left == 0u64) { return this.pairTook(kind) }
   if (this.chk.wait > 0u64) {
     if (kind == MSG_COMPLETE) { this.chk.wait = this.chk.wait - 1u64 }
     return false
@@ -274,13 +495,158 @@ fun Core.chkTook(&mut this, kind: U64): Bool {
   this.chk.left = this.chk.left - 1u64
   true
 }
+// The same for the two checks of a statement with composites: each begins behind one reply of the statement, and ends with its last one
+fun Core.pairTook(&mut this, kind: U64): Bool {
+  val s = this.chk.step
+  if (s == PAIR_NONE) { return false }
+  if (s == PAIR_ROW) {
+    if (kind == MSG_FIELDS || kind == MSG_NO_DATA) {
+      this.chk.step = PAIR_ONE
+      this.chk.more = CHECK_REPLIES + 1u64
+    }
+    return false
+  }
+  if (s == PAIR_RUN) {
+    if (kind == MSG_COMPLETE || kind == MSG_EMPTY) {
+      this.chk.step = PAIR_TWO
+      this.chk.more = CHECK_REPLIES
+    }
+    return false
+  }
+  if (kind != MSG_PARSED && kind != MSG_BOUND && kind != MSG_COMPLETE && kind != MSG_CLOSED) { return false }
+  this.chk.more = this.chk.more - 1u64
+  if (this.chk.more == 0u64) {
+    val batch = this.serOpen() && this.ser.kind == 1u64
+    if (s == PAIR_ONE) {
+      // (in a batch the check behind a statement is read in front of the next one: pairArm)
+      this.chk.step = if (batch) { PAIR_NONE } else { PAIR_RUN }
+    } else {
+      this.chk.step =
+        if (batch && this.pairAt(this.chk.one, this.ser.ends)) { PAIR_ROW } else { PAIR_NONE }
+      if (this.serOpen() && !batch && this.pairHeld(stmtClass(this.ser.q.sqlOf(this.ser.ends)))) { this.serKeep(
+        0u64,
+        0u64,
+        false
+      ) }
+    }
+  }
+  true
+}
+// An error came: is it that of (1) or of (2)? It is read in the place of their replies. An error at the Sync is the statement's (a constraint that was deferred): (2) has answered by then
+fun Core.pairErred(&this): Bool =
+  this.chk.left == 0u64 && (this.chk.step == PAIR_ONE || this.chk.step == PAIR_TWO) &&
+  (!this.serOpen() || this.ser.pre == 0u64)
+// What the server says at the place of a check when the type was altered, each seen by running it: 22012 a field has another type or was dropped and made again (the check's own way to say no), 42P10 a field was dropped and
+// none came (the text names more columns than there are), XX000 the type is gone. A field that was added changes no value that is there, and the type under another name or in another schema is the same type
+private fun altered(e: &PgError): Bool =
+  e.sqlstate == "22012" || e.sqlstate == "42P10" || (e.sqlstate == "XX000" && goneType(e.message))
+private fun goneType(s: &String): Bool {
+  val a = s.utf8
+  val w = b"cache lookup failed for type"
+  if (a.len < w.len) { return false }
+  for (i in 0u64 until w.len) { if (a[i] != w[i]) { return false } }
+  true
+}
+// an error in the place of a check: a position would be one in our text, which the program does not know
+private fun inOurText(e0: &PgError): PgError {
+  var e = e0.share()
+  e.position = 0u64
+  e
+}
+// The error of (1) or (2), as the program sees it. mayHaveRun: behind (1) nothing ran. Behind (2) the server takes the statement back with the check, but not what a CALL has committed by itself: so only a plain statement, or
+// one in a transaction, did not. What was learned stays (the server is the one that was asked, and a value says itself what its fields are); the pool is told, and learns again for the next one that it lends
+// fatal: the connection ended there; mayHaveRun stays as it is for a lost one
+fun Core.pairError(&mut this, e0: &PgError, fatal: Bool): PgError {
+  var e = inOurText(e0)
+  if (fatal) { return e }
+  val two = this.chk.step == PAIR_TWO
+  val kind = if (this.serOpen()) { this.ser.kind } else { 0u64 }
+  val comps = if (kind == 0u64) { this.chk.comps.share() } else { this.pairComps(two) }
+  val inside = if (kind == 0u64) { this.block } else { this.ser.inTx }
+  var ran = two && !inside
+  if (kind == 1u64) {
+    // the failure of the batch, in the place of the first statement whose values the check speaks for; another error there (a cancel) has the place of the last statement that had run. Its own work is undone; what a CALL or a COMMIT before it kept is counted already
+    if (two) { e.query = if (altered(e)) { this.chk.head[this.ser.ends - 1u64].toU64() } else { this.ser.ends - 1u64 } }
+    this.serKeep(0u64, 1u64, inside)
+    ran = this.ser.keptNow
+  } else if (kind == 2u64) { ran = ran && !plainWord(this.ser.q.sqlOf(this.ser.ends)) } else { ran = ran && !this.plain }
+  this.chk.step = PAIR_NONE
+  e.step = 0u64
+  e.mayHaveRun = ran
+  if (two && cannotHear(e)) {
+    // (learnTypes() could call it: the right was taken away since, or another server answers. What learns again finds that out, and sends no composite then)
+    val back = if (inside) { "rollback(), and " } else { "" }
+    val way =
+      if (rowAgain(this.row)) { "give the connection back: the pool learns the types again for the next one" } else { "call learnTypes() again" }
+    val more =
+      "${e.message} (in the client's own check behind a statement with a composite, which needs SELECT on pg_catalog.pg_attribute and the function currtid2(): $back$way, and no composite is sent until the right is there)"
+    e.message = more
+    this.chk.failed = true
+  }
+  if (!altered(e)) { return e }
+  val q = e.query
+  e = failed(Fail.Untyped, this.pairWords(two, ran, inside, kind == 1u64, comps), ran)
+  e.query = q
+  this.chk.failed = true
+  e
+}
+// the types by their oids, as many as can be told apart; what follows from them
+internal fun pairWhich(comps: &Slice<U32>): String {
+  val n = comps.len
+  if (n == 1u64) { return "the composite type with the oid ${comps[0u64]}" }
+  if (n > 4u64) { return "one of the $n composite types of these values" }
+  var s = "${comps[0u64]}"
+  for (i in 1u64 until n) {
+    val more = if (i + 1u64 == n) { "$s or ${comps[i]}" } else { "$s, ${comps[i]}" }
+    s = more
+  }
+  "a composite type (the oid $s)"
+}
+fun Core.pairWords(
+  &this,
+  two: Bool,
+  ran: Bool,
+  inside: Bool,
+  batch: Bool,
+  comps: &Slice<U32>
+): String {
+  val which = pairWhich(comps)
+  val it = if (batch) { "the batch" } else { "the statement" }
+  val since =
+    "$which was altered after learnTypes() had found it, perhaps only for a moment or in the name of a field"
+  val was = if (two) { since } else { "$which is not as learnTypes() found it" }
+  val what =
+    if (!two) {
+      val rest =
+        if (!batch) { "" } else if (ran) { "; what the batch committed before stays" } else { ", and nothing of the batch was kept" }
+      "it was altered before the statement ran, which was not run$rest"
+    } else if (ran) { "what $it committed by itself stays, and the value can have been read wrong there" } else { "nothing of $it was kept" }
+  val failed = if (inside) { "; the transaction has failed" } else { "" }
+  val way =
+    if (rowAgain(this.row)) { if (inside) { "rollback(), give the connection back, and repeat the transaction on the next one, for which the pool learns the types again" } else { "give the connection back, and repeat $it on the next one, for which the pool learns the types again" } } else if (inside) { "rollback(), learnTypes(), and repeat the transaction" } else { "call learnTypes() and repeat $it" }
+  "$was: $what$failed: $way"
+}
+// The server refused the statement itself, at its Parse or Bind, in words that an altered composite gives, or another type of the place: they stay, and what helps in the first case comes behind them
+fun Core.pairHint(&mut this, e0: &PgError): PgError {
+  val comps = if (this.serOpen()) { this.pairComps(false) } else { this.chk.comps.share() }
+  var e = e0.share()
+  if (e.sqlstate != "42804" && e.sqlstate != "22P07" && e.sqlstate != "22P03" && !(e.sqlstate == "XX000" && goneType(e.message))) { return e }
+  val which = pairWhich(comps)
+  val way =
+    if (rowAgain(this.row)) { "the pool learns it again at a later take()" } else { "learnTypes() finds it as it is now" }
+  val more = "${e.message} (the place or $which may have been altered; if it was the type, $way)"
+  e.message = more
+  this.chk.failed = true
+  e
+}
 // The same in a series. The statement whose replies are read is `ser.ends`; its first replies are the check's when it has one (behind those of the BEGIN of begin(): ser.pre)
 fun Core.chkTookSer(&mut this, kind: U64): Bool {
-  if (this.chk.texts.len == 0u64) { return false }
+  if (this.chk.texts.len == 0u64 && this.chk.pairs.len == 0u64) { return false }
   val si = this.ser.ends
   if (this.chk.armed != si) {
     this.chk.armed = si
     this.chk.left = if (this.chkSerHas(si)) { CHECK_REPLIES } else { 0u64 }
+    this.pairArm(si)
   }
   if (this.ser.pre > 0u64) { return false }
   this.chkTook(kind)
@@ -293,8 +659,7 @@ fun Core.chkErred(&this): Bool =
 // error there (a cancel, a right, a failed transaction) goes on as it is. It has no step: the rules for a kept statement that the server refused must not take it for that statement's
 // fatal: the connection ended there. That can be a pooler's word, which lost the answers before it, so mayHaveRun stays as it is for a lost connection; a position in our text says nothing to the program
 fun Core.chkError(&mut this, e0: &PgError, fatal: Bool): PgError {
-  var e = e0.share()
-  e.position = 0u64
+  var e = inOurText(e0)
   if (fatal) { return e }
   this.chk.left = 0u64
   e.step = 0u64
@@ -404,3 +769,95 @@ fun Core.chkSet(&mut this, sets: &mut Buf<Bytes>) {
   }
   this.chk.which.push((at + 1u64).truncU32())
 }
+
+// ---- a series with composites ----------------------------------------------------------------
+
+// A statement has its (1) for its own values. The (2) behind it speaks for the values of all statements since the last (2), and stands there when nothing may go on without it:
+//   a pipeline: behind each statement with such values, since each has its Sync
+//   a batch: at its end; in front of a statement that is not plain (a COMMIT or a CALL can commit what came before it: a check behind it comes too late); and behind a statement that is not plain and has such values itself
+// A statement is plain by its first word behind comments (plainWord); what is not known counts as not plain. So a request has 11 messages with a reply at the most, and 12 with the Sync of a pipeline, as many as pgwire takes.
+// One statement has values of so many different types at the most: the server plans its (1) as one join, and its memory grows by the square of their number (docs/DESIGN.md "How many types"). (2) goes through the rows once, so a batch has no such number
+internal const PAIRS_MAX: U64 = 200u64
+internal fun manyTypes(n: U64): String =
+  "a statement takes values of $PAIRS_MAX different composite types at the most, and this one has $n: give some of them as text (text(), with \$1::text::t in the SQL), or use more statements"
+// Does a (2) stand behind the statement i? own: it has such values itself
+private fun pairTwo(q: &Qa, kind: U64, i: U64, own: Bool): Bool =
+  kind == 2u64 || i + 1u64 == q.n || !plainWord(q.sqlOf(i + 1u64)) ||
+  (own && !plainWord(q.sqlOf(i)))
+// comps, compsAt: the types in the values, one statement behind the other, and where each one's end
+fun Core.pairPlan(&mut this, q: &Qa, kind: U64, comps: &Buf<U32>, compsAt: &Buf<U64>) {
+  if (comps.len == 0u64) { return }
+  var sets = Buf<Bytes>()
+  var since = Buf<U32>()
+  var head = 0u64
+  for (i in 0u64 until q.n) {
+    var own = Buf<U32>()
+    for (j in (if (i == 0u64) { 0u64 } else { compsAt[i - 1u64] }) until compsAt[i]) {
+      if (since.len == 0u64) { head = i }
+      own.push(comps[j])
+      var had = false
+      for (k in 0u64 until since.len) { if (since[k] == comps[j]) { had = true } }
+      if (!had) { since.push(comps[j]) }
+    }
+    val one = this.pairSet(sets, own, false)
+    this.chk.one.push(one)
+    val now = since.len > 0u64 && pairTwo(q, kind, i, own.len > 0u64)
+    val two = if (now) { this.pairSet(sets, since, true) } else { 0u32 }
+    this.chk.two.push(two)
+    this.chk.head.push(head.truncU32())
+    if (now) { since = Buf<U32>() }
+  }
+}
+// which check these types have, (2) when `last`: one more than its place in `pairs`, 0 when none of them has a field
+fun Core.pairSet(
+  &mut this,
+  sets: &mut Buf<Bytes>,
+  types: &Buf<U32>,
+  last: Bool
+): U32 {
+  if (types.len == 0u64) { return 0u32 }
+  var set = Bytes()
+  set.push(if (last) { 2u8 } else { 1u8 })
+  for (t in types) { set.pushBe32(t) }
+  val lo = if (sets.len > CHECKS_BACK) { sets.len - CHECKS_BACK } else { 0u64 }
+  var at = NONE
+  for (k in lo until sets.len) { if (sets[k] == set) { at = k } }
+  if (at == NONE) {
+    at = sets.len
+    sets.push(set)
+    val pair = if (last) { pairLast(this.row, this.fields, types) } else { pairOf(
+      this.row,
+      this.fields,
+      types
+    ) }
+    this.chk.pairs.push(pair)
+  }
+  if (this.chk.pairs[at].types.len == 0u64) { 0u32 } else { (at + 1u64).truncU32() }
+}
+fun Core.pairAt(&this, which: &Buf<U32>, i: U64): Bool = i < which.len && which[i] != 0u32
+fun Core.pairSer(&this, which: &Buf<U32>, i: U64): Pair =
+  if (this.pairAt(which, i)) { this.chk.pairs[which[i].toU64() - 1u64].share() } else { pairNone() }
+// the types that the check speaks for whose replies are read: (1), or (2), which in a batch belongs to the statement before
+fun Core.pairComps(&this, two: Bool): Buf<U32> {
+  val si = this.ser.ends
+  val p = if (!two) { this.pairSer(this.chk.one, si) } else { this.pairSer(
+    this.chk.two,
+    if (this.ser.kind == 1u64 && si > 0u64) { si - 1u64 } else { si }
+  ) }
+  p.types.share()
+}
+// The first reply for the statement si: what comes in front of its own. A batch that has failed has nothing more
+fun Core.pairArm(&mut this, si: U64) {
+  this.pairGoes(0u64)
+  if (this.ser.kind == 1u64 && this.ser.srv) { return }
+  if (this.ser.kind == 1u64 && si > 0u64 && this.pairAt(this.chk.two, si - 1u64)) {
+    this.chk.step = PAIR_TWO
+    this.chk.more = CHECK_REPLIES
+  } else if (this.pairAt(this.chk.one, si)) { this.chk.step = PAIR_ROW }
+}
+// Is it open whether the statement whose end was just read keeps anything? A plain one of a pipeline, outside a transaction, whose (2) is still to come
+fun Core.pairHeld(&this, cls: U64): Bool = this.ser.kind == 2u64 && cls == 0u64 && !this.ser.inTx
+fun Core.pairHolds(&this, cls: U64): Bool = this.chk.step == PAIR_TWO && this.pairHeld(cls)
+// the places that pgwire's queue has for statements: one that is checked for its types and its composites takes two of them (a pipeline behind a pooler)
+fun Core.serWindow(&this): U64 =
+  if (this.ser.kind == 2u64 && this.chk.pairs.len > 0u64 && this.chk.texts.len > 0u64) { WINDOW / 2u64 } else { WINDOW }

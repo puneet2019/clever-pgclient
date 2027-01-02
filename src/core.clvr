@@ -67,7 +67,7 @@ internal const FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 //   outside         the statement is a COPY that can write a file or run a program on the server
 //   keeps           the statement is not a ROLLBACK or ABORT (answered by the tag ROLLBACK, it kept nothing)
 //   ask             the question for the types of the parameters (ask.clvr)
-//   fields          the fields of the composites that learnTypes() found: for each their number and the type's oid in pg_class, then for each field the oid of its type and its number in pg_attribute, 4 bytes each (fieldsOf, placesOf)
+//   fields          the fields of the composites that learnTypes() found: for each their number and the type's oid in pg_class, the number of its rows in pg_attribute, then for each field the oid of its type, its number and the version of its row there, 4 bytes each (fieldsOf, placesOf, FIELDS_HEAD)
 //   learnedAt       the number of the pool under which its types were learned (pool.clvr Sought), 0 for none; ownLearn: the user has called learnTypes() himself
 //   chk             the check of the learned types behind a pooler (typecheck.clvr)
 
@@ -402,7 +402,7 @@ fun Core.mayRunNow(&this, reported: Bool, early: Bool): Bool {
       this.block
     )
   }
-  val sent = executeSent(this.isCommit, this.flight, this.pushed)
+  val sent = executeSent(this.isCommit, this.flight - this.chk.tail, this.pushed)
   // (the BEGIN of begin() in the same flight failed: the server passed the COPY by)
   if (this.outside) { return outsideMayRun(sent, reported, early || this.flightBegin) }
   mayRun(sent, reported, early, this.done > 0u64, this.block, this.plain)
@@ -608,7 +608,11 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
     key = cacheKey(sql, parTypes(given))
     h = cacheHash(key, this.cache.hmask)
     val ix = this.cache.find(h, key)
-    if (ix != NONE) {
+    if (ix != NONE && this.cache.names[ix].len == 0u64) {
+      // its types are known and it has no name: the values are written by them already, and the Parse goes with the flight (behind a question of this very call it is a statement as any other)
+      this.cache.touch(ix)
+      if (!this.ask.on) { mode = 4u64 }
+    } else if (ix != NONE) {
       // a hit: no Parse. A float whose parameter the server took for text does not go to the statement of this entry; the table can be another one by now, so askGo() asks before it is refused
       val pts = this.cache.ptypes[ix].share()
       val fl = parChecks(p)
@@ -628,7 +632,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
       mode = 1u64
       // an entry whose first Bind failed never heard the server's ParameterDescription: this hit asks for it (Describe of the statement)
       learn = pts.len == 0u64 && parCount(p) > 0u64
-    } else if (this.cache.findMark(key) != NONE || this.cache.force || this.cache.seenBefore(h)) {
+    } else if (!carriesFields(parTypes(given)) && (this.cache.findMark(key) != NONE || this.cache.force || this.cache.seenBefore(h))) {
       // a marked key (a prepared statement that was forgotten) enters at once, pinned, in the place its mark keeps
       if (this.cache.findMark(key) != NONE) { markHit = true }
       if (markHit || this.cache.room(key.len)) {
@@ -677,6 +681,11 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
   // the check of the types that the learned map was asked about; prepare() runs nothing, and its statement is checked when it is run
   val check = if (mode == 3u64) { Bytes() } else { this.chkText() }
   if (check.len > 0u64) { out.resize(out.len + check.len + CHECK_ROOM, 0u8) }
+  // the two checks of the composites in the values
+  val pair = if (mode == 3u64) { pairNone() } else { this.pairNow() }
+  val last = if (mode == 3u64) { pairNone() } else { this.lastNow() }
+  if (pair.types.len > 0u64) { out.resize(out.len + pairRoom(pair) + pairRoom(last), 0u8) }
+  var tail = 0u64
   // what the server is owed: the Close of evicted entries goes at the front of this flight
   val closes =
     if (this.cache.closing.len > CACHE_CLOSES) { CACHE_CLOSES } else { this.cache.closing.len }
@@ -690,7 +699,7 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
     n = pgwire_put_execute(out, n, b"", 0u64)
   }
   if (check.len > 0u64) { n = checkPut(out, n, check) }
-  // where the statement's own messages begin. pgwire takes 12 messages in one request: with a check they are two
+  // where the statement's own messages begin. pgwire takes 12 messages in one request, and a statement between its two checks has just as many: what stands in front is a request of its own
   val own = n
   if (mode == 3u64) {
     // prepare: the statement and its description, nothing is run
@@ -725,7 +734,13 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
     n = pgwire_put_describe(out, n, OF_STATEMENT, b"")
   }
   if (mode != 3u64) {
+    if (pair.types.len > 0u64 && !isErr(n)) { n = pairPut(out, n, pair, this.pairPortal()) }
     n = pgwire_put_execute(out, n, b"", 0u64)
+    if (pair.types.len > 0u64 && !isErr(n)) {
+      val ran = n
+      n = pairPut(out, n, last, b"")
+      tail = n - ran
+    }
     n = pgwire_put_sync(out, n)
   }
   this.out = out
@@ -742,12 +757,13 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
   var st = this.st
   var q = this.q.share()
   this.q = Buf<U64>()
-  var t = if (check.len > 0u64) { pgwire_track(st, q, this.out, 0u64, own) } else { 0u64 }
+  val two = own > 0u64 && (check.len > 0u64 || tail > 0u64)
+  var t = if (two) { pgwire_track(st, q, this.out, 0u64, own) } else { 0u64 }
   if (!isErr(t)) { t = pgwire_track(
     st,
     q,
     this.out,
-    if (check.len > 0u64) { own } else { 0u64 },
+    if (two) { own } else { 0u64 },
     n
   ) }
   this.st = st
@@ -757,12 +773,14 @@ fun Core.build(&mut this, sql: &Bytes, p: &Params, given: &Params): U64 {
     return 0u64
   }
   this.chkGoes(check.len > 0u64, if (this.begun) { 1u64 } else { 0u64 })
+  this.pairGoes(tail)
   val s = pgwire_status(this.st)
   this.block = s == 84u64 || s == 69u64 || this.begun
   this.flightBegin = this.begun
   this.begun = false
   // a hit that was alone in its flight with no transaction open can be repeated once if the server says 0A000 or 26000 at Bind
-  this.cache.rOk = (mode == 1u64 || mode == 2u64 || mode == 3u64) && !this.block
+  // (one by the types of an entry without a name: whatever the server says at its Parse or Bind)
+  this.cache.rOk = mode != 0u64 && !this.block
   if (this.cache.rOk) {
     this.cache.rsql = copyOf(sql)
     this.cache.rpar = given.share()
@@ -1147,7 +1165,13 @@ fun Core.parse0(&mut this, most: U64) {
       // the check of the types failed, or was stopped: nothing behind it was run (a FATAL can be a pooler's own, which lost the answers before it)
       val inCheck = this.chkErred()
       val checked = inCheck && ev[EV_C] != 1u64
-      if (inCheck) { e = this.chkError(e, !checked) }
+      if (inCheck) { e = this.chkError(
+        e,
+        !checked
+      ) } else if (this.pairErred()) { e = this.pairError(
+        e,
+        ev[EV_C] == 1u64
+      ) } else if (this.chk.step == PAIR_ROW && earlyE) { e = this.pairHint(e) }
       // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
       if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }
       // an error while a DISCARD or DEALLOCATE is in the flight or the series: it may have failed half way, so every entry is forgotten before the next call
@@ -1205,7 +1229,7 @@ fun Core.parse0(&mut this, most: U64) {
     } else if (kind == MSG_READY) {
       this.noFlight()
       // a hit that the server refused at Bind with 0A000 or 26000 may still be repeated (tryRepeat): nothing else keeps its values
-      if (!(this.srvErr && (this.pend.step == 66u64 || this.pend.step == 68u64) && this.cache.mode != 0u64)) { this.cache.dropRepeat() }
+      if (!(this.srvErr && (this.pend.step == 66u64 || this.pend.step == 68u64 || (this.pend.step == 80u64 && this.cache.mode == 4u64)) && this.cache.mode != 0u64)) { this.cache.dropRepeat() }
       this.cache.closed(this.cache.closedN)
       this.cache.closedN = 0u64
       this.cache.closeSent = 0u64
@@ -1293,7 +1317,8 @@ fun Core.serTxStep(
     if (cls == 2u64 && tagRollback && this.ser.inTx) { cls = 3u64 }
   }
   // the one function: what the statement may have kept
-  this.serKeep(cls, 0u64, this.ser.inTx)
+  // (a plain statement of a pipeline whose second check is still to come: that says whether it kept anything, pairTook)
+  if (!this.pairHolds(cls)) { this.serKeep(cls, 0u64, this.ser.inTx) }
   if (cls == 2u64 || cls == 3u64) {
     if (blockEnded(this.ser.inTx, chain, true)) { this.ended = this.ended + 1u64 }
     this.ser.inTx = chain
@@ -1560,7 +1585,8 @@ fun Core.serParse(&mut this, most: U64) {
         if (ev[EV_C] == 1u64) { this.mayRunNow(false, earlyS) || this.committed } else { false }
       var e = errorOf(buf, ev, ranS)
       val inCheck = this.chkErred()
-      val checked = inCheck && ev[EV_C] != 1u64
+      val inPair = !inCheck && this.pairErred()
+      val checked = (inCheck || inPair) && ev[EV_C] != 1u64
       // the SQLSTATE of a FATAL: notification() says it when it finds the session ended
       if (ev[EV_C] == 1u64) { this.nots.deadCode = e.sqlstate.share() }
       // an error while a DISCARD or DEALLOCATE is in the flight or the series: it may have failed half way, so every entry is forgotten before the next call
@@ -1584,13 +1610,14 @@ fun Core.serParse(&mut this, most: U64) {
       }
       // the error is a fact of statement si (a script: of a statement that it cannot name, taken as one that may commit by itself); BEGIN of begin() that failed is no statement of the series
       if (ev[EV_C] == 1u64) {
-        if (inCheck) { e = this.chkError(e, true) }
+        if (inCheck) { e = this.chkError(e, true) } else if (inPair) { e = this.pairError(e, true) }
         // a FATAL is no answer of a statement: the connection ends, and every statement that left without an answer may have run (the same fold as for a lost connection)
         // (e.mayHaveRun stays as the parser made it: a series never counts it here (noteEnd returns for a series), the fold is serSetOver's, and serFixKept makes this failure say true when anything was kept: a line that does it changes no suite and no run; read and proved, so it is not there)
         // the statements that left without an answer are folded where the series is over (serSetOver): a FATAL is one of the events that place a loss, like a read or a send that finds the connection gone
       } else if (checked) {
         // in front of the statement (of a batch: of the first): nothing that the server could keep. Its failure is the statement's
-        e = this.chkError(e, false)
+        // (what an open transaction of the batch had done goes with it; what was kept before stays counted)
+        e = if (inCheck) { this.chkError(e, false) } else { this.pairError(e, false) }
       } else if (this.ser.pre == 0u64) {
         val ecls =
           this.serErrClass(si, earlyS)
@@ -1602,6 +1629,7 @@ fun Core.serParse(&mut this, most: U64) {
           // still to come says which. Until then nothing is taken as inside for what follows (a loss in between counts it as outside: kept), and `ended` is counted at that ReadyForQuery
           this.ser.unsure = true
         }
+        if (earlyS && this.chk.step == PAIR_ROW) { e = this.pairHint(e) }
         // a pipeline statement speaks for itself, a batch or script for the whole of what it kept
         e.mayHaveRun = if (this.ser.kind == 2u64) { keptAfter(
           true,
@@ -1628,6 +1656,7 @@ fun Core.serParse(&mut this, most: U64) {
       val is26 = e.sqlstate == "26000"
       // a 57014 (our cancel, or the server's own) says nothing of the cached entry either
       val is57 = e.sqlstate == "57014"
+      val atStep = e.step
       this.srvErr = true
       // an ErrorResponse is never dropped without a word. A failure of the client's (a float taken for text ..) holds the place: when it belongs to the same statement and nobody has seen it, the server's is
       // reported, with the hint of the client's added (the float is probably the cause); else the server's waits (`lateErr`) and comes at the next failure, at the latest at finish()
@@ -1653,6 +1682,8 @@ fun Core.serParse(&mut this, most: U64) {
           }
         }
       }
+      // (so does one at the Parse or Bind of a statement that went by the types of an entry without a name: the next use asks)
+      if (this.ser.kind != 3u64 && (atStep == 80u64 || atStep == 66u64) && si < this.ser.total && !is25 && !is57) { this.serTypesGo(si) }
       if (ev[EV_C] == 1u64) {
         this.endForGood(true, ranErr)
       } else if (this.ser.kind != 2u64 && si < this.ser.total) {

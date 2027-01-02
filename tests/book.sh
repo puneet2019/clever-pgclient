@@ -195,6 +195,14 @@ plants() {
   mkdir -p "$OUT/laws/src"
   cp src/bookrules.clvr src/booklaws.clvr "$OUT/laws/src/"
   printf '[package]\nname = "pgclient"\n' > "$OUT/laws/clever.toml"
+  # what is red without a plant is red with every one, and the plants show nothing: so the book is judged once as it is, and when it is red this is the end
+  pkg plant tests/book/sim.clvr
+  if hit=$(red plant bookrules.clvr 2> "$OUT/plant.err" < /dev/null) || [[ -s $OUT/plant.err ]]; then
+    echo "   WRONG: book plants: red without a plant: $hit $(head -2 "$OUT/plant.err")"
+    bad=1
+    return
+  fi
+  echo "   book base: green without a plant"
   while IFS='|' read -r name file change; do
     [[ -z $name || $name == \#* ]] && continue
     # PLANTS: only the ones whose name this pattern fits; PART="I N": the I-th of N parts

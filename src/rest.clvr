@@ -32,6 +32,9 @@ internal const RF_POOLTX: U64 = 2u64
 internal const RF_POOLKNOWN: U64 = 4u64
 // no pooler is between: said, never assumed. Without this word the types of the next user are checked, which is only slower
 internal const RF_DIRECT: U64 = 8u64
+// learnTypes() could call currtid2(); it learned without it (Chk.hears, Chk.blind)
+internal const RF_HEARS: U64 = 16u64
+internal const RF_BLIND: U64 = 32u64
 
 // what the shared counter of calls says in every copy of a connection that was given back: no copy
 // is the current one any more (a number that no connection reaches by calls)
@@ -185,6 +188,8 @@ fun Core.toRest(&mut this, w: &mut Array<U64, 48>, x: &mut Held) {
     (if (this.poolTx) { RF_POOLTX } else { 0u64 }) |
     (if (this.poolKnown) { RF_POOLKNOWN } else { 0u64 }) |
     (if (this.chk.direct) { RF_DIRECT } else { 0u64 }) |
+    (if (this.chk.hears) { RF_HEARS } else { 0u64 }) |
+    (if (this.chk.blind) { RF_BLIND } else { 0u64 }) |
     (this.cancel.hostLen << 8u32) | (this.cancel.port << 16u32)
   w[RW_AT] = this.at
   w[RW_END] = this.end
@@ -337,6 +342,9 @@ internal fun wakeCore(o: &PgOptions, w: &Array<U64, 48>, x: &mut Held): Core {
   c.resetAt = w[RW_SENT]
   c.learnedAt = w[RW_LEARNED]
   c.chk.direct = (f & RF_DIRECT) != 0u64
+  c.chk.hears = (f & RF_HEARS) != 0u64
+  c.chk.blind = (f & RF_BLIND) != 0u64
+  c.chk.old = w[RW_SENT] == 0u64
   c.chk.forced = optPooler(o)
   rowPutLearnt(c.row, x.types)
   c.fields = x.types.fields.share()

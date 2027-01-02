@@ -294,6 +294,15 @@ for c in "$@"; do
           echo "   pool plant $name: NOT TESTED: it needs a pooler that announces what it keeps (PgBouncer 1.26)"
           continue
         fi
+        # a case that is red without a plant is red with every one, and its plants show nothing: so it runs once as it is, and when it is red this is the end
+        if [[ " ${based:-} " != *" $kase "* ]]; then
+          based="${based:-} $kase"
+          if ! STRIKES=200 tests/pool.sh "$out/base" "$kase" > "$out/base.log" 2>&1 < /dev/null; then
+            echo "   WRONG: pool plants: $kase is red without a plant: $(grep -m1 'WRONG' "$out/base.log" | cut -c1-200)"
+            exit 1
+          fi
+          echo "   pool base $kase: green without a plant"
+        fi
         all=$((all + 1))
         rm -rf "$D/plant"
         cp -r src "$D/plant"

@@ -60,7 +60,7 @@
 #   twins        the suspended twins of the waiting calls are what tools/twins.pl derives (derived again, formatted, equal to src/), and the tool stops at an unknown receiver, a blocking
 #                primitive, a missing hand-written twin and a twin that would reach a call that has none
 #   listsend     list(), listOrNull(), listFrom(): the eight types there and back with the server as the oracle, 1 to 6 dimensions, first indexes, empty and NULL lists in statements that need the type, each way to send, every
-#                refusal by its words with nothing sent; listparts: the inner form of a value with parts, by stand-ins for composites and ranges
+#                refusal by its words with nothing sent; listparts: the inner form of a value with parts, against the server
 #   listask      lists whose type the client asks for: every sort of element into every type of list, there and back by random lists, batches, pipelines, transactions, the cache, a table that an earlier statement of the
 #                same batch changes, a pool that learns the types, and through PgBouncer in transaction mode with fewer connections than clients
 #   listgate     the time between that question and the statement, held open by a proxy (tests/listgate/gate.pl): the limits of both sides, an ALTER, a cancel before, in between and too late, the connection cut at every
@@ -69,6 +69,10 @@
 #                by its words, and what it names works; a place that changes its type earlier in the batch, between the question and the statement, and behind PgBouncer; rangeplants: each rule broken once (tests/rangeplants.txt)
 #   composites   composite types of the database, read: every sort of field against the same value in a record, random types of any depth against to_jsonb(), nested in lists, domains and ranges, types that change while a connection
 #                knows them, a constant in a kept statement, each refusal by its words, what is not sent yet and the text way for it; directly and behind PgBouncer; compplants: each rule broken once (tests/compplants.txt)
+#   compsend     composite types as parameters: fields of every sort against the server's own view of the stored value, lists and ranges of them, domains, each way to send, each refusal by its words with nothing sent,
+#                types that another session changes, a procedure that commits, a pool; directly and behind PgBouncer; compsendplants: each rule broken once (tests/compsendplants.txt)
+#   compgate     the same type altered by another session between any two messages of the client (the proxy tests/compgate/gate.pl), for each way to send: stored is the right value or nothing, and what the error says of it
+#                is true; the messages of each call are compared with a file (tests/compgate/wire.expect)
 #   exchange     another server behind PgBouncer, in which the same oids are types of other kinds: 14 kinds against 15, six ways to send, kept and new statements; what a check of the learned types counts for, passed and failed; a
 #                server that changes at every flight; a pool; stored is the right value or nothing (tests/exchange.sh); exchangeplants1, exchangeplants2: each rule of the check broken once (tests/exchangeplants.txt)
 #   castloss     every cast that the text of a refusal names, against every column type that takes its result (pg_cast): awkward values stored and compared, one value and a list, a column and a domain; what is
@@ -117,7 +121,7 @@
 # No option: the short run. Five lanes run side by side (the first: obligations, secrets, onelean, cachekill, pooler, series, seriesx, serieskill, seriestx ..; see the list `lanes` below:
 # suites without tight time bounds, each with its own server on its own port and data directory, its own build
 # directory and its own log), then live, tx, rows, faults and cachebench one after the other (rows and faults have time bounds, live
-# and tx time cases). --full adds, at the end and each alone, `gate` (it proves the dependencies' laws again: 2 minutes, 3.6 GB) and
+# and tx time cases). --full adds, at the end and each alone, `gate` (it proves the dependencies' laws again: 3 minutes, 3.7 GB) and
 # bench, which needs the machine to itself. `--lane "a b"` (repeated) runs those lanes side by side and nothing else:
 # a lane that fails turns the run red, whatever the other does (its log is in out/test/lane.N.log).
 #
@@ -160,7 +164,7 @@ suites=()
 lanes=()
 asynconly=0
 # the suites that run through the suspended twins as well (ASYNC=1: tools/twins.pl --program makes their programs suspended): in --full, and alone with --async. A suite a-NAME is NAME in that form.
-ASYNC_LANES=("a-live a-tx a-cache a-cancel a-canceller a-faults a-listen" "a-notices a-getters a-nullpar a-kill a-rows a-bytes a-cancelkill a-cachekill" "a-typesuuid a-typestime a-typesnum a-typesti a-typespar a-typesarr a-lists a-listsend a-listask a-listgate a-ranges a-exchange a-composites a-castloss a-typeslearn a-cancelkey a-cancelrace a-notsleak" "a-pooler a-model a-cancelmodel a-many a-cachetx a-copycut a-copycalls a-copyfake a-copyout a-copyto a-copyrows a-copyrules a-copylists a-copyask a-loopend a-copymem a-copytx")
+ASYNC_LANES=("a-live a-tx a-cache a-cancel a-canceller a-faults a-listen" "a-notices a-getters a-nullpar a-kill a-rows a-bytes a-cancelkill a-cachekill" "a-typesuuid a-typestime a-typesnum a-typesti a-typespar a-typesarr a-lists a-listsend a-listask a-listgate a-ranges a-exchange a-composites a-compsend a-compgate a-castloss a-typeslearn a-cancelkey a-cancelrace a-notsleak" "a-pooler a-model a-cancelmodel a-many a-cachetx a-copycut a-copycalls a-copyfake a-copyout a-copyto a-copyrows a-copyrules a-copylists a-copyask a-loopend a-copymem a-copytx")
 while [[ $# -gt 0 ]]; do
   case $1 in
     --full) full=1 ;;
@@ -176,9 +180,9 @@ default=0
 if [[ ${#suites[@]} == 0 && ${#lanes[@]} == 0 ]]; then
   default=1
   # the lanes are balanced by time (seconds, on the quiet ARM64 runner with the five lanes side by side, before the suites of the pool had two lanes of their own: about 870, 750, 910, 740 and 750; the suites of the types, about two minutes together when quiet, are in the last two lanes); series, seriesx, serieskill, seriestx, seriesrev, seriesmodel, seriesmem and bytes are the earlier part
-  if [[ $full == 1 ]]; then lanes=("obligations secrets onelean cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copyrules copylists copyask loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges composites askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1" "copyplants3 rangeplants compplants exchange" "exchangeplants1 exchangeplants2" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets onelean cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copylists loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges composites askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1 rangeplants compplants exchange exchangeplants1 exchangeplants2" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
+  if [[ $full == 1 ]]; then lanes=("obligations secrets onelean cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copyrules copylists copyask loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges composites askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1" "copyplants3 rangeplants compplants exchange compsend compgate" "compsendplants" "exchangeplants1 exchangeplants2" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); else lanes=("obligations secrets onelean cachekill pooler series seriesx serieskill seriestx smallkill cache cachetx cancelrace" "parts cancelkey notices listen notsleak cancelkill cancelmodel cancel canceller cancelgap sendgap cancelser refused model getters many kill seriesrev seriesrev2 seriesmodel smallmodel seriesmem bytes" "serieskept smallkept seriesclose serieshg bookplants2 poolage" "poolblocks poolplants1 copycut copycalls copyfake copyout copyto copyrows copylists loopend copymem" "poolplants2 poolplants3 poolcopy copytx copyplants1 lists listsend listask listgate ranges composites askplants castloss listplants" "seriesmc seriesnu serieskp seriespb seriesk2 smallk2 seriesexits nullpar typesnum typesarr typeslearn typesti scrub twins susp closeonce settings book bookplants1 rangeplants compplants exchange exchangeplants1 exchangeplants2" "copyplants2 restlist pool typespar typesuuid typestime seriesdc serieswk seriesen seriesnn seriessw seriesbf seriesd2 seriesfp serieshp seriess1 seriesrf seriesrb seriesal seriesidle serieslate serieseight seriesbuf seriesnine serieswall seriesf1 serieslow seriesw1 seriespieces seriesfail smallwk"); fi
   suites=(live tx rows faults cachebench)
-  # gate has the machine to itself: it takes 3.6 GB for the model of the whole program (one Lean at a time, tools/onelean.pl), too much beside other lanes in 4 GB
+  # gate has the machine to itself: it takes 3.7 GB for the model of the whole program (one Lean at a time, tools/onelean.pl), too much beside other lanes in 4 GB
   [[ $full == 1 ]] && suites+=(gate bench)
 fi
 SRCS=$(ls src/*.clvr)
@@ -281,7 +285,7 @@ suite_secrets() {
   echo "   tests/unit/clever.lock's pgclient surface matches"
 }
 
-# the declassify sites of the whole program, dependencies included (about 2 minutes, 3.6 GB seen with
+# the declassify sites of the whole program, dependencies included (about 3 minutes, 3.7 GB seen with
 # a limit of 4 GB: the gate proves their laws again, and says `prove fail` for what
 # it shows unproven from outside: two ensures of clever-pgwire, the Eq and Ord laws of DateTime,
 # Utf8Char and the value types of this package, and the 14 laws that its budget leaves open;
@@ -389,7 +393,7 @@ suite_listsend() {
     opts=(); [[ $form == via-c ]] && opts=(--via-c)
     PGPORT=5595 tests/pg.sh tests/listparts.sh "${opts[@]}" > "$OUT/listparts.$form.log" 2>&1 || { showred "$OUT/listparts.$form.log" 40; fail "tests/listparts ($form)"; }
     grep '^listparts: ' "$OUT/listparts.$form.log" | sed "s/^/   $form: /"
-    need "$OUT/listparts.$form.log" '^listparts: 101 right, 0 wrong' 1 "listparts ($form)"
+    need "$OUT/listparts.$form.log" '^listparts: 110 right, 0 wrong' 1 "listparts ($form)"
   done
 }
 suite_listask() {
@@ -426,6 +430,31 @@ suite_compplants() {
   PLANTFILE=tests/compplants.txt PGPORT=5604 GATE_PORT=6154 tests/copyplants.sh "$OUT/compplants" > "$log" 2>&1 || { showred "$log" 60; fail "tests/compplants"; }
   grep '^   copy plants: ' "$log"
   need "$log" '^   copy plant .*: red \(' "$(grep -vc '^#' tests/compplants.txt)" "compplants"
+}
+suite_compsend() {
+  copysuite compsend 5540 "composite types of the database as parameters: every form against the server's own view of the value, each refusal by its words, types that change, a pool, and through PgBouncer"
+  need "$OUT/compsend.log" '^compsend: (forms, cache [0-9]+: 120|pooled forms, cache [0-9]+: 111) right, 0 wrong' $((4 * $(forms))) "compsend (every form)"
+  need "$OUT/compsend.log" '^compsend: (pooled )?changes, cache [0-9]+: 105 right, 0 wrong' $((4 * $(forms))) "compsend (types that change)"
+  need "$OUT/compsend.log" '^compsend: pool, cache [0-9]+: 6 right, 0 wrong' $((2 * $(forms))) "compsend (a pool)"
+  need "$OUT/compsend.log" '^compsend: (kept, cache 32: 395|kept, cache 0: 295|pooled kept, cache 32: 223|pooled kept, cache 0: 171) right, 0 wrong' $((4 * $(forms))) "compsend (statements that are kept)"
+  need "$OUT/compsend.log" '^compsend: (known, cache 32: 159|pooled known, cache 32: 157|(pooled )?known, cache 0: 127) right, 0 wrong' $((4 * $(forms))) "compsend (what an entry knows of its places)"
+  need "$OUT/compsend.log" '^compsend: (first, cache [0-9]+: 164|pooled first, cache [0-9]+: 106) right, 0 wrong' $((4 * $(forms))) "compsend (a type that is found for the first time)"
+  need "$OUT/compsend.log" '^compsend: (pooled )?rests, cache [0-9]+: 11 right, 0 wrong' $((4 * $(forms))) "compsend (a pool that learns such a type)"
+  need "$OUT/compsend.log" '^compsend: (back, cache [0-9]+: 184|pooled back, cache [0-9]+: 164) right, 0 wrong' $((4 * $(forms))) "compsend (a type that another session changes for a moment)"
+  need "$OUT/compsend.log" '^compsend: (pooled )?blind, cache [0-9]+: 117 right, 0 wrong' $((4 * $(forms))) "compsend (a server without currtid2())"
+  need "$OUT/compsend.log" '^compsend: (pooled )?storm, cache [0-9]+: 3 right, 0 wrong' $((4 * $(forms))) "compsend (a storm of changes)"
+}
+suite_compgate() {
+  copysuite compgate 5542 "a composite type that is altered between any two messages of a statement that is given one: the right value is stored, or nothing"
+  need "$OUT/compgate.log" '^compgate: (direct|pooled) .* 0 wrong' $((24 * $(forms))) "compgate"
+  need "$OUT/compgate.log" '^compgate: wire: 36 flights' "$(forms)" "compgate, the messages"
+}
+suite_compsendplants() {
+  step "compsendplants: each rule of the composites as parameters broken once"
+  local log=$OUT/compsendplants.log
+  PLANTFILE=tests/compsendplants.txt PGPORT=5541 GATE_PORT=6177 tests/copyplants.sh "$OUT/compsendplants" > "$log" 2>&1 || { showred "$log" 60; fail "tests/compsendplants"; }
+  cat "$log"
+  need "$log" '^   copy plant .*: red \(' "$(grep -vc '^#' tests/compsendplants.txt)" "compsendplants"
 }
 suite_exchange() {
   step "exchange: another server behind PgBouncer with the same oids for other types: the right value is stored, or nothing"
@@ -1494,13 +1523,13 @@ suite_bench() {
 # the suites that start a pooler: PGBOUNCER, the program of that name on PATH unless set. Each says which version it was
 poolver() { "${PGBOUNCER:-pgbouncer}" --version 2> /dev/null | sed -n '1s/^PgBouncer //p'; }
 run_suite() {
-  case $1 in cancel | cancelrace | copycut | copylists | listask | ranges | rangeplants | exchange | exchangeplants[12] | composites | compplants | copyplants[123] | copytx | pool | poolcopy | poolplants[123] | pooler | serieswk | settings)
+  case $1 in cancel | cancelrace | copycut | copylists | listask | ranges | rangeplants | exchange | exchangeplants[12] | composites | compplants | compsend | compgate | compsendplants | copyplants[123] | copytx | pool | poolcopy | poolplants[123] | pooler | serieswk | settings)
     [[ -n $(poolver) ]] || fail "$1 needs PgBouncer, and ${PGBOUNCER:-pgbouncer} does not run"
     echo "   $1 uses PgBouncer $(poolver)" ;;
   esac
   case $1 in
     a-*) ( export ASYNC=1; OUT=out/async; full=0; mkdir -p "$OUT"; run_suite "${1#a-}" ) ;;
-    obligations | secrets | gate | copycut | copycalls | copyfake | copyout | copyrows | copyrules | copylists | copyask | loopend | listsend | listask | listgate | ranges | rangeplants | exchange | exchangeplants1 | exchangeplants2 | composites | compplants | askplants | castloss | copymem | copytx | copyto | poolcopy | copyplants1 | copyplants2 | copyplants3 | restlist | onelean | pool | poolblocks | poolage | poolplants1 | poolplants2 | poolplants3 | bookplants1 | bookplants2 | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | lists | listplants | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | book | model | kill | rows | many | faults | bench) "suite_$1" ;;
+    obligations | secrets | gate | copycut | copycalls | copyfake | copyout | copyrows | copyrules | copylists | copyask | loopend | listsend | listask | listgate | ranges | rangeplants | exchange | exchangeplants1 | exchangeplants2 | composites | compplants | compsend | compgate | compsendplants | askplants | castloss | copymem | copytx | copyto | poolcopy | copyplants1 | copyplants2 | copyplants3 | restlist | onelean | pool | poolblocks | poolage | poolplants1 | poolplants2 | poolplants3 | bookplants1 | bookplants2 | parts | refused | live | tx | cache | series | seriesx | serieskill | seriestx | seriesrev | seriesrev2 | seriesrq | seriesnet | serieskept | seriesclose | serieshg | seriesuse | seriescnt2 | seriesrest | seriesst | seriesclaim | seriescache | seriesend | seriesmodel | seriesmem | seriesdc | seriesexits | serieswk | seriesd2 | seriesfp | serieshp | seriess1 | seriesrf | seriesrb | seriesal | seriesidle | seriesidlew | serieslate | serieseight | seriesbuf | seriesnine | serieswall | seriesf1 | serieslow | seriesw1 | seriespieces | seriesfail | cancelkey | notices | listen | notsleak | cancelkill | cancelmodel | cancel | canceller | cancelrace | cancelgap | sendgap | cancelser | smallkill | smallmodel | smallkept | smallk2 | smallwk | seriesen | seriesnn | seriessw | seriesbf | seriesk2 | seriesmc | seriesnu | serieskp | seriespb | speed | bytes | cachekill | cachetx | cachebench | pooler | getters | nullpar | typespar | typesuuid | typesarr | lists | listplants | typestime | typesnum | typeslearn | typesti | scrub | twins | susp | closeonce | settings | book | model | kill | rows | many | faults | bench) "suite_$1" ;;
     *) fail "no suite $1" ;;
   esac
 }

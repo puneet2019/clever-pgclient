@@ -499,6 +499,7 @@ suspend fun Core.pumpOpenAsync(
 // The repeat of a cached statement: only when nothing has run. The flight was a hit (no Parse), alone,
 // with no transaction open or begun, it is over, no row has been given out, and the server said 0A000 or 26000 at Bind. The entry is
 // forgotten, the statement is sent once more as a new entry, and never a second time for the same call. true: read the new flight.
+// A statement that went by the types of an entry without a name is repeated after every error at its Parse or Bind: the repeat asks for the types, and what the server says then is the answer.
 fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   if (this.open || this.dead || this.h == 0u64) {
     this.cache.dropRepeat()
@@ -514,7 +515,7 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
   // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe), and 42804 as above
   val ours = this.srvErr && this.n == 0u64 &&
-    (isOld || (m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
+    (isOld || (m == 1u64 && st == 66u64) || (m == 4u64 && (st == 80u64 || st == 66u64)) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
   if (!ours) {
     this.cache.dropRepeat()
     return false
@@ -522,14 +523,19 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   // any server error at Bind of a hit or of a new entry (at the Describe of a prepare()) says the entry is wrong for these values or this schema
   // (22P02, 22003, 42804 after a column changed its type, 0A000, 26000): it is forgotten, whether the repeat is allowed or not (a pinned one
   // leaves its mark); its Close is owed. 25P02 (the transaction had failed already) says nothing of it
-  val ix = this.cache.findName(this.cache.fname)
+  val ix =
+    if (m == 4u64) { this.cache.find(
+      this.cache.fhash,
+      this.cache.fkey
+    ) } else { this.cache.findName(this.cache.fname) }
   if (ix != NONE && says) { this.cache.forget(ix) }
   this.cache.mode = 0u64
   // the repeat stays for 0A000 and 26000, and for 42804 when the server was asked for the types in this very call (they are right then, and the statement is old), outside a transaction, once
   // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
   this.charge(clock)
   val timeLeft = this.timeLeft(this.mark) != 0u64
-  val canRepeat = (is0A || is26 || (isOld && this.ask.fit == this.cache.counter)) &&
+  val canRepeat =
+    (is0A || is26 || (m == 4u64 && says) || (isOld && this.ask.fit == this.cache.counter)) &&
     this.cache.rOk && !this.cache.repeated && timeLeft
   // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
   // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
@@ -538,7 +544,7 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
     this.cache.cur = this.cache.last
   }
   // where no repeat is allowed the next text is a new one at once (a repeat that meets 0A000 again leaves the current text: the entry was not at fault)
-  if ((is0A || isOld) && !canRepeat && !this.cache.repeated) {
+  if ((is0A || isOld) && m != 4u64 && !canRepeat && !this.cache.repeated) {
     this.cache.last = this.cache.last + 1u64
     this.cache.cur = this.cache.last
   }
@@ -557,7 +563,7 @@ fun Core.tryRepeat(&mut this, net: &mut Net, clock: &mut Clock): Bool {
   this.cache.noCache = false
   this.cache.repeating = true
   this.cache.force = true
-  this.cache.healNew = is0A || isOld
+  this.cache.healNew = (is0A || isOld) && m != 4u64
   this.flight(net, clock, sql, p)
   this.cache.healNew = false
   this.cache.force = false
@@ -637,10 +643,14 @@ fun Core.flightStart(&mut this, net: &mut Net, clock: &mut Clock, sql: &Bytes): 
     this.callOnce = 0u64
   }
   this.begin(clock)
+  // (that of learnTypes() drops no name: Core.replan)
   // a DISCARD or DEALLOCATE before this call (it may have failed half way: the server dropped the prepared statements first): the entries are forgotten before anything is built; and this statement may be one
   if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
   this.cache.discards =
-    if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
+    if ((firstWord(
+      sql,
+      b"DISCARD"
+    ) && sql != REPLAN) || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
   if (!this.idleLook(net)) { return false }
   // no cancel of a PgCancel may be under way when the statement goes out
   this.cancelsQuiet(net, clock)
@@ -1018,7 +1028,7 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   val says = this.pend.sqlstate != "25P02" && this.pend.sqlstate != "57014"
   // a hit: any error at Bind; a new entry or a prepare(): 0A000 and 26000 only (at Bind, or at the Describe), and 42804 as above
   val ours = this.srvErr && this.n == 0u64 &&
-    (isOld || (m == 1u64 && st == 66u64) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
+    (isOld || (m == 1u64 && st == 66u64) || (m == 4u64 && (st == 80u64 || st == 66u64)) || ((m == 2u64 && (st == 66u64 || st == 68u64) || (m == 3u64 && st == 68u64)) && (is0A || is26)))
   if (!ours) {
     this.cache.dropRepeat()
     return false
@@ -1026,14 +1036,19 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   // any server error at Bind of a hit or of a new entry (at the Describe of a prepare()) says the entry is wrong for these values or this schema
   // (22P02, 22003, 42804 after a column changed its type, 0A000, 26000): it is forgotten, whether the repeat is allowed or not (a pinned one
   // leaves its mark); its Close is owed. 25P02 (the transaction had failed already) says nothing of it
-  val ix = this.cache.findName(this.cache.fname)
+  val ix =
+    if (m == 4u64) { this.cache.find(
+      this.cache.fhash,
+      this.cache.fkey
+    ) } else { this.cache.findName(this.cache.fname) }
   if (ix != NONE && says) { this.cache.forget(ix) }
   this.cache.mode = 0u64
   // the repeat stays for 0A000 and 26000, and for 42804 when the server was asked for the types in this very call (they are right then, and the statement is old), outside a transaction, once
   // and only while the call has time left (its total, not the time since the last byte): a client that was stopped and finds the answer at its last look has no time to start a statement again
   this.charge(clock)
   val timeLeft = this.timeLeft(this.mark) != 0u64
-  val canRepeat = (is0A || is26 || (isOld && this.ask.fit == this.cache.counter)) &&
+  val canRepeat =
+    (is0A || is26 || (m == 4u64 && says) || (isOld && this.ask.fit == this.cache.counter)) &&
     this.cache.rOk && !this.cache.repeated && timeLeft
   // any other error at Bind of a hit (a parameter whose type changed under it: 22P02, 22003, 42804) is no 0A000 and gets no repeat, but the next
   // text is a new one: a pooler that keeps its statement by the text would answer with the old one, for good. 26000 and 25P02 change nothing
@@ -1042,7 +1057,7 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
     this.cache.cur = this.cache.last
   }
   // where no repeat is allowed the next text is a new one at once (a repeat that meets 0A000 again leaves the current text: the entry was not at fault)
-  if ((is0A || isOld) && !canRepeat && !this.cache.repeated) {
+  if ((is0A || isOld) && m != 4u64 && !canRepeat && !this.cache.repeated) {
     this.cache.last = this.cache.last + 1u64
     this.cache.cur = this.cache.last
   }
@@ -1061,7 +1076,7 @@ suspend fun Core.tryRepeatAsync(&mut this, net: &mut Net, clock: &mut Clock): Bo
   this.cache.noCache = false
   this.cache.repeating = true
   this.cache.force = true
-  this.cache.healNew = is0A || isOld
+  this.cache.healNew = (is0A || isOld) && m != 4u64
   this.flightAsync(net, clock, sql, p)
   this.cache.healNew = false
   this.cache.force = false
@@ -1110,10 +1125,14 @@ suspend fun Core.flightStartAsync(&mut this, net: &mut Net, clock: &mut Clock, s
     this.callOnce = 0u64
   }
   this.begin(clock)
+  // (that of learnTypes() drops no name: Core.replan)
   // a DISCARD or DEALLOCATE before this call (it may have failed half way: the server dropped the prepared statements first): the entries are forgotten before anything is built; and this statement may be one
   if (this.cache.discards == 2u64) { this.cache.forgetEvery() }
   this.cache.discards =
-    if (firstWord(sql, b"DISCARD") || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
+    if ((firstWord(
+      sql,
+      b"DISCARD"
+    ) && sql != REPLAN) || firstWord(sql, b"DEALLOCATE")) { 1u64 } else { 0u64 }
   if (!this.idleLook(net)) { return false }
   // no cancel of a PgCancel may be under way when the statement goes out
   this.cancelsQuietAsync(net, clock)

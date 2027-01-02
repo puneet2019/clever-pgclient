@@ -1,0 +1,399 @@
+package pgclient
+
+// Composite types of the database (CREATE TYPE .. AS) as parameters: the calls, and the writing of a value with a composite in it for its place (docs/DESIGN.md "A composite as a parameter"). Reading is in row.clvr
+// (inside()), the two checks that guard what is written here are in typecheck.clvr.
+//
+// The fields go by their place, as the server's own binary form has them: how many, and for each its oid, its length, its bytes. Each must have the type of its place, as the elements of a list must: the server compares an
+// oid only when both are built in, and the bytes of an int8 are a float8 too. What the types of the fields are is known from learnTypes(), by the oid of the composite.
+
+// ---- the calls -------------------------------------------------------------------------------
+
+// The values of a block as one part: PART_RECORD of lists.clvr
+private fun addFields(p: Params, e: &Params): Params {
+  if (!isBlock(e)) {
+    return addBad(
+      p,
+      "the block of a composite must put the fields into the Params that it is given, not into another one"
+    )
+  }
+  val n = parCount(e)
+  val v = parValues(e)
+  var b = Bytes()
+  b.pushBe32(n.truncU32())
+  var at = 0u64
+  for (i in 0u64 until n) {
+    val l = v.loadBe32(at)
+    val from = at + 4u64
+    val size = if (l == 0xFFFF_FFFFu32) { 0u64 } else { l.toU64() }
+    val check = parCheckAt(e, i)
+    val t = parTypeAt(e, i)
+    val num = i + 1u64
+    at = from + size
+    if (check == CK_BAD) {
+      val why = parWhy(e, i)
+      return addBad(p, "$why, in the field $num of a composite")
+    }
+    if (check == CK_LATE) {
+      b.append(v.sub(from, size))
+    } else if (t == 0u32) {
+      return addBad(
+        p,
+        "textArray() is no field of a composite: write list() in the block, with text() in its own"
+      )
+    } else {
+      b.pushBe32(if (builtinPart(t.toU64()) != 0u64) { PART_LIST } else { t })
+      if (t == OID_NUMERIC && l != 0xFFFF_FFFFu32) {
+        // a number has one form in all that has parts, the binary one
+        val to = b.len
+        b.resize(to + 4u64 + numWireRoom(size), 0u8)
+        val m = numWireText(v.sub(from, size), b, to + 4u64)
+        if (m == 0u64) {
+          return addBad(
+            p,
+            "the field $num of a composite, a number, is out of the range of numeric, or not written as a composite takes it: digits, with a point and an exponent, or NaN, inf, Infinity, and no blanks, no 1_000 and no 0x1F"
+          )
+        }
+        b.storeBe32(to, m.truncU32())
+        b.resize(to + 4u64 + m, 0u8)
+      } else {
+        b.pushBe32(l)
+        b.append(v.sub(from, size))
+      }
+    }
+    if (b.len >= LIST_MAX) {
+      return addBad(p, "a composite of 1 GiB or more is longer than the server takes")
+    }
+  }
+  addPart(p, PART_RECORD, b)
+}
+
+// A composite: f is given an empty Params and returns it with one value for each field, in the order of the type's fields, `{ q -> q.int8(1i64).text("x") }`. Each field must have the type of its place, as an element of a
+// list must; a NULL goes to any. learnTypes() must have found the type. The server is asked for the place first, as for a list
+fun Params.composite(this, f: (Params) -> Params): Params = addFields(this, f(blockParams()))
+// a NULL in place of a whole composite, which is another value than one whose fields are all NULL
+fun Params.compositeNull(this): Params = addPartNull(this, PART_RECORD)
+// null is compositeNull(); else f is given an empty Params and the value
+fun <PgT: Share> Params.compositeOrNull(this, v: &PgT?, f: (Params, PgT) -> Params): Params {
+  val o = v.share()
+  if (o == null) { return this.compositeNull() }
+  val w = o
+  addFields(this, f(blockParams(), w))
+}
+// A list of composites, none of them NULL. f is called for the elements only, not with null first as the block of list() is: what they are is known. For a list with NULL in it: list(), with compositeOrNull() in its block
+fun <PgT: Share> Params.compositeList(this, v: &Buf<PgT>, f: (Params, PgT) -> Params): Params {
+  var d = draftNew(1i64, v.len)
+  draftAdd(d, blockParams().compositeNull(), true)
+  for (i in 0u64 until v.len) {
+    if (d.bad) { break }
+    draftAdd(d, addFields(blockParams(), f(blockParams(), v[i].share())), false)
+  }
+  draftEnd(this, d)
+}
+
+// ---- writing for the place -------------------------------------------------------------------
+
+// what is found on the way through a value: of: the way to the place that refused, from the inside out ("the field 2 of the element 1 of "); why: what is wrong there; types: the composite types that were written, each once
+internal data Deep(val of: String, val why: String, val types: Buf<U32>)
+internal fun deepNew(): Deep = Deep("", "", Buf<U32>())
+
+// Has the type t a composite in it: itself, its elements, its bounds?
+internal fun holdsFields(r: &Row, t: U32): Bool {
+  var o = rowReadAs(r, t.toU64()).toU64()
+  for (i in 0u64 until 8u64) {
+    if (rowFieldsAt(r, o) != NONE) { return true }
+    val el = rowPartOf(r, o)
+    val span = rowSpanOf(r, o)
+    val inner = if (el != 0u64) { el } else if (span != 0u64) { span } else { rowBoundOf(r, o) }
+    if (inner == 0u64) { return false }
+    o = rowReadAs(r, inner).toU64()
+  }
+  false
+}
+
+// A value with parts that is being written, one on the other in a stack, so that no depth of a value is a depth of calls:
+//   kind    OPEN_FIELDS, OPEN_LINES (a list or a multirange), OPEN_ENDS (a range)
+//   t, sort what each part is for and what the program gave it as; of a composite: fl[t ..) says it for each field, and the part itself; sort is how many there are
+//   p, end  where the next part stands in the inner form, and where the value ends there
+//   n       how many parts were written
+//   was     where its own length stands in what is written, NONE for the whole
+private data Open(
+  val kind: U8,
+  val t: U64,
+  val sort: U32,
+  val p: U64,
+  val end: U64,
+  val n: U64,
+  val was: U64
+)
+private const OPEN_FIELDS: U8 = 1u8
+private const OPEN_LINES: U8 = 2u8
+private const OPEN_ENDS: U8 = 3u8
+
+// The bytes v[from, from + n), a value that the program gave as `sort`, for a place of the type t, behind `out` and without a length. False: it does not go there, and w says why.
+// fl: the fields of the composites (Core.fields)
+internal fun deepInto(
+  r: &Row,
+  fl: &Bytes,
+  t: U32,
+  sort: U32,
+  v: &Bytes,
+  from: U64,
+  n: U64,
+  out: &mut Buf<U8>,
+  w: &mut Deep
+): Bool {
+  var open = Buf<Open>()
+  if (from > v.len || n > v.len - from) { return cut(w) }
+  if (!partInto(r, fl, t, sort, v, from, n, NONE, out, open, w)) { return false }
+  for (k in 0u64 until FOREVER) {
+    if (open.len == 0u64) { break }
+    val top = open.len - 1u64
+    var o = open[top].share()
+    if (o.p >= o.end) {
+      if (o.kind == OPEN_FIELDS && o.n < o.sort.toU64()) { return cut(w) }
+      if (o.was != NONE) { out.storeBe32(o.was, (out.len - o.was - 4u64).truncU32()) }
+      open.pop()
+    } else {
+      var place = 0u32
+      var given = o.sort
+      val one = o.kind == OPEN_FIELDS
+      val at = if (one) { o.p + 4u64 } else { o.p }
+      // a part lies whole inside of the value around it, and there are as many as that says. Our own calls write it so; what is not so is refused here, and never read behind its end
+      val x = arrEl(v, at, o.end)
+      if (x.len == -2i64 || (one && o.n >= o.sort.toU64())) { return cut(w) }
+      if (one) {
+        place = fl.loadBe32(o.t + FIELDS_STEP * o.n)
+        given = v.loadBe32(o.p)
+        out.pushBe32(sentAs(r, place))
+      } else { place = o.t.truncU32() }
+      val none = x.len == -1i64
+      val was = out.len
+      out.pushBe32(v.loadBe32(at))
+      o.n = o.n + 1u64
+      o.p = x.next
+      open[top] = o
+      // (a NULL goes anywhere)
+      if (!none && !partInto(r, fl, place, given, v, x.at, x.len.truncU64(), was, out, open, w)) {
+        wayOf(open, top, w)
+        return false
+      }
+    }
+  }
+  true
+}
+// a value whose bytes end before its parts do
+private fun cut(w: &mut Deep): Bool {
+  w.why = "cut off inside of one of its parts, which is a fault of this client"
+  false
+}
+// the way from the part that was refused out to the whole
+private fun wayOf(open: &Buf<Open>, top: U64, w: &mut Deep) {
+  for (i in 0u64 until top + 1u64) {
+    val o = open[top - i].share()
+    val of =
+      if (o.kind == OPEN_FIELDS) { "${w.of}the field ${o.n} of " } else if (o.kind == OPEN_LINES) { "${w.of}the element ${o.n} of " } else { "${w.of}a bound of " }
+    w.of = of
+  }
+}
+// One value: a single one is written whole, of one with parts the head, and its parts are left to the caller (open). was: where its length stands, which is written when it ends (a single one's may have grown)
+private fun partInto(
+  r: &Row,
+  fl: &Bytes,
+  t: U32,
+  sort: U32,
+  v: &Bytes,
+  from: U64,
+  n: U64,
+  was: U64,
+  out: &mut Buf<U8>,
+  open: &mut Buf<Open>,
+  w: &mut Deep
+): Bool {
+  val place = rowReadAs(r, t.toU64())
+  if (sort == PART_RECORD) {
+    val at = rowFieldsAt(r, place.toU64())
+    if (at == NONE) { return goesNot(r, t, "a composite", w) }
+    if (n < 4u64) { return cut(w) }
+    val due = fl.loadBe32(at)
+    val have = v.loadBe32(from)
+    if (due != have) {
+      val fields = if (due == 1u32) { "1 field" } else { "$due fields" }
+      val why = "a composite of $fields, and composite() was given $have"
+      w.why = why
+      return false
+    }
+    var had = false
+    for (i in 0u64 until w.types.len) { if (w.types[i] == place) { had = true } }
+    if (!had) { w.types.push(place) }
+    out.pushBe32(due)
+    open.push(Open(OPEN_FIELDS, at + FIELDS_HEAD, due, from + 4u64, from + n, 0u64, was))
+    return true
+  }
+  if (sort == PART_RANGE) {
+    if (n < 5u64) { return cut(w) }
+    val bound = rowBoundOf(r, place.toU64())
+    val of = v.loadBe32(from)
+    if (bound == 0u64 || !deepFits(r, bound.truncU32(), of)) { return goesNot(
+      r,
+      t,
+      "a range of ${partsName(of)}",
+      w
+    ) }
+    out.push(v[from + 4u64])
+    open.push(Open(OPEN_ENDS, bound, of, from + 5u64, from + n, 0u64, was))
+    return true
+  }
+  if (sort == PART_LIST) { return linesInto(r, t, place, v, from, n, was, out, open, w) }
+  if (!deepFits(r, t, sort)) { return goesNot(r, t, "a value of ${sortName(sort)}", w) }
+  // (the binary form of a jsonb has its version in front)
+  if (placeKind(r, place, 0u32) == KC_JSONB) { out.push(1u8) }
+  out.append(v.sub(from, n))
+  if (was != NONE) { out.storeBe32(was, (out.len - was - 4u64).truncU32()) }
+  true
+}
+// the head of a list, in the form of lists.clvr, for a place that is a list or a multirange
+private fun linesInto(
+  r: &Row,
+  t: U32,
+  place: U32,
+  v: &Bytes,
+  from: U64,
+  n: U64,
+  was: U64,
+  out: &mut Buf<U8>,
+  open: &mut Buf<Open>,
+  w: &mut Deep
+): Bool {
+  if (n < 12u64) { return cut(w) }
+  val nd = v.loadBe32(from).toU64()
+  if ((n - 12u64) / 8u64 < nd) { return cut(w) }
+  val sort = v.loadBe32(from + 8u64)
+  val span = rowSpanOf(r, place.toU64())
+  val of = if (span != 0u64) { span } else { rowPartOf(r, place.toU64()) }
+  // (a list of no lines says that its elements are lists, and not of what: it has none that could be misread)
+  val none = nd == 0u64 && sort == PART_LIST
+  if (of == 0u64 || (!none && !deepFits(r, of.truncU32(), sort))) { return goesNot(
+    r,
+    t,
+    if (none) { "an empty list" } else { "a list of ${partsName(sort)}" },
+    w
+  ) }
+  val first = from + 12u64 + 8u64 * nd
+  if (span != 0u64) {
+    val why =
+      if (nd > 1u64) { SPAN_LINE } else if (v.loadBe32(from + 4u64) != 0u32) { SPAN_NULL } else if (nd == 1u64 && v.loadBe32(from + 16u64) != 1u32) { SPAN_FIRST } else { "" }
+    if (why != "") {
+      val all = "a multirange, and $why"
+      w.why = all
+      return false
+    }
+    out.pushBe32(if (nd == 0u64) { 0u32 } else { v.loadBe32(from + 12u64) })
+  } else {
+    val head = out.len
+    out.append(v.sub(from, first - from))
+    out.storeBe32(head + 8u64, sentAs(r, of.truncU32()))
+  }
+  open.push(Open(OPEN_LINES, of, sort, first, from + n, 0u64, was))
+  true
+}
+// Can a value of this sort go to a place of the type t, by the two types alone?
+private fun deepFits(r: &Row, t: U32, sort: U32): Bool {
+  val place = rowReadAs(r, t.toU64())
+  if (sort == PART_RECORD) { return rowFieldsAt(r, place.toU64()) != NONE }
+  if (sort == PART_RANGE) { return rowBoundOf(r, place.toU64()) != 0u64 }
+  sort != PART_LIST && sortFits(placeKind(r, place, 0u32), sort)
+}
+// The oid that is sent for what has the type t: of a domain that of what it is over, and of a text type or an enum that of text. The server compares it only when both are built in, so this one
+// is refused where the type of the field was altered to another built-in one; that of a domain is never compared
+private fun sentAs(r: &Row, t: U32): U32 {
+  val b = rowScalarOf(r, t)
+  if (b == 0u32) { t } else { b }
+}
+// A NULL composite, list or range for a place with a composite in it, or a NULL composite for any: it has nothing that could be misread, and still it is the call for this place, or it is not
+internal fun deepNone(r: &Row, t: U32, form: U32, w: &mut Deep): Bool {
+  val place = rowReadAs(r, t.toU64()).toU64()
+  val fits =
+    if (form == PART_RECORD) { rowFieldsAt(
+      r,
+      place
+    ) != NONE } else if (form == PART_LIST) { rowPartOf(
+      r,
+      place
+    ) != 0u64 || rowSpanOf(r, place) !=
+        0u64 } else { rowBoundOf(r, place) != 0u64 || rowSpanOf(r, place) != 0u64 }
+  if (fits) { return true }
+  goesNot(
+    r,
+    t,
+    if (form == PART_RECORD) { "a NULL composite" } else if (form == PART_LIST) { "a NULL list" } else { "a NULL range" },
+    w
+  )
+}
+
+// ---- what does not go there ------------------------------------------------------------------
+
+private fun partsName(sort: U32): String =
+  if (sort == PART_RECORD) { "composites" } else if (sort == PART_RANGE) { "ranges" } else if (sort == PART_LIST) { "lists" } else { sortName(
+    sort
+  ) }
+private fun goesNot(r: &Row, t: U32, own: &String, w: &mut Deep): Bool {
+  val why =
+    if (rowBaseOf(
+      r,
+      t.toU64()
+    ) ==
+        0u64) { "of a type of the database (oid $t), ${rowLater(r)}" } else if (t == 2249u32) { "of the type record, which does not say what its fields are: write the cast of the composite's own type behind the parameter" } else {
+      val name = shapeName(r, t)
+      val call = shapeWay(r, t)
+      if (call == "") { "$name, which is not written here, and $own does not go there: give the text of the whole parameter to text(), and write ::text and the cast of its own type behind it" } else { "$name, and $own does not go there: give $call" }
+    }
+  w.why = why
+  false
+}
+// the type of a place, in words: what it is a list or a range of, from the outside in
+private fun shapeName(r: &Row, t: U32): String {
+  var place = rowReadAs(r, t.toU64())
+  var s = ""
+  for (i in 0u64 until 16u64) {
+    val o = place.toU64()
+    if (rowFieldsAt(r, o) != NONE) { return "${s}a composite" }
+    val el = rowPartOf(r, o)
+    val span = rowSpanOf(r, o)
+    val bound = rowBoundOf(r, if (span != 0u64) { span } else { o })
+    if (el == 0u64 && bound == 0u64) { break }
+    val more =
+      if (el != 0u64) { "${s}a list of " } else if (span != 0u64) { "${s}a multirange of " } else { "${s}a range of " }
+    s = more
+    place = rowReadAs(r, if (el != 0u64) { el } else { bound })
+  }
+  val k = placeKind(r, place, 0u32)
+  val one = if (k == KC_NONE) { typeNameOf(place.toU64()) } else { kindName2(k, place) }
+  "$s$one"
+}
+// the calls that write it, from the outside in; "" when there is none
+private fun shapeWay(r: &Row, t: U32): String {
+  var place = rowReadAs(r, t.toU64())
+  var s = ""
+  for (i in 0u64 until 16u64) {
+    val o = place.toU64()
+    if (rowFieldsAt(r, o) != NONE) { return "${s}composite()" }
+    val el = rowPartOf(r, o)
+    val span = rowSpanOf(r, o)
+    val inner = if (el != 0u64) { el } else if (span != 0u64) { span } else { rowBoundOf(r, o) }
+    if (inner == 0u64) { break }
+    val more = if (el != 0u64 || span != 0u64) { "${s}list() with " } else { "${s}range() with " }
+    s = more
+    place = rowReadAs(r, inner)
+  }
+  val k = placeKind(r, place, 0u32)
+  if (k == KC_NONE || k == KC_INT2 || k == KC_OID) { return "" }
+  val call = if (k == KC_INT4) { "int4()" } else { kindCall(k) }
+  "$s$call"
+}
+
+// The failure of the parameter num, whose part had the sort `form`
+internal fun deepWhy(w: &Deep, form: U32, num: U64): String {
+  val it =
+    if (form == PART_LIST) { "list" } else if (form == PART_RANGE) { "range" } else { "composite" }
+  if (w.of == "") { "the place of the $it for \$$num is ${w.why}" } else { "${w.of}the $it for \$$num is ${w.why}" }
+}

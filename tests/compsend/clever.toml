@@ -1,0 +1,9 @@
+[package]
+name = "compsend"
+
+[deps]
+pgclient = { path = "../.." }
+
+[[bin]]
+name = "compsend"
+entry = "main.clvr"

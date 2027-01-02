@@ -85,6 +85,40 @@ internal fun rowUnlearn(r: &mut Row) {
   r.lr = Buf<U64>()
   r.learnt = r.learnt & (POOLED | AGAIN)
 }
+// the fields of a composite in Core.fields: how many there are, its oid in pg_class and the number of its rows in pg_attribute; then for each the oid of its type, its number and the version of its row
+internal const FIELDS_HEAD: U64 = 12u64
+internal const FIELDS_STEP: U64 = 12u64
+// Are the composites others than those that were known: has one other fields by now (or the same, altered in between), or is one there that was not known, of which nobody can say what its fields were before? (One that is gone gives an error and no wrong value.) was: the fields that were known (Core.fields), now: those that were just read, with lt, lc and lr. Both lists of types are in the order of the oids
+internal fun rowDiffers(
+  r: &Row,
+  was: &Bytes,
+  lt: &Buf<U64>,
+  lc: &Buf<U8>,
+  lr: &Buf<U64>,
+  now: &Bytes
+): Bool {
+  var j = 0u64
+  var known = 0u64
+  for (i in 0u64 until r.lt.len) {
+    if (r.lc[i] == 8u8) {
+      for (k in j until lt.len) {
+        if (lt[k] >= r.lt[i]) { break }
+        j = k + 1u64
+      }
+      if (j < lt.len && lt[j] == r.lt[i] && lc[j] == 8u8) {
+        known = known + 1u64
+        val a = r.lr[i]
+        val b = lr[j]
+        for (z in 0u64 until 3u64 + 3u64 * was.loadBe32(a).toU64()) {
+          if (was.loadBe32(a + 4u64 * z) != now.loadBe32(b + 4u64 * z)) { return true }
+        }
+      }
+    }
+  }
+  var there = 0u64
+  for (c in lc) { if (c == 8u8) { there = there + 1u64 } }
+  there != known
+}
 internal fun rowLearnt(r: &Row): Bool = (r.learnt & LEARNT) != 0u8
 // forgotten because the check of the types failed (typecheck.clvr), until they are learned again
 internal fun rowLost(r: &mut Row) {
@@ -226,9 +260,13 @@ private fun meetElements(r: &mut Row, todo: &mut Buf<U64>, part: U64, at: U64, e
 private fun poolToo(r: &Row): String =
   if ((r.learnt & AGAIN) != 0u8) { ", and by the pool at a later take()" } else { "" }
 private fun poolOption(r: &Row): String =
-  if (r.learnt == POOLED) { ", or give the pool the option learnTypes()" } else { "" }
+  if ((r.learnt & (LEARNT | POOLED | AGAIN)) == POOLED) { ", or give the pool the option learnTypes()" } else { "" }
+// a connection of a pool that learns, which lost its types to a check that failed: the way out is the one of that failure, to give it back
+internal fun rowGoesBack(r: &Row): Bool = (r.learnt & (LOST | AGAIN)) == (LOST | AGAIN)
+internal const GIVE_BACK: String =
+  "since the check of the types failed: give the connection back, the pool learns the types again for the next one"
 internal fun rowLater(r: &Row): String {
-  if ((r.learnt & (LOST | AGAIN)) == (LOST | AGAIN)) { return "which this connection no longer knows, since the check of the types failed: give the connection back, the pool learns the types again for the next one" }
+  if (rowGoesBack(r)) { return "which this connection no longer knows, $GIVE_BACK" }
   val more = poolToo(r)
   val option = poolOption(r)
   if (rowLearnt(r)) { "which learnTypes() did not find: a type made later is found by calling it again$more" } else { "which this connection does not know: call learnTypes() first$option" }
@@ -617,6 +655,9 @@ fun Row.text(&mut this, c: U64): String {
         c,
         "text: column $c is a bytea, or a piece of a copyTo(): read it with bytes() or lend()"
       )
+    } else if (t >= 16384u32 && rowGoesBack(this)) {
+      val later = rowLater(this)
+      miss(this, c, "text: column $c has the type with oid $t, $later")
     } else if (t >= 16384u32 && !rowLearnt(this)) {
       val option = poolOption(this)
       miss(
@@ -1376,7 +1417,7 @@ private fun otherShape(r: &mut Row, c: U64, what: &String) {
     if (k == HAS_FIELDS && t != OID_RECORD) { "is a composite: read it with inside()" } else if (k == HAS_FIELDS) { "is a record: read it with inside()" } else if (k == HAS_ELEMENTS) { "is a list: read it with list()" } else if (k == HAS_BOUNDS) { "is a range: read it with range()" } else if (k == HAS_RANGES) { "is a multirange: read it with list(), and range() in its block" } else if (k == IS_VECTOR) {
       val a = if (t == 22u64) { "int2" } else { "oid" }
       "is an ${a}vector: write (c::$a[])[:] in the SQL and read it with list()"
-    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that learnTypes() did not find: write ::text in the SQL (a type made later is found by calling it again${poolToo(r)})" } else if (k == NOT_KNOWN && !rowLearnt(r)) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the composites, the ranges, and the lists of enums, of domains, of composites, of ranges and of text types)${poolOption(r)}, or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, ${rowLater(r)}; the row of a table t is read as ROW(t.*); for any other type write ::text in the SQL" } else { "has the type with oid $t, which is no list, no record and no range: read it with the getter of its type, or write ::text in the SQL" }
+    } else if (k == IS_ANYARRAY) { "is of the type anyarray: write ::text in the SQL, or ::text and then the type of the list (::text::text[])" } else if (k == OVER_UNREAD) { "has the type with oid $t, a domain over a type that learnTypes() did not find: write ::text in the SQL (a type made later is found by calling it again${poolToo(r)})" } else if (k == NOT_KNOWN && rowGoesBack(r)) { "has the type with oid $t, ${rowLater(r)}" } else if (k == NOT_KNOWN && !rowLearnt(r)) { "has the type with oid $t, which this connection does not know: call learnTypes() once (it finds the composites, the ranges, and the lists of enums, of domains, of composites, of ranges and of text types)${poolOption(r)}, or write ::text in the SQL" } else if (k == NOT_KNOWN) { "has the type with oid $t, ${rowLater(r)}; the row of a table t is read as ROW(t.*); for any other type write ::text in the SQL" } else { "has the type with oid $t, which is no list, no record and no range: read it with the getter of its type, or write ::text in the SQL" }
   miss(r, c, "$what: column $c $why")
 }
 

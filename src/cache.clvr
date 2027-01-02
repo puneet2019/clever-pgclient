@@ -5,6 +5,7 @@ package pgclient
 // `_`, a counter) and then run without a Parse: Bind of the name, Describe of the portal (so that the shape of the rows is the
 // server's own, every time), Execute, Sync. An entry counts only after the server's ParseComplete. An evicted entry's Close travels
 // at the front of the next flights until the server has said CloseComplete. This file holds the table and the rules without I/O; the
+// A statement with a composite in its values never has a name: its entry keeps the types of its places and nothing else, so that they need not be asked for (askKeep). The
 // flights are built in core.clvr, the events read in `parse`, the repeat is in `tryRepeat` (pump.clvr).
 
 internal const CACHE_TEXT_MAX: U64 = 16384u64         // a statement over this is never kept
@@ -15,7 +16,7 @@ internal const CACHE_CLOSES: U64 = 3u64               // Closes in one flight (p
 internal data Cache(val n: U64, val hmask: U64, val hashes: Buf<U64>, val keys: Buf<Bytes>, val names: Buf<Bytes>,
   val uses: Buf<U64>, val ptypes: Buf<Bytes>, val pins: Buf<Bool>, val bytes: U64, val clock: U64, val once: Buf<U64>,
   val onceAt: U64, val closing: Buf<Bytes>, val prefix: Bytes, val counter: U64,
-  // the flight: 0 as before, 1 a hit (no Parse), 2 a new entry (Parse under a name), 3 prepare
+  // the flight: 0 as before, 1 a hit (no Parse), 2 a new entry (Parse under a name), 3 prepare, 4 by the types of an entry without a name (Parse without a name)
   val mode: U64, val fname: Bytes, val fkey: Bytes, val fhash: U64, val parseAt: U64, val parsed: U64, val closedN: U64,
   val closeSent: U64, val noCache: Bool, val force: Bool, val pin: Bool, val rOk: Bool, val rsql: Bytes, val rpar: Params,
   val repeating: Bool, val repeated: Bool, val prep: Bool, val repeats: U64, val learn: Bool, val fpin: Bool, val marks: Buf<Bytes>, val markBytes: U64,
@@ -69,6 +70,7 @@ fun Cache.find(&this, h: U64, key: &Bytes): U64 {
   NONE
 }
 fun Cache.findName(&this, name: &Bytes): U64 {
+  if (name.len == 0u64) { return NONE }
   for (i in 0u64 until this.names.len) {
     if (this.names[i] == name) { return i }
   }
@@ -132,8 +134,9 @@ fun Cache.unmark(&mut this, key: &Bytes) {
   this.marks.pop()
 }
 fun Cache.forget(&mut this, i: U64) {
+  // (an entry without a name has nothing at the server)
   val nm = copyOf(this.names[i])
-  this.closing.push(nm)
+  if (nm.len > 0u64) { this.closing.push(nm) }
   if (this.pins[i] && this.findMark(this.keys[i]) == NONE) {
     this.markBytes = this.markBytes + this.keys[i].len
     this.marks.push(copyOf(this.keys[i]))
@@ -171,6 +174,14 @@ fun Cache.insert(&mut this, h: U64, key: &Bytes, name: &Bytes, pin: Bool) {
   this.ptypes.push(Bytes())
   this.pins.push(pin)
   this.bytes = this.bytes + key.len
+}
+
+// The types of the places, kept without a name
+fun Cache.insertTypes(&mut this, h: U64, key: &Bytes, types: &Buf<U32>, pin: Bool) {
+  this.insert(h, key, b"", pin)
+  var pt = Bytes()
+  for (t in types) { pt.pushBe32(t) }
+  this.ptypes[this.ptypes.len - 1u64] = pt
 }
 
 fun Cache.touch(&mut this, i: U64) {

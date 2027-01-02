@@ -55,15 +55,25 @@ fun reads(db: &mut Pg, net: &mut Net, clock: &mut Clock, name: &String): Bool {
   val e = db.err()
   !e.failed() && s == "happy"
 }
-// was the learning the last thing that the server got from this session?
-fun learnedNow(w: &mut Pg, net: &mut Net, clock: &mut Clock, db: &Pg): Bool {
-  val ok = w.one(
+// the last thing that the server got from this session: "learned", the question of learnTypes(); "plans", the DISCARD PLANS behind it when a composite has other fields than before; else its text
+fun lastOf(w: &mut Pg, net: &mut Net, clock: &mut Clock, db: &Pg): String {
+  w.one(
     net,
     clock,
-    b"SELECT coalesce((SELECT query LIKE '%pg_type%' AND query LIKE '%typrelid%' FROM pg_stat_activity WHERE pid = $1), false)",
+    b"SELECT coalesce((SELECT CASE WHEN query = 'DISCARD PLANS' THEN 'plans' WHEN query LIKE '%pg_type%' AND query LIKE '%typrelid%' THEN 'learned' ELSE left(query, 80) END FROM pg_stat_activity WHERE pid = $1), 'no session')",
     params().int8(pgProcess(db).truncI64())
   )
-  ok && w.bool(0u64)
+  val s = w.text(0u64)
+  val e = w.err()
+  if (e.failed()) { e.describe() } else { s }
+}
+// it learned, and nothing had changed
+fun learnedNow(w: &mut Pg, net: &mut Net, clock: &mut Clock, db: &Pg): Bool =
+  lastOf(w, net, clock, db) == "learned"
+// it did not learn, in neither way
+fun silent(w: &mut Pg, net: &mut Net, clock: &mut Clock, db: &Pg): Bool {
+  val s = lastOf(w, net, clock, db)
+  s != "learned" && s != "plans" && s != "no session"
 }
 fun make(w: &mut Pg, net: &mut Net, clock: &mut Clock, sql: &String) {
   if (!w.exec(net, clock, sql.utf8, params())) { w.err() }
@@ -395,7 +405,7 @@ suspend fun later(
   var quiet = true
   for (i in 0u64 until 6u64) {
     var d: Pg = took(p, net, clock, hold)
-    if (learnedNow(w, net, clock, d) || !reads(d, net, clock, name)) { quiet = false }
+    if (!silent(w, net, clock, d) || !reads(d, net, clock, name)) { quiet = false }
     p.give(net, clock, d)
   }
   val now3 = soughtNow(p, clock.now())
@@ -429,7 +439,12 @@ suspend fun vain(
       clock.sleepMs(1700u64)
     }
     var a: Pg = took(p, net, clock, hold)
-    val l = if (learnedNow(w, net, clock, a)) { "L" } else { "-" }
+    val l = if (learnedNow(
+      w,
+      net,
+      clock,
+      a
+    )) { "L" } else if (silent(w, net, clock, a)) { "-" } else { "P" }
     ran = "$ran$l"
     a.one(net, clock, q, params())
     a.text(0u64)
@@ -503,7 +518,7 @@ suspend fun uncommitted(
   val missed = reads(b, net, clock, "sq_prep$r")
   p.give(net, clock, b)
   b = took(p, net, clock, hold)
-  val still = learnedNow(w, net, clock, b)
+  val still = !silent(w, net, clock, b)
   clock.sleepMs(1700u64)
   val missed2 = reads(b, net, clock, "sq_prep$r")
   p.give(net, clock, b)
@@ -670,7 +685,9 @@ suspend fun own(
     val gone = p.give(net, clock, a).describe()
     a = took(p, net, clock, hold)
     val same = pgProcess(a) == pid
-    val l = learnedNow(w, net, clock, a)
+    // the pool learns what he left. Behind way 1 a composite that was known has other fields, behind way 0 one is there that was not known: then the plans of the session go, unless the reset has thrown them away already
+    val last = lastOf(w, net, clock, a)
+    val l = last == (if (r == 1u64 && k <= 1u64) { "plans" } else { "learned" })
     val enumRead = reads(a, net, clock, "sq_own$r")
     a.one(net, clock, "SELECT ROW(7, 'x')::sq_comp$r".utf8, params())
     val value: I64 = a.inside(0u64) { q -> q.int8(0u64) }
@@ -682,7 +699,7 @@ suspend fun own(
       "reset $r: learnTypes() of a user, way $k, is not the next one's",
       learned && back && same && l && enumRead && value == 7i64 && !e.failed() && moved &&
         after == before && before == " 20 25",
-      "$learned $back $same $l $enumRead $value ${e.describe()},$before,$inside,$after, $gone"
+      "$learned $back $same $last $enumRead $value ${e.describe()},$before,$inside,$after, $gone"
     )
     p.give(net, clock, a)
   }
@@ -790,7 +807,7 @@ suspend fun ways(
   t.want(
     out,
     "a pool without learnTypes() learns nothing, and its text names the option",
-    words(e.message, "or give the pool the option learnTypes()") && !learnedNow(w, net, clock, a) &&
+    words(e.message, "or give the pool the option learnTypes()") && silent(w, net, clock, a) &&
       pgLearned(a) == 0u64,
     e.describe()
   )
